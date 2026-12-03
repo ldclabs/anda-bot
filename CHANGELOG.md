@@ -4,6 +4,19 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+## [0.16.2] — 2026-12-03
+
+### Changed
+
+- Updated the runtime to Anda Engine and Engine Server 0.19.0, Brain 0.13.8, KIP and Cognitive Nexus 0.16.0, and Web3 Client 0.20.0.
+- Upgraded Anda Desktop to Electron 45.5.0, the website to SvelteKit 3.4.1, and the docs to Docusaurus 3.10.2. The website uses Cloudflare adapter 8.0.4 to retain Pages deployment and local preview.
+
+### Fixed
+
+- Locked Code Mode's Python math library and RustPython to the same `malachite-bigint` 0.12.0 so functions that exchange Python integers compile together.
+- Restored frontend type checks after the TypeScript 7 upgrade. Svelte tooling uses the TypeScript 6 compiler API alongside the native TypeScript 7 checker. The docs use TypeScript 7 directly.
+- Updated the macOS release signing hook to call the `@electron/osx-sign` 2.x API and preserve the outer app's designated requirement.
+
 ## [0.16.1] — 2026-11-28
 
 ### Changed

@@ -24,27 +24,27 @@ async-trait = "0.1"
 # http2 is additive.
 axum = { version = "0.8", features = ["http2"] }
 anda_core = { version = "0.17" }
-anda_engine = { version = "0.18.3" }
-anda_engine_server = { version = "0.18" }
-anda_web3_client = { version = "0.19", features = ["client"] }
+anda_engine = { version = "0.19" }
+anda_engine_server = { version = "0.19" }
+anda_web3_client = { version = "0.20", features = ["client"] }
 anda_object_store = "0.14"
 anda_db = { version = "0.14", features = ["full"] }
 anda_db_tfs = { version = "0.14", features = ["full"] }
 anda_db_utils = { version = "0.14" }
-anda_brain = { version = "0.13.7" }
-anda_kip = "0.15"
-anda_cognitive_nexus = "0.15"
+anda_brain = { version = "0.13.8" }
+anda_kip = "0.16"
+anda_cognitive_nexus = "0.16"
 anydoc = "0.2"
 base64 = "0.23"
 cpal = { version = "0.18" }
 cbor2 = "1"
-cose2 = "0.6"
+cose2 = "0.7"
 ed25519-dalek = "3"
 # Keep this exact: credential-store initialization has regressed in keyring
 # patch releases before, so upgrades should be validated explicitly.
 keyring = "=4.2.0"
 # Keep named cron zones available in standalone installations without system tzdata.
-jiff = { version = "1.0", features = ["tzdb-bundle-always"] }
+jiff = { version = "1.1", features = ["tzdb-bundle-always"] }
 jiff-cron = "0.3"
 futures = "0.3"
 hkdf = "0.13"
@@ -98,6 +98,7 @@ pymath = { version = "=0.2.0", default-features = false, features = [
   "malachite-bigint",
 ] }
 # RustPython's PyInt and pymath exchange this type across the module boundary.
+# pymath accepts any 0.x version. Keep its lockfile entry on RustPython's 0.12.
 malachite-bigint = "0.12.0"
 num-traits = "0.2"
 # Pulled in only to install a process-level CryptoProvider at startup. `aws_lc_rs`

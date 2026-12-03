@@ -18,4 +18,4 @@ pnpm --dir website lint
 pnpm --dir website build
 ```
 
-The Cloudflare adapter writes the production site to `.svelte-kit/cloudflare` inside `website/`. Use `pnpm --dir website preview` to build and serve it locally with Wrangler.
+The site deploys to Cloudflare Pages. Keep `@sveltejs/adapter-cloudflare` on 8.x for Pages support with SvelteKit 3. The adapter writes the production site to `.svelte-kit/cloudflare` inside `website/`. Use `pnpm --dir website preview` to build and serve it locally with Wrangler.

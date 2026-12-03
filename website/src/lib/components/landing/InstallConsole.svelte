@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { Button } from '$lib/components/ui/button';
-	import type { LandingCopy, OsKey } from '$lib/content/landing';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import type { LandingCopy, OsKey } from '#lib/content/landing.js';
 	import { ArrowRight, CheckCircle, Copy, Monitor, Sparkles, Terminal } from '@lucide/svelte';
 
 	let { copy, detectedOs }: { copy: LandingCopy['install']; detectedOs: OsKey | null } = $props();

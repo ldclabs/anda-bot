@@ -1,17 +1,17 @@
 <script lang="ts">
-	import { Badge } from '$lib/components/ui/badge';
-	import { Button } from '$lib/components/ui/button';
-	import Anda from '$lib/components/ui/icons/anda.svelte';
-	import Github from '$lib/components/ui/icons/github.svelte';
-	import { LanguageMenu } from '$lib/components/ui/language-menu';
+	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import Anda from '#lib/components/ui/icons/anda.svelte';
+	import Github from '#lib/components/ui/icons/github.svelte';
+	import { LanguageMenu } from '#lib/components/ui/language-menu/index.js';
 	import {
 		detectLocale,
 		fallbackLocale,
 		isLocale,
 		localeMeta,
 		type Locale
-	} from '$lib/content/landing';
-	import { infoCopy, type InfoPageKind } from '$lib/content/info';
+	} from '#lib/content/landing.js';
+	import { infoCopy, type InfoPageKind } from '#lib/content/info.js';
 	import { ArrowLeft, BookOpen, ExternalLink } from '@lucide/svelte';
 	import { onMount } from 'svelte';
 

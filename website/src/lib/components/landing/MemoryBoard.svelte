@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { LandingCopy } from '$lib/content/landing';
+	import type { LandingCopy } from '#lib/content/landing.js';
 	import { Link2, MessageSquareQuote, RefreshCw } from '@lucide/svelte';
 
 	let { copy }: { copy: LandingCopy['demo']['memory'] } = $props();

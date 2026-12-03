@@ -1,18 +1,18 @@
 <script lang="ts">
-	import ActionCards from '$lib/components/landing/ActionCards.svelte';
-	import AndaActor from '$lib/components/landing/AndaActor.svelte';
-	import Composer from '$lib/components/landing/Composer.svelte';
-	import InstallConsole from '$lib/components/landing/InstallConsole.svelte';
-	import MachineDiagram from '$lib/components/landing/MachineDiagram.svelte';
-	import MemoryBoard from '$lib/components/landing/MemoryBoard.svelte';
-	import PandaMark from '$lib/components/landing/PandaMark.svelte';
-	import SurfaceFrames from '$lib/components/landing/SurfaceFrames.svelte';
-	import { createThread, type ThreadEngine } from '$lib/components/landing/thread/engine';
-	import { Button } from '$lib/components/ui/button';
-	import Anda from '$lib/components/ui/icons/anda.svelte';
-	import Github from '$lib/components/ui/icons/github.svelte';
-	import { LanguageMenu } from '$lib/components/ui/language-menu';
-	import { infoCopy } from '$lib/content/info';
+	import ActionCards from '#lib/components/landing/ActionCards.svelte';
+	import AndaActor from '#lib/components/landing/AndaActor.svelte';
+	import Composer from '#lib/components/landing/Composer.svelte';
+	import InstallConsole from '#lib/components/landing/InstallConsole.svelte';
+	import MachineDiagram from '#lib/components/landing/MachineDiagram.svelte';
+	import MemoryBoard from '#lib/components/landing/MemoryBoard.svelte';
+	import PandaMark from '#lib/components/landing/PandaMark.svelte';
+	import SurfaceFrames from '#lib/components/landing/SurfaceFrames.svelte';
+	import { createThread, type ThreadEngine } from '#lib/components/landing/thread/engine.js';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import Anda from '#lib/components/ui/icons/anda.svelte';
+	import Github from '#lib/components/ui/icons/github.svelte';
+	import { LanguageMenu } from '#lib/components/ui/language-menu/index.js';
+	import { infoCopy } from '#lib/content/info.js';
 	import {
 		detectLocale,
 		fallbackLocale,
@@ -21,7 +21,7 @@
 		localeMeta,
 		type Locale,
 		type OsKey
-	} from '$lib/content/landing';
+	} from '#lib/content/landing.js';
 	import {
 		ArrowRight,
 		BookOpen,

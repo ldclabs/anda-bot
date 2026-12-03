@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { panda } from '$lib/components/ui/icons/panda';
+	import { panda } from '#lib/components/ui/icons/panda.js';
 </script>
 
 <!-- Where Anda's journey ends: the travelling Anda grows to fill this box. The

@@ -15,7 +15,7 @@
 		Star,
 		Users
 	} from '@lucide/svelte';
-	import { panda } from '$lib/components/ui/icons/panda';
+	import { panda } from '#lib/components/ui/icons/panda.js';
 
 	let { el = $bindable() }: { el?: HTMLElement } = $props();
 

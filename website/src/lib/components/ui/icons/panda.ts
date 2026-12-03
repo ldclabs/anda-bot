@@ -1,4 +1,4 @@
-import pandaSvg from '$lib/assets/panda.svg?raw';
+import pandaSvg from '#lib/assets/panda.svg?raw';
 
 // Subpaths of the Anda panda artwork (500 × 500 units). The artwork's first
 // path also carries offset copies of the face features that the head hides;

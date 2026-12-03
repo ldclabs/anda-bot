@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { LandingCopy } from '$lib/content/landing';
+	import type { LandingCopy } from '#lib/content/landing.js';
 	import { Check, Clock, FileText, Globe, Target, Workflow } from '@lucide/svelte';
 
 	let {

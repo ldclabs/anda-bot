@@ -1,6 +1,6 @@
 <script lang="ts">
-	import Anda from '$lib/components/ui/icons/anda.svelte';
-	import type { LandingCopy } from '$lib/content/landing';
+	import Anda from '#lib/components/ui/icons/anda.svelte';
+	import type { LandingCopy } from '#lib/content/landing.js';
 	import { ArrowUp } from '@lucide/svelte';
 
 	type Bubble = { id: number; role: 'user' | 'anda'; text: string; note?: string };

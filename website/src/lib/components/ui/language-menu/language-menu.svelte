@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { localeMeta, localeOrder, type Locale } from '$lib/content/landing';
-	import { cn } from '$lib/utils.js';
+	import { localeMeta, localeOrder, type Locale } from '#lib/content/landing.js';
+	import { cn } from '#lib/utils.js';
 	import { Check, ChevronDown, Languages } from '@lucide/svelte';
 	import { tick } from 'svelte';
 

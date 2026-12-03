@@ -7,7 +7,8 @@ import { expect, test, vi } from 'vitest'
 
 const require = createRequire(import.meta.url)
 const { assertReleaseBuild, releaseRequirement, verifySignature } = require('../../scripts/macos-signing.cjs')
-const { optionsForRelease } = require('../scripts/sign-macos.cjs')
+const signMac = require('../scripts/sign-macos.cjs')
+const { optionsForRelease } = signMac
 const { releaseChannel } = require('../../scripts/release-config.cjs')
 const desktopVersion = require('../package.json').version
 const source = 'S9Z2WAMAV8'
@@ -57,6 +58,10 @@ test('only the outer app receives the desktop requirement', () => {
   expect(options.optionsForFile(app)).toEqual({ ...original, requirements: '=designated => ' + releaseRequirement('app') })
   expect(options.optionsForFile(app + '/Contents/Frameworks/Anda Helper.app')).toBe(original)
   expect(options.optionsForFile(app + '/Contents/Resources/runtime/anda')).toBe(original)
+})
+
+test('the release signing hook invokes the installed macOS signer', async () => {
+  await expect(signMac({ app: 'invalid-bundle.txt' })).rejects.toThrow('Extension of application')
 })
 
 test('old Macs and bridged Macs can receive different signed ZIPs from the same GitHub Latest release', async () => {
