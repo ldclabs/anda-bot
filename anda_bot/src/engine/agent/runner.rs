@@ -1460,8 +1460,9 @@ impl SessionRunner {
                 let failed_reason = err.to_string();
                 self.cron_receipts.fail(&failed_reason);
                 log::error!(
-                    "Session {} in CompletionRunner error: {:?}",
+                    "Session {} (model: {}) in CompletionRunner error: {:?}",
                     self.session.id,
+                    self.runner.model().model_name(),
                     err
                 );
                 if is_context_length_error(&err) {

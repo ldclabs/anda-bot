@@ -233,18 +233,18 @@ export class DaemonClient extends EventEmitter {
   }
   async control(action: 'stop' | 'restart'): Promise<DaemonView> {
     this.manuallyStopped = true
-    this.disconnect()
+    this.disconnectAndNotify()
     try {
       await this.command([action])
       this.store.state.daemonStopped = action === 'stop'
       await this.store.save()
       if (action === 'restart') return this.connect()
       this.view.error = 'Anda daemon was stopped. Reconnect to start it again.'
-      this.emit('change', this.view)
+      this.emitChange()
       return { ...this.view }
     } catch (error) {
       this.view.error = error instanceof Error ? error.message : 'Daemon control failed'
-      this.emit('change', this.view)
+      this.emitChange()
       throw error
     }
   }
@@ -301,7 +301,7 @@ export class DaemonClient extends EventEmitter {
               })
               .catch(() => {})
           }, 2000)
-          this.emit('change', this.view)
+          this.emitChange()
           return { ...this.view }
         }
       }
@@ -329,6 +329,7 @@ export class DaemonClient extends EventEmitter {
           throw new Error('Unsupported desktop application protocol')
         this.view.liveEvents = true
         this.view.connected = true
+        this.view.instanceId = initialized.instanceId
         await this.reconcileSubmissions()
       }
       this.heartbeat = setInterval(() => {
@@ -336,12 +337,12 @@ export class DaemonClient extends EventEmitter {
           .then(() => this.reconcileSubmissions())
           .catch(() => this.socket?.terminate())
       }, 25_000)
-      this.emit('change', this.view)
+      this.emitChange()
     } catch (error) {
       this.view.connected = false
       this.view.needsSetup = false
       this.view.error = error instanceof Error ? error.message : 'Connection failed'
-      this.emit('change', this.view)
+      this.emitChange()
     }
     return { ...this.view }
   }
@@ -363,8 +364,10 @@ export class DaemonClient extends EventEmitter {
     ws.on('close', () => {
       if (this.socket !== ws) return
       this.view.connected = false
+      this.view.liveEvents = false
+      delete this.view.instanceId
       this.failPending(new Error('WebSocket connection closed; write results may be unknown'))
-      this.emit('change', this.view)
+      this.emitChange()
     })
     ws.on('error', () => {
       /* Handled by the connect promise or close event. */
@@ -565,7 +568,7 @@ export class DaemonClient extends EventEmitter {
   async stopForUpdate(token: string): Promise<void> {
     this.manuallyStopped = true
     await this.maintenance('shutdown', token)
-    this.disconnect()
+    this.disconnectAndNotify()
     for (let attempt = 0; attempt < 30; attempt++) {
       const status = JSON.parse(await this.command(['status', '--json']))
       if (status.state === 'not_running') return
@@ -612,7 +615,7 @@ export class DaemonClient extends EventEmitter {
   /** Starts the stopped daemon after its runtime changed or an install failed. */
   async startRuntime(): Promise<DaemonView> {
     this.manuallyStopped = true
-    this.disconnect()
+    this.disconnectAndNotify()
     await this.command(['start'])
     this.store.state.daemonStopped = false
     await this.store.save()
@@ -811,6 +814,14 @@ export class DaemonClient extends EventEmitter {
     }
     this.waiting.clear()
   }
+  private emitChange(): void {
+    this.emit('change', { ...this.view })
+  }
+  private disconnectAndNotify(): void {
+    const wasConnected = this.view.connected
+    this.disconnect()
+    if (wasConnected) this.emitChange()
+  }
   disconnect(): void {
     clearInterval(this.heartbeat)
     const ws = this.socket
@@ -821,5 +832,6 @@ export class DaemonClient extends EventEmitter {
     this.view.connected = false
     this.view.liveEvents = false
     this.view.needsSetup = false
+    delete this.view.instanceId
   }
 }

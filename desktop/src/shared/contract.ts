@@ -69,6 +69,7 @@ export interface DaemonView {
   bundleOwnsRuntime?: boolean
   error?: string
   version?: string
+  instanceId?: string
   desktopProtocol?: number
   liveEvents?: boolean
 }

@@ -4,6 +4,19 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+## [0.16.3] — 2026-12-07
+
+### Changed
+
+- Updated Rust dependencies to Anda Engine 0.19.1, Anda DB 0.14.4, Object Store 0.14.2, KIP and Cognitive Nexus 0.16.1, `rmcp` 3.12.1, and `process-wrap` 11.0.0. Anda Engine 0.19.1 parses nested OpenAI Responses SSE error objects alongside flat fields, checks both `code` and `type` (including `too_many_requests`) for retryability, includes model names in stream aggregation errors, and retries transient request-phase I/O disconnects such as TLS `UnexpectedEof` without `close_notify`.
+- Bumped `anda_bot`, Anda Desktop, and the Chrome extension to 0.16.3.
+
+### Fixed
+
+- Anda Desktop now emits immutable `change` snapshots when intentionally disconnecting for stop, restart, or runtime update (`control`, `stopForUpdate`, `startRuntime`) and tracks `instanceId` on `DaemonView`, so the renderer refreshes `activeModel` and state instead of displaying a stale pre-restart model (such as after a tray restart).
+- Included the active model name in `CompletionRunner` error logs to identify which provider failed when a session errors before producing a message.
+- Re-aligned Code Mode's `pymath` with RustPython's `malachite-bigint` 0.12.0 in `Cargo.lock`, removing the duplicate `malachite-{base,bigint,nz}` 0.14.0 entries introduced during dependency updates.
+
 ## [0.16.2] — 2026-12-03
 
 ### Changed

@@ -5,7 +5,7 @@ import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import type { AgentInput, TranscriptionToolOutput } from '$lib/anda/client/types'
 import { DesktopStore } from '../src/main/store'
 import { DesktopClient } from '../src/renderer/client.svelte'
-import type { Preferences } from '../src/shared/contract'
+import { defaultPreferences, type DaemonView, type NativeEvent, type Preferences } from '../src/shared/contract'
 
 async function setup() {
   const directory = await mkdtemp(join(tmpdir(), 'anda-renderer-client-'))
@@ -138,4 +138,80 @@ it('keeps a new unsent chat open when the previous folder finishes registering',
   expect(client.activeSource).toBe(draftSource)
   expect(client.workspace).toBe('/next')
   expect(reopened.state.preferences.activeSource).toBe('desktop:saved')
+})
+
+it('refreshes activeModel after daemon restart and instance changes', async () => {
+  const baseDaemon: DaemonView = {
+    connected: true,
+    home: '/tmp/anda',
+    baseUrl: 'http://127.0.0.1:8042',
+    binary: '/usr/local/bin/anda',
+    liveEvents: true,
+    instanceId: 'daemon-1'
+  }
+  let serverModel = 'gemini-4-neon'
+  let listener: ((event: NativeEvent) => void) | undefined
+  const rpc = vi.fn(async (method: string): Promise<unknown> => {
+    if (method === 'model_names') {
+      return { active_model: serverModel, model_names: ['gpt-6.2-astra', 'gemini-4-neon'] }
+    }
+    if (method === 'tool_call') return { output: { result: {} } }
+    throw new Error(`Unexpected RPC: ${method}`)
+  })
+  vi.stubGlobal('window', {
+    anda: {
+      bootstrap: async () => ({
+        daemon: { ...baseDaemon },
+        preferences: { ...defaultPreferences },
+        platform: 'darwin',
+        version: '0.16.2',
+        pending: [],
+        update: null,
+        updateOffer: null,
+        updateRequested: false,
+        fullScreen: false,
+        panelWindows: []
+      }),
+      storageGet: async () => ({}),
+      storageSet: async () => {},
+      onEvent: (cb: (event: NativeEvent) => void) => {
+        listener = cb
+        return () => {
+          listener = undefined
+        }
+      },
+      ready: async () => {},
+      rpc
+    }
+  })
+  vi.stubGlobal('document', {
+    hidden: false,
+    documentElement: { dataset: {}, toggleAttribute: vi.fn() }
+  })
+  vi.stubGlobal('navigator', { language: 'en' })
+  const client = new DesktopClient()
+  onTestFinished(() => client.dispose())
+
+  await client.init()
+  expect(client.modelState.activeModel).toBe('gemini-4-neon')
+  const modelCalls = () => rpc.mock.calls.filter(([method]) => method === 'model_names').length
+  expect(modelCalls()).toBe(1)
+
+  // Same daemon instance re-broadcasting connected stays quiet.
+  listener?.({ type: 'connection', value: { ...baseDaemon } })
+  await Promise.resolve()
+  expect(modelCalls()).toBe(1)
+
+  // Tray restart emits disconnected then connected with the daemon's default model.
+  serverModel = 'gpt-6.2-astra'
+  listener?.({ type: 'connection', value: { ...baseDaemon, connected: false, liveEvents: false, instanceId: undefined } })
+  listener?.({ type: 'connection', value: { ...baseDaemon, instanceId: 'daemon-2' } })
+  await vi.waitFor(() => expect(client.modelState.activeModel).toBe('gpt-6.2-astra'))
+  expect(modelCalls()).toBe(2)
+
+  // Direct reconnect to a newer daemon instance also refreshes even without a false frame.
+  serverModel = 'deepseek-flash'
+  listener?.({ type: 'connection', value: { ...baseDaemon, instanceId: 'daemon-3' } })
+  await vi.waitFor(() => expect(client.modelState.activeModel).toBe('deepseek-flash'))
+  expect(modelCalls()).toBe(3)
 })

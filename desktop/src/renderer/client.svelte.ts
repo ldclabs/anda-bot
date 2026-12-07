@@ -229,10 +229,16 @@ export class DesktopClient extends EventTarget implements DaemonApi {
     this.unsubscribe = window.anda.onEvent((event) => {
       if (event.type === 'connection') {
         const was = this.authorized
+        const previousInstance = this.connection.instanceId
         this.connection = event.value as DaemonView
         this.eventRevision++
         for (const channel of this.channels.values()) channel.wakePolling()
-        if (this.authorized && !was) void this.refresh().catch((error) => this.fail(error))
+        const daemonChanged =
+          Boolean(this.connection.instanceId) &&
+          Boolean(previousInstance) &&
+          this.connection.instanceId !== previousInstance
+        if (this.authorized && (!was || daemonChanged))
+          void this.refresh().catch((error) => this.fail(error))
       } else if (event.type === 'update') {
         this.systemMessage = { kind: 'info', text: String(event.value) }
       } else if (event.type === 'update-status') {

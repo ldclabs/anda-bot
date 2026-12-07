@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -32,6 +32,7 @@ async function fixture(
       })
   )
   let submissions = 0
+  let instanceId = 'fixture'
   const receipts = new Map<string, unknown>()
   const authorization: string[] = []
   server.on('connection', (ws, request) => {
@@ -69,7 +70,7 @@ async function fixture(
               message.method === 'initialize'
                 ? {
                     protocolVersion: 1,
-                    instanceId: 'fixture',
+                    instanceId,
                     capabilities: { stateInvalidation: true, submissionReceipts: true }
                   }
                 : message.method === 'capabilities'
@@ -97,6 +98,9 @@ async function fixture(
     directory,
     authorization,
     submissions: () => submissions,
+    setInstanceId: (next: string) => {
+      instanceId = next
+    },
     notify: () => {
       for (const ws of server.clients)
         ws.send(
@@ -240,6 +244,39 @@ describe('daemon transport and recovery', () => {
     await restored.load()
     // Only drafts of chats that can still be opened survive a restart.
     expect(restored.state.preferences.drafts).toEqual({ one: 'draft 9' })
+  })
+  it('emits disconnected and reconnected snapshots with the new instanceId on restart', async () => {
+    const f = await fixture(false, true)
+    expect(f.client.view.instanceId).toBe('fixture')
+    const events: Array<{ connected: boolean; liveEvents?: boolean; instanceId?: string }> = []
+    f.client.on('change', (state) => events.push(state))
+    vi.spyOn(
+      f.client as unknown as { command(args: string[]): Promise<string> },
+      'command'
+    ).mockImplementationOnce(async (args) => {
+      expect(args).toEqual(['restart'])
+      expect(events).toEqual([
+        expect.objectContaining({ connected: false, liveEvents: false })
+      ])
+      expect(events[0]?.instanceId).toBeUndefined()
+      f.setInstanceId('fixture-restarted')
+      return ''
+    })
+
+    const view = await f.client.control('restart')
+    expect(view).toMatchObject({
+      connected: true,
+      liveEvents: true,
+      instanceId: 'fixture-restarted'
+    })
+    expect(events).toHaveLength(2)
+    expect(events[0]).toMatchObject({ connected: false, liveEvents: false })
+    expect(events[0]?.instanceId).toBeUndefined()
+    expect(events[1]).toMatchObject({
+      connected: true,
+      liveEvents: true,
+      instanceId: 'fixture-restarted'
+    })
   })
 })
 
