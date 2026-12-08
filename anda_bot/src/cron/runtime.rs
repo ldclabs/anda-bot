@@ -1118,7 +1118,7 @@ mod tests {
             )
             .await
         });
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
             while !dir.path().join("started").exists() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -1126,7 +1126,10 @@ mod tests {
         .await
         .unwrap();
         cancel.cancel();
-        let error = tokio::time::timeout(Duration::from_secs(2), task)
+        // Exceeds `wait_for_completion`'s 5s drain window (and `anda_engine`'s 2s
+        // pipe-reader grace if a descendant joined the process group mid-fork on
+        // cancel) while staying well below the 10s sleep.
+        let error = tokio::time::timeout(Duration::from_secs(6), task)
             .await
             .unwrap()
             .unwrap()
