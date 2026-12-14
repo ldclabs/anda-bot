@@ -1080,28 +1080,46 @@ try {
   const header = page.locator('.workspace-header')
   const pane = (name) => page.locator(`[data-pane="${name}"]`)
   const preferences = () => page.evaluate(async () => (await window.anda.bootstrap()).preferences)
-  await header.getByRole('button', { name: 'Resources', exact: true }).click()
-  await page.locator('.resource-panel .panel-title').getByText('Resources').waitFor()
-  await header.getByRole('button', { name: 'Changes', exact: true }).click()
-  await page.getByText('smoke.txt', { exact: true }).waitFor()
-  // Panels open together on the canvas, stacked beside the chat.
-  assert.equal(await pane('resources').isVisible(), true)
+  const sidePanel = () => page.getByRole('button', { name: 'Side panel', exact: true }).click()
+  /** The `+` of the pane showing `name`: another panel as a tab beside it. */
+  const addPanel = async (name, panel) => {
+    await pane(name).getByRole('button', { name: 'Add panel', exact: true }).click()
+    await page.getByRole('menuitem', { name: panel, exact: true }).click()
+  }
+  // The side panel opens empty, offering its panels; the first is a tab of its own.
+  await sidePanel()
+  await page.locator('.panel-launcher').getByRole('button', { name: 'Files', exact: true }).click()
+  await pane('resources').getByRole('tab', { name: 'Files', exact: true }).waitFor()
+  // The workspace's tree, with a preview of the file picked.
+  await pane('resources').getByRole('treeitem', { name: 'smoke.txt' }).click()
+  await pane('resources').locator('.file-lines').getByText('A local Git fixture').waitFor()
+  // A narrow pane shows the preview in the tree's place; the tree button switches back.
+  await pane('resources').getByRole('button', { name: 'File tree', exact: true }).click()
+  await pane('resources').getByRole('searchbox', { name: 'Filter files', exact: true }).fill('smoke')
+  await pane('resources').locator('.tree-row.match').getByText('smoke.txt').waitFor()
+  await page.screenshot({ path: join(screenshotDir, '08-files.png') })
+  await pane('resources').getByRole('searchbox', { name: 'Filter files', exact: true }).fill('')
+  // `+` adds another panel as a tab of the same pane.
+  await addPanel('resources', 'Changes')
+  await page.locator('.git-panel').getByText('smoke.txt', { exact: true }).waitFor()
+  assert.equal(await pane('resources').isVisible(), false)
   assert.deepEqual((await preferences()).workbench, {
     axis: 'row',
-    children: [
-      { pane: 'chat' },
-      { axis: 'column', children: [{ pane: 'resources' }, { pane: 'changes' }], sizes: [0.5, 0.5] }
-    ],
+    children: [{ pane: 'chat' }, { pane: 'changes', tabs: ['resources', 'changes'] }],
     sizes: [0.58, 0.42]
   })
-  await page.getByText('smoke.txt', { exact: true }).click()
+  await page.locator('.git-panel').getByText('smoke.txt', { exact: true }).click()
   await page.locator('.git-diff').getByText('A local Git fixture', { exact: false }).waitFor()
-  await page.screenshot({ path: join(screenshotDir, '08-git.png') })
-  // A second press closes one.
-  await header.getByRole('button', { name: 'Resources', exact: true }).click()
+  await page.screenshot({ path: join(screenshotDir, '08-git-diff.png') })
+  // A tab closes on its own.
+  await pane('changes').getByRole('button', { name: 'Close Files', exact: true }).click()
+  await waitForPage(page, async () => {
+    const side = (await window.anda.bootstrap()).preferences.workbench.children?.[1]
+    return side?.pane === 'changes' && !side.tabs
+  })
   await pane('resources').waitFor({ state: 'detached' })
-  await header.getByRole('button', { name: 'Terminal', exact: true }).click()
-  await page.getByRole('button', { name: 'New terminal', exact: true }).click()
+  await addPanel('changes', 'Terminal')
+  await page.getByRole('button', { name: 'Start a terminal', exact: true }).click()
   await page
     .locator('.terminal-panel .workbench-tabs')
     .getByRole('button', { name: /1 ·/ })
@@ -1184,6 +1202,7 @@ try {
     []
   )
   // Changes is still open, and follows the chat.
+  await pane('terminal').getByRole('tab', { name: 'Changes', exact: true }).click()
   await page.getByText('terminal.txt', { exact: true }).waitFor()
   await assert.rejects(
     page.evaluate((workspace) => window.anda.terminal({ action: 'list', workspace }), directory),
@@ -1213,7 +1232,7 @@ try {
       await browserAction(hiddenSession, { action: 'extract_text', tab_id: hiddenTab.tab.id })
     ).includes('Hidden browser input')
   )
-  await header.getByRole('button', { name: 'Browser', exact: true }).click()
+  await addPanel('changes', 'Browser')
   await page.getByRole('button', { name: 'New tab', exact: true }).last().click()
   const addressInput = page.getByRole('textbox', { name: 'Address', exact: true })
   await addressInput.fill(`http://127.0.0.1:${address.port}/browser-fixture`)
@@ -1269,11 +1288,8 @@ try {
     ),
     nativeViews - 1
   )
-  // The panel closes from its own header too.
-  await pane('browser')
-    .locator('.panel-header')
-    .getByRole('button', { name: 'Close', exact: true })
-    .click()
+  // The tab closes from its pane's header.
+  await pane('browser').getByRole('button', { name: 'Close Browser', exact: true }).click()
   await pane('browser').waitFor({ state: 'detached' })
   // A page the agent opens brings up the chat's browser. A local page loads
   // the assets beside it and nothing else from disk.
@@ -1305,21 +1321,25 @@ try {
     /not folders/
   )
   await browserAction(browserSession, { action: 'close_tab', tab_id: localTab.tab.id })
-  // Panels tile the canvas with the chat: dropped on a pane they split it,
-  // dividers resize them, and they fill the canvas or open in windows of
-  // their own that come back.
+  // Panels share a pane as tabs. Dragged by a tab they split the canvas with
+  // the chat, dividers resize them, and they fill the canvas or open in
+  // windows of their own that come back.
   const layoutMenu = (where) =>
     where.getByRole('button', { name: 'Panel layout', exact: true }).click()
-  for (const name of ['chat', 'changes', 'terminal', 'browser'])
+  /** Drags a tab to a point on the window. */
+  const dragTab = async (from, name, x, y) => {
+    const tab = await pane(from).getByRole('tab', { name, exact: true }).boundingBox()
+    await page.mouse.move(tab.x + 20, tab.y + tab.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(x, y, { steps: 8 })
+    await page.locator('.panel-drop').waitFor()
+    await page.mouse.up()
+  }
+  for (const name of ['chat', 'browser'])
     assert.equal(await pane(name).isVisible(), true, `${name} is on the canvas`)
   await page.screenshot({ path: join(screenshotDir, '15-canvas.png') })
   const chatBox = await pane('chat').boundingBox()
-  const browserTitle = await pane('browser').locator('.panel-title').boundingBox()
-  await page.mouse.move(browserTitle.x + 20, browserTitle.y + browserTitle.height / 2)
-  await page.mouse.down()
-  await page.mouse.move(chatBox.x + 30, chatBox.y + chatBox.height / 2, { steps: 8 })
-  await page.locator('.panel-drop').waitFor()
-  await page.mouse.up()
+  await dragTab('browser', 'Browser', chatBox.x + 30, chatBox.y + chatBox.height / 2)
   await waitForPage(page, async () => {
     const tree = (await window.anda.bootstrap()).preferences.workbench
     return tree.axis === 'row' && tree.children[0].pane === 'browser'
@@ -1327,6 +1347,18 @@ try {
   assert.ok((await pane('browser').boundingBox()).x < (await pane('chat').boundingBox()).x)
   // The chat keeps its minimum width beside the panel dropped next to it.
   assert.ok((await pane('chat').boundingBox()).width >= 339)
+  // Dropped at the bottom of its own pane, a tab leaves it to stack below.
+  const terminalBox = await pane('terminal').boundingBox()
+  await dragTab(
+    'terminal',
+    'Terminal',
+    terminalBox.x + terminalBox.width / 2,
+    terminalBox.y + terminalBox.height - 30
+  )
+  await waitForPage(page, async () => {
+    const tree = (await window.anda.bootstrap()).preferences.workbench
+    return tree.children?.at(-1)?.axis === 'column'
+  })
   // The divider between the stacked panels moves the room between them.
   const changesHeight = (await pane('changes').boundingBox()).height
   const divider = await page.locator('.pane-divider.column').first().boundingBox()
@@ -1347,26 +1379,30 @@ try {
     return tree.axis === 'column' && tree.children.at(-1).pane === 'terminal'
   })
   await page.screenshot({ path: join(screenshotDir, '16-canvas-moved.png') })
-  await layoutMenu(pane('terminal'))
-  await page.getByRole('menuitemradio', { name: 'Fill', exact: true }).click()
+  await pane('terminal').getByRole('button', { name: 'Maximize', exact: true }).click()
   await page.locator('.main-column.pane-hidden').waitFor({ state: 'attached' })
   assert.equal(await pane('terminal').isVisible(), true)
   assert.equal(await pane('browser').isVisible(), false)
-  await layoutMenu(pane('terminal'))
-  await page.getByRole('menuitemradio', { name: 'Tile', exact: true }).click()
+  // The filled pane holds the side panel's toggle, top right.
+  await pane('terminal').getByRole('button', { name: 'Side panel', exact: true }).waitFor()
+  await pane('terminal').getByRole('button', { name: 'Restore size', exact: true }).click()
   await pane('chat').waitFor()
+  // The toggle puts the panels away, layout kept, and brings them back.
+  await sidePanel()
+  await pane('terminal').waitFor({ state: 'hidden' })
+  assert.equal((await preferences()).panelsHidden, true)
+  assert.equal(await pane('chat').isVisible(), true)
+  await sidePanel()
+  await pane('terminal').waitFor()
+  assert.equal((await preferences()).panelsHidden, false)
   // The browser's own window takes the native page view with it.
   const panelWindow = app.waitForEvent('window')
   await layoutMenu(pane('browser'))
   await page.getByRole('menuitem', { name: 'Open in new window', exact: true }).click()
   const browserWindow = await panelWindow
-  await browserWindow.locator('.panel-window .panel-title').getByText('Browser').waitFor()
+  await browserWindow.locator('.panel-window').getByRole('tab', { name: 'Browser' }).waitFor()
   await browserWindow.getByRole('button', { name: 'Browser fixture', exact: true }).waitFor()
   await pane('browser').waitFor({ state: 'detached' })
-  assert.equal(
-    await header.getByRole('button', { name: 'Browser', exact: true }).getAttribute('aria-pressed'),
-    'true'
-  )
   assert.deepEqual((await preferences()).detachedPanels, ['browser'])
   await waitForPage(browserWindow, () => document.title === 'Browser · Anda')
   const nativeView = () =>
@@ -1392,13 +1428,13 @@ try {
   await browserWindow.screenshot({ path: join(screenshotDir, '17-panel-window.png') })
   await layoutMenu(browserWindow.locator('.panel-window'))
   await browserWindow.getByRole('menuitem', { name: 'Return to main window', exact: true }).click()
-  await pane('browser').locator('.panel-title').getByText('Browser').waitFor()
+  await pane('browser').getByRole('tab', { name: 'Browser', exact: true }).waitFor()
   if (!browserWindow.isClosed()) await browserWindow.waitForEvent('close')
   assert.deepEqual((await preferences()).detachedPanels, [])
-  for (const name of ['browser', 'terminal', 'changes'])
-    await pane(name)
-      .locator('.panel-header')
-      .getByRole('button', { name: 'Close', exact: true })
+  for (const name of ['Browser', 'Terminal', 'Changes'])
+    await page
+      .locator('.resource-panel:not(.pane-hidden)')
+      .getByRole('button', { name: `Close ${name}`, exact: true })
       .click()
   await page.locator('.resource-panel').waitFor({ state: 'detached' })
   assert.deepEqual((await preferences()).workbench, { pane: 'chat' })
@@ -1407,17 +1443,25 @@ try {
   )
   await page.waitForFunction(() => window.innerWidth <= 900)
   // At 900px and below panels open one at a time, as a drawer below the chat
-  // header, whose buttons bring an open panel forward and close the one in front.
-  await header.getByRole('button', { name: 'Resources', exact: true }).click()
-  await page.locator('.resource-panel .panel-title').getByText('Resources').waitFor()
-  await header.getByRole('button', { name: 'Changes', exact: true }).click()
-  await page.locator('.resource-panel.drawer .panel-title').getByText('Changes').waitFor()
+  // header, whose tabs switch between every open panel; the header's toggle
+  // puts it away and brings it back.
+  const drawer = page.locator('.resource-panel.drawer')
+  await header.getByRole('button', { name: 'Side panel', exact: true }).click()
+  await drawer.getByRole('button', { name: 'Files', exact: true }).click()
+  await page.locator('.resource-panel.drawer[data-pane="resources"]').waitFor()
+  await drawer.getByRole('button', { name: 'Add panel', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'Changes', exact: true }).click()
+  await page.locator('.resource-panel.drawer[data-pane="changes"]').waitFor()
   assert.equal(await pane('resources').isVisible(), false)
   await page.screenshot({ path: join(screenshotDir, '05-narrow.png') })
-  await header.getByRole('button', { name: 'Resources', exact: true }).click()
-  await page.locator('.resource-panel.drawer .panel-title').getByText('Resources').waitFor()
-  for (const name of ['Resources', 'Changes'])
-    await header.getByRole('button', { name, exact: true }).click()
+  await drawer.getByRole('tab', { name: 'Files', exact: true }).click()
+  await page.locator('.resource-panel.drawer[data-pane="resources"]').waitFor()
+  await header.getByRole('button', { name: 'Side panel', exact: true }).click()
+  await drawer.waitFor({ state: 'detached' })
+  await header.getByRole('button', { name: 'Side panel', exact: true }).click()
+  await page.locator('.resource-panel.drawer[data-pane="resources"]').waitFor()
+  for (const name of ['Files', 'Changes'])
+    await drawer.getByRole('button', { name: `Close ${name}`, exact: true }).click()
   await page.locator('.resource-panel').waitFor({ state: 'detached' })
   await page
     .locator('.sidebar-bottom')
@@ -1522,7 +1566,7 @@ try {
   }
   assert.deepEqual(errors, [])
   console.log(
-    'PASS: hidden login and first menu action, tray/settings update dialog with progress and results, window close/reopen (including macOS fullscreen), Electron IPC/WS, receipt-backed chat including renderer reload, message and browser clipboard copy, model settings navigation and draft preservation, ChatGPT placement and narrow form sizing, full automation editing, docked approvals and choices, chat menu and sidebar resizing, drafts, Git diff, PTY output, workbench folders of terminal-started chats, browser tools and isolation, the panel canvas (drag, dividers, fill) and panel windows that come back, synthetic audio recording/transcription/TTS, narrow layout, theme and locale. Screenshots: desktop/test-results'
+    'PASS: hidden login and first menu action, tray/settings update dialog with progress and results, window close/reopen (including macOS fullscreen), Electron IPC/WS, receipt-backed chat including renderer reload, message and browser clipboard copy, model settings navigation and draft preservation, ChatGPT placement and narrow form sizing, full automation editing, docked approvals and choices, chat menu and sidebar resizing, drafts, Git diff, PTY output, workbench folders of terminal-started chats, browser tools and isolation, the side panel (launcher, tabs, Files tree and filter, toggle) and its canvas (tab drag, dividers, fill) and panel windows that come back, synthetic audio recording/transcription/TTS, narrow layout, theme and locale. Screenshots: desktop/test-results'
   )
 } catch (error) {
   failed = true

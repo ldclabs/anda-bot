@@ -35,6 +35,8 @@ export interface Preferences {
   workbench: LayoutNode
   /** Panels that open in windows of their own. */
   detachedPanels: PanelTab[]
+  /** The side panel's toggle put the canvas's panels away; the layout is kept. */
+  panelsHidden: boolean
   sidebarGroup: SidebarGroup
   chats: ChatEntry[]
   projects: ProjectEntry[]
@@ -53,6 +55,7 @@ export const defaultPreferences: Preferences = {
   sidebarWidth: 242,
   workbench: defaultWorkbench,
   detachedPanels: [],
+  panelsHidden: false,
   sidebarGroup: 'none',
   chats: [],
   projects: [],

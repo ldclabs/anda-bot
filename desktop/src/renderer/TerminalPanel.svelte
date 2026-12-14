@@ -10,8 +10,10 @@
     type TerminalSession,
     type TerminalEvent
   } from '../shared/workbench'
-  import { ChevronDown, ChevronUp, SquareTerminal, X } from '@lucide/svelte'
+  import { ChevronDown, ChevronUp, Plus, Search, SquareTerminal, X } from '@lucide/svelte'
+  import { shortcutLabel } from '../shared/shortcuts'
   import { label, type Label } from './labels'
+  import { tip } from './tooltip'
   let { workspace, language, dark }: { workspace: string; language: string; dark: boolean } =
     $props()
   const t = (key: Label) => label(language, key)
@@ -98,7 +100,7 @@
         })
         .catch(fail)
   }
-  /** ⌘F and the header's search button. */
+  /** ⌘F and the tab row's search button. */
   export function toggleFind() {
     finding = !finding
     if (finding) queueMicrotask(() => findInput?.select())
@@ -211,6 +213,22 @@
           ><button aria-label={t('close')} onclick={() => close(session.id)}><X size={12} /></button
           >
         </div>{/each}
+      <span class="workbench-tabs-actions"
+        ><button
+          class="icon-button"
+          aria-label={t('find')}
+          use:tip={{
+            text: t('find'),
+            shortcut: shortcutLabel('find', document.documentElement.dataset.platform ?? '')
+          }}
+          onclick={toggleFind}><Search size={14} /></button
+        ><button
+          class="icon-button"
+          aria-label={t('newTerminal')}
+          use:tip={t('newTerminal')}
+          onclick={create}><Plus size={15} /></button
+        ></span
+      >
     </div>{/if}
   {#if finding}<div class="find-bar">
       <input

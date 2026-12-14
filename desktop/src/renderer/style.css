@@ -1838,12 +1838,11 @@ button.primary {
     0 2px 6px #0000001a,
     0 18px 48px #00000033;
 }
-.panel-title.draggable {
-  cursor: grab;
-  -webkit-app-region: no-drag;
+.panel-tab.draggable > button:first-child {
+  cursor: default;
 }
 .desktop-shell.panel-dragging,
-.desktop-shell.panel-dragging .panel-title.draggable {
+.desktop-shell.panel-dragging .panel-tab.draggable > button {
   cursor: grabbing;
   user-select: none;
 }
@@ -1923,42 +1922,307 @@ button.primary {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 0 10px 0 16px;
+  padding: 0 8px;
   border-bottom: 1px solid var(--desk-border);
   -webkit-app-region: drag;
 }
-.panel-title {
+/* The pane's tabs, as in Claude Code: pills, the shown one raised. The strip
+   between them and the controls still moves the window. */
+.panel-tabs {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   min-width: 0;
-  font-weight: 550;
+  overflow: hidden;
 }
-.panel-title svg {
+.panel-tab {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--desk-muted);
+  -webkit-app-region: no-drag;
+}
+.panel-tab:hover {
+  background: var(--desk-hover);
+  color: var(--desk-text);
+}
+.panel-tab.active {
+  border-color: var(--desk-border);
+  background: var(--desk-input);
+  color: var(--desk-text);
+  box-shadow: 0 1px 2px #0000000d;
+}
+.panel-tab > button:first-child {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 100%;
+  padding: 0 4px 0 9px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.panel-tab > button:first-child span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.panel-tab > button:first-child svg {
   flex-shrink: 0;
   color: var(--desk-icon);
 }
-.panel-title small {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.panel-tab:not(:has(.panel-tab-close)) > button:first-child {
+  padding-inline-end: 9px;
+}
+.panel-tab-close {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  margin-inline-end: 3px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
   color: var(--desk-muted);
-  font-size: 12px;
-  font-weight: 400;
+}
+.panel-tab-close:hover {
+  background: var(--desk-hover);
+  color: var(--desk-text);
 }
 .panel-actions {
   display: flex;
   gap: 2px;
   -webkit-app-region: no-drag;
 }
-.resources-panel {
+/* The side panel's offer: when it is empty, and behind each pane's `+`. */
+.panel-launcher {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  padding: 24px 16px;
+}
+.panel-launcher-list {
+  display: grid;
+  gap: 2px;
+  width: min(300px, 100%);
+}
+.panel-entry {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--desk-text);
+  font-size: 14px;
+  text-align: start;
+  outline: none;
+}
+.panel-entry:hover,
+.panel-entry:focus-visible,
+.panel-entry[data-highlighted] {
+  background: var(--desk-hover);
+}
+.panel-entry > svg {
+  flex-shrink: 0;
+  color: var(--desk-icon);
+}
+.panel-entry-name {
+  white-space: nowrap;
+}
+.panel-entry .line-stats {
+  margin-inline-start: 0;
+  font-size: 12px;
+}
+.panel-entry-keys {
+  margin-inline-start: auto;
+  padding-inline-start: 16px;
+  color: var(--desk-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.panel-add-menu {
+  min-width: 260px;
+  padding: 5px;
+  border: 1px solid;
+  border-radius: 10px;
+  box-shadow: 0 8px 28px #0000002e;
+  -webkit-app-region: no-drag;
+}
+.panel-add-menu .panel-entry {
+  min-height: 32px;
+  font-size: 13px;
+}
+/* A row of a panel's own commands, under its header. */
+.panel-toolbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  height: 36px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--desk-border);
+}
+.workbench-tabs-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-inline-start: auto;
+  position: sticky;
+  inset-inline-end: 0;
+  background: var(--desk-bg);
+}
+.workbench-tabs .workbench-tabs-actions .icon-button {
+  padding: 0;
+  width: 26px;
+  height: 26px;
+}
+/* Files: the preview leads and the list follows; a narrow pane shows one at a time. */
+.files-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.files-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.files-body.split {
+  grid-template-columns: minmax(0, 1fr) clamp(180px, 34%, 280px);
+}
+.files-body > [hidden] {
+  display: none;
+}
+.files-detail {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.files-body.split .files-detail {
+  border-inline-end: 1px solid var(--desk-border);
+}
+.files-detail-body {
   flex: 1;
   min-height: 0;
   overflow: auto;
 }
+.files-list {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.files-filter {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 8px 4px;
+  padding: 0 9px;
+  height: 30px;
+  border-radius: 7px;
+  background: var(--desk-hover);
+  color: var(--desk-muted);
+}
+.files-filter input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: none;
+  color: var(--desk-text);
+  font-size: 13px;
+  outline: none;
+}
+.files-filter:focus-within {
+  outline: 2px solid var(--desk-icon);
+  outline-offset: -1px;
+}
+.files-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding-bottom: 8px;
+}
+.file-tree {
+  padding: 2px 6px;
+}
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-height: 27px;
+  padding-inline-end: 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--desk-text);
+  font-size: 13px;
+  text-align: start;
+  white-space: nowrap;
+}
+.tree-row:hover,
+.tree-row.selected {
+  background: var(--desk-hover);
+}
+.tree-row.ignored {
+  color: var(--desk-muted);
+}
+.tree-chevron {
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 14px;
+  color: var(--desk-muted);
+}
+.tree-chevron svg {
+  transition: transform 100ms ease-out;
+}
+.tree-chevron.open svg {
+  transform: rotate(90deg);
+}
+:root[dir='rtl'] .tree-chevron:not(.open) svg {
+  transform: scaleX(-1);
+}
+.tree-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tree-row.match {
+  padding-inline-start: 10px;
+  gap: 8px;
+}
+.tree-row.match small {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--desk-muted);
+  font-size: 11.5px;
+}
+.tree-note {
+  margin: 0;
+  padding-block: 4px;
+  color: var(--desk-muted);
+  font-size: 12px;
+}
 .resource-empty {
-  margin: 80px 30px;
+  margin: 60px 24px;
   display: grid;
   justify-items: center;
   gap: 15px;

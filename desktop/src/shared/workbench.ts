@@ -38,14 +38,37 @@ export type GitRequest =
   | { action: 'worktree-archive'; workspace: string; path: string; revision: string }
   | { action: 'worktree-restore'; workspace: string; id: string; revision: string }
 /**
- * A file inside a chat's workspace, named by a path in the transcript. Only
- * reading a bounded text preview and revealing it in the file manager are
- * offered: opening it would launch scripts and application bundles. A chat
- * without a project names no workspace and runs in Anda's default one.
+ * A file inside a chat's workspace, named by a path in the transcript or
+ * picked in the Files panel. Only listing folders, reading a bounded text
+ * preview and revealing it in the file manager are offered: opening it would
+ * launch scripts and application bundles. A chat without a project names no
+ * workspace and runs in Anda's default one.
  */
 export type WorkspaceFileRequest =
   | { action: 'read'; workspace?: string; path: string }
   | { action: 'reveal'; workspace?: string; path?: string }
+  /** One folder's entries; `path` is `''` for the workspace itself. */
+  | { action: 'list'; workspace?: string; path: string }
+  /** Every file Git does not ignore, for the Files panel's filter. */
+  | { action: 'files'; workspace?: string }
+export interface WorkspaceEntry {
+  name: string
+  /** Path relative to the workspace, with `/` separators. */
+  path: string
+  dir: boolean
+  /** Git ignores it. */
+  ignored?: boolean
+}
+export interface WorkspaceListing {
+  entries: WorkspaceEntry[]
+  truncated: boolean
+}
+export interface WorkspaceFileList {
+  files: string[]
+  truncated: boolean
+}
+export const DIRECTORY_LIMIT = 2000
+export const FILE_LIST_LIMIT = 20_000
 export interface WorkspaceFilePreview {
   /** Path relative to the workspace, with `/` separators. */
   path: string

@@ -1,45 +1,34 @@
 <script lang="ts">
   /**
-   * A workbench panel, tiled with the chat on the canvas or in a window of its
-   * own. The chat header's toggles open the panels; this header names one,
-   * drags it to another place on the canvas by its title, and carries its own
-   * commands, where it sits, and close. Resources also previews workspace
-   * files the transcript links to.
+   * A pane of workbench panels, tiled with the chat on the canvas or in a
+   * window of its own. Its header is a tab strip: a tab shows its panel, is
+   * dragged to another place on the canvas, and closes; `+` adds another.
+   * The header's end says where the pane sits, fills the canvas with it, and,
+   * on the pane in the canvas's top corner, shows or puts away the side panel.
    */
-  import { tick, untrack } from 'svelte'
-  import {
-    FolderOpen,
-    Globe,
-    GitCompare,
-    Paperclip,
-    Plus,
-    RefreshCw,
-    Search,
-    SquareTerminal,
-    X
-  } from '@lucide/svelte'
-  import { base64ToBytes } from '$lib/utils/base64'
+  import { Maximize2, Minimize2, X } from '@lucide/svelte'
   import { normalizeUiLanguage } from '$lib/i18n'
-  import { formatFileSize } from '$lib/utils/format'
-  import type { ChatAttachment, Resource } from '$lib/anda/client/types'
+  import type { ChatAttachment } from '$lib/anda/client/types'
   import type { PanelHost } from './panel-host'
-  import type { WorkspaceFilePreview } from '../shared/workbench'
   import type { FileRequest, PanelEdge, PanelTab } from '../shared/panels'
   import { shortcutLabel } from '../shared/shortcuts'
-  import { folderName } from './chat-list'
   import type { Label } from './labels'
   import { tip } from './tooltip'
+  import { panelInfo, type ChangeStats } from './panel-tabs'
   import TerminalPanel from './TerminalPanel.svelte'
   import GitPanel from './GitPanel.svelte'
   import BrowserPanel from './BrowserPanel.svelte'
+  import FilesPanel from './FilesPanel.svelte'
+  import PanelAddMenu from './PanelAddMenu.svelte'
   import PanelLayoutMenu from './PanelLayoutMenu.svelte'
+  import SidePanelToggle from './SidePanelToggle.svelte'
 
   let {
     client,
     t,
     tab,
+    tabs = [tab],
     dark,
-    branch,
     resources,
     sessionFiles,
     fileRequest,
@@ -47,62 +36,53 @@
     edge,
     detached = false,
     filled = false,
+    stats = null,
+    sidePanel = null,
+    onSelect,
     onMove,
     onReturn,
     onFill,
     onDetach,
     onDragStart,
-    onClose
+    onCloseTab,
+    onAdd,
+    onOpenAddMenu
   }: {
     client: PanelHost
     t: (key: Label) => string
+    /** The panel shown. */
     tab: PanelTab
+    /** The tab strip, `tab` among them. */
+    tabs?: PanelTab[]
     dark: boolean
-    branch: string
     resources: ChatAttachment[]
     sessionFiles: string[]
     fileRequest: FileRequest | null
     changeFocus: { id: number; path: string } | null
-    /** The canvas edge the panel runs along, if any. */
+    /** The canvas edge the pane runs along, if any. */
     edge: PanelEdge | null
     /** In a window of its own, which closes it. */
     detached?: boolean
     filled?: boolean
+    /** The repository's line counts, for the `+` menu's Changes. */
+    stats?: ChangeStats | null
+    /** The side panel's toggle, on the pane in the canvas's top corner at the end. */
+    sidePanel?: { open: boolean; onToggle: () => void } | null
+    onSelect?: (tab: PanelTab) => void
     onMove: (edge: PanelEdge) => void
     onReturn?: () => void
     onFill?: (filled: boolean) => void
     onDetach?: () => void
-    /** The title starts dragging the panel to another place on the canvas. */
-    onDragStart?: (event: PointerEvent) => void
-    onClose?: () => void
+    /** A tab, or the grab bar for the one shown, starts dragging it to another place. */
+    onDragStart?: (event: PointerEvent, tab: PanelTab) => void
+    onCloseTab?: (tab: PanelTab) => void
+    onAdd?: (tab: PanelTab) => void
+    onOpenAddMenu?: () => void
   } = $props()
 
-  const titles: Record<PanelTab, Label> = {
-    resources: 'resources',
-    changes: 'changes',
-    terminal: 'terminal',
-    browser: 'browser'
-  }
-  const icons = {
-    resources: Paperclip,
-    changes: GitCompare,
-    terminal: SquareTerminal,
-    browser: Globe
-  }
-  const Icon = $derived(icons[tab])
   const rtl = $derived(normalizeUiLanguage(client.preferences.language) === 'ar')
-  const context = $derived(
-    tab === 'changes'
-      ? branch
-      : tab === 'terminal' && client.workspace
-        ? folderName(client.workspace)
-        : ''
-  )
-  const keys = (action: Parameters<typeof shortcutLabel>[0]) =>
-    shortcutLabel(action, client.platform)
 
   let terminal = $state<TerminalPanel | null>(null)
-  let git = $state<GitPanel | null>(null)
   let browser = $state<BrowserPanel | null>(null)
 
   /** ⌘F: the open panel's find bar. */
@@ -110,153 +90,60 @@
     if (tab === 'terminal') terminal?.toggleFind()
     else if (tab === 'browser') browser?.toggleFind()
   }
-
-  // Resources: a chat's attachments, and workspace files opened from the transcript.
-  let selectedResource = $state<Resource | null>(null)
-  let selectedIndex = $state(-1)
-  let previewText = $state('')
-  let previewUrl = $state('')
-  let previewError = $state('')
-  let generation = 0
-  let file = $state<{
-    path: string
-    line?: number
-    preview?: WorkspaceFilePreview
-    error?: string
-  } | null>(null)
-  let fileLines = $state<HTMLElement | null>(null)
-  const lines = $derived(file?.preview?.text.split('\n') || [])
-
-  function clearPreview() {
-    generation++
-    selectedResource = null
-    selectedIndex = -1
-    previewText = ''
-    previewError = ''
-    if (previewUrl) URL.revokeObjectURL(previewUrl)
-    previewUrl = ''
-  }
-  $effect(() => {
-    void client.activeSource
-    untrack(() => {
-      clearPreview()
-      file = null
-    })
-  })
-  $effect(() => () => {
-    if (previewUrl) URL.revokeObjectURL(previewUrl)
-  })
-
-  async function showResource(attachment: ChatAttachment, index: number) {
-    clearPreview()
-    file = null
-    const current = generation
-    selectedIndex = index
-    selectedResource = attachment.resource
-    try {
-      const resource = await client.loadResource(attachment.resource)
-      if (current !== generation) return
-      if (resource) selectedResource = resource
-      if (!resource?.blob) {
-        previewError = t('noDownload')
-        return
-      }
-      const bytes = base64ToBytes(resource.blob)
-      const mime = resource.mime_type || 'application/octet-stream'
-      if (mime.startsWith('image/') || mime === 'application/pdf' || mime.startsWith('audio/'))
-        previewUrl = URL.createObjectURL(new Blob([bytes], { type: mime }))
-      else previewText = new TextDecoder().decode(bytes.slice(0, 512_000))
-    } catch (error) {
-      if (current === generation) previewError = String(error)
-    }
-  }
-
-  let lastFileRequest = 0
-  $effect(() => {
-    const request = fileRequest
-    if (!request || request.id === lastFileRequest) return
-    lastFileRequest = request.id
-    untrack(() => void openFile(request))
-  })
-  // A chat without a project names no workspace: Main reads its files from
-  // Anda's default workspace, where the daemon ran it.
-  async function openFile(request: FileRequest) {
-    clearPreview()
-    const current = generation
-    file = { path: request.path, line: request.line }
-    try {
-      const preview = await window.anda.workspaceFile<WorkspaceFilePreview>({
-        action: 'read',
-        workspace: client.workspace,
-        path: request.path
-      })
-      if (current !== generation) return
-      file = { path: preview.path, line: request.line, preview }
-      await tick()
-      fileLines?.querySelector('.file-line.target')?.scrollIntoView({ block: 'center' })
-    } catch (error) {
-      if (current === generation)
-        file = { ...file, error: error instanceof Error ? error.message : String(error) }
-    }
-  }
-  async function reveal(path?: string) {
-    try {
-      await window.anda.workspaceFile({ action: 'reveal', workspace: client.workspace, path })
-    } catch (error) {
-      client.fail(error)
-    }
-  }
 </script>
 
 <header class="panel-header">
-  <!-- The grab bar and the title move the panel; the layout menu does it from the keyboard. -->
+  <!-- The grab bar and the tabs move panels; the layout menu does it from the keyboard. -->
   {#if onDragStart}<!-- svelte-ignore a11y_no_static_element_interactions -->
-    <span class="panel-grip" aria-hidden="true" onpointerdown={onDragStart} use:tip={t('dragPanel')}
+    <span
+      class="panel-grip"
+      aria-hidden="true"
+      onpointerdown={(event) => onDragStart(event, tab)}
+      use:tip={t('dragPanel')}
     ></span>{/if}
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <span class="panel-title" class:draggable={Boolean(onDragStart)} onpointerdown={onDragStart}
-    ><Icon size={15} /><span>{t(titles[tab])}</span>{#if context}<small>{context}</small>{/if}</span
-  >
+  <div class="panel-tabs" role="tablist">
+    {#each tabs as item (item)}
+      {@const info = panelInfo[item]}
+      <div class="panel-tab" class:active={item === tab} class:draggable={Boolean(onDragStart)}>
+        <button
+          role="tab"
+          aria-selected={item === tab}
+          onclick={() => item !== tab && onSelect?.(item)}
+          onpointerdown={(event) => onDragStart?.(event, item)}
+          ><info.icon size={14} /><span>{t(info.label)}</span></button
+        >{#if onCloseTab}<button
+            class="panel-tab-close"
+            aria-label="{t('close')} {t(info.label)}"
+            use:tip={t('close')}
+            onclick={() => onCloseTab(item)}><X size={13} /></button
+          >{/if}
+      </div>
+    {/each}
+    {#if onAdd}<PanelAddMenu
+        {t}
+        platform={client.platform}
+        {stats}
+        onOpenMenu={onOpenAddMenu}
+        {onAdd}
+      />{/if}
+  </div>
   <div class="panel-actions">
-    {#if tab === 'terminal' && client.workspace}
-      <button
+    {#if onFill}<button
         class="icon-button"
-        aria-label={t('find')}
-        use:tip={{ text: t('find'), shortcut: keys('find') }}
-        onclick={() => terminal?.toggleFind()}><Search size={15} /></button
-      ><button
-        class="icon-button"
-        aria-label={t('newTerminal')}
-        use:tip={t('newTerminal')}
-        onclick={() => terminal?.create()}><Plus size={16} /></button
-      >
-    {:else if tab === 'browser'}
-      <button
-        class="icon-button"
-        aria-label={t('find')}
-        use:tip={{ text: t('find'), shortcut: keys('find') }}
-        onclick={() => browser?.toggleFind()}><Search size={15} /></button
-      ><button
-        class="icon-button"
-        aria-label={t('newTab')}
-        use:tip={t('newTab')}
-        onclick={() => browser?.newTab()}><Plus size={16} /></button
-      >
-    {:else if tab === 'changes' && client.workspace}
-      <button
-        class="icon-button"
-        aria-label={t('refresh')}
-        use:tip={t('refresh')}
-        onclick={() => git?.refresh()}><RefreshCw size={14} /></button
-      >
-    {/if}
-    <PanelLayoutMenu {t} {edge} {rtl} {detached} {filled} {onMove} {onReturn} {onFill} {onDetach} />
-    {#if onClose}<button
-        class="icon-button"
-        aria-label={t('close')}
-        use:tip={t('close')}
-        onclick={onClose}><X size={16} /></button
+        aria-label={t(filled ? 'restorePanel' : 'maximizePanel')}
+        aria-pressed={filled}
+        use:tip={t(filled ? 'restorePanel' : 'maximizePanel')}
+        onclick={() => onFill(!filled)}
+        >{#if filled}<Minimize2 size={15} />{:else}<Maximize2 size={15} />{/if}</button
       >{/if}
+    <PanelLayoutMenu {t} {edge} {rtl} {detached} {onMove} {onReturn} {onDetach} />
+    {#if sidePanel}<SidePanelToggle
+        {t}
+        {rtl}
+        open={sidePanel.open}
+        shortcut={shortcutLabel('toggle-panels', client.platform)}
+        onToggle={sidePanel.onToggle}
+      />{/if}
   </div>
 </header>
 {#if tab === 'browser'}
@@ -272,72 +159,8 @@
           workspace={client.workspace}
           language={client.preferences.language}
           {dark}
-        />{:else}<GitPanel
-          bind:this={git}
-          {client}
-          workspace={client.workspace}
-          {sessionFiles}
-          focus={changeFocus}
-        />{/if}
+        />{:else}<GitPanel {client} workspace={client.workspace} {sessionFiles} focus={changeFocus} />{/if}
     {/key}{:else}<p class="workbench-empty">
       {t('chooseProject')}
     </p>{/if}
-{:else}
-  <div class="resources-panel">
-    {#if file}
-      <section class="file-preview" aria-label={file.path}>
-        <div class="file-preview-header">
-          <code title={file.path}>{file.path}</code>
-          {#if file.preview}<small
-              >{formatFileSize(file.preview.size)}{file.preview.truncated
-                ? ` · ${t('previewTruncated')}`
-                : ''}</small
-            >{/if}
-          <button
-            class="icon-button"
-            aria-label={t('revealFile')}
-            use:tip={t('revealFile')}
-            onclick={() => void reveal(file?.path)}><FolderOpen size={15} /></button
-          ><button
-            class="icon-button"
-            aria-label={t('close')}
-            use:tip={t('close')}
-            onclick={() => (file = null)}><X size={15} /></button
-          >
-        </div>
-        {#if file.error}<p class="workbench-error" role="alert">{file.error}</p>
-        {:else if file.preview?.binary}<p class="workbench-empty">{t('binaryFile')}</p>
-        {:else if file.preview}<pre
-            class="file-lines"
-            bind:this={fileLines}>{#each lines as text, index (index)}<span
-                class="file-line"
-                class:target={index + 1 === file.line}
-                data-line={index + 1}>{text}{'\n'}</span
-              >{/each}</pre>
-        {:else}<p class="workbench-empty">{t('loading')}</p>{/if}
-      </section>
-    {/if}
-    {#if resources.length}<div class="resource-list">
-        {#each resources as resource, index}<button
-            class:selected={selectedIndex === index}
-            onclick={() => void showResource(resource, index)}
-            ><Paperclip size={14} /><span>{resource.name}</span></button
-          >{/each}
-      </div>{:else if !file}<div class="resource-empty">
-        <Paperclip size={25} />
-        <p>{t('noResources')}</p>
-      </div>{/if}{#if selectedResource}<div class="resource-preview">
-        <h3>{selectedResource.name}</h3>
-        {#if previewError}<p>
-            {previewError}
-          </p>{:else if previewUrl && selectedResource.mime_type?.startsWith('image/')}<img
-            src={previewUrl}
-            alt={selectedResource.name}
-          />{:else if previewUrl && selectedResource.mime_type === 'application/pdf'}<iframe
-            title={selectedResource.name}
-            src={previewUrl}
-          ></iframe>{:else if previewUrl}<audio controls src={previewUrl}
-          ></audio>{:else}<pre>{previewText}</pre>{/if}
-      </div>{/if}
-  </div>
-{/if}
+{:else}<FilesPanel {client} {t} {resources} {fileRequest} />{/if}

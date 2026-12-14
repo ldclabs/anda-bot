@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
-  import { Minus, Plus } from '@lucide/svelte'
+  import { Minus, Plus, RefreshCw } from '@lucide/svelte'
   import type { PanelHost } from './panel-host'
   import type { GitFile, GitSnapshot, GitRequest } from '../shared/workbench'
   import { label, type Label } from './labels'
@@ -140,6 +140,14 @@
     {#each tabs as key (key)}<button class:active={tab === key} onclick={() => (tab = key)}
         >{t(key)}</button
       >{/each}
+    <span class="workbench-tabs-actions"
+      ><button
+        class="icon-button"
+        aria-label={t('refresh')}
+        use:tip={t('refresh')}
+        onclick={() => void refresh()}><RefreshCw size={14} /></button
+      ></span
+    >
   </div>
   {#if error}<p class="workbench-error" role="alert">{error}</p>{/if}
   {#if snapshot}

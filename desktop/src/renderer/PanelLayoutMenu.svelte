@@ -1,20 +1,18 @@
 <script lang="ts">
   /**
-   * Where a workbench panel sits: along an edge of the canvas, filling it or
-   * tiled with the rest, or in a window of its own. A panel in its own window
-   * goes back into the canvas from here. Panels also move by dragging their
-   * title onto another pane.
+   * Where a workbench panel sits: along an edge of the canvas, or in a window
+   * of its own. A panel in its own window goes back into the canvas from here.
+   * Panels also move by dragging their tab onto another pane.
    */
   import { DropdownMenu } from 'bits-ui'
   import {
     AppWindow,
-    Columns2,
     PanelBottom,
     PanelLeft,
     PanelRight,
     PanelTop,
-    PictureInPicture2,
-    Square
+    PanelsTopLeft,
+    PictureInPicture2
   } from '@lucide/svelte'
   import { isPanelEdge, type PanelEdge } from '../shared/panels'
   import type { Label } from './labels'
@@ -25,10 +23,8 @@
     edge,
     rtl,
     detached = false,
-    filled = false,
     onMove,
     onReturn,
-    onFill,
     onDetach
   }: {
     t: (key: Label) => string
@@ -37,12 +33,10 @@
     /** Right to left: the canvas starts on the right. */
     rtl: boolean
     detached?: boolean
-    filled?: boolean
     /** Along that edge of the canvas; from its own window, back in the main window. */
     onMove: (edge: PanelEdge) => void
     /** From its own window: back into the canvas where panels open. */
     onReturn?: () => void
-    onFill?: (filled: boolean) => void
     onDetach?: () => void
   } = $props()
 
@@ -55,9 +49,8 @@
     { id: 'top', label: 'dockTop', icon: PanelTop },
     { id: 'bottom', label: 'dockBottom', icon: PanelBottom }
   ])
-  const Trigger = $derived(
-    detached ? AppWindow : (edges.find((item) => item.id === edge)?.icon ?? Columns2)
-  )
+  // Not the edge's own icon: the side panel's toggle beside it looks like the right one.
+  const Trigger = $derived(detached ? AppWindow : PanelsTopLeft)
 </script>
 
 <DropdownMenu.Root>
@@ -100,34 +93,6 @@
           {/each}
         </DropdownMenu.RadioGroup>
       </DropdownMenu.Group>
-      {#if !detached && onFill}
-        <DropdownMenu.Separator />
-        <DropdownMenu.Group>
-          <DropdownMenu.GroupHeading class="panel-layout-heading"
-            >{t('fillArrange')}</DropdownMenu.GroupHeading
-          >
-          <DropdownMenu.RadioGroup
-            class="panel-layout-choices"
-            value={filled ? 'fill' : 'split'}
-            onValueChange={(value) => onFill(value === 'fill')}
-          >
-            <DropdownMenu.RadioItem value="fill">
-              {#snippet child({ props })}
-                <div {...props} aria-label={t('fillPanel')} use:tip={t('fillPanel')}>
-                  <Square size={16} />
-                </div>
-              {/snippet}
-            </DropdownMenu.RadioItem>
-            <DropdownMenu.RadioItem value="split">
-              {#snippet child({ props })}
-                <div {...props} aria-label={t('splitPanel')} use:tip={t('splitPanel')}>
-                  <Columns2 size={16} />
-                </div>
-              {/snippet}
-            </DropdownMenu.RadioItem>
-          </DropdownMenu.RadioGroup>
-        </DropdownMenu.Group>
-      {/if}
       <DropdownMenu.Separator />
       {#if detached && onReturn}
         <DropdownMenu.Item class="panel-layout-command" onSelect={onReturn}

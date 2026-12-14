@@ -12,6 +12,7 @@ export type MenuAction =
   | 'updates'
   | 'search'
   | 'toggle-sidebar'
+  | 'toggle-panels'
   | 'panel:resources'
   | 'panel:changes'
   | 'panel:terminal'
@@ -32,6 +33,7 @@ export const shortcuts: Partial<Record<MenuAction, Keys>> = {
   settings: same('CmdOrCtrl+,'),
   search: same('CmdOrCtrl+K'),
   'toggle-sidebar': same('CmdOrCtrl+Shift+S'),
+  'toggle-panels': same('CmdOrCtrl+Shift+P'),
   'panel:resources': same('CmdOrCtrl+Shift+A'),
   'panel:changes': same('CmdOrCtrl+Shift+G'),
   'panel:terminal': same('CmdOrCtrl+Shift+T'),

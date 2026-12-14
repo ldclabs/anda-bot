@@ -23,7 +23,12 @@ import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
 import { GitService } from './git'
-import { readWorkspaceFile, resolveWorkspacePath } from './workspace-file'
+import {
+  listWorkspaceDirectory,
+  listWorkspaceFiles,
+  readWorkspaceFile,
+  resolveWorkspacePath
+} from './workspace-file'
 import { accelerator, type MenuAction } from '../shared/shortcuts'
 import type { WorkspaceFileRequest } from '../shared/workbench'
 import { TerminalService } from './terminal'
@@ -635,6 +640,7 @@ function validatePreferences(patch: Partial<Preferences>): void {
     'sidebarWidth',
     'workbench',
     'detachedPanels',
+    'panelsHidden',
     'sidebarGroup',
     'chats',
     'projects',
@@ -648,6 +654,8 @@ function validatePreferences(patch: Partial<Preferences>): void {
     throw new Error('Invalid workbench layout')
   if (patch.detachedPanels !== undefined && !validDetached(patch.detachedPanels))
     throw new Error('Invalid detached panels')
+  if ('panelsHidden' in patch && typeof patch.panelsHidden !== 'boolean')
+    throw new Error('Invalid side panel preference')
   if (patch.theme && !['system', 'light', 'dark'].includes(patch.theme))
     throw new Error('Invalid theme')
   if (
@@ -854,6 +862,8 @@ async function setup(): Promise<void> {
     if (!request || typeof request !== 'object') throw new Error('Invalid file request')
     const root = await authorizeFileRoot(request.workspace, store.state.preferences, home)
     if (request.action === 'read') return readWorkspaceFile(root, request.path)
+    if (request.action === 'list') return listWorkspaceDirectory(root, request.path)
+    if (request.action === 'files') return listWorkspaceFiles(root)
     if (request.action === 'reveal') {
       shell.showItemInFolder(request.path ? await resolveWorkspacePath(root, request.path) : root)
       return null
@@ -1109,8 +1119,9 @@ async function setup(): Promise<void> {
       label: 'View',
       submenu: [
         command('toggle-sidebar', 'Toggle Sidebar'),
+        command('toggle-panels', 'Toggle Side Panel'),
         { type: 'separator' },
-        command('panel:resources', 'Resources'),
+        command('panel:resources', 'Files'),
         command('panel:changes', 'Changes'),
         command('panel:terminal', 'Terminal'),
         command('panel:browser', 'Browser'),

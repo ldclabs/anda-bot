@@ -4,13 +4,18 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   addPane,
+  addTab,
   edgePane,
+  isShown,
+  leafOf,
   panes,
   readWorkbench,
   removePane,
   resizeSplit,
+  selectTab,
   splitPane,
   swapPanes,
+  tabsOf,
   validWorkbench,
   type LayoutNode
 } from '../src/shared/panels'
@@ -18,6 +23,7 @@ import {
   cornerPanes,
   dropZone,
   edgeOf,
+  endCornerPane,
   fitWorkbench,
   gridOf,
   measure,
@@ -27,9 +33,11 @@ import {
 import { DesktopStore } from '../src/main/store'
 
 const chat: LayoutNode = { pane: 'chat' }
+/** Changes beside the chat, the terminal under it. */
+const stacked = splitPane(addPane(chat, 'changes'), 'changes', 'terminal', 'bottom')
 
 describe('workbench canvas', () => {
-  it('opens panels beside the chat, then stacks them in that column', () => {
+  it('opens panels beside the chat, then as tabs of that pane', () => {
     let tree = addPane(chat, 'changes')
     expect(tree).toEqual({
       axis: 'row',
@@ -38,26 +46,91 @@ describe('workbench canvas', () => {
     })
     tree = addPane(tree, 'terminal')
     tree = addPane(tree, 'browser')
-    expect(tree).toMatchObject({
+    expect(tree).toEqual({
+      axis: 'row',
+      children: [{ pane: 'chat' }, { pane: 'browser', tabs: ['changes', 'terminal', 'browser'] }],
+      sizes: [0.58, 0.42]
+    })
+    expect(panes(tree)).toEqual(['chat', 'changes', 'terminal', 'browser'])
+    expect(validWorkbench(tree)).toBe(true)
+    expect(addPane(tree, 'browser')).toBe(tree)
+    // The tabs join the pane of the last panel, wherever it is.
+    expect(addPane(stacked, 'browser')).toMatchObject({
+      children: [
+        { pane: 'chat' },
+        {
+          axis: 'column',
+          children: [{ pane: 'changes' }, { pane: 'browser', tabs: ['terminal', 'browser'] }]
+        }
+      ]
+    })
+  })
+
+  it('shows, adds and closes the tabs of a pane', () => {
+    const tree = addPane(addPane(addPane(chat, 'changes'), 'terminal'), 'browser')
+    expect(tabsOf(tree, 'terminal')).toEqual(['changes', 'terminal', 'browser'])
+    expect(tabsOf(tree, 'chat')).toEqual([])
+    expect(isShown(tree, 'browser')).toBe(true)
+    expect(isShown(tree, 'changes')).toBe(false)
+    const selected = selectTab(tree, 'changes')
+    expect(leafOf(selected, 'terminal')).toEqual({
+      pane: 'changes',
+      tabs: ['changes', 'terminal', 'browser']
+    })
+    expect(selectTab(selected, 'changes')).toBe(selected)
+    expect(selectTab(selected, 'resources')).toBe(selected)
+    // Closing the tab shown shows the one in its place; a last tab leaves a plain pane.
+    let closed = removePane(tree, 'browser')
+    expect(leafOf(closed, 'changes')).toEqual({ pane: 'terminal', tabs: ['changes', 'terminal'] })
+    closed = removePane(closed, 'changes')
+    expect(closed).toEqual({
+      axis: 'row',
+      children: [{ pane: 'chat' }, { pane: 'terminal' }],
+      sizes: [0.58, 0.42]
+    })
+    // A panel joins another pane as the tab after its target, never the chat.
+    expect(addTab(stacked, 'terminal', 'changes')).toEqual({
+      axis: 'row',
+      children: [{ pane: 'chat' }, { pane: 'terminal', tabs: ['changes', 'terminal'] }],
+      sizes: [0.58, 0.42]
+    })
+    expect(addTab(stacked, 'browser', 'chat')).toBe(stacked)
+    expect(addTab(stacked, 'browser', 'resources')).toBe(stacked)
+  })
+
+  it('takes a tab out of its pane, moves panes with their tabs and swaps them whole', () => {
+    const tree = addPane(addPane(addPane(chat, 'changes'), 'terminal'), 'browser')
+    // Dropped on its own pane's edge, the tab lands beside the tabs it leaves.
+    expect(splitPane(tree, 'browser', 'browser', 'bottom')).toEqual({
       axis: 'row',
       children: [
         { pane: 'chat' },
         {
           axis: 'column',
-          children: [{ pane: 'changes' }, { pane: 'terminal' }, { pane: 'browser' }]
+          children: [{ pane: 'terminal', tabs: ['changes', 'terminal'] }, { pane: 'browser' }],
+          sizes: [0.5, 0.5]
         }
-      ]
+      ],
+      sizes: [0.58, 0.42]
     })
-    expect(panes(tree)).toEqual(['chat', 'changes', 'terminal', 'browser'])
-    // Each stacked panel gets an even share of the column.
-    expect((tree as { children: { sizes: number[] }[] }).children[1]!.sizes).toEqual([
-      0.333333, 0.333333, 0.333333
-    ])
-    expect(addPane(tree, 'browser')).toBe(tree)
+    expect(splitPane(addPane(chat, 'browser'), 'browser', 'browser', 'top')).toEqual(
+      addPane(chat, 'browser')
+    )
+    expect(edgePane(tree, 'terminal', 'start')).toEqual({
+      axis: 'row',
+      children: [{ pane: 'browser', tabs: ['changes', 'terminal', 'browser'] }, { pane: 'chat' }],
+      sizes: [0.35, 0.65]
+    })
+    expect(swapPanes(tree, 'changes', 'chat')).toEqual({
+      axis: 'row',
+      children: [{ pane: 'browser', tabs: ['changes', 'terminal', 'browser'] }, { pane: 'chat' }],
+      sizes: [0.58, 0.42]
+    })
+    expect(swapPanes(tree, 'changes', 'browser')).toBe(tree)
   })
 
   it('closes a pane and folds splits left with one child into their parent', () => {
-    let tree = addPane(addPane(chat, 'changes'), 'terminal')
+    let tree = stacked
     tree = removePane(tree, 'changes')
     expect(tree).toEqual({
       axis: 'row',
@@ -68,7 +141,7 @@ describe('workbench canvas', () => {
   })
 
   it('splits a pane on any side and merges splits that share an axis', () => {
-    const tree = addPane(addPane(chat, 'changes'), 'terminal')
+    const tree = stacked
     // The browser beside the terminal, inside the right-hand column.
     const beside = splitPane(tree, 'terminal', 'browser', 'end')
     expect(beside).toMatchObject({
@@ -100,7 +173,7 @@ describe('workbench canvas', () => {
   })
 
   it('moves a pane along a whole edge and swaps two panes', () => {
-    const tree = addPane(addPane(chat, 'changes'), 'terminal')
+    const tree = stacked
     const bottom = edgePane(tree, 'terminal', 'bottom')
     expect(bottom).toEqual({
       axis: 'column',
@@ -114,8 +187,23 @@ describe('workbench canvas', () => {
   })
 
   it('accepts exactly a canvas', () => {
-    const tree = addPane(addPane(chat, 'changes'), 'terminal')
+    const tree = stacked
     expect(validWorkbench(tree)).toBe(true)
+    const tabs = (leaf: unknown) => ({ axis: 'row', children: [chat, leaf], sizes: [0.5, 0.5] })
+    expect(validWorkbench(tabs({ pane: 'browser', tabs: ['changes', 'browser'] }))).toBe(true)
+    // Tabs are two panels or more, the one shown among them, and never the chat.
+    expect(validWorkbench(tabs({ pane: 'browser', tabs: ['browser'] }))).toBe(false)
+    expect(validWorkbench(tabs({ pane: 'browser', tabs: ['changes', 'terminal'] }))).toBe(false)
+    expect(validWorkbench(tabs({ pane: 'browser', tabs: ['chat', 'browser'] }))).toBe(false)
+    expect(validWorkbench(tabs({ pane: 'browser', tabs: ['browser', 'browser'] }))).toBe(false)
+    expect(validWorkbench(tabs({ pane: 'launcher' }))).toBe(false)
+    expect(
+      validWorkbench({
+        axis: 'row',
+        children: [chat, { pane: 'browser', tabs: ['changes', 'browser'] }, { pane: 'changes' }],
+        sizes: [0.4, 0.3, 0.3]
+      })
+    ).toBe(false)
     expect(validWorkbench({ pane: 'terminal' })).toBe(false)
     expect(validWorkbench({ axis: 'row', children: [chat, chat], sizes: [0.5, 0.5] })).toBe(false)
     expect(
@@ -161,12 +249,7 @@ describe('workbench canvas', () => {
 })
 
 describe('canvas geometry', () => {
-  const tree = splitPane(
-    addPane(addPane(chat, 'changes'), 'terminal'),
-    'terminal',
-    'browser',
-    'end'
-  )
+  const tree = splitPane(stacked, 'terminal', 'browser', 'end')
 
   it('turns the tree into one grid with shared lines', () => {
     const geometry = measure(tree)
@@ -204,6 +287,10 @@ describe('canvas geometry', () => {
       left: 'changes',
       right: null
     })
+    // The side panel's toggle: the pane in the top corner at the end.
+    expect(endCornerPane(measure(tree).panes)).toBe('changes')
+    expect(endCornerPane(measure(chat).panes)).toBe('chat')
+    expect(endCornerPane(measure(edgePane(tree, 'changes', 'start')).panes)).toBe('browser')
   })
 
   it('keeps the minimum size of everything on one side of a divider', () => {

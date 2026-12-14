@@ -39,31 +39,31 @@
     Folder,
     Gauge,
     GitBranch,
-    GitCompare,
-    Globe,
     LoaderCircle,
     PanelLeft,
-    Paperclip,
     Search,
     Sparkles,
-    SquareTerminal,
     X
   } from '@lucide/svelte'
   import type { DesktopClient } from './client.svelte'
   import { defaultPreferences, type ChatEntry, type UpdateOperation } from '../shared/contract'
-  import type { GitBranchInfo } from '../shared/workbench'
+  import type { GitBranchInfo, GitSnapshot } from '../shared/workbench'
   import {
     PANEL_TABS,
     addPane,
+    addTab,
     edgePane,
     hasPane,
     isPanelTab,
+    isShown,
     panes,
     removePane,
     resizeSplit,
     splitAt,
+    selectTab,
     splitPane,
     swapPanes,
+    tabsOf,
     type FileRequest,
     type LayoutNode,
     type PaneId,
@@ -96,8 +96,12 @@
   import Automations from './Automations.svelte'
   import Sidebar, { type RuntimeActions } from './Sidebar.svelte'
   import WorkbenchPanel from './WorkbenchPanel.svelte'
+  import PanelLauncher from './PanelLauncher.svelte'
+  import SidePanelToggle from './SidePanelToggle.svelte'
+  import { changeStats, type ChangeStats } from './panel-tabs'
   import {
     cornerPanes,
+    endCornerPane,
     dropZone,
     edgeOf,
     fitWorkbench,
@@ -157,9 +161,13 @@
   let pageVisible = $state(!document.hidden)
   let collapsed = $state(false)
   // Panels tile the canvas with the chat (the saved `workbench` tree), and one
-  // can fill it. A narrow window shows one at a time, over the chat.
+  // can fill it. A narrow window shows one at a time, over the chat. The side
+  // panel's toggle puts them all away and brings them back; with none open it
+  // shows the panels on offer (the launcher) where the first would go.
   let filledTab = $state<PanelTab | null>(null)
   let frontTab = $state<PanelTab | null>(null)
+  let launcher = $state(false)
+  let stats = $state<ChangeStats | null>(null)
   let searchOpen = $state(false)
   let query = $state('')
   let searchBusy = $state(false)
@@ -205,12 +213,18 @@
   // Below this width panels open one at a time, as a drawer over the chat.
   const narrow = new MediaQuery('max-width: 900px')
   // Stable order: moving a panel on the canvas must not move its element.
+  // Put away, they stay mounted (terminals, pages) behind the chat.
   const shownPanels = $derived(
     client.view === 'chat' ? PANEL_TABS.filter((tab) => hasPane(workbench, tab)) : []
   )
-  const filled = $derived(filledTab && shownPanels.includes(filledTab) ? filledTab : null)
+  const panelsVisible = $derived(shownPanels.length > 0 && !client.preferences.panelsHidden)
+  const launcherShown = $derived(client.view === 'chat' && launcher && !shownPanels.length)
+  const sidePanelOpen = $derived(panelsVisible || launcherShown)
+  const filled = $derived(
+    filledTab && panelsVisible && shownPanels.includes(filledTab) ? filledTab : null
+  )
   const drawerTab = $derived.by(() => {
-    if (!narrow.current || filled || !shownPanels.length) return null
+    if (!narrow.current || filled || !panelsVisible) return null
     if (frontTab && shownPanels.includes(frontTab)) return frontTab
     return panes(workbench).filter(isPanelTab).at(-1)!
   })
@@ -218,11 +232,16 @@
     measure(
       filled
         ? { pane: filled }
-        : narrow.current || !shownPanels.length
-          ? { pane: 'chat' }
-          : workbench
+        : launcherShown && !narrow.current
+          ? edgePane({ pane: 'chat' }, 'launcher', 'end', 0.42)
+          : narrow.current || !panelsVisible
+            ? { pane: 'chat' }
+            : workbench
     )
   )
+  // The side panel's toggle stays in the canvas's top corner at the end.
+  const toggleHost = $derived(endCornerPane(geometry.panes))
+  const sidePanel = $derived({ open: sidePanelOpen, onToggle: toggleSidePanel })
   const grid = $derived(gridOf(geometry))
   const corners = $derived(
     cornerPanes(geometry.panes, collapsed ? null : rtl ? 'right' : 'left', rtl)
@@ -374,12 +393,6 @@
       ? [{ value: MANAGE_USAGE, label: getMessage('chatgptManageUsage') }]
       : [])
   ])
-  const panelTabs: { id: PanelTab; label: Label; icon: typeof Paperclip; action: MenuAction }[] = [
-    { id: 'resources', label: 'resources', icon: Paperclip, action: 'panel:resources' },
-    { id: 'changes', label: 'changes', icon: GitCompare, action: 'panel:changes' },
-    { id: 'terminal', label: 'terminal', icon: SquareTerminal, action: 'panel:terminal' },
-    { id: 'browser', label: 'browser', icon: Globe, action: 'panel:browser' }
-  ]
   type TitleAction = 'rename' | 'pin' | 'archive' | 'markdown' | 'reveal'
   const titleItems = $derived<{ value: TitleAction; label: string; separator?: boolean }[]>(
     activeEntry
@@ -435,6 +448,7 @@
     const workspace = client.workspace
     const _visible = pageVisible
     branchInfo = { repository: false, branch: '' }
+    stats = null
     if (!workspace) return
     let current = true
     void window.anda
@@ -496,21 +510,62 @@
       ]
     if (next) void client.switchChannel(next.source)
   }
-  function panelOpen(tab: PanelTab): boolean {
-    return detached.includes(tab)
-      ? client.panelWindows.includes(tab)
-      : hasPane(client.preferences.workbench, tab)
-  }
   function saveWorkbench(next: LayoutNode) {
     void preference({ workbench: next })
   }
-  /** Shows a panel where it lives: on the canvas, or in its own window (brought forward when `focus`). */
-  function showPanel(tab: PanelTab, focus = true) {
+  /**
+   * Shows a panel where it lives: on the canvas, its pane's tab brought
+   * forward and the side panel out, or in its own window (brought forward when
+   * `focus`). A panel not yet open goes where panels open, or `beside` one.
+   */
+  function showPanel(tab: PanelTab, focus = true, beside?: PanelTab) {
     if (detached.includes(tab)) return openPanelWindow(tab, focus)
+    const tree = client.preferences.workbench
+    // A filled pane stays filled while it shows another of its tabs.
+    const keepFill =
+      filled !== null && (beside === filled || (!beside && tabsOf(tree, filled).includes(tab)))
     frontTab = tab
-    if (filledTab !== tab) filledTab = null
-    if (!hasPane(client.preferences.workbench, tab))
-      saveWorkbench(addPane(client.preferences.workbench, tab))
+    launcher = false
+    filledTab = keepFill ? tab : null
+    const next = hasPane(tree, tab)
+      ? selectTab(tree, tab)
+      : beside
+        ? addTab(tree, tab, beside)
+        : addPane(tree, tab)
+    const patch: { workbench?: LayoutNode; panelsHidden?: boolean } = {}
+    if (next !== tree) patch.workbench = next
+    if (client.preferences.panelsHidden) patch.panelsHidden = false
+    if (patch.workbench || patch.panelsHidden !== undefined) void preference(patch)
+  }
+  /**
+   * The side panel's toggle: puts the open panels away, brings them back, or
+   * with none open shows the panels on offer.
+   */
+  function toggleSidePanel() {
+    if (client.view !== 'chat') {
+      client.view = 'chat'
+      if (sidePanelOpen) return
+    }
+    if (launcherShown) launcher = false
+    else if (panelsVisible) {
+      filledTab = null
+      void preference({ panelsHidden: true })
+    } else if (shownPanels.length) void preference({ panelsHidden: false })
+    else {
+      launcher = true
+      void loadChangeStats()
+    }
+  }
+  /** The repository's line counts beside Changes, counted when the side panel offers it. */
+  async function loadChangeStats() {
+    const workspace = client.workspace
+    if (!workspace || !branchInfo.repository) return
+    try {
+      const snapshot = await window.anda.git<GitSnapshot>({ action: 'status', workspace })
+      if (workspace === client.workspace) stats = changeStats(snapshot)
+    } catch {
+      if (workspace === client.workspace) stats = null
+    }
   }
   function openPanelWindow(tab: PanelTab, focus: boolean, at?: { x: number; y: number }) {
     syncPanelContext()
@@ -519,31 +574,58 @@
       .catch((error) => client.fail(error))
   }
   function closePanel(tab: PanelTab) {
-    saveWorkbench(removePane(client.preferences.workbench, tab))
-    if (filledTab === tab) filledTab = null
+    const tree = client.preferences.workbench
+    const next = removePane(tree, tab)
+    saveWorkbench(next)
+    // A filled pane keeps the canvas with the tab that takes this one's place.
+    if (filledTab === tab) {
+      const rest = tabsOf(tree, tab).filter((other) => other !== tab)
+      filledTab = rest.find((other) => isShown(next, other)) ?? null
+    }
   }
   /**
-   * The chat header's toggles. A panel in its own window comes forward, and
-   * one hidden behind the filled panel or the narrow window's drawer comes to
-   * the front before a second press closes it.
+   * A panel's menu command. A panel in its own window comes forward, and one
+   * put away, behind another tab, the filled pane or the narrow window's
+   * drawer comes to the front before a second press closes it.
    */
   function togglePanel(tab: PanelTab) {
+    const tree = client.preferences.workbench
     const front = filled ?? drawerTab ?? tab
     if (client.view !== 'chat') client.view = 'chat'
-    else if (!detached.includes(tab) && panelOpen(tab) && front === tab) return closePanel(tab)
+    else if (
+      !detached.includes(tab) &&
+      panelsVisible &&
+      hasPane(tree, tab) &&
+      isShown(tree, tab) &&
+      front === tab
+    )
+      return closePanel(tab)
     showPanel(tab)
+  }
+  // A click on a tab just dragged elsewhere must not select it again.
+  let dragged = false
+  function selectPanel(tab: PanelTab) {
+    if (!dragged) showPanel(tab)
   }
   function movePanel(tab: PanelTab, edge: PanelEdge) {
     saveWorkbench(edgePane(client.preferences.workbench, tab, edge))
     filledTab = null
     frontTab = tab
   }
-  /** Lands a dragged panel beside `target`, or in its place. */
+  /**
+   * Lands a dragged panel beside `target`, as one of its tabs, or, on the
+   * chat, in its place.
+   */
   function placePanel(tab: PanelTab, target: PaneId, zone: PanelEdge | 'center') {
     const base = client.preferences.workbench
     saveWorkbench(
-      zone === 'center' ? swapPanes(base, tab, target) : splitPane(base, target, tab, zone)
+      zone !== 'center'
+        ? splitPane(base, target, tab, zone)
+        : target === 'chat'
+          ? swapPanes(base, tab, target)
+          : addTab(base, tab, target)
     )
+    frontTab = tab
   }
   function detachPanel(tab: PanelTab, at?: { x: number; y: number }) {
     void preference({
@@ -603,6 +685,7 @@
   function menuCommand(action: string) {
     if (action === 'search') openSearch(sidebarFilter)
     else if (action === 'toggle-sidebar') collapsed = !collapsed
+    else if (action === 'toggle-panels') toggleSidePanel()
     else if (action === 'back') travel(-1)
     else if (action === 'forward') travel(1)
     else if (action === 'previous-chat') stepChat(-1)
@@ -620,7 +703,8 @@
     ) {
       // On the canvas it comes to the front, out from behind a filled panel or
       // the drawer; a window of its own that is already open is left alone.
-      if (!detached.includes('browser') || !panelOpen('browser')) showPanel('browser', false)
+      if (!detached.includes('browser') || !client.panelWindows.includes('browser'))
+        showPanel('browser', false)
     }
     // A panel's own window asked to go back into the canvas.
     else if (event.type === 'panel-window') {
@@ -1067,7 +1151,9 @@
       return { tab, outside: true }
     for (const element of shell?.querySelectorAll<HTMLElement>('[data-pane]') ?? []) {
       const pane = element.dataset.pane as PaneId
-      if (pane === tab || !geometry.panes.has(pane)) continue
+      // Its own pane takes it only beside the tabs it leaves there.
+      if (pane === 'launcher' || !geometry.panes.has(pane)) continue
+      if (pane === tab && tabsOf(workbench, tab).length < 2) continue
       const box = element.getBoundingClientRect()
       if (x < box.left || x > box.right || y < box.top || y > box.bottom) continue
       const zone = dropZone((x - box.left) / box.width, (y - box.top) / box.height, rtl)
@@ -1095,8 +1181,11 @@
     const end = (e: PointerEvent) => {
       const drop = panelDrag
       stop()
-      if (drop?.outside) detachPanel(tab, { x: e.screenX, y: e.screenY })
-      else if (drop?.target && drop.zone) placePanel(tab, drop.target, drop.zone)
+      if (!drop) return
+      dragged = true
+      setTimeout(() => (dragged = false))
+      if (drop.outside) detachPanel(tab, { x: e.screenX, y: e.screenY })
+      else if (drop.target && drop.zone) placePanel(tab, drop.target, drop.zone)
     }
     const escape = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
@@ -1266,15 +1355,14 @@
               >{/if}</span
           >{/if}
       </div>
-      {#if client.view === 'chat'}<div class="header-actions no-drag">
-          {#each panelTabs as item (item.id)}<button
-              class:pressed={panelOpen(item.id)}
-              class="icon-button"
-              aria-label={t(item.label)}
-              aria-pressed={panelOpen(item.id)}
-              use:tip={{ text: t(item.label), shortcut: keys(item.action) }}
-              onclick={() => togglePanel(item.id)}><item.icon size={17} /></button
-            >{/each}
+      {#if client.view === 'chat' && toggleHost === 'chat'}<div class="header-actions no-drag">
+          <SidePanelToggle
+            {t}
+            {rtl}
+            open={sidePanelOpen}
+            shortcut={keys('toggle-panels')}
+            onToggle={toggleSidePanel}
+          />
         </div>{/if}
     </header>
     {#if !client.ready}<div class="startup">
@@ -1559,6 +1647,38 @@
         {runtime}
       />{/if}
   </section>
+  {#if launcherShown}
+    {@const rect = geometry.panes.get('launcher')}
+    <aside
+      class="resource-panel launcher-panel"
+      class:drawer={!rect}
+      class:at-top={rect?.y0 === 0}
+      class:controls-left={corners.left === 'launcher'}
+      class:controls-right={corners.right === 'launcher'}
+      data-pane="launcher"
+      style:grid-area={grid.pane('launcher') ?? CHAT_AREA}
+      style:--drawer-width="340px"
+    >
+      <header class="panel-header">
+        <span class="panel-header-fill"></span>
+        <div class="panel-actions">
+          {#if toggleHost === 'launcher'}<SidePanelToggle
+              {t}
+              {rtl}
+              open
+              shortcut={keys('toggle-panels')}
+              onToggle={toggleSidePanel}
+            />{:else}<button
+              class="icon-button"
+              aria-label={t('close')}
+              use:tip={t('close')}
+              onclick={() => (launcher = false)}><X size={16} /></button
+            >{/if}
+        </div>
+      </header>
+      <PanelLauncher {t} platform={client.platform} {stats} onOpen={(tab) => showPanel(tab)} />
+    </aside>
+  {/if}
   {#each shownPanels as tab (tab)}
     {@const rect = geometry.panes.get(tab)}
     <aside
@@ -1577,19 +1697,24 @@
         {client}
         {t}
         {tab}
+        tabs={drawerTab ? shownPanels : tabsOf(workbench, tab)}
         {dark}
-        branch={branchInfo.branch}
         {resources}
         {sessionFiles}
         {fileRequest}
         {changeFocus}
         edge={edgeOf(rect)}
         filled={filled === tab}
+        {stats}
+        sidePanel={toggleHost === tab ? sidePanel : null}
+        onSelect={selectPanel}
         onMove={(edge) => movePanel(tab, edge)}
-        onFill={(fill) => (filledTab = fill ? tab : null)}
+        onFill={drawerTab ? undefined : (fill) => (filledTab = fill ? tab : null)}
         onDetach={() => detachPanel(tab)}
-        onDragStart={rect && !filled ? (event) => startPanelDrag(event, tab) : undefined}
-        onClose={() => closePanel(tab)}
+        onDragStart={rect && !filled ? startPanelDrag : undefined}
+        onCloseTab={closePanel}
+        onAdd={(added) => showPanel(added, true, drawerTab ? undefined : tab)}
+        onOpenAddMenu={() => void loadChangeStats()}
       />
     </aside>
   {/each}

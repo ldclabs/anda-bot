@@ -1,8 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { ArrowLeft, ArrowRight, RotateCw, X, Download } from '@lucide/svelte'
+  import { ArrowLeft, ArrowRight, Plus, RotateCw, Search, X, Download } from '@lucide/svelte'
   import type { BrowserState, BrowserRequest } from '../shared/browser'
+  import { shortcutLabel } from '../shared/shortcuts'
   import { label, type Label } from './labels'
+  import { tip } from './tooltip'
   let { source, language }: { source: string; language: string } = $props()
   const t = (key: Label) => label(language, key)
   let browserState = $state<BrowserState>({
@@ -19,11 +21,11 @@
   let find = $state('')
   let finding = $state(false)
   let findInput = $state<HTMLInputElement | null>(null)
-  /** The panel header's + button. */
+  /** The tab row's + button. */
   export function newTab() {
     void request({ action: 'new', source })
   }
-  /** ⌘F and the header's search button; the bar sits above the page view. */
+  /** ⌘F and the tab row's search button; the bar sits above the page view. */
   export function toggleFind() {
     finding = !finding
     if (finding) queueMicrotask(() => findInput?.select())
@@ -110,6 +112,22 @@
             onclick={() => request({ action: 'close', source, id: tab.id })}><X size={12} /></button
           >
         </div>{/each}
+      <span class="workbench-tabs-actions"
+        >{#if active}<button
+            class="icon-button"
+            aria-label={t('find')}
+            use:tip={{
+              text: t('find'),
+              shortcut: shortcutLabel('find', document.documentElement.dataset.platform ?? '')
+            }}
+            onclick={toggleFind}><Search size={14} /></button
+          >{/if}<button
+          class="icon-button"
+          aria-label={t('newTab')}
+          use:tip={t('newTab')}
+          onclick={newTab}><Plus size={15} /></button
+        ></span
+      >
     </div>{/if}
   <form
     class="browser-address"

@@ -1,17 +1,24 @@
 /**
  * The workbench canvas: the chat and the open panels tile the space beside
  * the sidebar as a tree of splits, and any panel can open in a window of its
- * own instead. Edges are in reading order: `start` is the left in a
+ * own instead. A pane on the canvas holds one panel or several as tabs, one
+ * shown at a time. Edges are in reading order: `start` is the left in a
  * left-to-right interface and the right in a right-to-left one.
  */
 export type PanelTab = 'resources' | 'changes' | 'terminal' | 'browser'
-export type PaneId = 'chat' | PanelTab
+/** `launcher` is drawn only while the side panel is open with nothing in it; no tree saves it. */
+export type PaneId = 'chat' | 'launcher' | PanelTab
 export type PanelEdge = 'start' | 'end' | 'top' | 'bottom'
 export const PANEL_TABS: readonly PanelTab[] = ['resources', 'changes', 'terminal', 'browser']
 export const PANEL_EDGES: readonly PanelEdge[] = ['start', 'end', 'top', 'bottom']
 
+/**
+ * One pane on the canvas. `pane` is what it shows; `tabs`, when it holds more
+ * than one panel, lists them all in tab order, `pane` among them.
+ */
 export interface PaneLeaf {
   pane: PaneId
+  tabs?: PanelTab[]
 }
 /** Children side by side (`row`) or stacked (`column`), with sizes that sum to 1. */
 export interface PaneSplit {
@@ -39,8 +46,9 @@ function record(value: unknown): Record<string, unknown> | null {
     : null
 }
 /**
- * Exactly a canvas: the chat once, each panel at most once, splits of two to
- * eight children with positive sizes summing to 1, at most eight deep.
+ * Exactly a canvas: the chat once, each panel at most once, tabs only in a
+ * pane of two panels or more, splits of two to eight children with positive
+ * sizes summing to 1, at most eight deep.
  */
 export function validWorkbench(value: unknown): value is LayoutNode {
   const seen = new Set<string>()
@@ -49,9 +57,23 @@ export function validWorkbench(value: unknown): value is LayoutNode {
     if (!item || depth > 8) return false
     const keys = Object.keys(item)
     if ('pane' in item) {
-      if (keys.length !== 1 || !(item.pane === 'chat' || isPanelTab(item.pane))) return false
-      if (seen.has(item.pane as string)) return false
-      seen.add(item.pane as string)
+      const { pane, tabs } = item
+      if (!(pane === 'chat' || isPanelTab(pane))) return false
+      let ids: string[]
+      if (keys.length === 1) ids = [pane]
+      else if (
+        keys.length === 2 &&
+        Array.isArray(tabs) &&
+        tabs.length >= 2 &&
+        tabs.every(isPanelTab) &&
+        tabs.includes(pane as PanelTab)
+      )
+        ids = tabs
+      else return false
+      for (const id of ids) {
+        if (seen.has(id)) return false
+        seen.add(id)
+      }
       return true
     }
     const { axis, children, sizes } = item
@@ -74,11 +96,34 @@ export function validDetached(value: unknown): value is PanelTab[] {
   return Array.isArray(value) && value.every(isPanelTab) && new Set(value).size === value.length
 }
 
+/** What a pane holds: its tabs, or the one thing it shows. */
+export function leafTabs(leaf: PaneLeaf): PaneId[] {
+  return leaf.tabs ?? [leaf.pane]
+}
+/** Everything open on the canvas, tabs not shown included. */
 export function panes(node: LayoutNode): PaneId[] {
-  return isSplit(node) ? node.children.flatMap(panes) : [node.pane]
+  return isSplit(node) ? node.children.flatMap(panes) : leafTabs(node)
 }
 export function hasPane(node: LayoutNode, id: PaneId): boolean {
   return panes(node).includes(id)
+}
+/** The pane holding `id`. */
+export function leafOf(node: LayoutNode, id: PaneId): PaneLeaf | undefined {
+  if (!isSplit(node)) return leafTabs(node).includes(id) ? node : undefined
+  for (const child of node.children) {
+    const leaf = leafOf(child, id)
+    if (leaf) return leaf
+  }
+  return undefined
+}
+/** The panels in the pane holding `id`, in tab order. */
+export function tabsOf(node: LayoutNode, id: PaneId): PanelTab[] {
+  const leaf = leafOf(node, id)
+  return leaf ? leafTabs(leaf).filter(isPanelTab) : []
+}
+/** `id` is the tab its pane shows. */
+export function isShown(node: LayoutNode, id: PaneId): boolean {
+  return leafOf(node, id)?.pane === id
 }
 /** Merges a split into its parent when they share an axis, and a split of one into its child. */
 function normalize(split: PaneSplit): LayoutNode {
@@ -104,20 +149,34 @@ function normalize(split: PaneSplit): LayoutNode {
     sizes: sizes.map((size) => Math.round((size / total) * 1e6) / 1e6)
   }
 }
+/** A pane without the tab `id`: the next tab shows in its place, and an emptied pane goes. */
+function withoutTab(leaf: PaneLeaf, id: PaneId): PaneLeaf | null {
+  const tabs = leafTabs(leaf)
+  const index = tabs.indexOf(id)
+  if (index < 0) return leaf
+  const rest = tabs.filter((tab) => tab !== id)
+  if (!rest.length) return null
+  const pane = leaf.pane === id ? rest[Math.min(index, rest.length - 1)]! : leaf.pane
+  return rest.length > 1 ? { pane, tabs: rest as PanelTab[] } : { pane }
+}
 export function removePane(node: LayoutNode, id: PaneId): LayoutNode {
-  if (!isSplit(node)) return node
+  if (!isSplit(node)) return withoutTab(node, id) ?? node
   const children: LayoutNode[] = []
   const sizes: number[] = []
   node.children.forEach((child, i) => {
-    if (!isSplit(child) && child.pane === id) return
-    children.push(removePane(child, id))
+    const next = isSplit(child) ? removePane(child, id) : withoutTab(child, id)
+    if (!next) return
+    children.push(next)
     sizes.push(node.sizes[i]!)
   })
   return normalize({ axis: node.axis, children, sizes })
 }
 const axisOf = (edge: PanelEdge) => (edge === 'start' || edge === 'end' ? 'row' : 'column')
 const leadsWith = (edge: PanelEdge) => edge === 'start' || edge === 'top'
-/** Puts `id` on `side` of `target`, in half of the target's room. */
+/**
+ * Puts `id` in a pane of its own on `side` of the pane holding `target`, in
+ * half of its room. A tab can leave its pane this way and land beside it.
+ */
 export function splitPane(
   node: LayoutNode,
   target: PaneId,
@@ -125,16 +184,19 @@ export function splitPane(
   side: PanelEdge
 ): LayoutNode {
   const base = removePane(node, id)
-  if (target === id || !hasPane(base, target)) return node
+  // Out of its own pane: beside the tabs it leaves there.
+  const anchor = target === id ? leafOf(node, id)?.tabs?.find((tab) => tab !== id) : target
+  if (!anchor || !hasPane(base, anchor)) return node
+  const holds = (child: LayoutNode) => !isSplit(child) && leafTabs(child).includes(anchor)
   const axis = axisOf(side)
   const before = leadsWith(side)
   const place = (current: LayoutNode): LayoutNode => {
     if (!isSplit(current)) {
-      if (current.pane !== target) return current
+      if (!holds(current)) return current
       const pair = before ? [{ pane: id }, current] : [current, { pane: id }]
       return { axis, children: pair, sizes: [0.5, 0.5] }
     }
-    const index = current.children.findIndex((child) => !isSplit(child) && child.pane === target)
+    const index = current.children.findIndex(holds)
     if (index >= 0 && current.axis === axis) {
       const children = [...current.children]
       const sizes = [...current.sizes]
@@ -149,44 +211,63 @@ export function splitPane(
   }
   return place(base)
 }
-/** Puts `id` along a whole edge of the canvas. */
+/** Puts the pane holding `id`, tabs and all, along a whole edge of the canvas. */
 export function edgePane(node: LayoutNode, id: PaneId, edge: PanelEdge, share = 0.35): LayoutNode {
-  const base = removePane(node, id)
-  const pane = { pane: id }
+  const pane = leafOf(node, id) ?? { pane: id }
+  const base = leafTabs(pane).reduce(removePane, node)
   return normalize(
     leadsWith(edge)
       ? { axis: axisOf(edge), children: [pane, base], sizes: [share, 1 - share] }
       : { axis: axisOf(edge), children: [base, pane], sizes: [1 - share, share] }
   )
 }
+/** Adds `id` to the pane holding `target` as the tab after it, and shows it. */
+export function addTab(node: LayoutNode, id: PanelTab, target: PaneId): LayoutNode {
+  if (target === id || !hasPane(node, target) || leafOf(node, target)?.pane === 'chat') return node
+  const join = (current: LayoutNode): LayoutNode => {
+    if (isSplit(current)) return { ...current, children: current.children.map(join) }
+    const tabs = leafTabs(current)
+    if (!tabs.includes(target)) return current
+    const next = tabs.filter((tab) => tab !== id) as PanelTab[]
+    next.splice(next.indexOf(target as PanelTab) + 1, 0, id)
+    return { pane: id, tabs: next }
+  }
+  return join(removePane(node, id))
+}
+/** Shows the tab `id` in its pane. */
+export function selectTab(node: LayoutNode, id: PanelTab): LayoutNode {
+  if (isShown(node, id) || !hasPane(node, id)) return node
+  const select = (current: LayoutNode): LayoutNode =>
+    isSplit(current)
+      ? { ...current, children: current.children.map(select) }
+      : current.tabs?.includes(id)
+        ? { ...current, pane: id }
+        : current
+  return select(node)
+}
 /**
- * Where an opened panel goes: beside the chat at the end, then stacked under
- * the last panel, taking an even share of that column.
+ * Where an opened panel goes: beside the chat at the end, then as a tab of
+ * the pane holding the last panel.
  */
 export function addPane(node: LayoutNode, id: PanelTab): LayoutNode {
   if (hasPane(node, id)) return node
-  const last = panes(node)
-    .filter((pane) => pane !== 'chat')
-    .at(-1)
-  if (!last) return edgePane(node, id, 'end', 0.42)
-  const stack = (current: LayoutNode): LayoutNode => {
-    if (!isSplit(current)) return current
-    const index = current.children.findIndex((child) => !isSplit(child) && child.pane === last)
-    if (index < 0 || current.axis !== 'column')
-      return { ...current, children: current.children.map(stack) }
-    const share = 1 / (current.children.length + 1)
-    const children = [...current.children]
-    children.splice(index + 1, 0, { pane: id })
-    const sizes = current.sizes.map((size) => size * (1 - share))
-    sizes.splice(index + 1, 0, share)
-    return normalize({ axis: 'column', children, sizes })
-  }
-  const stacked = stack(node)
-  return hasPane(stacked, id) ? stacked : splitPane(node, last, id, 'bottom')
+  const last = panes(node).filter(isPanelTab).at(-1)
+  return last ? addTab(node, id, last) : edgePane(node, id, 'end', 0.42)
 }
+/** Swaps the panes holding `a` and `b`, tabs and all. */
 export function swapPanes(node: LayoutNode, a: PaneId, b: PaneId): LayoutNode {
-  if (!isSplit(node)) return { pane: node.pane === a ? b : node.pane === b ? a : node.pane }
-  return { ...node, children: node.children.map((child) => swapPanes(child, a, b)) }
+  const first = leafOf(node, a)
+  const second = leafOf(node, b)
+  if (!first || !second || first === second) return node
+  const swap = (current: LayoutNode): LayoutNode =>
+    isSplit(current)
+      ? { ...current, children: current.children.map(swap) }
+      : current === first
+        ? second
+        : current === second
+          ? first
+          : current
+  return swap(node)
 }
 /** The split at `path` (child indices from the root). */
 export function splitAt(node: LayoutNode, path: readonly number[]): PaneSplit | undefined {

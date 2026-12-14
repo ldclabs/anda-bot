@@ -139,6 +139,11 @@ export function cornerPanes(
   }
 }
 
+/** The pane in the canvas's top corner at the end (top-right left to right). */
+export function endCornerPane(panes: Map<PaneId, Rect>): PaneId | null {
+  return [...panes].find(([, rect]) => rect.y0 === 0 && rect.x1 === 1)?.[0] ?? null
+}
+
 /** Panes never shrink below these when an edge between them is dragged. */
 export const PANE_MIN = { chat: { width: 340, height: 260 }, panel: { width: 220, height: 140 } }
 export function minExtent(node: LayoutNode, axis: PaneSplit['axis']): number {

@@ -6,6 +6,7 @@
   import type { PanelClient } from './panel-client.svelte'
   import { label, type Label } from './labels'
   import WorkbenchPanel from './WorkbenchPanel.svelte'
+  import { panelInfo } from './panel-tabs'
   let { client }: { client: PanelClient } = $props()
   const t = (key: Label) => label(client.language, key)
   let dark = $state(document.documentElement.classList.contains('dark'))
@@ -24,7 +25,7 @@
     document.documentElement.dir = client.language === 'ar' ? 'rtl' : 'ltr'
   })
   $effect(() => {
-    if (client.ready) document.title = `${t(client.tab)} · Anda`
+    if (client.ready) document.title = `${t(panelInfo[client.tab].label)} · Anda`
   })
   const stop = window.anda.onEvent((event) => {
     if (event.type === 'menu' && event.value === 'find') panel?.find()
@@ -42,7 +43,6 @@
       {t}
       tab={client.tab}
       {dark}
-      branch={client.context.branch}
       resources={client.context.resources}
       sessionFiles={client.context.sessionFiles}
       fileRequest={client.context.fileRequest}
