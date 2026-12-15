@@ -5,7 +5,6 @@ import {
   loadSettings,
   settingsKeys,
   defaultSettings,
-  errorToError,
   errorToMessage,
   normalizeApprovalMode,
   normalizeSettings,
@@ -14,7 +13,15 @@ import {
 import { SvelteMap } from 'svelte/reactivity'
 import { BookmarksApi } from './bookmarks.svelte'
 import { Channel, type API } from './channel.svelte'
-import type { DaemonApi } from './daemon'
+import {
+  daemonToolCall,
+  emptyModelState,
+  fetchDaemonModelState,
+  respondDaemonAction,
+  selectDaemonModel,
+  type ActionResponseInput,
+  type DaemonApi
+} from './daemon'
 import { QuickPrompts } from './quick-prompts.svelte'
 import { SkillsApi, skillsRevisionStorageKey } from './skills'
 import { McpApi } from './mcp'
@@ -38,7 +45,6 @@ import type {
   ChromeRuntimeMessageListener,
   ChromeTabChangeInfo,
   ChromeTabInfo,
-  DaemonModelState,
   ExtensionMessage,
   ExtensionResponse,
   ModelState,
@@ -528,27 +534,14 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
     }
   }
 
-  async respondAction(input: {
-    actionId: string
-    approve?: boolean
-    choiceId?: string
-    choiceText?: string
-    remember?: boolean
-  }): Promise<ActionApiOutput> {
+  async respondAction(input: ActionResponseInput): Promise<ActionApiOutput> {
     if (!this.settings.token) {
       this.systemMessage = { kind: 'error', text: getMessage('pasteTokenFirst') }
       throw new Error(getMessage('pasteTokenFirst'))
     }
 
     const channel = this.activeChannel
-    const { output } = await this.toolCall<ActionApiOutput>('actions_api', {
-      type: 'RespondAction',
-      action_id: input.actionId,
-      approve: input.approve ?? null,
-      choice_id: input.choiceId ?? null,
-      choice_text: input.choiceText ?? null,
-      ...(input.remember ? { remember: true } : {})
-    })
+    const output = await respondDaemonAction(this, input)
     channel?.applyActionResponse(output)
     channel?.wakePolling()
     return output
@@ -624,9 +617,7 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
       return this.modelState
     }
 
-    const method = options.reload ? 'reload_models' : 'model_names'
-    const daemonState = await this.rpc<DaemonModelState>(method, [])
-    this.modelState = normalizeModelState(daemonState)
+    this.modelState = await fetchDaemonModelState(this, Boolean(options.reload))
     return this.modelState
   }
 
@@ -646,8 +637,7 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
     }
 
     try {
-      const daemonState = await this.rpc<DaemonModelState>('set_model', [nextModel])
-      this.modelState = normalizeModelState(daemonState)
+      this.modelState = await selectDaemonModel(this, nextModel)
       this.systemMessage = { kind: 'info', text: getMessage('modelUpdated') }
       return this.modelState
     } catch (error) {
@@ -807,22 +797,13 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
     return Boolean(this.settings.token)
   }
 
-  async toolCall<Result>(
+  toolCall<Result>(
     name: string,
     args: Record<string, unknown>,
     resources: Resource[] = [],
     meta?: Record<string, unknown>
   ): Promise<ToolOutput<Result>> {
-    const input: Record<string, unknown> = { name, args, resources }
-    if (meta) {
-      input.meta = meta
-    }
-    const rt = await this.rpc<ToolOutput<Result>>('tool_call', [input])
-    const error = (rt.output as any).error
-    if (error != null) {
-      throw errorToError(error)
-    }
-    return rt
+    return daemonToolCall<Result>((m, p) => this.rpc(m, p), name, args, resources, meta)
   }
 
   private async syncServiceWorker(): Promise<void> {
@@ -929,10 +910,6 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
   }
 }
 
-function emptyModelState(): ModelState {
-  return { activeModel: null, modelNames: [] }
-}
-
 function normalizeWorkspaceChannelSources(value: unknown): string[] {
   if (!Array.isArray(value)) {
     return []
@@ -946,27 +923,6 @@ function normalizeWorkspaceChannelSources(value: unknown): string[] {
     }
   }
   return Array.from(sources)
-}
-
-function normalizeModelState(state: DaemonModelState | null | undefined): ModelState {
-  const seen = new Set<string>()
-  const modelNames = (Array.isArray(state?.model_names) ? state.model_names : [])
-    .map((name) => String(name || '').trim())
-    .filter((name) => {
-      if (!name || seen.has(name)) {
-        return false
-      }
-      seen.add(name)
-      return true
-    })
-  const activeModel = typeof state?.active_model === 'string' ? state.active_model.trim() : ''
-  if (activeModel && !seen.has(activeModel)) {
-    modelNames.push(activeModel)
-  }
-  return {
-    activeModel: activeModel || null,
-    modelNames
-  }
 }
 
 export const andaClient = new AndaSidePanelClient()

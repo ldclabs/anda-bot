@@ -8,10 +8,18 @@ import { ResourceCache } from '$lib/anda/client/resources'
 import { VoiceSession } from '$lib/anda/client/voice-session.svelte'
 import { parsePromptCommand } from '$lib/anda/client/commands'
 import { workspaceFromCliSource } from '$lib/anda/client/workspace'
-import { normalizeSettings, errorToError } from '$lib/service-worker/settings'
+import { normalizeSettings } from '$lib/service-worker/settings'
 import { setClientPlatform } from '$lib/anda/client/platform'
 import { normalizeUiLanguage, setNativeMessages } from '$lib/i18n'
-import type { DaemonApi } from '$lib/anda/client/daemon'
+import {
+  daemonToolCall,
+  emptyModelState,
+  fetchDaemonModelState,
+  respondDaemonAction,
+  selectDaemonModel,
+  type ActionResponseInput,
+  type DaemonApi
+} from '$lib/anda/client/daemon'
 import type {
   ActionApiOutput,
   AgentInput,
@@ -23,7 +31,6 @@ import type {
   SourceStateMap,
   ToolOutput,
   ModelState,
-  DaemonModelState,
   VoiceRecordingInput
 } from '$lib/anda/client/types'
 import {
@@ -68,7 +75,7 @@ export class DesktopClient extends EventTarget implements DaemonApi {
   modelSetupOpen = $state(false)
   modelSetupAcknowledged = $state(false)
   activeChannel = $state<Channel | null>(null)
-  modelState = $state<ModelState>({ activeModel: null, modelNames: [] })
+  modelState = $state<ModelState>(emptyModelState())
   view = $state('chat')
   /** Workbench panels open in windows of their own. */
   panelWindows = $state<PanelTab[]>([])
@@ -597,29 +604,11 @@ export class DesktopClient extends EventTarget implements DaemonApi {
     )
       (await this.activeChannel?.sendPrompt('/stop', []))?.close()
   }
-  async respondAction(input: {
-    actionId: string
-    approve?: boolean
-    choiceId?: string
-    choiceText?: string
-    remember?: boolean
-  }): Promise<ActionApiOutput> {
-    const { output } = await this.toolCall<ActionApiOutput>(
-      'actions_api',
-      {
-        type: 'RespondAction',
-        action_id: input.actionId,
-        approve: input.approve ?? null,
-        choice_id: input.choiceId ?? null,
-        choice_text: input.choiceText ?? null,
-        ...(input.remember ? { remember: true } : {})
-      },
-      [],
-      {
-        ...this.requestExtra(),
-        conversation: this.activeChannel?.conversationId || 0
-      }
-    )
+  async respondAction(input: ActionResponseInput): Promise<ActionApiOutput> {
+    const output = await respondDaemonAction(this, input, {
+      ...this.requestExtra(),
+      conversation: this.activeChannel?.conversationId || 0
+    })
     for (const channel of this.channels.values()) {
       channel.applyActionResponse(output)
       channel.wakePolling()
@@ -632,15 +621,10 @@ export class DesktopClient extends EventTarget implements DaemonApi {
   /** `reload` has the daemon re-read its configured models first, picking up
    * providers added or changed since it started. */
   async refreshModelState(reload = false): Promise<void> {
-    const state = await this.rpc<DaemonModelState>(reload ? 'reload_models' : 'model_names', [])
-    this.modelState = {
-      activeModel: state.active_model || null,
-      modelNames: state.model_names || []
-    }
+    this.modelState = await fetchDaemonModelState(this, reload)
   }
   async setActiveModel(name: string): Promise<void> {
-    await this.rpc('set_model', [name])
-    await this.refreshModelState()
+    this.modelState = await selectDaemonModel(this, name)
   }
   async sendVoiceTurn(recording: VoiceRecordingInput): Promise<void> {
     // A first voice turn can outlive the selection and its unsaved workspace.
@@ -650,18 +634,13 @@ export class DesktopClient extends EventTarget implements DaemonApi {
       recording.transcript?.trim() || (await this.voice.transcribe(recording)).text.trim()
     if (text) await this.sendToChannel(channel, workspace, text, [], recording.ttsEnabled)
   }
-  async toolCall<Result>(
+  toolCall<Result>(
     name: string,
     args: Record<string, unknown>,
     resources: Resource[] = [],
     meta?: Record<string, unknown>
   ): Promise<ToolOutput<Result>> {
-    const result = await this.rpc<ToolOutput<Result>>('tool_call', [
-      { name, args, resources, ...(meta ? { meta } : {}) }
-    ])
-    const error = (result.output as { error?: unknown })?.error
-    if (error != null) throw errorToError(error)
-    return result
+    return daemonToolCall<Result>((m, p) => this.rpc(m, p), name, args, resources, meta)
   }
   rpc<Result>(method: string, params: unknown[]): Promise<Result> {
     return window.anda.rpc<Result>(method, $state.snapshot(params))
