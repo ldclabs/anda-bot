@@ -208,18 +208,14 @@ async fn read_state(home_dir: &Path) -> AutoUpdateState {
 }
 
 async fn save_state(home_dir: &Path, state: &AutoUpdateState) -> Result<(), BoxError> {
-    let temp = home_dir.join(format!(
-        ".{STATE_FILE}.{}.tmp",
-        updater::unique_path_suffix()
-    ));
-    tokio::fs::write(&temp, serde_json::to_vec(state)?).await?;
     // Readers in the other process see the old or the new state, never a
     // partial one.
-    if let Err(err) = tokio::fs::rename(&temp, home_dir.join(STATE_FILE)).await {
-        let _ = tokio::fs::remove_file(&temp).await;
-        return Err(err.into());
-    }
-    Ok(())
+    crate::util::fs::write_file_atomically(
+        &home_dir.join(STATE_FILE),
+        &serde_json::to_vec(state)?,
+        false,
+    )
+    .await
 }
 
 fn check_due(state: &AutoUpdateState, now_ms: u64) -> bool {

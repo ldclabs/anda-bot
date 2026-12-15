@@ -1,5 +1,44 @@
+use anda_core::BoxError;
 use std::io;
 use std::path::Path;
+
+/// Writes `content` to `path` via an owner-only (`0600`) temp file in the same
+/// directory and atomic rename, cleaning up the temp file on error. When `sync`
+/// is true, fsyncs the temp file before renaming so a power loss cannot leave a
+/// truncated file.
+pub async fn write_file_atomically(
+    path: &Path,
+    content: &[u8],
+    sync: bool,
+) -> Result<(), BoxError> {
+    use tokio::io::AsyncWriteExt;
+
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let temp_path = path.with_file_name(format!(".{file_name}.{}.tmp", ic_auth_types::Xid::new()));
+
+    let result = async {
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temp_path).await?;
+        file.write_all(content).await?;
+        if sync {
+            file.sync_all().await?;
+        }
+        drop(file);
+        tokio::fs::rename(&temp_path, path).await
+    }
+    .await;
+
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+    }
+    Ok(result?)
+}
 
 /// Tightens a secrets-bearing file (config.yaml, backups, …) to owner-only
 /// access (0600).

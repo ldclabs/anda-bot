@@ -7,7 +7,7 @@ use anda_db::{
     collection::{Collection, CollectionConfig},
     database::AndaDB,
     error::DBError,
-    index::{BTree, jieba_tokenizer},
+    index::BTree,
     query::{Filter, Query, RangeQuery},
     schema::{AndaDBSchema, FieldTyped, Fv},
     unix_ms,
@@ -139,7 +139,6 @@ impl BookmarkStore {
                     description: "User conversation bookmarks".to_string(),
                 },
                 async |collection| {
-                    collection.set_tokenizer(jieba_tokenizer());
                     collection.create_btree_index_nx(&["user"]).await?;
                     collection.create_btree_index_nx(&["conversation"]).await?;
                     Ok::<(), DBError>(())

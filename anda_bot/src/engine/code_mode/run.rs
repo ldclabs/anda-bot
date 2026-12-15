@@ -3,11 +3,11 @@ use super::{
     worker::{ARG, FRAME_LIMIT, SOURCE_LIMIT},
 };
 use crate::{
-    engine::{
-        action::live_request_meta, agent::memory_policy::MemoryPolicy,
-        write_daemon_config_atomically,
+    engine::{action::live_request_meta, agent::memory_policy::MemoryPolicy},
+    util::{
+        fs::write_file_atomically,
+        request_meta::{keys, request_meta_extra_as},
     },
-    util::request_meta::{keys, request_meta_extra_as},
 };
 use anda_core::{
     BoxError, ContentPart, Message, Principal, RequestMeta, Resource, StateFeatures, ToolOutput,
@@ -131,7 +131,7 @@ impl Journal {
                 tokio::fs::create_dir_all(parent).await?;
             }
             let bytes = serde_json::to_vec(&state.record)?;
-            write_journal_file(p, &bytes, durable)
+            write_file_atomically(p, &bytes, durable)
                 .await
                 .map_err(Failure::io)?;
             if durable && !state.dir_synced {
@@ -190,32 +190,6 @@ impl Journal {
         let durable = status == "dispatching";
         self.persist(&mut state, durable).await
     }
-}
-
-async fn write_journal_file(path: &Path, content: &[u8], sync: bool) -> Result<(), BoxError> {
-    if sync {
-        return write_daemon_config_atomically(path, content).await;
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("run.json");
-    let temp_path = path.with_file_name(format!(".{file_name}.{}.tmp", ic_auth_types::Xid::new()));
-    let result = async {
-        let mut options = tokio::fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&temp_path).await?;
-        file.write_all(content).await?;
-        drop(file);
-        tokio::fs::rename(&temp_path, path).await
-    }
-    .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-    }
-    Ok(result?)
 }
 
 #[derive(Default)]

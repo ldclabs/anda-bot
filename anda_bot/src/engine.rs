@@ -10,7 +10,6 @@ use anda_engine::{
     memory::Conversations,
     model::{Models, reqwest},
     store::Store,
-    subagent::SubAgentManager,
     unix_ms,
 };
 use anda_engine_server::handler::{AppState, anda_engine};
@@ -357,37 +356,19 @@ fn build_skill_registry(
             .with_default_skill_tools(default_skill_tools.clone()),
     );
     let mut known_skill_tools = BTreeSet::from_iter(default_skill_tools.iter().cloned());
+    known_skill_tools.extend(agent::base_tool_dependencies());
     known_skill_tools.extend(brain::RuntimeTool::NAMES.map(String::from));
-    known_skill_tools.extend(ChromeBrowserTool::NAMES.map(String::from));
+    #[cfg(feature = "code-mode")]
+    known_skill_tools
+        .extend([code_mode::EXEC, code_mode::REGISTER, code_mode::LIST].map(String::from));
     known_skill_tools.extend(
         [
-            brain::Client::NAME,
-            GoalTool::NAME,
-            fs::ReadFileTool::NAME,
-            fs::SearchFileTool::NAME,
-            fs::EditFileTool::NAME,
-            fs::WriteFileTool::NAME,
-            agent::APPLY_PATCH_NAME,
-            cron::CreateCronTool::NAME,
-            cron::ListCronJobsTool::NAME,
-            cron::UpdateCronJobTool::NAME,
-            cron::ManageCronJobTool::NAME,
-            cron::ListCronRunsTool::NAME,
-            skill::SkillManager::NAME,
-            skill::SkillsListTool::NAME,
             SkillLibrary::NAME,
-            McpServerTool::NAME,
             McpConnectTool::NAME,
-            ManageMcpServerTool::NAME,
-            McpResourcesTool::NAME,
-            ListMcpEventsTool::NAME,
-            CreateEventTriggerTool::NAME,
-            ManageEventTriggerTool::NAME,
             ResourceStore::NAME,
             ConversationsTool::NAME,
             ActionsTool::NAME,
             BookmarksTool::NAME,
-            SubAgentManager::NAME,
             AndaBot::NAME,
             AndaBot::TOOL_NAME,
             TtsManager::NAME,
@@ -1436,33 +1417,7 @@ pub(crate) async fn write_daemon_config_atomically(
     path: &Path,
     content: &[u8],
 ) -> Result<(), BoxError> {
-    use tokio::io::AsyncWriteExt;
-
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(config::CONFIG_FILE_NAME);
-    let temp_path = path.with_file_name(format!(".{file_name}.{}.tmp", ic_auth_types::Xid::new()));
-
-    let result = async {
-        let mut options = tokio::fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        // The config carries API keys and bot tokens: create the temp file
-        // owner-only so the renamed file is never readable by others.
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&temp_path).await?;
-        file.write_all(content).await?;
-        file.sync_all().await?;
-        drop(file);
-        tokio::fs::rename(&temp_path, path).await
-    }
-    .await;
-
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-    }
-    Ok(result?)
+    crate::util::fs::write_file_atomically(path, content, true).await
 }
 
 fn daemon_config_response(

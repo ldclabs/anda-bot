@@ -151,7 +151,7 @@ pub(crate) const APPLY_PATCH_NAME: &str = "apply_patch";
 /// Name of `anda_engine`'s `ShellSessionTool`, which has no `NAME` constant.
 pub(crate) const SHELL_SESSION_NAME: &str = "shell_session";
 
-fn base_tool_dependencies() -> Vec<String> {
+pub(super) fn base_tool_dependencies() -> Vec<String> {
     let mut tools = vec![
         brain::Client::NAME.to_string(),
         GoalTool::NAME.to_string(),
