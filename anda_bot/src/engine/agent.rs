@@ -841,8 +841,8 @@ impl AndaBot {
         mut input: ConversationInput,
     ) -> Result<AgentOutput, Box<ConversationInput>> {
         if request_meta_extra_as::<bool>(ctx.meta(), keys::FINISH_WHEN_IDLE).unwrap_or(false) {
+            // The input below wakes the runner once the request is queued.
             session.finish_when_idle.store(true, Ordering::SeqCst);
-            session.idle_wake.notify_one();
         }
         let conversation_id = session.conversation_id.load(Ordering::SeqCst);
         session

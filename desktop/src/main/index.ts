@@ -905,10 +905,19 @@ async function setup(): Promise<void> {
       if (
         method === 'tool_call' &&
         params?.[0]?.name === 'conversations_api' &&
-        params?.[0]?.args?.type === 'DeleteSourceState' &&
-        typeof params?.[0]?.args?.source === 'string'
+        params?.[0]?.args?.type === 'DeleteSourceState'
       ) {
-        browser.destroySource(params[0].args.source)
+        const output = (
+          result as {
+            output?: { error?: unknown; result?: { deleted?: boolean; source?: string } }
+          }
+        )?.output
+        if (
+          output?.error == null &&
+          output?.result?.deleted &&
+          typeof output.result.source === 'string'
+        )
+          browser.destroySource(output.result.source)
       }
       return result
     } finally {
@@ -928,16 +937,16 @@ async function setup(): Promise<void> {
   })
   handleFrom('anda:preferences', async (sender, patch: Partial<Preferences>) => {
     validatePreferences(patch)
-    const removedChats = patch.chats
-      ? store.state.preferences.chats
-          .filter((chat) => !patch.chats!.some((next) => next.source === chat.source))
-          .map((chat) => chat.source)
-      : []
+    const previousChats = store.state.preferences.chats
     if (patch.betaUpdates !== undefined && patch.betaUpdates !== store.state.preferences.betaUpdates)
       updater.changeBetaUpdates(patch.betaUpdates)
     store.state.preferences = { ...store.state.preferences, ...patch }
     await store.save()
-    for (const source of removedChats) browser.destroySource(source)
+    if (patch.chats) {
+      const remaining = new Set(store.state.preferences.chats.map((chat) => chat.source))
+      for (const { source } of previousChats)
+        if (!remaining.has(source)) browser.destroySource(source)
+    }
     // The other windows merge the change into the preferences they show.
     broadcast({ type: 'preferences', value: patch }, sender.window)
     if (patch.theme) nativeTheme.themeSource = patch.theme

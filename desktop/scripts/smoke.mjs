@@ -429,7 +429,11 @@ wsServer.on('connection', (ws, request) => {
       } else if (input.name === 'conversations_api') {
         const args = input.args
         if (args.type === 'ListSourceState') value = sources
-        else if (args.type === 'GetSourceState') value = sources[input.meta?.source] || { c: 0 }
+        else if (args.type === 'DeleteSourceState') {
+          const source = args.source.trim()
+          value = { source, deleted: Object.hasOwn(sources, source) }
+          delete sources[source]
+        } else if (args.type === 'GetSourceState') value = sources[input.meta?.source] || { c: 0 }
         else if (args.type === 'GetConversation') value = conversations.get(args._id)
         else if (args.type === 'GetConversationDelta') {
           const c = conversations.get(args._id)
@@ -733,6 +737,19 @@ try {
   await page.locator('.chat-plan li').getByText('Check the fixture').waitFor()
   await page.keyboard.press('Enter')
   assert.equal(await page.locator('.chat-plan li').count(), 0)
+  // A missing source is a successful RPC with deleted=false. Keep its local tabs.
+  const deleteSource = (source) =>
+    page.evaluate(async (source) => {
+      await window.anda.rpc('tool_call', [
+        { name: 'conversations_api', args: { type: 'DeleteSourceState', source } }
+      ])
+      return (await window.anda.browser({ action: 'state', source })).tabs.length
+    }, source)
+  const scratch = 'desktop:delete-check'
+  await page.evaluate((source) => window.anda.browser({ action: 'new', source }), scratch)
+  assert.equal(await deleteSource(scratch), 1)
+  sources[scratch] = { c: 0 }
+  assert.equal(await deleteSource(scratch), 0)
   // Message copy buttons write through navigator.clipboard, which Electron
   // grants only through the session's permission request handler. The user's
   // clipboard text is restored when the run ends.

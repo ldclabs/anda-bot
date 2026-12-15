@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { createReadStream } from 'node:fs'
-import { access, readFile, writeFile, mkdir, rename, rm, stat } from 'node:fs/promises'
+import { access, readFile, writeFile, mkdir, rename, rm } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { join } from 'node:path'
@@ -182,27 +182,11 @@ export class DaemonClient extends EventEmitter {
       )
       if (manifest.platform !== process.platform || manifest.arch !== process.arch)
         throw new Error('mismatch')
-      const info = await stat(this.bundled)
-      const cached = this.store.state.verifiedBundle
-      if (
-        cached &&
-        cached.path === this.bundled &&
-        cached.size === info.size &&
-        cached.mtimeMs === info.mtimeMs &&
-        cached.sha256 === manifest.sha256
-      )
-        return
-      // Stream the digest instead of holding the whole runtime in memory.
+      // discover() already shares this check for the lifetime of the process.
+      // A restore can replace the bytes while preserving size and file times.
       const hash = createHash('sha256')
       for await (const chunk of createReadStream(this.bundled)) hash.update(chunk)
       if (manifest.sha256 !== hash.digest('hex')) throw new Error('mismatch')
-      this.store.state.verifiedBundle = {
-        path: this.bundled,
-        size: info.size,
-        mtimeMs: info.mtimeMs,
-        sha256: manifest.sha256
-      }
-      await this.store.save().catch(() => {})
     } catch {
       throw new Error('Bundled runtime verification failed. Reinstall a complete desktop package.')
     }
@@ -332,46 +316,46 @@ export class DaemonClient extends EventEmitter {
           app_transport?: boolean
         }
       }
-      let capabilities: Capabilities
-      let appReady = false
+      let app: [Capabilities, AppInitialize] | undefined
+      let appError: unknown
       try {
         await this.openSocket(true)
-        const [caps, initialized] = (await Promise.all([
-          this.request('capabilities', []),
-          this.request('initialize', {})
-        ])) as [Capabilities, AppInitialize]
-        capabilities = caps
-        if (capabilities.desktop?.app_transport) {
-          if (
-            initialized.protocolVersion !== 1 ||
-            !initialized.capabilities.stateInvalidation ||
-            !initialized.capabilities.submissionReceipts
-          )
-            throw new Error('Unsupported desktop application protocol')
-          this.view.liveEvents = true
-          this.view.connected = true
-          this.view.instanceId = initialized.instanceId
-          delete this.view.error
-          appReady = true
-        }
+        app = await Promise.all([
+          this.request('capabilities', []) as Promise<Capabilities>,
+          this.request('initialize', {}) as Promise<AppInitialize>
+        ])
       } catch (error) {
-        if (error instanceof Error && error.message === 'Unsupported desktop application protocol')
-          throw error
-        capabilities = {}
+        appError = error
       }
-      if (!appReady) {
+      let capabilities: Capabilities
+      if (app?.[0]?.desktop?.app_transport) {
+        const [caps, initialized] = app
+        if (
+          initialized?.protocolVersion !== 1 ||
+          !initialized.capabilities?.stateInvalidation ||
+          !initialized.capabilities.submissionReceipts
+        )
+          throw new Error('Unsupported desktop application protocol')
+        capabilities = caps
+        this.view.liveEvents = true
+        this.view.instanceId = initialized.instanceId
+      } else {
         await this.openSocket(false)
-        this.view.connected = true
-        delete this.view.error
-        const [, legacyCapabilities] = await Promise.all([
+        const [, legacy] = await Promise.all([
           this.request('information', []),
           this.request('capabilities', []) as Promise<Capabilities>
         ])
-        capabilities = legacyCapabilities
+        // A modern daemon that failed to initialize must reconnect. Sending
+        // through agent_run here would silently lose submission receipts.
+        if (legacy.desktop?.app_transport)
+          throw appError ?? new Error('Unsupported desktop application protocol')
+        capabilities = legacy
       }
       this.view.desktopProtocol = capabilities.desktop?.protocol || 0
       this.view.version = capabilities.desktop?.runtime_version
-      if (appReady) await this.reconcileSubmissions()
+      this.view.connected = true
+      delete this.view.error
+      if (this.view.liveEvents) await this.reconcileSubmissions()
       this.heartbeat = setInterval(() => {
         void this.request('ping', [])
           .then(() => this.reconcileSubmissions())
@@ -379,8 +363,7 @@ export class DaemonClient extends EventEmitter {
       }, 25_000)
       this.emitChange()
     } catch (error) {
-      this.view.connected = false
-      this.view.needsSetup = false
+      this.disconnect()
       this.view.error = error instanceof Error ? error.message : 'Connection failed'
       this.emitChange()
     }
@@ -469,7 +452,9 @@ export class DaemonClient extends EventEmitter {
       return Promise.reject(new Error('WebSocket is not connected'))
     const id = ++this.sequence
     return new Promise((resolve, reject) => {
-      const timeout = method === 'ping' ? 10_000 : 30 * 60_000
+      const timeout = ['ping', 'initialize', 'capabilities', 'information'].includes(method)
+        ? 10_000
+        : 30 * 60_000
       const timer = setTimeout(() => {
         this.waiting.delete(id)
         reject(new Error('WebSocket request timed out; write results may be unknown'))

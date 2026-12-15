@@ -26,6 +26,9 @@ pub async fn write_file_atomically(
         options.mode(0o600);
         let mut file = options.open(&temp_path).await?;
         file.write_all(content).await?;
+        // Tokio may still be writing the last buffer on a blocking thread.
+        // Wait for its result before publishing the file, even without fsync.
+        file.flush().await?;
         if sync {
             file.sync_all().await?;
         }
@@ -38,6 +41,18 @@ pub async fn write_file_atomically(
         let _ = tokio::fs::remove_file(&temp_path).await;
     }
     Ok(result?)
+}
+
+#[tokio::test]
+async fn atomic_replacement_is_readable_on_return_with_or_without_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    for sync in [true, false] {
+        let bytes = vec![u8::from(sync); 1024 * 1024];
+        write_file_atomically(&path, &bytes, sync).await.unwrap();
+        assert!(std::fs::read(&path).unwrap() == bytes);
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 /// Tightens a secrets-bearing file (config.yaml, backups, …) to owner-only

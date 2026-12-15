@@ -340,28 +340,26 @@ impl Submissions {
                 self.dir_ready.store(true, Ordering::Release);
             }
             let target = self.directory.join(format!("{key}.json"));
-            let temporary = self
-                .directory
-                .join(format!("{key}.{}.tmp", ic_auth_types::Xid::new()));
-            let path = if create { &target } else { &temporary };
-            let mut options = tokio::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            options.mode(0o600);
-            let mut file = options.open(path).await?;
-            file.write_all(&serde_json::to_vec(record)?).await?;
-            file.sync_all().await?;
-            drop(file);
-            if !create {
-                tokio::fs::rename(&temporary, &target).await?;
-            } else {
-                // Ensure the durable intent's directory entry precedes execution.
+            let bytes = serde_json::to_vec(record)?;
+            if create {
+                let mut options = tokio::fs::OpenOptions::new();
+                options.write(true).create_new(true);
                 #[cfg(unix)]
-                tokio::fs::File::open(&self.directory)
-                    .await?
-                    .sync_all()
-                    .await?;
+                options.mode(0o600);
+                let mut file = options.open(&target).await?;
+                file.write_all(&bytes).await?;
+                file.flush().await?;
+                file.sync_all().await?;
+            } else {
+                crate::util::fs::write_file_atomically(&target, &bytes, true).await?;
             }
+            // Both creating the intent and replacing it with its receipt
+            // change the directory entry that a reconnect will read.
+            #[cfg(unix)]
+            tokio::fs::File::open(&self.directory)
+                .await?
+                .sync_all()
+                .await?;
             Ok::<_, BoxError>(())
         }
         .await

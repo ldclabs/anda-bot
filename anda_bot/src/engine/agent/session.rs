@@ -596,6 +596,8 @@ impl AgentHook for Session {
             && usage.requests == 0
         {
             self.background_tasks.write().remove(&session_id);
+            // No final input will wake the runner to finish the conversation.
+            self.idle_wake.notify_one();
             return;
         }
         Self::record_agent_artifacts(ctx, &mut output).await;
@@ -1102,6 +1104,12 @@ mod tests {
         .await;
         assert!(rx.try_recv().is_err());
         assert!(!session.background_tasks.read().contains_key("sub-1"));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            session.idle_wake.notified(),
+        )
+        .await
+        .expect("closing an idle subagent must wake the session runner");
     }
 
     #[tokio::test]

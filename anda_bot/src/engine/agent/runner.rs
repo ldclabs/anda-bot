@@ -39,12 +39,8 @@ use crate::engine::{
 const CONVERSATION_IDLE_MS: u64 = 10 * 60 * 1000; // 10 minutes
 const CONVERSATION_WAIT_BACKGROUND_TASK_MS: u64 = 12 * 60 * 60 * 1000; // 12 hours
 // Wait this long after a failed memory formation submission before retrying.
-// The idle loop reaches the submission point about once per second; without a
-// backoff a failing brain endpoint would be hammered continuously.
 const FORMATION_RETRY_BACKOFF_MS: u64 = 60 * 1000;
 // Wait this long after a failed goal supervisor evaluation before retrying.
-// The idle loop reaches the goal check about once per second; without a
-// backoff a failing supervisor model would be hammered continuously.
 const GOAL_CHECK_RETRY_BACKOFF_MS: u64 = 60 * 1000;
 const COMPACTION_PROMPT: &str = include_str!("../../../assets/CompactionPrompt.md");
 // What CompactionPrompt.md asks of a summary beyond the engine's own
@@ -170,81 +166,61 @@ impl AndaBot {
                 }) {
                     pending_inputs = inputs.split_off(index + 1);
                 }
-                match sess_runner.run(inputs, &mut tools_usage_snapshot).await {
-                    Ok(continue_active) => {
-                        if continue_active
-                            && sess_runner.wait_for_input
-                            && pending_inputs.is_empty()
-                        {
-                            // Idle wait: wake immediately on new input or
-                            // finish_when_idle, otherwise sleep until the next
-                            // scheduled deadline (idle expiry, backoff retry,
-                            // or plan check) instead of spinning once a second.
-                            let wait = sess_runner.idle_wait_duration();
-                            if !wait.is_zero() {
-                                tokio::select! {
-                                    biased;
-                                    _ = session.idle_wake.notified() => {}
-                                    received = rx.recv() => {
-                                        if let Some(input) = received {
-                                            session.runner_idle.store(false, Ordering::SeqCst);
-                                            pending_inputs.push(input);
-                                        } else {
-                                            tokio::time::sleep(wait).await;
-                                        }
-                                    }
-                                    _ = tokio::time::sleep(wait) => {}
-                                }
-                            }
-                        }
-                        if !continue_active {
-                            while let Ok(input) = rx.try_recv() {
-                                pending_inputs.push(input);
-                            }
-
-                            let has_background_tasks = session.has_running_background_tasks();
-                            if should_continue_session_runner_after_stop(
-                                &sess_runner.conversation.status,
-                                !pending_inputs.is_empty(),
-                                has_background_tasks,
-                            ) {
-                                continue;
-                            }
-
-                            // Shutting down: stop accepting new inputs first, so a
-                            // concurrent join that already holds the sender fails
-                            // and falls back to starting a fresh session, then
-                            // rescue anything that slipped in between the drain
-                            // above and the close.
-                            rx.close();
-                            while let Ok(input) = rx.try_recv() {
-                                pending_inputs.push(input);
-                            }
-                            if should_continue_session_runner_after_stop(
-                                &sess_runner.conversation.status,
-                                !pending_inputs.is_empty(),
-                                false,
-                            ) {
-                                continue;
-                            }
-
-                            break;
-                        }
+                let result = match sess_runner.run(inputs, &mut tools_usage_snapshot).await {
+                    Ok(true) if sess_runner.wait_for_input && pending_inputs.is_empty() => {
+                        sess_runner
+                            .wait_for_work(&mut rx, &mut pending_inputs)
+                            .await
                     }
-                    Err(err) => {
-                        log::error!("Error processing session {}: {:?}", session.id, err);
-                        sess_runner.cron_receipts.fail(&err.to_string());
-                        // Best-effort fallback: if the error escaped before the
-                        // conversation reached a terminal state, persist it as
-                        // Failed so it does not stay `Working` in the DB after
-                        // the session is dropped from the in-memory table.
-                        if sess_runner.conversation.status != ConversationStatus::Cancelled {
-                            sess_runner
-                                .mark_conversation_failed(format!("Session runner failed: {err}"))
-                                .await;
+                    Ok(true) => continue,
+                    Ok(false) => {
+                        while let Ok(input) = rx.try_recv() {
+                            pending_inputs.push(input);
                         }
+
+                        let has_background_tasks = session.has_running_background_tasks();
+                        if should_continue_session_runner_after_stop(
+                            &sess_runner.conversation.status,
+                            !pending_inputs.is_empty(),
+                            has_background_tasks,
+                        ) {
+                            continue;
+                        }
+
+                        // Shutting down: stop accepting new inputs first, so a
+                        // concurrent join that already holds the sender fails
+                        // and falls back to starting a fresh session, then
+                        // rescue anything that slipped in between the drain
+                        // above and the close.
+                        rx.close();
+                        while let Ok(input) = rx.try_recv() {
+                            pending_inputs.push(input);
+                        }
+                        if should_continue_session_runner_after_stop(
+                            &sess_runner.conversation.status,
+                            !pending_inputs.is_empty(),
+                            false,
+                        ) {
+                            continue;
+                        }
+
                         break;
                     }
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = result {
+                    log::error!("Error processing session {}: {:?}", session.id, err);
+                    sess_runner.cron_receipts.fail(&err.to_string());
+                    // Best-effort fallback: if the error escaped before the
+                    // conversation reached a terminal state, persist it as
+                    // Failed so it does not stay `Working` in the DB after
+                    // the session is dropped from the in-memory table.
+                    if sess_runner.conversation.status != ConversationStatus::Cancelled {
+                        sess_runner
+                            .mark_conversation_failed(format!("Session runner failed: {err}"))
+                            .await;
+                    }
+                    break;
                 }
             }
 
@@ -263,8 +239,7 @@ struct SessionRunner {
     runner: CompletionRunner,
     extra_user_context: Option<Message>,
     last_extra_user_context: Option<Message>,
-    // Set by run() on an idle tick: the outer loop should wait for new input
-    // (bounded by the 1s idle poll interval) instead of spinning.
+    // Set by run() once all work for the current turn has been persisted.
     wait_for_input: bool,
     // One plan check per turn: the model ended its turn with steps it never
     // marked, so it is asked once to reconcile them.
@@ -272,6 +247,32 @@ struct SessionRunner {
 }
 
 impl SessionRunner {
+    async fn wait_for_work(
+        &mut self,
+        rx: &mut tokio::sync::mpsc::Receiver<ConversationInput>,
+        pending_inputs: &mut Vec<ConversationInput>,
+    ) -> Result<(), BoxError> {
+        let wait = self.idle_wait_duration();
+        if wait.is_zero() {
+            return Ok(());
+        }
+        tokio::select! {
+            _ = self.session.idle_wake.notified() => {}
+            Some(input) = rx.recv() => {
+                self.session.runner_idle.store(false, Ordering::SeqCst);
+                pending_inputs.push(input);
+            }
+            // Background tools can need approval before they produce any input.
+            Some(event) = self.action_rx.recv() => {
+                if self.apply_action_event(event) {
+                    self.persist_conversation_state().await?;
+                }
+            }
+            _ = tokio::time::sleep(wait) => {}
+        }
+        Ok(())
+    }
+
     /// Computes how long the idle loop can sleep before the next timed
     /// bookkeeping event (idle timeout, formation retry backoff, goal check
     /// backoff, or plan check). Capped so background state changes stay prompt
@@ -883,9 +884,7 @@ impl SessionRunner {
                     .store(0, Ordering::SeqCst);
             }
             Err(err) => {
-                // Keep the offset so the window is retried, but not before the
-                // backoff expires — the idle loop reaches this point every
-                // second and must not hammer a failing brain endpoint.
+                // Keep the offset so the window is retried after the backoff.
                 self.session.formation_backoff_until.store(
                     unix_ms().saturating_add(FORMATION_RETRY_BACKOFF_MS),
                     Ordering::SeqCst,
@@ -921,8 +920,8 @@ impl SessionRunner {
             );
         }
         self.wait_for_input = false;
+        self.session.runner_idle.store(false, Ordering::SeqCst);
         if !inputs.is_empty() {
-            self.session.runner_idle.store(false, Ordering::SeqCst);
             self.session.active_at.store(unix_ms(), Ordering::SeqCst);
         }
 
@@ -1204,14 +1203,6 @@ impl SessionRunner {
             self.runner.steer_content(steer_batch);
         }
 
-        // Mirror the runner's idle state onto the session for the bot-level
-        // idle monitor. The flag refreshes on every loop iteration: about
-        // once per second while idle, and per completed turn while working
-        // (is_idle is false here whenever a turn is about to run).
-        self.session
-            .runner_idle
-            .store(self.runner.is_idle(), Ordering::SeqCst);
-
         let (next_result, mut events) = self.next_with_action_events().await?;
         while let Ok(event) = self.action_rx.try_recv() {
             events.push(event);
@@ -1222,9 +1213,6 @@ impl SessionRunner {
             }
             return Ok(true);
         };
-        // Completion hooks, history persistence and Formation submission are
-        // still part of the active turn, even if the model runner just ended.
-        self.session.runner_idle.store(false, Ordering::SeqCst);
         if let Ok(Some(res)) = &mut next_result {
             if self.runner.is_done() {
                 // Finalization moved history into the output. Apply action events to
@@ -1251,8 +1239,9 @@ impl SessionRunner {
                 self.apply_action_event_to_runner(event.clone());
             }
         }
+        let mut history_changed = false;
         for event in events {
-            apply_action_event_to_conversation(&mut self.conversation, event);
+            history_changed |= apply_action_event_to_conversation(&mut self.conversation, event);
         }
         let artifacts = self.collect_artifacts();
         if let Ok(Some(output)) = &mut next_result {
@@ -1300,7 +1289,6 @@ impl SessionRunner {
                         None
                     };
                 let mut goal_continue_prompt: Option<String> = None;
-                let mut history_changed = false;
                 if let Some(mut goal) = maybe_goal {
                     let check = tokio::select! {
                         _ = self.session.control.interrupted() => { return Ok(true); }
@@ -1358,8 +1346,6 @@ impl SessionRunner {
                             );
                             // Keep the goal: a transient supervisor failure
                             // must not silently drop a long-running objective.
-                            // Retry after a backoff so a failing supervisor is
-                            // not hammered by the once-per-second idle loop.
                             self.session.goal_check_backoff_until.store(
                                 unix_ms().saturating_add(GOAL_CHECK_RETRY_BACKOFF_MS),
                                 Ordering::SeqCst,
@@ -1419,10 +1405,10 @@ impl SessionRunner {
                     self.persist_conversation_state().await?;
                 }
 
-                // The outer loop performs the idle wait (input-aware, up to
-                // one second) so a queued message does not sit through a
-                // fixed sleep before being seen.
-                self.wait_for_input = true;
+                // Keep the idle monitor in sync throughout the wait. A goal
+                // follow-up queued above already has work to do.
+                self.session.runner_idle.store(is_idle, Ordering::SeqCst);
+                self.wait_for_input = is_idle;
                 return Ok(true);
             }
 
@@ -4183,6 +4169,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_wait_persists_background_approval_without_new_input() {
+        let bot = build_runner_bot().await;
+        let (mut r, mut rx) = build_session_runner(&bot).await;
+        r.session.active_at.store(unix_ms(), Ordering::SeqCst);
+        r.session
+            .background_tasks
+            .write()
+            .insert("sub".into(), Default::default());
+        let mut meta = RequestMeta::default();
+        meta.extra
+            .insert("approval_mode".into(), json!("request_approval"));
+        r.session.request_meta.set(meta);
+        r.ctx.base.set_state(r.session.request_meta.clone());
+        let actions = r.session.actions.clone();
+        let ctx = r.ctx.base.clone();
+        let approval = actions.request_shell_approval(
+            &ctx,
+            anda_engine::extension::shell::CommandArgs {
+                command: "echo approval".into(),
+                ..Default::default()
+            },
+        );
+        let mut inputs = vec![];
+        tokio::select! {
+            _ = approval => panic!("approval should still be pending"),
+            result = r.wait_for_work(&mut rx, &mut inputs) => result.unwrap(),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("missed approval"),
+        }
+        assert!(inputs.is_empty());
+        let saved = bot
+            .inner
+            .conversations
+            .conversations
+            .get_conversation(r.conversation._id)
+            .await
+            .unwrap();
+        assert!(saved.messages.iter().any(is_action_message_value));
+        assert_eq!(actions.cancel_pending().len(), 1);
+    }
+
+    #[tokio::test]
     async fn stop_interrupts_approval_wait_and_resolves_the_card() {
         let bot = build_runner_bot().await;
         let (mut r, _rx) = build_session_runner(&bot).await;
@@ -4423,6 +4450,7 @@ mod tests {
         // The idle turn runs the supervisor, which completes the goal.
         r.run(vec![], &mut snapshot).await.unwrap();
         assert!(r.session.goal.read().is_none());
+        assert!(r.wait_for_input && r.session.is_idle());
 
         let saved = bot
             .inner

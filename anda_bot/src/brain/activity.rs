@@ -497,7 +497,8 @@ impl ActivityStore {
                 tokio::task::yield_now().await;
             }
         }
-        if dirty_since_flush > 0 {
+        // A failed status refresh can still have indexed an accepted mapping.
+        if dirty_since_flush > 0 || first_error.is_some() {
             self.index.flush(anda_engine::unix_ms()).await?;
         }
         self.initialized
@@ -892,6 +893,25 @@ mod tests {
             receipt_ref: None,
             attempt: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn failed_status_refresh_still_flushes_the_new_activity_mapping() {
+        let (mut store, _db, _owner, id) = fixture().await;
+        let base = crate::test_support::spawn_http_mock(
+            axum::Router::new().fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+        )
+        .await;
+        store.client = Client::new(base, None);
+        let key = format!("formation/{id}/0");
+        let mut row = submission(id);
+        row.brain_conversation = Some(42);
+        row.state = FormationState::Accepted;
+        store.journal.write(&key, &row).await.unwrap();
+
+        assert!(store.reconcile().await.is_err());
+        assert_eq!(store.indexed(&key).await.unwrap().unwrap().native_id, "42");
+        assert!(!store.index.flush(anda_engine::unix_ms()).await.unwrap());
     }
 
     #[tokio::test]

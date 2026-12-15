@@ -119,25 +119,29 @@ struct Journal {
 }
 struct RecordState {
     record: Record,
-    dir_synced: bool,
+    has_dispatched: bool,
 }
 impl Journal {
-    async fn persist(&self, state: &mut RecordState, durable: bool) -> Result<(), Failure> {
+    async fn persist(&self, state: &mut RecordState, dispatching: bool) -> Result<(), Failure> {
         if let Some(p) = &self.path {
             let parent = p
                 .parent()
                 .expect("run records have a conversation directory");
-            if !state.dir_synced {
+            if !state.has_dispatched {
                 tokio::fs::create_dir_all(parent).await?;
             }
             let bytes = serde_json::to_vec(&state.record)?;
-            write_file_atomically(p, &bytes, durable)
+            // After the first dispatch each replacement also carries earlier
+            // receipts. Its contents must survive if the rename survives.
+            write_file_atomically(p, &bytes, dispatching || state.has_dispatched)
                 .await
                 .map_err(Failure::io)?;
-            if durable && !state.dir_synced {
+            if dispatching {
+                // Each rename replaces the directory entry. Make this child's
+                // intent durable before allowing its tool to run.
                 #[cfg(unix)]
                 tokio::fs::File::open(parent).await?.sync_all().await?;
-                state.dir_synced = true;
+                state.has_dispatched = true;
             }
         }
         Ok(())
@@ -184,11 +188,7 @@ impl Journal {
         if let Some(call) = state.record.calls.get_mut(id.saturating_sub(1) as usize) {
             call.status = status.into();
         }
-        // Only `dispatching` must survive sudden power loss before a tool runs;
-        // terminal states use atomic rename so recovery sees them immediately
-        // without paying 2 fsyncs on every child completion.
-        let durable = status == "dispatching";
-        self.persist(&mut state, durable).await
+        self.persist(&mut state, status == "dispatching").await
     }
 }
 
@@ -411,7 +411,7 @@ impl CodeMode {
                             calls: Vec::new(),
                             revision: request["revision"].as_str().map(str::to_owned),
                         },
-                        dir_synced: false,
+                        has_dispatched: false,
                     }),
                 })
             });

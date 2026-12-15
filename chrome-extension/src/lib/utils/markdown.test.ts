@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { renderMarkdown } from './markdown'
 
 describe('renderMarkdown', () => {
@@ -31,6 +31,22 @@ describe('renderMarkdown', () => {
     const html = renderMarkdown('```Mermaid\nflowchart LR\n  A --> B\n```\n')
     expect(html).toContain('<div class="md-diagram"><svg')
     expect(html).not.toContain('<pre>')
+  })
+
+  it('lays out tilde-fenced diagrams for the current viewport', () => {
+    const markdown =
+      '~~~Mermaid\nflowchart LR\n  A[Start] --> B[In progress] --> C[Review] --> D[Done]\n~~~'
+    try {
+      vi.stubGlobal('window', { innerWidth: 1800 })
+      const wide = renderMarkdown(markdown)
+      vi.stubGlobal('window', { innerWidth: 240 })
+      const narrow = renderMarkdown(markdown)
+      expect(wide).toContain('pele-flowchart')
+      expect(narrow).toContain('pele-flowchart')
+      expect(narrow).not.toEqual(wide)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('renders every diagram in a message, not just the first', () => {

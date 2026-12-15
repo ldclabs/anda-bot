@@ -181,20 +181,26 @@ export class GitService {
   /** The header's branch chip; any folder inside a repository has one. */
   async branch(workspace: string): Promise<GitBranchInfo> {
     const folder = await this.authorize(workspace)
-    // Fast path: normal and unborn branches resolve in a single git spawn.
     try {
-      const branch = (await this.git(folder, ['symbolic-ref', '--short', 'HEAD'])).trim()
-      if (branch) return { repository: true, branch }
-    } catch {
-      // Detached HEAD or outside a repository; distinguish below.
-    }
-    try {
-      const inside = (await this.git(folder, ['rev-parse', '--is-inside-work-tree'])).trim()
+      // A bare repo and a .git directory also have a symbolic HEAD.
+      const [inside, head] = (
+        await this.git(folder, [
+          'rev-parse',
+          '--is-inside-work-tree',
+          '--symbolic-full-name',
+          '--default',
+          'HEAD'
+        ])
+      )
+        .trim()
+        .split(/\r?\n/)
       if (inside !== 'true') return { repository: false, branch: '' }
+      // An unborn branch has no commit for rev-parse to resolve.
+      const ref = head || (await this.git(folder, ['symbolic-ref', 'HEAD'])).trim()
+      return { repository: true, branch: ref === 'HEAD' ? '' : ref.replace(/^refs\/heads\//, '') }
     } catch {
       return { repository: false, branch: '' }
     }
-    return { repository: true, branch: '' }
   }
   async status(workspace: string): Promise<GitSnapshot> {
     const root = await this.root(workspace)

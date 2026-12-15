@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { WebSocketServer } from 'ws'
 import { DaemonClient } from '../src/main/daemon-client'
 import { DesktopStore } from '../src/main/store'
@@ -14,7 +14,7 @@ afterEach(async () => {
 
 async function fixture(
   dropSubmission = false,
-  appTransport = false,
+  appTransport: boolean | 'initialize-error' = false,
   failSubmission = false,
   failRead = false
 ) {
@@ -25,7 +25,7 @@ async function fixture(
   const server = new WebSocketServer({
     host: '127.0.0.1',
     port: 0,
-    verifyClient: ({ req }) => appTransport || req.url !== '/ws/app/v1'
+    verifyClient: ({ req }) => Boolean(appTransport) || req.url !== '/ws/app/v1'
   })
   await new Promise<void>((resolve) => server.once('listening', resolve))
   cleanup.push(
@@ -44,6 +44,10 @@ async function fixture(
     expect(request.url).not.toContain('token')
     ws.on('message', (data) => {
       const message = JSON.parse(data.toString())
+      if (appTransport === 'initialize-error' && message.method === 'initialize') {
+        ws.send(JSON.stringify({ id: message.id, error: { message: 'Initialization failed' } }))
+        return
+      }
       if (message.method === 'chat/submit') {
         expect(message.jsonrpc).toBe('2.0')
         receipts.set(
@@ -78,7 +82,7 @@ async function fixture(
                     capabilities: { stateInvalidation: true, submissionReceipts: true }
                   }
                 : message.method === 'capabilities'
-                  ? { desktop: { app_transport: appTransport } }
+                  ? { desktop: { app_transport: Boolean(appTransport) } }
                   : message.method === 'chat/submit'
                     ? receipts.get(message.params.requestId)
                     : message.method === 'submission/read'
@@ -119,6 +123,15 @@ async function fixture(
 }
 
 describe('daemon transport and recovery', () => {
+  it('keeps a failed app handshake from submitting without receipts', async () => {
+    const f = await fixture(false, 'initialize-error')
+    expect(f.client.view).toMatchObject({ connected: false, error: 'Initialization failed' })
+    await expect(
+      f.client.rpc('agent_run', [{ name: '', prompt: 'hello', meta: { source: 'desktop:one' } }])
+    ).rejects.toThrow('Initialization failed')
+    expect(f.submissions()).toBe(0)
+  })
+
   it('uses negotiated application transport and forwards caller state invalidation', async () => {
     const f = await fixture(false, true)
     expect(f.client.view.liveEvents).toBe(true)
@@ -260,9 +273,7 @@ describe('daemon transport and recovery', () => {
       'command'
     ).mockImplementationOnce(async (args) => {
       expect(args).toEqual(['restart'])
-      expect(events).toEqual([
-        expect.objectContaining({ connected: false, liveEvents: false })
-      ])
+      expect(events).toEqual([expect.objectContaining({ connected: false, liveEvents: false })])
       expect(events[0]?.instanceId).toBeUndefined()
       f.setInstanceId('fixture-restarted')
       return ''
@@ -283,6 +294,30 @@ describe('daemon transport and recovery', () => {
       instanceId: 'fixture-restarted'
     })
   })
+})
+
+it('checks bundled runtime contents again after restarting with restored file times', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'anda-desktop-test-'))
+  cleanup.push(() => rm(directory, { recursive: true, force: true }))
+  const runtime = join(directory, 'runtime')
+  await mkdir(runtime)
+  const binary = join(runtime, process.platform === 'win32' ? 'anda.exe' : 'anda')
+  const manifest = {
+    platform: process.platform,
+    arch: process.arch,
+    sha256: createHash('sha256').update('original').digest('hex')
+  }
+  await writeFile(join(runtime, 'manifest.json'), JSON.stringify(manifest))
+  async function verify(bytes: string) {
+    await writeFile(binary, bytes)
+    await utimes(binary, 1000, 1000)
+    const store = new DesktopStore(join(directory, 'desktop.json'))
+    await store.load()
+    const client = new DaemonClient(directory, directory, store)
+    await (client as unknown as { verifyBundle(): Promise<void> }).verifyBundle()
+  }
+  await verify('original')
+  await expect(verify('restored')).rejects.toThrow('Bundled runtime verification failed')
 })
 
 it('lets a desktop update carry only the runtime this app installed', async () => {

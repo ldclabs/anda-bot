@@ -247,6 +247,15 @@ it('parses numstat counts, binary files and renames', () => {
   })
 })
 
+it('distinguishes a worktree with an unborn or detached HEAD from its Git directory', async () => {
+  const { root, git, service } = await fixture()
+  expect(await service.branch(root)).toEqual({ repository: true, branch: 'main' })
+  await git(['commit', '--allow-empty', '-m', 'init'])
+  expect(await service.branch(join(root, '.git'))).toEqual({ repository: false, branch: '' })
+  await git(['switch', '--detach'])
+  expect(await service.branch(root)).toEqual({ repository: true, branch: '' })
+})
+
 it('reports tracked line counts and the branch of a folder inside the repository', async () => {
   const { root, git, service } = await fixture()
   await writeFile(join(root, 'a.txt'), 'one\ntwo\n')

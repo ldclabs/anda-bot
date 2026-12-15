@@ -522,7 +522,8 @@ export function renderMarkdown(markdown: string): string {
   if (!markdown || typeof markdown !== 'string') return ''
   const cacheable =
     markdown.length <= MARKDOWN_CACHE_MAX_CHARS &&
-    !/```[^\n]*mermaid/i.test(markdown) &&
+    // Both backtick and tilde fences can contain width-dependent diagrams.
+    !/mermaid/i.test(markdown) &&
     !(typeof document !== 'undefined' && document.fonts?.status === 'loading')
   if (cacheable) {
     const cached = markdownCache.get(markdown)
