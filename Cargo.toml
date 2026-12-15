@@ -185,6 +185,21 @@ codegen-units = 8
 # "abort" to shave binary size.
 panic = "unwind"
 
+# Keep size optimization for cold crates, but optimize CPU-hot runtime, DB,
+# search, serialization, and Python VM paths for speed.
+[profile.release.package.anda_bot]
+opt-level = 2
+[profile.release.package.anda_db]
+opt-level = 2
+[profile.release.package.anda_db_tfs]
+opt-level = 2
+[profile.release.package.anda_cognitive_nexus]
+opt-level = 2
+[profile.release.package.rustpython-vm]
+opt-level = 2
+[profile.release.package.serde_json]
+opt-level = 2
+
 # Keep the existing profile name available for packaging scripts.
 [profile.code-mode-release]
 inherits = "release"

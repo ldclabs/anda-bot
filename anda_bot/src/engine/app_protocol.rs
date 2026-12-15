@@ -128,6 +128,7 @@ struct Record {
 pub struct Submissions {
     directory: PathBuf,
     active: tokio::sync::Mutex<HashMap<String, watch::Receiver<SubmissionReceipt>>>,
+    dir_ready: AtomicBool,
     pruned: AtomicBool,
 }
 
@@ -156,6 +157,7 @@ impl Submissions {
         Arc::new(Self {
             directory: home.join("desktop-submissions"),
             active: Default::default(),
+            dir_ready: AtomicBool::new(false),
             pruned: AtomicBool::new(false),
         })
     }
@@ -324,12 +326,18 @@ impl Submissions {
 
     async fn save(&self, key: &str, record: &Record, create: bool) -> Result<(), String> {
         async {
-            tokio::fs::create_dir_all(&self.directory).await?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                tokio::fs::set_permissions(&self.directory, std::fs::Permissions::from_mode(0o700))
+            if !self.dir_ready.load(Ordering::Acquire) {
+                tokio::fs::create_dir_all(&self.directory).await?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    tokio::fs::set_permissions(
+                        &self.directory,
+                        std::fs::Permissions::from_mode(0o700),
+                    )
                     .await?;
+                }
+                self.dir_ready.store(true, Ordering::Release);
             }
             let target = self.directory.join(format!("{key}.json"));
             let temporary = self
@@ -346,13 +354,14 @@ impl Submissions {
             drop(file);
             if !create {
                 tokio::fs::rename(&temporary, &target).await?;
+            } else {
+                // Ensure the durable intent's directory entry precedes execution.
+                #[cfg(unix)]
+                tokio::fs::File::open(&self.directory)
+                    .await?
+                    .sync_all()
+                    .await?;
             }
-            // Ensure the durable intent's directory entry precedes execution.
-            #[cfg(unix)]
-            tokio::fs::File::open(&self.directory)
-                .await?
-                .sync_all()
-                .await?;
             Ok::<_, BoxError>(())
         }
         .await

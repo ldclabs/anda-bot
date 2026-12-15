@@ -99,6 +99,7 @@ pub(super) struct Session {
     pub(super) goal_check_backoff_until: AtomicU64,
     pub(super) active_at: Arc<AtomicU64>,
     pub(super) finish_when_idle: AtomicBool,
+    pub(super) idle_wake: tokio::sync::Notify,
     // Mirrors CompletionRunner::is_idle of this session's runner; the runner
     // is owned by the session task, so the idle monitor reads this flag.
     pub(super) runner_idle: AtomicBool,
@@ -801,6 +802,7 @@ mod tests {
             goal_check_backoff_until: AtomicU64::new(0),
             active_at: Arc::new(AtomicU64::new(0)),
             finish_when_idle: AtomicBool::new(false),
+            idle_wake: tokio::sync::Notify::new(),
             runner_idle: AtomicBool::new(false),
             formation_context: None,
         };
@@ -906,6 +908,7 @@ mod tests {
             goal_check_backoff_until: AtomicU64::new(0),
             active_at: Arc::new(AtomicU64::new(10)),
             finish_when_idle: AtomicBool::new(false),
+            idle_wake: tokio::sync::Notify::new(),
             runner_idle: AtomicBool::new(true),
             formation_context: Some(InputContext {
                 counterparty: Some("user".to_string()),

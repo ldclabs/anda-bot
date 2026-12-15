@@ -434,6 +434,7 @@ impl AndaBot {
             finish_when_idle: AtomicBool::new(
                 request_meta_extra_as::<bool>(spec.meta, keys::FINISH_WHEN_IDLE).unwrap_or(false),
             ),
+            idle_wake: tokio::sync::Notify::new(),
             runner_idle: AtomicBool::new(false),
             formation_context: Some(InputContext {
                 counterparty: Some(formation_counterparty),
@@ -481,18 +482,26 @@ impl AndaBot {
     }
 
     fn insert_session(&self, task: Arc<Session>) {
-        self.inner.sessions.write().insert(task.id, task);
-    }
-
-    /// The session table without sessions whose runner has exited.
-    fn live_sessions(&self) -> parking_lot::RwLockWriteGuard<'_, HashMap<Xid, Arc<Session>>> {
         let mut sessions = self.inner.sessions.write();
         sessions.retain(|_, session| !session.sender.is_closed());
-        sessions
+        sessions.insert(task.id, task);
+    }
+
+    /// Runs `f` over live sessions under a shared read lock. Dead sessions
+    /// are pruned on writes (`insert_session`, `detach_session`), keeping
+    /// read paths free of write-lock contention.
+    fn with_live_sessions<R>(&self, f: impl FnOnce(&HashMap<Xid, Arc<Session>>) -> R) -> R {
+        let sessions = self.inner.sessions.read();
+        f(&sessions)
     }
 
     fn get_session(&self, key: &Xid) -> Option<Arc<Session>> {
-        self.live_sessions().get(key).cloned()
+        self.with_live_sessions(|sessions| {
+            sessions
+                .get(key)
+                .filter(|session| !session.sender.is_closed())
+                .cloned()
+        })
     }
 
     /// A client control, never a model tool: update only this caller's live
@@ -516,15 +525,18 @@ impl AndaBot {
         } else {
             None
         };
-        let session = self
-            .live_sessions()
-            .values()
-            .find(|session| {
-                session.caller == caller.to_string()
-                    && session.source_key == source
-                    && thread.is_none_or(|id| id == session.id)
-            })
-            .cloned();
+        let caller_id = caller.to_string();
+        let session = self.with_live_sessions(|sessions| {
+            sessions
+                .values()
+                .find(|session| {
+                    !session.sender.is_closed()
+                        && session.caller == caller_id
+                        && session.source_key == source
+                        && thread.is_none_or(|id| id == session.id)
+                })
+                .cloned()
+        });
         let Some(session) = session else {
             return Ok(false);
         };
@@ -545,16 +557,19 @@ impl AndaBot {
         source_key: &str,
         caller: &str,
     ) -> Option<Arc<Session>> {
-        let sessions = self.live_sessions();
-        sessions
-            .get(key)
-            .filter(|session| session.caller == caller)
-            .or_else(|| {
-                sessions
-                    .values()
-                    .find(|session| session.caller == caller && session.source_key == source_key)
-            })
-            .cloned()
+        self.with_live_sessions(|sessions| {
+            sessions
+                .get(key)
+                .filter(|session| !session.sender.is_closed() && session.caller == caller)
+                .or_else(|| {
+                    sessions.values().find(|session| {
+                        !session.sender.is_closed()
+                            && session.caller == caller
+                            && session.source_key == source_key
+                    })
+                })
+                .cloned()
+        })
     }
 
     fn detach_session(&self, key: &Xid) -> Option<Arc<Session>> {
@@ -565,9 +580,11 @@ impl AndaBot {
     // pending work and no background tasks are running. The bot is busy only
     // while some session has work in flight.
     pub(crate) fn has_busy_sessions(&self) -> bool {
-        self.live_sessions()
-            .values()
-            .any(|session| !session.is_idle())
+        self.with_live_sessions(|sessions| {
+            sessions
+                .values()
+                .any(|session| !session.sender.is_closed() && !session.is_idle())
+        })
     }
 
     // Samples the sessions and invokes the idle hooks once the bot has been
@@ -604,11 +621,13 @@ impl AndaBot {
         // session tasks update concurrently; reading it inside the comparator would let the
         // observed order change mid-sort, which makes the comparison a non-total order and
         // panics with "comparison function does not correctly implement a total order".
-        let mut active = self
-            .live_sessions()
-            .values()
-            .map(|session| (session.active_at.load(Ordering::SeqCst), session.clone()))
-            .collect::<Vec<_>>();
+        let mut active = self.with_live_sessions(|sessions| {
+            sessions
+                .values()
+                .filter(|session| !session.sender.is_closed())
+                .map(|session| (session.active_at.load(Ordering::SeqCst), session.clone()))
+                .collect::<Vec<_>>()
+        });
 
         active.sort_by(|(a_active_at, a), (b_active_at, b)| {
             b_active_at.cmp(a_active_at).then_with(|| a.id.cmp(&b.id))
@@ -624,11 +643,12 @@ impl AndaBot {
     }
 
     fn session_state_by_id(&self, session_id: &str, now_ms: u64) -> Option<SessionState> {
-        let session = self
-            .live_sessions()
-            .values()
-            .find(|session| session.id.to_string() == session_id)
-            .cloned();
+        let session = self.with_live_sessions(|sessions| {
+            sessions
+                .values()
+                .find(|session| !session.sender.is_closed() && session.id.to_string() == session_id)
+                .cloned()
+        });
         session.map(|session| session.state(now_ms))
     }
 
@@ -822,6 +842,7 @@ impl AndaBot {
     ) -> Result<AgentOutput, Box<ConversationInput>> {
         if request_meta_extra_as::<bool>(ctx.meta(), keys::FINISH_WHEN_IDLE).unwrap_or(false) {
             session.finish_when_idle.store(true, Ordering::SeqCst);
+            session.idle_wake.notify_one();
         }
         let conversation_id = session.conversation_id.load(Ordering::SeqCst);
         session
@@ -1210,6 +1231,7 @@ impl Agent<AgentCtx> for AndaBot {
                 detached_conversation_id = session.conversation_id.load(Ordering::SeqCst);
                 if let Some(session) = self.detach_session(&session.id) {
                     session.finish_when_idle.store(true, Ordering::SeqCst);
+                    session.idle_wake.notify_one();
                     detached_existing_session = true;
                 }
                 if Some(detached_conversation_id) != current_conversation_id {

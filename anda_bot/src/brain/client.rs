@@ -94,11 +94,23 @@ pub struct Client {
 impl Client {
     pub const NAME: &'static str = "recall_memory";
     pub fn new(base_url: String, auth_token: Option<String>) -> Self {
-        Self {
+        Self::new_with_http_client(
+            base_url,
+            auth_token,
             // Recall and formation can accept billable work before an error
             // response arrives. Keep one connection pool and never replay it.
-            http: build_http_client(None, |builder| builder.retry(reqwest::retry::never()))
+            build_http_client(None, |builder| builder.retry(reqwest::retry::never()))
                 .expect("failed to build Brain HTTP client"),
+        )
+    }
+
+    pub fn new_with_http_client(
+        base_url: String,
+        auth_token: Option<String>,
+        http: reqwest::Client,
+    ) -> Self {
+        Self {
+            http,
             base_url,
             auth_token,
             host: None,
@@ -222,6 +234,12 @@ impl Client {
         &self,
         id: u64,
     ) -> Result<anda_engine::memory::Conversation, BoxError> {
+        if let Some(space) = self
+            .embedded_space(anda_brain::types::TokenScope::Read)
+            .await?
+        {
+            return space.get_conversation(Some("formation".into()), id).await;
+        }
         rpc_result(
             self.get(&format!("/conversations/{id}?collection=formation"))
                 .await?,
@@ -295,11 +313,38 @@ impl Client {
     }
 
     pub async fn execute_kip_readonly(&self, request: KipRequest) -> Result<KipResponse, BoxError> {
+        if let Some(space) = self
+            .embedded_space(anda_brain::types::TokenScope::Read)
+            .await?
+        {
+            return space.execute_kip_readonly(request).await;
+        }
         self.post("/execute_kip_readonly", &super::http_kip_args(request)?)
             .await
     }
 
     pub async fn user_info(&self, user: String, name: Option<String>) -> Result<Json, BoxError> {
+        if name.is_none()
+            && let Some(space) = self
+                .embedded_space(anda_brain::types::TokenScope::Write)
+                .await?
+        {
+            let mut request = KipRequest::single(
+                "FIND(?person) WHERE {?person CONCEPT {type: \"Person\", key: :key}} LIMIT 1",
+            );
+            request.parameters = Some(serde_json::Map::from_iter([(
+                "key".into(),
+                user.clone().into(),
+            )]));
+            let result = single_kip_result(space.execute_kip_readonly(request).await?)?;
+            if let Some(existing) = result
+                .as_array()
+                .and_then(|rows| rows.first())
+                .filter(|v| !v.is_null())
+            {
+                return Ok(existing.clone());
+            }
+        }
         let rt: RpcResponse<Json> = self
             .post("/get_or_init_user", &GetOrInitUserInput { user, name })
             .await?;
@@ -321,8 +366,51 @@ impl Client {
     }
 
     pub async fn brain_status(&self) -> Result<FormationStatus, BoxError> {
+        if let Some(space) = self
+            .embedded_space(anda_brain::types::TokenScope::Read)
+            .await?
+        {
+            return Ok(space.formation_status());
+        }
         let rt: RpcResponse<FormationStatus> = self.get("/formation_status").await?;
         rpc_result(rt)
+    }
+
+    /// Authorizes an embedded CWT caller against the in-process Space so hot
+    /// paths skip loopback HTTP, gzip, and TCP roundtrips. SpaceTokens (`ST...`)
+    /// fall back to HTTP so label-scoped enforcement stays in `anda_brain`.
+    async fn embedded_space(
+        &self,
+        scope: anda_brain::types::TokenScope,
+    ) -> Result<Option<std::sync::Arc<anda_brain::space::Space>>, BoxError> {
+        let Some(host) = &self.host else {
+            return Ok(None);
+        };
+        let token = self.auth_token.as_deref().unwrap_or("");
+        if token.starts_with("ST") {
+            return Ok(None);
+        }
+        let space = host
+            .state
+            .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
+            .await?;
+        if token.is_empty() && scope == anda_brain::types::TokenScope::Read && space.is_public() {
+            return Ok(Some(space));
+        }
+        host.state
+            .check_auth(
+                token,
+                crate::config::ANDA_BOT_SPACE_ID,
+                scope,
+                anda_engine::unix_ms(),
+            )
+            .map_err(|err| -> BoxError {
+                Box::new(HttpError {
+                    status: reqwest::StatusCode::UNAUTHORIZED,
+                    message: format!("[BrainClient] 401 Unauthorized: {err}"),
+                })
+            })?;
+        Ok(Some(space))
     }
 
     /// Triggers a maintenance cycle. The brain runs the cycle asynchronously

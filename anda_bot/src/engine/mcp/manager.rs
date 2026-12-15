@@ -367,6 +367,14 @@ impl McpManager {
         });
     }
 
+    /// Every server's current view from memory and live provider state, without
+    /// re-reading `mcp.json` from disk.
+    pub async fn server_views(&self) -> Vec<super::McpServerView> {
+        let live = self.live_state().await;
+        let view = self.inner.view.read();
+        self.view_source(&view, &live).server_views()
+    }
+
     /// Every server, with its state. Reads memory and mcp.json only.
     pub async fn snapshot(&self) -> McpSnapshot {
         let live = self.live_state().await;

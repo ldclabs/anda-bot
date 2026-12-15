@@ -176,22 +176,25 @@ impl AndaBot {
                             && sess_runner.wait_for_input
                             && pending_inputs.is_empty()
                         {
-                            // Idle tick: block on the next input so a queued
-                            // message is picked up immediately, waking at
-                            // least once per second for the idle bookkeeping
-                            // in run(). A closed channel falls back to a
-                            // plain sleep to keep the loop paced.
-                            match tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
-                                .await
-                            {
-                                Ok(Some(input)) => {
-                                    session.runner_idle.store(false, Ordering::SeqCst);
-                                    pending_inputs.push(input);
+                            // Idle wait: wake immediately on new input or
+                            // finish_when_idle, otherwise sleep until the next
+                            // scheduled deadline (idle expiry, backoff retry,
+                            // or plan check) instead of spinning once a second.
+                            let wait = sess_runner.idle_wait_duration();
+                            if !wait.is_zero() {
+                                tokio::select! {
+                                    biased;
+                                    _ = session.idle_wake.notified() => {}
+                                    received = rx.recv() => {
+                                        if let Some(input) = received {
+                                            session.runner_idle.store(false, Ordering::SeqCst);
+                                            pending_inputs.push(input);
+                                        } else {
+                                            tokio::time::sleep(wait).await;
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(wait) => {}
                                 }
-                                Ok(None) => {
-                                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                                }
-                                Err(_) => {}
                             }
                         }
                         if !continue_active {
@@ -269,6 +272,59 @@ struct SessionRunner {
 }
 
 impl SessionRunner {
+    /// Computes how long the idle loop can sleep before the next timed
+    /// bookkeeping event (idle timeout, formation retry backoff, goal check
+    /// backoff, or plan check). Capped so background state changes stay prompt
+    /// while eliminating unnecessary 1-second wakeups.
+    fn idle_wait_duration(&self) -> std::time::Duration {
+        const MAX_IDLE_WAIT_MS: u64 = 60_000;
+        let has_background_tasks = self.session.has_running_background_tasks();
+        if !has_background_tasks && self.session.finish_when_idle.load(Ordering::SeqCst) {
+            return std::time::Duration::ZERO;
+        }
+        if self.runner.is_idle()
+            && !has_background_tasks
+            && !self.plan_nudge_sent
+            && plan::reconcile_prompt(&self.ctx.base).is_some()
+        {
+            return std::time::Duration::from_millis(50);
+        }
+
+        let now_ms = unix_ms();
+        let active_at = self.session.active_at.load(Ordering::SeqCst);
+        let idle_limit = if has_background_tasks {
+            CONVERSATION_WAIT_BACKGROUND_TASK_MS
+        } else {
+            CONVERSATION_IDLE_MS
+        };
+        let mut wait_ms = active_at
+            .saturating_add(idle_limit)
+            .saturating_add(1)
+            .saturating_sub(now_ms)
+            .min(MAX_IDLE_WAIT_MS);
+
+        if self.session.memory_policy.may_write()
+            && (self.session.submit_formation_at.load(Ordering::SeqCst) as usize)
+                < self.conversation.messages.len()
+        {
+            let retry_at = self.session.formation_backoff_until.load(Ordering::SeqCst);
+            wait_ms = wait_ms.min(retry_at.saturating_sub(now_ms));
+        }
+
+        if self
+            .session
+            .goal
+            .read()
+            .as_ref()
+            .is_some_and(|goal| !goal.waiting_for_user)
+        {
+            let retry_at = self.session.goal_check_backoff_until.load(Ordering::SeqCst);
+            wait_ms = wait_ms.min(retry_at.saturating_sub(now_ms));
+        }
+
+        std::time::Duration::from_millis(wait_ms)
+    }
+
     /// Sets the conversation's accumulated usage and records the context the
     /// latest model request filled. A runner that has not requested yet, such as
     /// one rebuilt after a restart, keeps the recorded context.
@@ -2178,6 +2234,7 @@ mod tests {
             goal_check_backoff_until: AtomicU64::new(0),
             active_at: Arc::new(AtomicU64::new(0)),
             finish_when_idle: AtomicBool::new(false),
+            idle_wake: tokio::sync::Notify::new(),
             runner_idle: AtomicBool::new(false),
             formation_context: Some(InputContext {
                 counterparty: Some("caller".to_string()),

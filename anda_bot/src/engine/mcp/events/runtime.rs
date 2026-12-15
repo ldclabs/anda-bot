@@ -248,7 +248,7 @@ impl McpEventRuntime {
             // Nothing needs the servers' state, which is not cheap to read.
             return;
         }
-        let servers = self.inner.manager.snapshot().await.servers;
+        let servers = self.inner.manager.server_views().await;
         // Dispatch already durable events before network reconciliation can wait.
         self.dispatch(&triggers);
         for trigger in &triggers {

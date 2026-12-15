@@ -126,6 +126,10 @@ impl AndaBot {
         memory_briefing: bool,
         now_ms: u64,
     ) -> Result<String, BoxError> {
+        // The workspace may state its own conventions in `AGENTS.md`. Read it
+        // before taking the memory epoch gate so filesystem I/O never holds
+        // the Brain lock.
+        let project_instructions = ProjectInstructions::load(workspace).await;
         let policy = super::memory_policy::MemoryPolicy::current(&ctx.base);
         let _memory_guard = if policy.may_read()
             && let Some(access) = &self.inner.memory_access
@@ -144,18 +148,24 @@ impl AndaBot {
         } else {
             None
         };
-        let self_knowledge = if policy.may_read() {
-            crate::util::boxed(self.inner.brain.self_knowledge()).await?
-        } else {
-            serde_json::json!({})
-        };
-        let user_profile = if policy.may_write() {
-            crate::util::boxed(self.inner.brain.user_info(user.to_string(), None)).await?
-        } else if policy.may_read() {
-            crate::util::boxed(self.inner.brain.user_info_readonly(user.to_string())).await?
-        } else {
-            serde_json::json!({})
-        };
+        let (self_knowledge, user_profile) = tokio::try_join!(
+            async {
+                if policy.may_read() {
+                    crate::util::boxed(self.inner.brain.self_knowledge()).await
+                } else {
+                    Ok(serde_json::json!({}))
+                }
+            },
+            async {
+                if policy.may_write() {
+                    crate::util::boxed(self.inner.brain.user_info(user.to_string(), None)).await
+                } else if policy.may_read() {
+                    crate::util::boxed(self.inner.brain.user_info_readonly(user.to_string())).await
+                } else {
+                    Ok(serde_json::json!({}))
+                }
+            }
+        )?;
         let local_date = format_local_date(now_ms);
         let self_knowledge = serde_json::to_string(&self_knowledge)?;
         let user_profile = serde_json::to_string(&user_profile)?;
@@ -179,10 +189,6 @@ impl AndaBot {
             }
         }
 
-        // The workspace may state its own conventions in `AGENTS.md`. It is
-        // read once, here: the instructions are built when the session is
-        // created and reused for every request in it.
-        let project_instructions = ProjectInstructions::load(workspace).await;
         let mut instructions = render_system_instructions(SystemInstructionSections {
             self_knowledge: &self_knowledge,
             available_tools,

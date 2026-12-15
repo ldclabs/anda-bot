@@ -61,6 +61,16 @@ impl AndaBot {
             if state.conv_id == 0 {
                 continue;
             }
+            // Sources that already record their owner, are not resumable, and
+            // are older than the 3-day resume window need neither repair nor
+            // resumption; skipping them avoids scanning up to 1024 DB records
+            // on every daemon start.
+            if state.user.is_some()
+                && !should_auto_resume_conversation(&state.status)
+                && state.timestamp.saturating_add(3 * 24 * 3600 * 1000) <= now_ms
+            {
+                continue;
+            }
 
             match self.latest_conversation_in_chain(state.conv_id, None).await {
                 Ok(None) => {}

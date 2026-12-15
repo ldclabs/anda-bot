@@ -52,6 +52,7 @@ pub const MAX_CONVERSATION_CHAIN: usize = 64;
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
+    brain_http: std::sync::Arc<std::sync::OnceLock<reqwest::Client>>,
     base_url: String,
     auth_token: String,
 }
@@ -66,6 +67,7 @@ impl Client {
             // The gateway is local: never route it through a proxy.
             http: build_http_client(None, |client| client.no_proxy())
                 .expect("failed to build gateway HTTP client"),
+            brain_http: std::sync::Arc::new(std::sync::OnceLock::new()),
             base_url,
             auth_token,
         }
@@ -78,9 +80,19 @@ impl Client {
     }
 
     pub fn brain(&self) -> crate::brain::Client {
-        crate::brain::Client::new(
+        let http = self
+            .brain_http
+            .get_or_init(|| {
+                build_http_client(None, |builder| {
+                    builder.no_proxy().retry(reqwest::retry::never())
+                })
+                .expect("failed to build Brain HTTP client")
+            })
+            .clone();
+        crate::brain::Client::new_with_http_client(
             format!("{}/v1/anda_bot", self.base_url),
             Some(self.auth_token.clone()),
+            http,
         )
     }
 
