@@ -114,62 +114,108 @@ const SLOT_WAIT: Duration = Duration::from_millis(300);
 
 struct Journal {
     path: Option<PathBuf>,
-    record: Mutex<Record>,
+    record: Mutex<RecordState>,
     digest_key: [u8; 48],
 }
+struct RecordState {
+    record: Record,
+    dir_synced: bool,
+}
 impl Journal {
-    async fn persist(&self, record: &Record) -> Result<(), Failure> {
+    async fn persist(&self, state: &mut RecordState, durable: bool) -> Result<(), Failure> {
         if let Some(p) = &self.path {
             let parent = p
                 .parent()
                 .expect("run records have a conversation directory");
-            tokio::fs::create_dir_all(parent).await?;
-            write_daemon_config_atomically(p, &serde_json::to_vec(record)?)
+            if !state.dir_synced {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let bytes = serde_json::to_vec(&state.record)?;
+            write_journal_file(p, &bytes, durable)
                 .await
                 .map_err(Failure::io)?;
-            #[cfg(unix)]
-            tokio::fs::File::open(parent).await?.sync_all().await?;
+            if durable && !state.dir_synced {
+                #[cfg(unix)]
+                tokio::fs::File::open(parent).await?.sync_all().await?;
+                state.dir_synced = true;
+            }
         }
         Ok(())
     }
-    async fn start(&self, name: &str, args: &Value) -> Result<u32, Failure> {
-        let mut record = self.record.lock().await;
-        if record.calls.len() >= 128 {
+    async fn start_batch(&self, calls: &[(String, Value)]) -> Result<Vec<u32>, Failure> {
+        let mut state = self.record.lock().await;
+        if state.record.calls.len() + calls.len() > 128 {
             return Err(Failure::new("resource_limit", "128 child calls per script"));
         }
-        let id = record.calls.len() as u32 + 1;
-        let mut canonical = args.clone();
-        canonical.sort_all_objects();
-        let mut bytes = self.digest_key.to_vec();
-        serde_json::to_writer(&mut bytes, &(name, canonical))?;
-        let argument_digest = crate::engine::app_protocol::hash(&bytes);
-        let target = if name.eq_ignore_ascii_case("send_im_message") {
+        let mut ids = Vec::with_capacity(calls.len());
+        for (name, args) in calls {
+            let id = state.record.calls.len() as u32 + 1;
+            let mut canonical = args.clone();
+            canonical.sort_all_objects();
             let mut bytes = self.digest_key.to_vec();
-            serde_json::to_writer(
-                &mut bytes,
-                &(&args["channel"], &args["recipient"], &args["thread"]),
-            )?;
-            Some(crate::engine::app_protocol::hash(&bytes)[..16].to_owned())
-        } else {
-            None
-        };
-        record.calls.push(Receipt {
-            child_id: id,
-            tool: name.into(),
-            status: "prepared".into(),
-            argument_digest,
-            target,
-        });
-        self.persist(&record).await?;
-        Ok(id)
+            serde_json::to_writer(&mut bytes, &(name, canonical))?;
+            let argument_digest = crate::engine::app_protocol::hash(&bytes);
+            let target = if name.eq_ignore_ascii_case("send_im_message") {
+                let mut bytes = self.digest_key.to_vec();
+                serde_json::to_writer(
+                    &mut bytes,
+                    &(&args["channel"], &args["recipient"], &args["thread"]),
+                )?;
+                Some(crate::engine::app_protocol::hash(&bytes)[..16].to_owned())
+            } else {
+                None
+            };
+            state.record.calls.push(Receipt {
+                child_id: id,
+                tool: name.clone(),
+                status: "prepared".into(),
+                argument_digest,
+                target,
+            });
+            ids.push(id);
+        }
+        // `prepared` calls have not been dispatched yet; atomic rename keeps
+        // them visible to stop/recovery without stalling on fsync per call.
+        self.persist(&mut state, false).await?;
+        Ok(ids)
     }
     async fn status(&self, id: u32, status: &str) -> Result<(), Failure> {
-        let mut record = self.record.lock().await;
-        if let Some(call) = record.calls.get_mut(id.saturating_sub(1) as usize) {
+        let mut state = self.record.lock().await;
+        if let Some(call) = state.record.calls.get_mut(id.saturating_sub(1) as usize) {
             call.status = status.into();
         }
-        self.persist(&record).await
+        // Only `dispatching` must survive sudden power loss before a tool runs;
+        // terminal states use atomic rename so recovery sees them immediately
+        // without paying 2 fsyncs on every child completion.
+        let durable = status == "dispatching";
+        self.persist(&mut state, durable).await
     }
+}
+
+async fn write_journal_file(path: &Path, content: &[u8], sync: bool) -> Result<(), BoxError> {
+    if sync {
+        return write_daemon_config_atomically(path, content).await;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("run.json");
+    let temp_path = path.with_file_name(format!(".{file_name}.{}.tmp", ic_auth_types::Xid::new()));
+    let result = async {
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temp_path).await?;
+        file.write_all(content).await?;
+        drop(file);
+        tokio::fs::rename(&temp_path, path).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+    }
+    Ok(result?)
 }
 
 #[derive(Default)]
@@ -381,14 +427,17 @@ impl CodeMode {
                 Arc::new(Journal {
                     path,
                     digest_key: self.digest_key,
-                    record: Mutex::new(Record {
-                        run_id: id.clone(),
-                        conversation_id: conv,
-                        caller: ctx.caller().to_text(),
-                        route: route(&meta),
-                        outer_call_id: dispatch.call_id.clone(),
-                        calls: Vec::new(),
-                        revision: request["revision"].as_str().map(str::to_owned),
+                    record: Mutex::new(RecordState {
+                        record: Record {
+                            run_id: id.clone(),
+                            conversation_id: conv,
+                            caller: ctx.caller().to_text(),
+                            route: route(&meta),
+                            outer_call_id: dispatch.call_id.clone(),
+                            calls: Vec::new(),
+                            revision: request["revision"].as_str().map(str::to_owned),
+                        },
+                        dir_synced: false,
                     }),
                 })
             });
@@ -425,11 +474,11 @@ impl CodeMode {
         let mut output = match result {
             Ok(value) => ToolOutput::new(json!({"result":value})),
             Err(mut e) => {
-                let mut record = run.journal.record.lock().await;
+                let mut state = run.journal.record.lock().await;
                 if site.is_none() {
-                    record.reconcile();
+                    state.record.reconcile();
                 }
-                let mut data = record.summary();
+                let mut data = state.record.summary();
                 if let Some(shape) = e.data.get("output_shape") {
                     data["output_shape"] = shape.clone();
                 }
@@ -881,8 +930,8 @@ impl WorkerRun {
                             "every call needs a tool name and a named argument object",
                         ));
                     }
-                    for (name, args) in calls {
-                        let id = self.journal.start(&name, &args).await?;
+                    let ids = self.journal.start_batch(&calls).await?;
+                    for ((name, args), id) in calls.into_iter().zip(ids) {
                         let site = CallSite {
                             run: self.clone(),
                             batch_id: batch_id.clone(),

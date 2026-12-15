@@ -36,23 +36,45 @@ fn limit_address_space() -> Result<(), BoxError> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn close_inherited_fds() {
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) } == 0 {
+        return;
+    }
+    // On macOS (and Unixes with /dev/fd), close only open descriptors instead
+    // of looping up to RLIMIT_NOFILE / getdtablesize() (often 10k+).
+    #[cfg(target_os = "macos")]
+    if let Ok(entries) = std::fs::read_dir("/dev/fd") {
+        let mut fds = Vec::new();
+        for entry in entries.flatten() {
+            if let Ok(fd) = entry.file_name().to_string_lossy().parse::<libc::c_int>()
+                && fd >= 3
+            {
+                fds.push(fd);
+            }
+        }
+        // Dropping `entries` closes the directory fd itself before closing the rest.
+        for fd in fds {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+        return;
+    }
+    for fd in 3..unsafe { libc::getdtablesize() } {
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
 pub(super) fn enter() -> Result<(), BoxError> {
     #[cfg(unix)]
     {
         // A daemon dependency may have opened a descriptor without CLOEXEC.
         // The dedicated worker owns only stdin, stdout and stderr.
-        #[cfg(target_os = "linux")]
-        let close_individually =
-            unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) } < 0;
-        #[cfg(not(target_os = "linux"))]
-        let close_individually = true;
-        if close_individually {
-            for fd in 3..unsafe { libc::getdtablesize() } {
-                unsafe {
-                    libc::close(fd);
-                }
-            }
-        }
+        close_inherited_fds();
         limit(libc::RLIMIT_CPU as _, 5)?;
         limit(libc::RLIMIT_CORE as _, 0)?;
         #[cfg(target_os = "linux")]
@@ -79,7 +101,11 @@ pub(super) fn enter() -> Result<(), BoxError> {
             let budget = (256u64 * 1024 * 1024)
                 .checked_sub(info.pti_resident_size)
                 .ok_or("worker exceeds its memory limit at startup")?;
-            limit(libc::RLIMIT_AS as _, info.pti_virtual_size + budget)?;
+            let address_limit = info
+                .pti_virtual_size
+                .checked_add(budget)
+                .ok_or("worker address space limit overflowed")?;
+            limit(libc::RLIMIT_AS as _, address_limit)?;
         }
     }
     platform()

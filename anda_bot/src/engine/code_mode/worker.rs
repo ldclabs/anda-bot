@@ -31,17 +31,21 @@ fn read_frame() -> Result<Value, BoxError> {
     Ok(serde_json::from_slice(&data)?)
 }
 
-fn write_frame(value: &Value) -> Result<(), BoxError> {
-    let bytes = serde_json::to_vec(value)?;
+fn write_raw_frame(bytes: &[u8]) -> Result<(), BoxError> {
     if bytes.len() > FRAME_LIMIT {
         return Err("IPC frame exceeds the byte limit".into());
     }
     let mut out = io::stdout().lock();
     out.write_all(&[VERSION])?;
     out.write_all(&(bytes.len() as u32).to_be_bytes())?;
-    out.write_all(&bytes)?;
+    out.write_all(bytes)?;
     out.flush()?;
     Ok(())
+}
+
+fn write_frame(value: &Value) -> Result<(), BoxError> {
+    let bytes = serde_json::to_vec(value)?;
+    write_raw_frame(&bytes)
 }
 
 struct LimitedBuffer {
@@ -81,16 +85,19 @@ fn from_json(value: Value, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
     py_serde::deserialize(vm, value).map_err(|e| py_error(vm, e))
 }
 
-fn exchange(request: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
+fn exchange_with_code(
+    request: PyObjectRef,
+    guest_code: &rustpython_vm::PyRef<rustpython_vm::builtins::PyCode>,
+    vm: &VirtualMachine,
+) -> PyResult<PyObjectRef> {
     let bytes = encode(vm, &request, FRAME_LIMIT).map_err(|e| py_error(vm, e))?;
-    let message: Value = serde_json::from_slice(&bytes).map_err(|e| py_error(vm, e))?;
-    write_frame(&message).map_err(|e| py_error(vm, e))?;
+    write_raw_frame(&bytes).map_err(|e| py_error(vm, e))?;
     loop {
         let reply = read_frame().map_err(|e| py_error(vm, e))?;
         match reply["op"].as_str() {
             Some("results") => return from_json(reply["items"].clone(), vm),
             Some("invoke" | "inspect") => {
-                let result = evaluate(vm, reply);
+                let result = evaluate(vm, guest_code, reply);
                 write_frame(&result).map_err(|e| py_error(vm, e))?;
             }
             _ => return Err(py_error(vm, "unexpected worker response")),
@@ -137,26 +144,27 @@ fn interpreter() -> Interpreter {
         .build()
 }
 
-fn evaluate(vm: &VirtualMachine, request: Value) -> Value {
+fn evaluate(
+    vm: &VirtualMachine,
+    guest_code: &rustpython_vm::PyRef<rustpython_vm::builtins::PyCode>,
+    request: Value,
+) -> Value {
     let inspecting = request["op"] == "inspect";
     let result: PyResult<PyObjectRef> = (|| {
         let scope = vm.new_scope_with_builtins();
+        let nested_code = guest_code.clone();
         scope.globals.set_item(
             "_exchange",
-            vm.new_function("_exchange", exchange).into(),
+            vm.new_function("_exchange", move |req: PyObjectRef, vm: &VirtualMachine| {
+                exchange_with_code(req, &nested_code, vm)
+            })
+            .into(),
             vm,
         )?;
         scope
             .globals
             .set_item("_dumps", vm.new_function("_dumps", dumps).into(), vm)?;
-        let code = vm
-            .compile(
-                include_str!("guest.py"),
-                rustpython_vm::compiler::Mode::Exec,
-                "<anda>",
-            )
-            .map_err(|e| e.into_pyexception(vm, None))?;
-        vm.run_code_obj(code, scope.clone())?;
+        vm.run_code_obj(guest_code.clone(), scope.clone())?;
         let f = scope.globals.get_item("evaluate", vm)?;
         f.call((from_json(request, vm)?,), vm)
     })();
@@ -184,6 +192,18 @@ fn evaluate(vm: &VirtualMachine, request: Value) -> Value {
                     "data": Value::Null,
                 });
             }
+            if !inspecting
+                && let Some(inner_value) = obj
+                    .downcast_ref::<rustpython_vm::builtins::PyDict>()
+                    .and_then(|dict| dict.get_item("value", vm).ok())
+                && let Err(e) = encode(vm, &inner_value, OUTPUT_LIMIT)
+            {
+                return if e.to_string().contains("JSON exceeds the byte limit") {
+                    oversized(vm, &obj)
+                } else {
+                    json!({"op":"failed","code":"script_error","message":e.to_string()})
+                };
+            }
             let bound = if inspecting {
                 FRAME_LIMIT / 2
             } else {
@@ -191,14 +211,7 @@ fn evaluate(vm: &VirtualMachine, request: Value) -> Value {
                 OUTPUT_LIMIT + 32 * 1024
             };
             match encode(vm, &obj, bound).and_then(|b| Ok(serde_json::from_slice::<Value>(&b)?)) {
-                Ok(value)
-                    if inspecting
-                        || serde_json::to_vec(&value["value"])
-                            .is_ok_and(|b| b.len() <= OUTPUT_LIMIT) =>
-                {
-                    json!({"op":"done","value":value})
-                }
-                Ok(_) => oversized(vm, &obj),
+                Ok(value) => json!({"op":"done","value":value}),
                 Err(e) if e.to_string().contains("JSON exceeds the byte limit") => {
                     oversized(vm, &obj)
                 }
@@ -254,7 +267,19 @@ pub(crate) fn main() -> Result<(), BoxError> {
     }
     let execute = move || {
         let vm = interpreter();
-        let result = vm.enter(|vm| evaluate(vm, request));
+        let result = vm.enter(|vm| {
+            let guest_code = match vm.compile(
+                include_str!("guest.py"),
+                rustpython_vm::compiler::Mode::Exec,
+                "<anda>",
+            ) {
+                Ok(code) => code,
+                Err(e) => {
+                    return json!({"op":"failed","code":"script_error","message":e.to_string()});
+                }
+            };
+            evaluate(vm, &guest_code, request)
+        });
         write_frame(&result)
     };
     #[cfg(windows)]
