@@ -181,14 +181,20 @@ export class GitService {
   /** The header's branch chip; any folder inside a repository has one. */
   async branch(workspace: string): Promise<GitBranchInfo> {
     const folder = await this.authorize(workspace)
+    // Fast path: normal and unborn branches resolve in a single git spawn.
+    try {
+      const branch = (await this.git(folder, ['symbolic-ref', '--short', 'HEAD'])).trim()
+      if (branch) return { repository: true, branch }
+    } catch {
+      // Detached HEAD or outside a repository; distinguish below.
+    }
     try {
       const inside = (await this.git(folder, ['rev-parse', '--is-inside-work-tree'])).trim()
       if (inside !== 'true') return { repository: false, branch: '' }
     } catch {
       return { repository: false, branch: '' }
     }
-    const branch = (await this.git(folder, ['branch', '--show-current']).catch(() => '')).trim()
-    return { repository: true, branch }
+    return { repository: true, branch: '' }
   }
   async status(workspace: string): Promise<GitSnapshot> {
     const root = await this.root(workspace)

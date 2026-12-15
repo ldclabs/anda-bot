@@ -15,6 +15,12 @@ interface StoredState {
   storage: Record<string, unknown>
   pending: PendingSubmission[]
   binary?: string
+  verifiedBundle?: {
+    path: string
+    size: number
+    mtimeMs: number
+    sha256: string
+  }
   windowBounds?: Bounds
   /** Where each panel's own window was last. */
   panelBounds?: Partial<Record<PanelTab, Bounds>>
@@ -62,6 +68,7 @@ export class DesktopStore {
         storage: raw.storage || {},
         pending: (raw.pending || []).map((p) => ({ ...p, state: 'unknown' })),
         binary: raw.binary,
+        verifiedBundle: raw.verifiedBundle,
         windowBounds: raw.windowBounds,
         panelBounds: raw.panelBounds
       }

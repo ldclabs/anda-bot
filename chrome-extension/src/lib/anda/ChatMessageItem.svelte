@@ -460,6 +460,7 @@
   id={message.id}
   class="grid w-full min-w-0 gap-1 {isUser ? 'justify-items-end' : 'justify-items-start'}"
   class:chat-message-step={processStep}
+  class:chat-message-settled={!entering}
   class:chat-enter={entering}
   style:--enter-delay={entering ? `${entranceDelay}ms` : undefined}
 >
@@ -1155,5 +1156,10 @@
     .chat-action-burst {
       display: none;
     }
+  }
+
+  .chat-message-settled {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 120px;
   }
 </style>

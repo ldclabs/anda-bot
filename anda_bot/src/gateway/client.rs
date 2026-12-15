@@ -62,6 +62,21 @@ impl Client {
         &self.base_url
     }
 
+    pub(crate) fn auth_token(&self) -> &str {
+        &self.auth_token
+    }
+
+    pub(crate) fn ws_url(&self, path: &str) -> String {
+        let base = if let Some(rest) = self.base_url.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = self.base_url.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            self.base_url.clone()
+        };
+        format!("{}{}", base.trim_end_matches('/'), path)
+    }
+
     pub fn new(base_url: String, auth_token: String) -> Self {
         Self {
             // The gateway is local: never route it through a proxy.

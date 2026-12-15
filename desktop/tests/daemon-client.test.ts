@@ -22,7 +22,11 @@ async function fixture(
   cleanup.push(() => rm(directory, { recursive: true, force: true }))
   const store = new DesktopStore(join(directory, 'desktop.json'))
   await store.load()
-  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  const server = new WebSocketServer({
+    host: '127.0.0.1',
+    port: 0,
+    verifyClient: ({ req }) => appTransport || req.url !== '/ws/app/v1'
+  })
   await new Promise<void>((resolve) => server.once('listening', resolve))
   cleanup.push(
     () =>
@@ -118,6 +122,7 @@ describe('daemon transport and recovery', () => {
   it('uses negotiated application transport and forwards caller state invalidation', async () => {
     const f = await fixture(false, true)
     expect(f.client.view.liveEvents).toBe(true)
+    expect(f.authorization).toEqual(['Bearer desktop-test-token'])
     const event = new Promise((resolve) => f.client.once('state', resolve))
     f.notify()
     expect(await event).toMatchObject({ revision: '1' })

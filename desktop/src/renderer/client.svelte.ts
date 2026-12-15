@@ -35,16 +35,17 @@ import {
   type UpdateOffer,
   type ChatEntry
 } from '../shared/contract'
-import en from '../../../chrome-extension/public/_locales/en/messages.json'
-import zh from '../../../chrome-extension/public/_locales/zh_CN/messages.json'
-import fr from '../../../chrome-extension/public/_locales/fr/messages.json'
-import es from '../../../chrome-extension/public/_locales/es/messages.json'
-import ru from '../../../chrome-extension/public/_locales/ru/messages.json'
-import ar from '../../../chrome-extension/public/_locales/ar/messages.json'
 import { needsModelSetup } from '../shared/model-setup'
 import type { PanelTab, PanelWindowEvent } from '../shared/panels'
 
-const translations = { en, zh_CN: zh, fr, es, ru, ar }
+const translationLoaders = {
+  en: () => import('../../../chrome-extension/public/_locales/en/messages.json'),
+  zh_CN: () => import('../../../chrome-extension/public/_locales/zh_CN/messages.json'),
+  fr: () => import('../../../chrome-extension/public/_locales/fr/messages.json'),
+  es: () => import('../../../chrome-extension/public/_locales/es/messages.json'),
+  ru: () => import('../../../chrome-extension/public/_locales/ru/messages.json'),
+  ar: () => import('../../../chrome-extension/public/_locales/ar/messages.json')
+} as const
 
 export class DesktopClient extends EventTarget implements DaemonApi {
   preferences = $state<Preferences>(structuredClone(defaultPreferences))
@@ -205,7 +206,7 @@ export class DesktopClient extends EventTarget implements DaemonApi {
     this.panelWindows = bootstrap.panelWindows
     const language = normalizeUiLanguage(this.preferences.language || navigator.language) || 'en'
     this.preferences.language = language
-    setNativeMessages(language, translations[language])
+    setNativeMessages(language, (await translationLoaders[language]()).default)
     setClientPlatform({
       chatgpt: (request) => window.anda.chatgpt(request),
       openExternal: (url) => window.anda.openExternal(url),

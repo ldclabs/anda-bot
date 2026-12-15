@@ -454,13 +454,17 @@ function mermaidPlugin(md: MarkdownParser) {
   // 流式输出时每条增量都重新渲染整段 markdown，同一个已闭合的图表会被反复布局
   // （120 个节点的流程图每次约 3.8ms）。按源码、宽度和字体缓存布局结果；颜色来自
   // --pele-* 变量，不进入缓存键，明暗主题切换无需重绘。
-  const DIAGRAM_CACHE_SIZE = 8
+  const DIAGRAM_CACHE_SIZE = 32
   const diagramCache = new Map<string, string>()
 
   const rememberDiagram = (key: string, svg: string): string => {
     // 页面字体还在加载时测出的宽度会变，这种布局不能留下。
     if (typeof document !== 'undefined' && document.fonts?.status === 'loading') return svg
-    if (diagramCache.size >= DIAGRAM_CACHE_SIZE) diagramCache.clear()
+    if (diagramCache.has(key)) diagramCache.delete(key)
+    else if (diagramCache.size >= DIAGRAM_CACHE_SIZE) {
+      const oldest = diagramCache.keys().next().value
+      if (oldest !== undefined) diagramCache.delete(oldest)
+    }
     diagramCache.set(key, svg)
     return svg
   }
@@ -471,7 +475,11 @@ function mermaidPlugin(md: MarkdownParser) {
     const width = (typeof window !== 'undefined' && window.innerWidth) || undefined
     const key = `${width ?? ''}\u0000${font ?? ''}\u0000${source}`
     const cached = diagramCache.get(key)
-    if (cached !== undefined) return cached
+    if (cached !== undefined) {
+      diagramCache.delete(key)
+      diagramCache.set(key, cached)
+      return cached
+    }
     const { svg } = renderDiagram(source, {
       fontFamily: font,
       maxWidth: width,
@@ -501,6 +509,10 @@ md.use(katexPlugin)
 md.use(prismPlugin)
 md.use(mermaidPlugin)
 
+const MARKDOWN_CACHE_SIZE = 256
+const MARKDOWN_CACHE_MAX_CHARS = 64 * 1024
+const markdownCache = new Map<string, string>()
+
 /**
  * 渲染 Markdown 文本为 HTML
  * @param markdown - Markdown 文本
@@ -508,8 +520,28 @@ md.use(mermaidPlugin)
  */
 export function renderMarkdown(markdown: string): string {
   if (!markdown || typeof markdown !== 'string') return ''
+  const cacheable =
+    markdown.length <= MARKDOWN_CACHE_MAX_CHARS &&
+    !/```[^\n]*mermaid/i.test(markdown) &&
+    !(typeof document !== 'undefined' && document.fonts?.status === 'loading')
+  if (cacheable) {
+    const cached = markdownCache.get(markdown)
+    if (cached !== undefined) {
+      markdownCache.delete(markdown)
+      markdownCache.set(markdown, cached)
+      return cached
+    }
+  }
   try {
-    return md.render(markdown.replace(/\r\n?/g, '\n'))
+    const html = md.render(markdown.replace(/\r\n?/g, '\n'))
+    if (cacheable) {
+      if (markdownCache.size >= MARKDOWN_CACHE_SIZE) {
+        const oldest = markdownCache.keys().next().value
+        if (oldest !== undefined) markdownCache.delete(oldest)
+      }
+      markdownCache.set(markdown, html)
+    }
+    return html
   } catch (error) {
     console.error('Markdown rendering failed:', error)
     return `<pre>${md.utils.escapeHtml(markdown)}</pre>`

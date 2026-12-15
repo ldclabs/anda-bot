@@ -6,8 +6,15 @@ use anda_engine::{
 };
 use serde::Deserialize;
 use serde_json::Map;
-use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{Notify, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use super::{Client, MAX_CONVERSATION_CHAIN, is_terminal_conversation_status, tool_result};
 use crate::engine::{
@@ -17,6 +24,9 @@ use crate::engine::{
 use crate::util::request_meta::keys;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(2000);
+// When the daemon's WebSocket `state/changed` push is connected, polling is
+// only a safety net and can run much less frequently.
+const LIVE_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const PING_INTERVAL: Duration = Duration::from_secs(60);
 // Poll requests run in a background task. Timeouts also bound each outstanding
 // request so a stalled daemon does not prevent subsequent refreshes.
@@ -242,6 +252,18 @@ pub struct ChatSession {
     pending_poll: Option<oneshot::Receiver<PollResult>>,
     poll_requested: bool,
     revision: u64,
+    state_invalidation: Option<CancellationToken>,
+    state_changed: Arc<AtomicBool>,
+    live_events: Arc<AtomicBool>,
+    state_notify: Arc<Notify>,
+}
+
+impl Drop for ChatSession {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.state_invalidation.take() {
+            cancel.cancel();
+        }
+    }
 }
 
 impl ChatSession {
@@ -264,7 +286,85 @@ impl ChatSession {
             pending_poll: None,
             poll_requested: false,
             revision: 0,
+            state_invalidation: None,
+            state_changed: Arc::new(AtomicBool::new(false)),
+            live_events: Arc::new(AtomicBool::new(false)),
+            state_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn state_notify(&self) -> Arc<Notify> {
+        self.state_notify.clone()
+    }
+
+    /// Starts a lightweight background WebSocket listener for daemon
+    /// `state/changed` invalidations so the TUI refreshes immediately instead
+    /// of waiting for the 2-second HTTP poll interval.
+    pub fn ensure_state_invalidation(&mut self) {
+        if self.state_invalidation.is_some() || self.client.auth_token().is_empty() {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        self.state_invalidation = Some(cancel.clone());
+        let url = self.client.ws_url("/ws/engine/default");
+        let token = self.client.auth_token().to_string();
+        let state_changed = self.state_changed.clone();
+        let live_events = self.live_events.clone();
+        let notify = self.state_notify.clone();
+        tokio::spawn(async move {
+            use futures::StreamExt;
+            use tokio_tungstenite::tungstenite::{
+                Message as WsMessage, client::IntoClientRequest, http::header::AUTHORIZATION,
+            };
+
+            let mut backoff = Duration::from_secs(2);
+            loop {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let Ok(mut req) = url.as_str().into_client_request() else {
+                    break;
+                };
+                if let Ok(value) = format!("Bearer {token}").parse() {
+                    req.headers_mut().insert(AUTHORIZATION, value);
+                }
+                let connected = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    res = tokio_tungstenite::connect_async(req) => res,
+                };
+                match connected {
+                    Ok((mut stream, _)) => {
+                        backoff = Duration::from_secs(2);
+                        live_events.store(true, Ordering::Release);
+                        loop {
+                            let next = tokio::select! {
+                                _ = cancel.cancelled() => None,
+                                frame = stream.next() => frame,
+                            };
+                            match next {
+                                Some(Ok(WsMessage::Text(text))) => {
+                                    if text.contains("\"state/changed\"") {
+                                        state_changed.store(true, Ordering::Release);
+                                        notify.notify_one();
+                                    }
+                                }
+                                Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
+                                _ => break,
+                            }
+                        }
+                        live_events.store(false, Ordering::Release);
+                    }
+                    Err(_) => {
+                        live_events.store(false, Ordering::Release);
+                    }
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(15));
+            }
+        });
     }
 
     pub fn revision(&self) -> u64 {
@@ -495,10 +595,18 @@ impl ChatSession {
             }
             self.poll_requested = true;
         }
+        if self.state_changed.swap(false, Ordering::AcqRel) {
+            self.poll_requested = true;
+        }
         if self.pending_poll.is_some() {
             return;
         }
-        let due = self.poll_requested || self.last_poll.elapsed() >= POLL_INTERVAL;
+        let poll_interval = if self.live_events.load(Ordering::Acquire) {
+            LIVE_FALLBACK_POLL_INTERVAL
+        } else {
+            POLL_INTERVAL
+        };
+        let due = self.poll_requested || self.last_poll.elapsed() >= poll_interval;
         let stored = self.conversation.as_ref();
         let fetch = self
             .conv_id

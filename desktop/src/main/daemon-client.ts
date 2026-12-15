@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { createReadStream } from 'node:fs'
-import { access, readFile, writeFile, mkdir, rename, rm } from 'node:fs/promises'
+import { access, readFile, writeFile, mkdir, rename, rm, stat } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { join } from 'node:path'
@@ -182,10 +182,27 @@ export class DaemonClient extends EventEmitter {
       )
       if (manifest.platform !== process.platform || manifest.arch !== process.arch)
         throw new Error('mismatch')
+      const info = await stat(this.bundled)
+      const cached = this.store.state.verifiedBundle
+      if (
+        cached &&
+        cached.path === this.bundled &&
+        cached.size === info.size &&
+        cached.mtimeMs === info.mtimeMs &&
+        cached.sha256 === manifest.sha256
+      )
+        return
       // Stream the digest instead of holding the whole runtime in memory.
       const hash = createHash('sha256')
       for await (const chunk of createReadStream(this.bundled)) hash.update(chunk)
       if (manifest.sha256 !== hash.digest('hex')) throw new Error('mismatch')
+      this.store.state.verifiedBundle = {
+        path: this.bundled,
+        size: info.size,
+        mtimeMs: info.mtimeMs,
+        sha256: manifest.sha256
+      }
+      await this.store.save().catch(() => {})
     } catch {
       throw new Error('Bundled runtime verification failed. Reinstall a complete desktop package.')
     }
@@ -305,33 +322,56 @@ export class DaemonClient extends EventEmitter {
           return { ...this.view }
         }
       }
-      await this.openSocket(false)
-      this.view.connected = true
-      delete this.view.error
-      await this.request('information', [])
-      const capabilities = (await this.request('capabilities', [])) as {
+      // Try the desktop application transport directly first so modern daemons
+      // establish a single socket in one round-trip; fall back to the legacy
+      // engine socket only when the daemon rejects or does not advertise it.
+      type Capabilities = {
         desktop?: {
           protocol?: number
           runtime_version?: string
           app_transport?: boolean
         }
       }
+      let capabilities: Capabilities
+      let appReady = false
+      try {
+        await this.openSocket(true)
+        const [caps, initialized] = (await Promise.all([
+          this.request('capabilities', []),
+          this.request('initialize', {})
+        ])) as [Capabilities, AppInitialize]
+        capabilities = caps
+        if (capabilities.desktop?.app_transport) {
+          if (
+            initialized.protocolVersion !== 1 ||
+            !initialized.capabilities.stateInvalidation ||
+            !initialized.capabilities.submissionReceipts
+          )
+            throw new Error('Unsupported desktop application protocol')
+          this.view.liveEvents = true
+          this.view.connected = true
+          this.view.instanceId = initialized.instanceId
+          delete this.view.error
+          appReady = true
+        }
+      } catch (error) {
+        if (error instanceof Error && error.message === 'Unsupported desktop application protocol')
+          throw error
+        capabilities = {}
+      }
+      if (!appReady) {
+        await this.openSocket(false)
+        this.view.connected = true
+        delete this.view.error
+        const [, legacyCapabilities] = await Promise.all([
+          this.request('information', []),
+          this.request('capabilities', []) as Promise<Capabilities>
+        ])
+        capabilities = legacyCapabilities
+      }
       this.view.desktopProtocol = capabilities.desktop?.protocol || 0
       this.view.version = capabilities.desktop?.runtime_version
-      if (capabilities.desktop?.app_transport) {
-        await this.openSocket(true)
-        const initialized = (await this.request('initialize', {})) as AppInitialize
-        if (
-          initialized.protocolVersion !== 1 ||
-          !initialized.capabilities.stateInvalidation ||
-          !initialized.capabilities.submissionReceipts
-        )
-          throw new Error('Unsupported desktop application protocol')
-        this.view.liveEvents = true
-        this.view.connected = true
-        this.view.instanceId = initialized.instanceId
-        await this.reconcileSubmissions()
-      }
+      if (appReady) await this.reconcileSubmissions()
       this.heartbeat = setInterval(() => {
         void this.request('ping', [])
           .then(() => this.reconcileSubmissions())

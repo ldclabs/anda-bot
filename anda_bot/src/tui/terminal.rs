@@ -197,11 +197,14 @@ async fn run_app(
             last_status_refresh = Instant::now();
         }
         if app.chat_enabled() {
+            app.chat.ensure_state_invalidation();
             app.chat.start_poll(None);
         }
 
+        let state_notify = app.chat.state_notify();
         let mut next_event = tokio::select! {
             _ = ticks.tick() => continue,
+            _ = state_notify.notified() => continue,
             event = events.next() => event,
         };
         if next_event.is_none() {

@@ -313,22 +313,37 @@
   )
   // The files each finished turn edited, keyed by the turn's last message. A
   // conversation can hold several prompts, so a turn runs to the next prompt.
+  // Historical groups keep a stable `messages` array reference across deltas,
+  // so caching per group turns delta updates from O(all history) into O(active group).
+  const groupTurnFilesCache = new WeakMap<
+    ChatMessage[],
+    { active: boolean; map: Map<string, EditedFile[]> }
+  >()
+  function turnFilesForGroup(messages: ChatMessage[], active: boolean): Map<string, EditedFile[]> {
+    const cached = groupTurnFilesCache.get(messages)
+    if (cached && cached.active === active) return cached.map
+    const map = new Map<string, EditedFile[]>()
+    let turn: ChatMessage[] = []
+    const finish = () => {
+      const edited = turn.length ? editedFiles(turn) : []
+      if (edited.length) map.set(turn.at(-1)!.id, edited)
+    }
+    for (const message of messages) {
+      if ((message.role === 'user' || message.role === 'external_user') && turn.length) {
+        finish()
+        turn = []
+      }
+      turn.push(message)
+    }
+    if (!active) finish()
+    groupTurnFilesCache.set(messages, { active, map })
+    return map
+  }
   const turnFiles = $derived.by(() => {
     const files = new Map<string, EditedFile[]>()
     for (const group of transcriptGroups) {
-      let turn: ChatMessage[] = []
-      const finish = () => {
-        const edited = turn.length ? editedFiles(turn) : []
-        if (edited.length) files.set(turn.at(-1)!.id, edited)
-      }
-      for (const message of group.messages) {
-        if ((message.role === 'user' || message.role === 'external_user') && turn.length) {
-          finish()
-          turn = []
-        }
-        turn.push(message)
-      }
-      if (!['working', 'submitted'].includes(group.status)) finish()
+      const active = group.status === 'working' || group.status === 'submitted'
+      for (const [id, edited] of turnFilesForGroup(group.messages, active)) files.set(id, edited)
     }
     return files
   })
