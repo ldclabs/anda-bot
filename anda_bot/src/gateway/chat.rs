@@ -23,10 +23,10 @@ use crate::engine::{
 };
 use crate::util::request_meta::keys;
 
+// The daemon's `state/changed` push only covers source bindings and
+// submissions, not message progress or approval cards inside a live
+// conversation, so polling keeps this pace even while the push is connected.
 const POLL_INTERVAL: Duration = Duration::from_millis(2000);
-// When the daemon's WebSocket `state/changed` push is connected, polling is
-// only a safety net and can run much less frequently.
-const LIVE_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const PING_INTERVAL: Duration = Duration::from_secs(60);
 // Poll requests run in a background task. Timeouts also bound each outstanding
 // request so a stalled daemon does not prevent subsequent refreshes.
@@ -254,7 +254,6 @@ pub struct ChatSession {
     revision: u64,
     state_invalidation: Option<CancellationToken>,
     state_changed: Arc<AtomicBool>,
-    live_events: Arc<AtomicBool>,
     state_notify: Arc<Notify>,
 }
 
@@ -288,7 +287,6 @@ impl ChatSession {
             revision: 0,
             state_invalidation: None,
             state_changed: Arc::new(AtomicBool::new(false)),
-            live_events: Arc::new(AtomicBool::new(false)),
             state_notify: Arc::new(Notify::new()),
         }
     }
@@ -309,7 +307,6 @@ impl ChatSession {
         let url = self.client.ws_url("/ws/engine/default");
         let token = self.client.auth_token().to_string();
         let state_changed = self.state_changed.clone();
-        let live_events = self.live_events.clone();
         let notify = self.state_notify.clone();
         tokio::spawn(async move {
             use futures::StreamExt;
@@ -332,30 +329,23 @@ impl ChatSession {
                     _ = cancel.cancelled() => break,
                     res = tokio_tungstenite::connect_async(req) => res,
                 };
-                match connected {
-                    Ok((mut stream, _)) => {
-                        backoff = Duration::from_secs(2);
-                        live_events.store(true, Ordering::Release);
-                        loop {
-                            let next = tokio::select! {
-                                _ = cancel.cancelled() => None,
-                                frame = stream.next() => frame,
-                            };
-                            match next {
-                                Some(Ok(WsMessage::Text(text))) => {
-                                    if text.contains("\"state/changed\"") {
-                                        state_changed.store(true, Ordering::Release);
-                                        notify.notify_one();
-                                    }
+                if let Ok((mut stream, _)) = connected {
+                    backoff = Duration::from_secs(2);
+                    loop {
+                        let next = tokio::select! {
+                            _ = cancel.cancelled() => None,
+                            frame = stream.next() => frame,
+                        };
+                        match next {
+                            Some(Ok(WsMessage::Text(text))) => {
+                                if text.contains("\"state/changed\"") {
+                                    state_changed.store(true, Ordering::Release);
+                                    notify.notify_one();
                                 }
-                                Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
-                                _ => break,
                             }
+                            Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
+                            _ => break,
                         }
-                        live_events.store(false, Ordering::Release);
-                    }
-                    Err(_) => {
-                        live_events.store(false, Ordering::Release);
                     }
                 }
                 tokio::select! {
@@ -601,12 +591,7 @@ impl ChatSession {
         if self.pending_poll.is_some() {
             return;
         }
-        let poll_interval = if self.live_events.load(Ordering::Acquire) {
-            LIVE_FALLBACK_POLL_INTERVAL
-        } else {
-            POLL_INTERVAL
-        };
-        let due = self.poll_requested || self.last_poll.elapsed() >= poll_interval;
+        let due = self.poll_requested || self.last_poll.elapsed() >= POLL_INTERVAL;
         let stored = self.conversation.as_ref();
         let fetch = self
             .conv_id
