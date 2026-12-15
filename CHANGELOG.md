@@ -4,13 +4,25 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+## [0.16.4] — 2026-12-15
+
+### Added
+
+- Anda Desktop introduces a Claude Code-style collapsible side panel (`Cmd/Ctrl+Shift+P`) with tabbed canvas panes, a launcher showing Changes (with repository diff line counts), Browser, Files, and Terminal, panel-level maximize and drag-to-split/tab controls, and a lazily loaded **Files** workspace tree with Git-ignored dimming, file filtering, and read-only previews.
+
 ### Changed
 
 - Updated Rust dependencies to Anda Core 0.18, Engine and Engine Server 0.20, Web3 Client 0.21, Brain 0.14, `cose2` 1.0, `serde-saphyr` 3, `ic_auth_types` 0.11, `ic-ed25519` 0.7, and `rmcp` 3.14. Brain 0.14 moves the runtime API, Watch/attention scheduling, Recall receipts and the consequence loop behind its `autonomous` feature, which Anda Bot now enables. Without `brain.runtime_config`, Brain 0.14 no longer writes trace-only Recall receipts for free-form Recalls.
+- Sped up runtime and Brain hot paths: embedded CWT Brain reads (`brain_status`, `execute_kip_readonly`, `formation_conversation`, `self_knowledge`, and existing `user_info`) now run in-process via `AppState::check_auth` and `Space`; session instruction building reads `AGENTS.md` outside the memory epoch lock and fetches self knowledge and user profile concurrently; `AndaBot` session reads use shared read locks; idle session runners wait on exact deadlines with instant wakeups; startup self-check skips stale terminal source bindings; MCP event ticks read in-memory server views instead of rehashing `mcp.json`; and release builds compile CPU-hot crates (`anda_bot`, `anda_db`, `anda_db_tfs`, `anda_cognitive_nexus`, `rustpython-vm`, `serde_json`) at `opt-level = 2`.
+- Sped up Code Mode execution: `parallel()` batches prepare journal receipts in one atomic write, each worker VM compiles `guest.py` once and sends encoded IPC JSON frames without double serialization, and macOS workers close only open descriptors via `/dev/fd`.
+- Sped up Desktop, TUI, and transcript rendering: Desktop opens `/ws/app/v1` directly with parallel `capabilities` and `initialize` negotiation (falling back to `/ws/engine/default` only for legacy daemons), fast-paths Git branch lookup to a single `rev-parse` call for normal and detached worktrees, lazy-loads locale message bundles, and memoizes `editedFiles` per stable conversation group; both clients add LRU caching for Markdown and Mermaid rendering and `content-visibility: auto` on settled messages; the TUI subscribes to WebSocket `state/changed` pushes for immediate refreshes alongside its 2-second poll.
+- Consolidated atomic file writes in `util::fs::write_file_atomically`, derived `known_skill_tools` from `agent::base_tool_dependencies()`, shared daemon RPC/model/action helpers between Desktop and the Chrome extension, removed unused frontend devDependencies and bookmark tokenizer setup, and bumped `anda_bot` and Anda Desktop to `0.16.4`.
 
 ### Fixed
 
 - Re-aligned Code Mode's `pymath` with RustPython's `malachite-bigint` 0.12.0 in `Cargo.lock` again after the dependency update pulled in 0.14.0.
+- Fixed runtime lifecycle and durability gaps: `CompletionRunner` errors now cancel pending action cards and clear active goals; `AndaBot::spawn_idle_monitor` holds a weak reference; `ChannelRuntime` serializes route-extension writes and cancels deferred IM reply retries on shutdown; `ActivityStore::reconcile` skips no-op flushes while still flushing newly indexed mappings when status refresh fails; async writes flush before atomic rename; Code Mode dispatch journals and desktop submission receipts keep full crash durability across replacements; and idle runners wake immediately for background approval cards and silent subagent exits.
+- Fixed Desktop edge cases: failed `/ws/app/v1` handshakes on modern daemons no longer silently downgrade to receipt-less `agent_run`; closing an individual desktop PTY terminal now falls back to `kill()` after 3 seconds; `BrowserService` cleans up tabs and contexts only when chats are actually deleted and tightens relative local-file path checks; `GitService::branch` distinguishes `.git` directories from worktrees; and tilde-fenced Mermaid diagrams re-layout on viewport width changes.
 
 ## [0.16.3] — 2026-12-07
 
