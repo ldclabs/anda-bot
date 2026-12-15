@@ -1345,8 +1345,8 @@ try {
     where.getByRole('button', { name: 'Panel layout', exact: true }).click()
   /** Drags a tab to a point on the window. */
   const dragTab = async (from, name, x, y) => {
-    const tab = await pane(from).getByRole('tab', { name, exact: true }).boundingBox()
-    await page.mouse.move(tab.x + 20, tab.y + tab.height / 2)
+    // Let Playwright hit-test the tab even when the header compresses to icons.
+    await pane(from).getByRole('tab', { name, exact: true }).hover()
     await page.mouse.down()
     await page.mouse.move(x, y, { steps: 8 })
     await page.locator('.panel-drop').waitFor()

@@ -1801,6 +1801,23 @@ button.primary {
 .desktop-shell > .resource-panel > .panel-header {
   height: 40px;
 }
+/* Beside the Windows caption buttons a narrow header has room only for
+   the panel actions. Give the tabs the full width below them. */
+[data-platform='win32'] .resource-panel.controls-right:not(.launcher-panel) {
+  container: caption-panel / inline-size;
+}
+@container caption-panel (width < 440px) {
+  .desktop-shell > .resource-panel > .panel-header {
+    height: 76px;
+    flex-direction: column-reverse;
+    justify-content: space-around;
+    align-items: flex-start;
+    gap: 0;
+  }
+  .panel-header > .panel-tabs {
+    max-width: 100%;
+  }
+}
 /* The card's grab bar, as in Claude Code: shown on hover, dragged to move it. */
 .panel-grip {
   position: absolute;
