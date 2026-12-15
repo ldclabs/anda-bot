@@ -189,7 +189,7 @@ export class BrowserService {
     if (!PAGE_ASSETS.has(extname(path).toLowerCase())) return false
     return [...this.files].some((file) => {
       const inner = relative(dirname(file), path)
-      return !isAbsolute(inner) && !inner.startsWith(`..${sep}`)
+      return !isAbsolute(inner) && inner !== '..' && !inner.startsWith(`..${sep}`)
     })
   }
   private state(context: Context): BrowserState {
@@ -829,11 +829,28 @@ export class BrowserService {
     }
     return this.evaluate(wc, `(${pageActionDispatcher.toString()})(${JSON.stringify(args)})`, args)
   }
+  destroySource(source: string): void {
+    const context = this.contexts.get(source)
+    if (!context) return
+    const parent = this.hostWindow()
+    for (const tab of [...context.tabs.values()]) {
+      if (this.attached.has(tab.view) && parent && !parent.isDestroyed())
+        parent.contentView.removeChildView(tab.view)
+      this.attached.delete(tab.view)
+      tab.view.webContents.close({ waitForBeforeUnload: false })
+    }
+    for (const { item } of context.downloads.values()) {
+      if (item.getState() === 'progressing') item.cancel()
+    }
+    this.contexts.delete(source)
+    if (this.contexts.size === 0) this.files.clear()
+  }
   destroy(): void {
     for (const context of this.contexts.values())
       for (const tab of [...context.tabs.values()])
         tab.view.webContents.close({ waitForBeforeUnload: false })
     this.contexts.clear()
     this.attached.clear()
+    this.files.clear()
   }
 }

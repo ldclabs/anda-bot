@@ -155,9 +155,13 @@ export class TerminalService {
       return
     }
     if (request.action === 'close') {
-      session.child.postMessage({ action: 'close' })
       clearTimeout(session.timer)
       this.sessions.delete(session.id)
+      if (session.exited === undefined) {
+        const killTimer = setTimeout(() => session.child.kill(), 3000)
+        session.child.once('exit', () => clearTimeout(killTimer))
+        session.child.postMessage({ action: 'close' })
+      }
       return
     }
     if (session.exited !== undefined) throw new Error('Terminal has exited')

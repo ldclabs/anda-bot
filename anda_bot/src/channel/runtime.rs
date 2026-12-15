@@ -126,6 +126,10 @@ struct ChannelRuntimeInner {
     channels: HashMap<String, Arc<dyn Channel>>,
     channels_conversation: RwLock<ChannelConversationMap>, // (channel, reply_target, thread) -> conversation_id
     conversation_routes: RwLock<BTreeMap<u64, ChannelRoute>>, // conversation_id -> route
+    // Serializes extension persistence so concurrent inbound workers and
+    // completion hooks cannot overwrite a newer snapshot with an older one.
+    extension_save_lock: tokio::sync::Mutex<()>,
+    shutdown: CancellationToken,
     messages: Arc<Collection>,
     work_dir: PathBuf,
 }
@@ -337,6 +341,8 @@ impl ChannelRuntime {
             channels,
             channels_conversation: RwLock::new(channels_conversation),
             conversation_routes: RwLock::new(conversation_routes),
+            extension_save_lock: tokio::sync::Mutex::new(()),
+            shutdown: CancellationToken::new(),
             messages,
             work_dir,
         });
@@ -444,6 +450,7 @@ impl ChannelRuntime {
             }));
 
             let _ = futures::future::join_all(handles).await;
+            inner.shutdown.cancel();
 
             Ok(())
         })
@@ -543,19 +550,22 @@ impl ChannelRuntimeInner {
                         log::error!(name = "channel"; "failed to add message to collection: {err}");
                     }
                 }
-                let channels_conversation = match (new_command, output.conversation) {
-                    (Some(None), _) => self.clear_route_conversation(&route),
-                    (_, Some(conv_id)) => self.bind_conversation(&route, conv_id),
-                    _ => None,
-                };
-                if let Some(channels_conversation) = channels_conversation {
-                    self.messages.set_extension_from::<ChannelConversationMap>(
-                        "channels_conversation".to_string(),
-                        channels_conversation,
-                    );
-                }
-                if let Err(err) = self.messages.flush(unix_ms()).await {
-                    log::error!(name = "channel"; "failed to flush channel history: {err}");
+                {
+                    let _save_guard = self.extension_save_lock.lock().await;
+                    let channels_conversation = match (new_command, output.conversation) {
+                        (Some(None), _) => self.clear_route_conversation(&route),
+                        (_, Some(conv_id)) => self.bind_conversation(&route, conv_id),
+                        _ => None,
+                    };
+                    if let Some(channels_conversation) = channels_conversation {
+                        self.messages.set_extension_from::<ChannelConversationMap>(
+                            "channels_conversation".to_string(),
+                            channels_conversation,
+                        );
+                    }
+                    if let Err(err) = self.messages.flush(unix_ms()).await {
+                        log::error!(name = "channel"; "failed to flush channel history: {err}");
+                    }
                 }
 
                 // Completion hooks only see outputs that belong to a
@@ -609,7 +619,17 @@ impl ChannelRuntimeInner {
         let inner = self.clone();
         tokio::spawn(async move {
             for (attempt, delay) in REPLY_RETRY_DELAYS.into_iter().enumerate() {
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    _ = inner.shutdown.cancelled() => {
+                        log::warn!(
+                            name = "channel";
+                            "cancelling deferred reply retry to channel {} on shutdown",
+                            channel
+                        );
+                        return;
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
                 match inner.try_send(&channel, &mut message, conversation).await {
                     Ok(()) => {
                         log::warn!(
@@ -872,13 +892,16 @@ impl CompletionHook for Arc<ChannelRuntimeInner> {
                 let Some(route) = self.route_from_meta(&meta) else {
                     return;
                 };
-                if let Some(channels_conversation) = self.bind_conversation(&route, conv_id) {
-                    self.messages.set_extension_from::<ChannelConversationMap>(
-                        "channels_conversation".to_string(),
-                        channels_conversation,
-                    );
-                    if let Err(err) = self.messages.flush(unix_ms()).await {
-                        log::error!(name = "channel"; "failed to flush channel route binding: {err}");
+                {
+                    let _save_guard = self.extension_save_lock.lock().await;
+                    if let Some(channels_conversation) = self.bind_conversation(&route, conv_id) {
+                        self.messages.set_extension_from::<ChannelConversationMap>(
+                            "channels_conversation".to_string(),
+                            channels_conversation,
+                        );
+                        if let Err(err) = self.messages.flush(unix_ms()).await {
+                            log::error!(name = "channel"; "failed to flush channel route binding: {err}");
+                        }
                     }
                 }
                 (route, false)

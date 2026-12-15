@@ -1488,7 +1488,15 @@ impl SessionRunner {
                 self.persist_tools_usage_snapshot(tools_usage_snapshot)
                     .await;
 
+                *self.session.goal.write() = None;
                 self.session.stop_background_tasks();
+                while let Ok(event) = self.action_rx.try_recv() {
+                    self.apply_action_event(event);
+                }
+                for event in self.session.actions.cancel_pending() {
+                    self.apply_action_event(event);
+                }
+                self.collect_artifacts();
                 // Keep the work done before the failure in the saved record,
                 // which is also what Formation reads.
                 if self.runner.chat_history().len() > self.conversation.messages.len() {

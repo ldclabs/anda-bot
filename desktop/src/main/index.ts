@@ -901,7 +901,16 @@ async function setup(): Promise<void> {
       ) {
         params[0].meta.browser_session = await browser.registerSource(params[0].meta.source)
       }
-      return await daemon.rpc(method, params, submissionId)
+      const result = await daemon.rpc(method, params, submissionId)
+      if (
+        method === 'tool_call' &&
+        params?.[0]?.name === 'conversations_api' &&
+        params?.[0]?.args?.type === 'DeleteSourceState' &&
+        typeof params?.[0]?.args?.source === 'string'
+      ) {
+        browser.destroySource(params[0].args.source)
+      }
+      return result
     } finally {
       if (method === 'agent_run') emit({ type: 'submissions', value: store.state.pending })
     }
@@ -919,10 +928,16 @@ async function setup(): Promise<void> {
   })
   handleFrom('anda:preferences', async (sender, patch: Partial<Preferences>) => {
     validatePreferences(patch)
+    const removedChats = patch.chats
+      ? store.state.preferences.chats
+          .filter((chat) => !patch.chats!.some((next) => next.source === chat.source))
+          .map((chat) => chat.source)
+      : []
     if (patch.betaUpdates !== undefined && patch.betaUpdates !== store.state.preferences.betaUpdates)
       updater.changeBetaUpdates(patch.betaUpdates)
     store.state.preferences = { ...store.state.preferences, ...patch }
     await store.save()
+    for (const source of removedChats) browser.destroySource(source)
     // The other windows merge the change into the preferences they show.
     broadcast({ type: 'preferences', value: patch }, sender.window)
     if (patch.theme) nativeTheme.themeSource = patch.theme

@@ -578,11 +578,15 @@ impl AndaBot {
             return;
         }
 
-        let this = self.clone();
+        let inner = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
             let mut tracker = IdleTracker::new(IDLE_HOOK_THRESHOLD_MS);
             loop {
                 tokio::time::sleep(IDLE_CHECK_INTERVAL).await;
+                let Some(inner) = inner.upgrade() else {
+                    break;
+                };
+                let this = AndaBot { inner };
                 if tracker.observe(this.has_busy_sessions(), unix_ms()) {
                     for hook in this.inner.idle_hooks.iter() {
                         let Ok(_permit) = this.inner.admission.enter() else {
