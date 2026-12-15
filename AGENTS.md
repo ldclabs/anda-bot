@@ -67,10 +67,11 @@ The repository also contains:
 - The package uses Rust edition 2024 and workspace-managed dependencies.
 - Put shared dependency versions in the root `Cargo.toml`, then reference them
   from `anda_bot/Cargo.toml`.
-- Source builds track the KIP 2.0 stack (Brain 0.13 with its Memory Interface,
-  DB 0.14, Nexus/KIP 0.16, Core 0.17, Engine 0.19). These crates resolve
-  from crates.io. When using local Cargo patches for development, verify with
-  `cargo metadata` that Brain, Engine and the server share the same types.
+- Source builds track the KIP 2.0 stack (Brain 0.14 with its Memory Interface
+  and `autonomous` runtime, DB 0.14, Nexus/KIP 0.16, Core 0.18, Engine 0.20).
+  These crates resolve from crates.io. When using local Cargo patches for
+  development, verify with `cargo metadata` that Brain, Engine and the server
+  share the same types.
 - With the embedded host, Formation windows are Memory Interface `observe`
   intents keyed by conversation, window and attempt; keep that key stable so a
   retry replays its receipt, and keep recall's barrier bounded.

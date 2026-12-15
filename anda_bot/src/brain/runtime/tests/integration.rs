@@ -696,13 +696,15 @@ async fn real_structured_recall_and_tool_keep_off_graph_delivery_association() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let models = Arc::new(Models::default());
     models.set_model(anda_engine::model::Model::mock_implemented());
+    // Brain issues trace-only Recall receipts only for a Space with runtime
+    // bindings; plain free-form Recalls keep no receipt.
     let brain = Brain::new(
         store.clone(),
         BrainConfig {
             managers: vec![key.pubkey()],
             models,
             http_client: new_reqwest_client(),
-            runtime_config: None,
+            runtime_config: Some(runtime_config(std::slice::from_ref(&key), None)),
         },
     )
     .await

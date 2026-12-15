@@ -4,6 +4,14 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+### Changed
+
+- Updated Rust dependencies to Anda Core 0.18, Engine and Engine Server 0.20, Web3 Client 0.21, Brain 0.14, `cose2` 1.0, `serde-saphyr` 3, `ic_auth_types` 0.11, `ic-ed25519` 0.7, and `rmcp` 3.14. Brain 0.14 moves the runtime API, Watch/attention scheduling, Recall receipts and the consequence loop behind its `autonomous` feature, which Anda Bot now enables. Without `brain.runtime_config`, Brain 0.14 no longer writes trace-only Recall receipts for free-form Recalls.
+
+### Fixed
+
+- Re-aligned Code Mode's `pymath` with RustPython's `malachite-bigint` 0.12.0 in `Cargo.lock` again after the dependency update pulled in 0.14.0.
+
 ## [0.16.3] — 2026-12-07
 
 ### Changed

@@ -23,22 +23,24 @@ async-trait = "0.1"
 # Default features already cover http1/json/matched-path/query/tokio; only
 # http2 is additive.
 axum = { version = "0.8", features = ["http2"] }
-anda_core = { version = "0.17" }
-anda_engine = { version = "0.19.2" }
-anda_engine_server = { version = "0.19" }
-anda_web3_client = { version = "0.20", features = ["client"] }
+anda_core = { version = "0.18" }
+anda_engine = { version = "0.20" }
+anda_engine_server = { version = "0.20" }
+anda_web3_client = { version = "0.21", features = ["client"] }
 anda_object_store = "0.14"
 anda_db = { version = "0.14", features = ["full"] }
 anda_db_tfs = { version = "0.14", features = ["full"] }
 anda_db_utils = { version = "0.14" }
-anda_brain = { version = "0.13.8" }
+# `autonomous` provides the runtime API, Watch/attention scheduling, Recall
+# receipts and the consequence loop the embedded host relies on.
+anda_brain = { version = "0.14", features = ["autonomous"] }
 anda_kip = "0.16"
 anda_cognitive_nexus = "0.16"
 anydoc = "0.2"
 base64 = "0.23"
 cpal = { version = "0.18" }
 cbor2 = "1"
-cose2 = "0.7"
+cose2 = "1"
 ed25519-dalek = "3"
 # Keep this exact: credential-store initialization has regressed in keyring
 # patch releases before, so upgrades should be validated explicitly.
@@ -55,12 +57,12 @@ parking_lot = "0.13"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }
-# Keep YAML parser upgrades within the validated 2.x release line.
-serde-saphyr = "2"
+# Keep YAML parser upgrades within the validated 3.x release line.
+serde-saphyr = "3"
 sha3 = "0.12"
 sha2 = "0.11"
-ic_auth_types = "0.10"
-ic-ed25519 = "0.6"
+ic_auth_types = "0.11"
+ic-ed25519 = "0.7"
 infer2 = { version = "0.21" }
 object_store = { version = "0.14" }
 # Default features already provide rustls (via default-tls) and http2.
@@ -76,7 +78,7 @@ reqwest = { version = "0.13", features = [
 # resolve to the rmcp anda_engine uses (one type identity): keep the same
 # version line. The server features serve the memory MCP endpoint other
 # agents connect to (`engine::memory_mcp`).
-rmcp = { version = "3.12", default-features = false, features = [
+rmcp = { version = "3.14", default-features = false, features = [
   "auth",
   "server",
   "transport-streamable-http-server",
