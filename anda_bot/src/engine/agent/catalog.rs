@@ -51,8 +51,9 @@ pub(super) fn activate_shell_session(ctx: &BaseCtx) {
     }
 }
 
-/// Only defer the root runner's automatic offer. Explicit discovery, nested
-/// agents' tool lists and permission checks keep their normal behavior.
+/// Hides `shell_session` in the root session until a shell result needs it.
+/// Engine discovery uses the same visibility, so `tools_select` cannot return
+/// it before then. Nested agents and execution checks are unaffected.
 pub(crate) fn shell_session_deferred(ctx: &BaseCtx, name: &str) -> bool {
     name == SHELL_SESSION_NAME
         && ctx.agent == AndaBot::NAME

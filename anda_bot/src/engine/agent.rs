@@ -1880,12 +1880,18 @@ mod tests {
         assert!(trusted.contains(SearchContentTool::NAME));
         assert!(!trusted.contains(EditFileTool::NAME));
 
-        // Even with heavy legacy/owner usage, external users must never inherit
+        // Even with heavy owner usage, external users must never inherit
         // read-only file tools or owner tools via Top-3 affinity.
+        let now_ms = unix_ms();
+        let owner_bucket = bot
+            .inner
+            .conversations
+            .tool_affinity_bucket(&RequestMeta::default())
+            .unwrap();
         bot.inner
             .conversations
             .accumulate_tool_usage_for_bucket(
-                None,
+                Some(&owner_bucket),
                 HashMap::from([
                     (
                         ReadFileTool::NAME.to_string(),
@@ -1902,16 +1908,24 @@ mod tests {
                         },
                     ),
                 ]),
-                0,
+                now_ms,
             )
             .await
             .unwrap();
+        let owner_tools = bot.initial_tools(
+            &ctx.base,
+            &RequestMeta::default(),
+            &available,
+            Vec::new(),
+            now_ms,
+        );
+        assert!(owner_tools.contains(EditFileTool::NAME));
         let mut external = RequestMeta::default();
         external
             .extra
             .insert(keys::EXTERNAL_USER.to_string(), json!(true));
         let external_tools =
-            bot.initial_tools(&ctx.base, &external, &available, Vec::new(), unix_ms());
+            bot.initial_tools(&ctx.base, &external, &available, Vec::new(), now_ms);
         assert!(!external_tools.contains(ReadFileTool::NAME));
         assert!(!external_tools.contains(SearchFileTool::NAME));
         assert!(!external_tools.contains(SearchContentTool::NAME));
@@ -1991,11 +2005,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bot = build_test_bot_with_channels(dir.path().to_path_buf(), Vec::new()).await;
         let ctx = anda_engine::engine::EngineBuilder::new().mock_ctx();
-        // Multi-step work makes update_plan the most used tool.
+        let available = vec![UpdatePlanTool::NAME.to_string()];
+        let mut im = RequestMeta::default();
+        im.extra
+            .insert(keys::REPLY_TARGET.to_string(), json!("chat-1"));
+        let now_ms = unix_ms();
+        // Multi-step work makes update_plan the most used tool in this bucket.
+        let bucket = bot.inner.conversations.tool_affinity_bucket(&im).unwrap();
         bot.inner
             .conversations
             .accumulate_tool_usage_for_bucket(
-                None,
+                Some(&bucket),
                 HashMap::from([(
                     UpdatePlanTool::NAME.to_string(),
                     Usage {
@@ -2003,16 +2023,11 @@ mod tests {
                         ..Default::default()
                     },
                 )]),
-                0,
+                now_ms,
             )
             .await
             .unwrap();
-        let available = vec![UpdatePlanTool::NAME.to_string()];
-        let mut im = RequestMeta::default();
-        im.extra
-            .insert(keys::REPLY_TARGET.to_string(), json!("chat-1"));
 
-        let now_ms = unix_ms();
         let tools = bot.initial_tools(&ctx.base, &im, &available, Vec::new(), now_ms);
         assert!(!tools.contains(UpdatePlanTool::NAME));
         let tools = bot.initial_tools(
