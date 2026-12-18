@@ -110,4 +110,30 @@ describe('renderMarkdown', () => {
     expect(html).not.toContain('notes.md')
     expect(html).not.toContain('javascript:')
   })
+
+  it('renders file:// links and inline file references with file-type icons', () => {
+    const fileLink = renderMarkdown(
+      'Check [validator_rpc.rs](file:///repo/src/validator_rpc.rs#L10-L20) and `gateway_edge.rs`.'
+    )
+    expect(fileLink).toContain('class="md-file-link"')
+    expect(fileLink).toContain('data-file-path="/repo/src/validator_rpc.rs"')
+    expect(fileLink).toContain('data-file-line="10"')
+    expect(fileLink).toContain('data-file-kind="rust"')
+    expect(fileLink).toContain('<span class="md-file-icon" data-file-kind="rust" aria-hidden="true">')
+    expect(fileLink).toContain('class="md-file-link md-file-code" data-file-path="gateway_edge.rs"')
+
+    const codeInsideFileLink = renderMarkdown(
+      '[`consensus_node.rs`](file:///repo/consensus_node.rs)'
+    )
+    expect(codeInsideFileLink.match(/md-file-icon/g)).toHaveLength(1)
+    expect(codeInsideFileLink).not.toContain('md-file-code')
+
+    const nonFiles = renderMarkdown(
+      'Route `/pki/vetkd/derive`, ext `.share`, and `signer_vault::masters` stay normal inline code.'
+    )
+    expect(nonFiles).not.toContain('md-file-link')
+    expect(nonFiles).toContain('<code>/pki/vetkd/derive</code>')
+    expect(nonFiles).toContain('<code>.share</code>')
+    expect(nonFiles).toContain('<code>signer_vault::masters</code>')
+  })
 })

@@ -2926,5 +2926,26 @@
   },
   "mcpTriggerLastEvent": {
     "message": "Last event $1"
+  },
+  "quoteMessage": {
+    "message": "Quote"
+  },
+  "sideQuestion": {
+    "message": "Side Question"
+  },
+  "selectionActions": {
+    "message": "Selection actions"
+  },
+  "quotedMessagesLabel": {
+    "message": "Quoted excerpts"
+  },
+  "removeQuote": {
+    "message": "Remove quote"
+  },
+  "expandQuote": {
+    "message": "Expand quote"
+  },
+  "collapseQuote": {
+    "message": "Collapse quote"
   }
 }

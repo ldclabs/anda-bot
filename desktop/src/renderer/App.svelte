@@ -9,7 +9,9 @@
   import ChatActivity from '$lib/anda/ChatActivity.svelte'
   import ChatTimeline from '$lib/anda/ChatTimeline.svelte'
   import ChatMessageItem from '$lib/anda/ChatMessageItem.svelte'
+  import ChatSelectionToolbar from '$lib/anda/ChatSelectionToolbar.svelte'
   import ChatWorkingIndicator from '$lib/anda/ChatWorkingIndicator.svelte'
+  import { createQuoteRequest, type ComposerQuoteRequest } from '$lib/anda/chat/quotes'
   import ActionDock from '$lib/anda/ActionDock.svelte'
   import ChatPlan from '$lib/anda/ChatPlan.svelte'
   import {
@@ -248,6 +250,7 @@
   )
   const CHAT_AREA = '1 / 2 / 2 / 3'
   let scrollArea = $state<HTMLElement | null>(null)
+  let quoteRequest = $state<(ComposerQuoteRequest & { source: string }) | null>(null)
   let activePrompt = $state('')
   let now = $state(Date.now())
   const workingSince = new Map<string, number>()
@@ -274,6 +277,19 @@
   const currentPending = $derived(
     client.pending.filter((p) => p.source === client.activeSource && p.state === 'unknown')
   )
+  const composerDisabled = $derived(
+    (!client.authorized && !client.needsModelSetup) ||
+      client.readOnly ||
+      currentPending.length > 0
+  )
+  $effect(() => {
+    void client.activeSource
+    quoteRequest = null
+  })
+  function queueQuote(text: string, mode: 'quote' | 'side' = 'quote') {
+    if (composerDisabled) return
+    quoteRequest = { ...createQuoteRequest(text, mode), source: client.activeSource }
+  }
   // Sidebar lists: a title filter searches every chat; otherwise pinned chats
   // sit apart and the rest follow the chosen grouping.
   const filterText = $derived(sidebarFilter.trim().toLowerCase())
@@ -993,6 +1009,7 @@
   }
   /** Workspace paths in answers open a preview; web links keep their default. */
   function transcriptClick(event: MouseEvent) {
+    if (window.getSelection()?.toString().trim()) return
     const target = event.target as HTMLElement
     if (!target.closest('.md-content')) return
     const link = target.closest<HTMLAnchorElement>('a[href]')
@@ -1473,7 +1490,9 @@
                 {#if row.kind === 'message'}
                   <ChatMessageItem message={row.message} dockedActionId={pendingActions[0]?.id}
                     quickPromptActive={client.quickPrompts.has(row.message.text)}
-                    onToggleQuickPrompt={(text) => client.quickPrompts.toggle(text)} />
+                    onToggleQuickPrompt={(text) => client.quickPrompts.toggle(text)}
+                    onQuote={composerDisabled ? undefined : (text) => queueQuote(text, 'quote')}
+                    onOpenFile={openFile} />
                 {:else}
                   <ChatActivity {row} />
                 {/if}
@@ -1507,6 +1526,12 @@
               />{/if}
           </div>{/if}
       </ChatTimeline>
+      <ChatSelectionToolbar
+        containers={[scrollArea]}
+        disabled={composerDisabled}
+        onQuote={(text) => queueQuote(text, 'quote')}
+        onSideQuestion={(text) => queueQuote(text, 'side')}
+      />
       <footer class="composer-footer">
         <div class="composer-container">
           <ActionDock
@@ -1516,9 +1541,7 @@
             shortcuts={{ approve: keys('approve'), deny: keys('deny') }}
           />
           {#key client.activeSource}<ChatComposer
-              disabled={(!client.authorized && !client.needsModelSetup) ||
-                client.readOnly ||
-                currentPending.length > 0}
+              disabled={composerDisabled}
               connectAction={client.needsModelSetup
                 ? { label: t('connectModel'), run: () => (client.modelSetupOpen = true) }
                 : undefined}
@@ -1549,6 +1572,7 @@
               onClearQuickPrompts={() => client.quickPrompts.clear()}
               onUseQuickPrompt={(prompt) => client.quickPrompts.use(prompt.text)}
               incomingDraft={client.incomingDraft}
+              incomingQuote={quoteRequest?.source === client.activeSource ? quoteRequest : null}
               initialDraft={client.getDraft(client.activeSource)}
               onDraftChange={(draft) => client.saveDraft(client.activeSource, draft)}
             >

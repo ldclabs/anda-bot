@@ -10,7 +10,9 @@
   import ChatActivity from '$lib/anda/ChatActivity.svelte'
   import ChatTimeline from '$lib/anda/ChatTimeline.svelte'
   import ChatMessageItem from '$lib/anda/ChatMessageItem.svelte'
+  import ChatSelectionToolbar from '$lib/anda/ChatSelectionToolbar.svelte'
   import ChatWorkingIndicator from '$lib/anda/ChatWorkingIndicator.svelte'
+  import { createQuoteRequest, type ComposerQuoteRequest } from '$lib/anda/chat/quotes'
   import AndaMark from '$lib/anda/AndaMark.svelte'
   import ActionDock from '$lib/anda/ActionDock.svelte'
   import ChatPlan from '$lib/anda/ChatPlan.svelte'
@@ -76,6 +78,7 @@
   let queuedPageElementRequest: PageElementAttachmentRequest | null = null
   let pageElementComposerAttachment: ChatAttachment | null = $state(null)
   let promptDraftRequest: PromptDraftRequest | null = $state(null)
+  let quoteRequest: (ComposerQuoteRequest & { source: string }) | null = $state(null)
   let lastPromptDraftRequestId = ''
   let skillsRevision = $state(0)
 
@@ -127,6 +130,10 @@
   )
   const channels = $derived(andaClient.channelList)
   const activeSource = $derived(andaClient.activeSource)
+  $effect(() => {
+    void activeSource
+    quoteRequest = null
+  })
 
   $effect(() => {
     const id = andaClient.activeChannel?.conversationId || 0
@@ -416,6 +423,11 @@
 
   const toggleQuickPrompt = (text: string) => andaClient.quickPrompts.toggle(text)
 
+  function queueQuote(text: string, mode: 'quote' | 'side' = 'quote') {
+    if (!andaClient.settings.token) return
+    quoteRequest = { ...createQuoteRequest(text, mode), source: activeSource || '' }
+  }
+
   async function sendPrompt(payload: ComposerSubmitPayload) {
     const command = parsePromptCommand(payload.text)
     if (sending && !isImmediatePromptCommand(command)) {
@@ -621,6 +633,9 @@
                   memoryActivity={memoryActivity.messages[row.message.id]}
                   quickPromptActive={andaClient.quickPrompts.has(row.message.text)}
                   onToggleQuickPrompt={toggleQuickPrompt}
+                  onQuote={andaClient.settings.token
+                    ? (text) => queueQuote(text, 'quote')
+                    : undefined}
                 />
               {/if}
             {/each}
@@ -697,6 +712,9 @@
                     dockedActionId={pendingActions[0]?.id}
                     quickPromptActive={andaClient.quickPrompts.has(row.message.text)}
                     onToggleQuickPrompt={toggleQuickPrompt}
+                    onQuote={andaClient.settings.token
+                      ? (text) => queueQuote(text, 'quote')
+                      : undefined}
                   />
                 {/if}
               {/each}
@@ -705,6 +723,13 @@
         {/if}
       </section>
     {/if}
+
+    <ChatSelectionToolbar
+      containers={[messagesElement, sideMessagesElement]}
+      disabled={!andaClient.settings.token}
+      onQuote={(text) => queueQuote(text, 'quote')}
+      onSideQuestion={(text) => queueQuote(text, 'side')}
+    />
 
     <footer class="message-footer border-t p-2.5 backdrop-blur">
       <ChatGptUsage model={andaClient.modelState.activeModel} />
@@ -744,6 +769,7 @@
         quickPrompts={andaClient.quickPrompts.items}
         incomingAttachment={pageElementComposerAttachment}
         incomingDraft={promptDraftRequest}
+        incomingQuote={quoteRequest?.source === (activeSource || '') ? quoteRequest : null}
         onUseQuickPrompt={(prompt) => andaClient.quickPrompts.use(prompt.text)}
         onRemoveQuickPrompt={(prompt) => andaClient.quickPrompts.remove(prompt.text)}
         onClearQuickPrompts={() => andaClient.quickPrompts.clear()}

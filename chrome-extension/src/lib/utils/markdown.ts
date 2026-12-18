@@ -1,6 +1,12 @@
 import katex from 'katex'
 import MarkdownIt, { type MarkdownIt as MarkdownParser } from 'markdown-it'
 import { PeleError, render as renderDiagram } from 'pele'
+import {
+  fileIconMarkup,
+  inlineCodeFileInfo,
+  parseFileUri,
+  type FileLinkInfo
+} from './file-links'
 // Languages load with the renderer: a message rendered before a lazy chunk
 // arrived would keep its unhighlighted code until its text changed.
 import Prism from './prismjs'
@@ -15,6 +21,11 @@ const md = new MarkdownIt({
 })
 
 md.linkify.set({ fuzzyLink: false, fuzzyEmail: false })
+const defaultValidateLink = md.validateLink.bind(md)
+md.validateLink = function (url: string): boolean {
+  if (parseFileUri(url)) return true
+  return defaultValidateLink(url)
+}
 // 自定义链接渲染规则，让链接在新页面打开
 const defaultLinkOpenRenderer =
   md.renderer.rules['link_open'] ||
@@ -24,6 +35,12 @@ const defaultLinkOpenRenderer =
 
 const defaultLinkCloseRenderer =
   md.renderer.rules['link_close'] ||
+  function (tokens, idx, options, env, renderer) {
+    return renderer.renderToken(tokens, idx, options)
+  }
+
+const defaultCodeInlineRenderer =
+  md.renderer.rules['code_inline'] ||
   function (tokens, idx, options, env, renderer) {
     return renderer.renderToken(tokens, idx, options)
   }
@@ -46,7 +63,76 @@ md.renderer.rules['link_open'] = function (tokens, idx, options, env, renderer) 
   token.attrSet('target', '_blank')
   token.attrSet('rel', 'noopener noreferrer')
 
+  const fileLink = token.meta?.fileLink as FileLinkInfo | undefined
+  if (fileLink) {
+    token.attrJoin('class', 'md-file-link')
+    token.attrSet('data-file-path', fileLink.path)
+    if (fileLink.line) {
+      token.attrSet('data-file-line', String(fileLink.line))
+    }
+    token.attrSet('data-file-kind', fileLink.kind)
+    if (!token.attrGet('title')) {
+      token.attrSet('title', fileLink.title)
+    }
+    return `${defaultLinkOpenRenderer(tokens, idx, options, env, renderer)}${fileIconMarkup(fileLink.kind)}`
+  }
+
   return defaultLinkOpenRenderer(tokens, idx, options, env, renderer)
+}
+
+md.renderer.rules['code_inline'] = function (tokens, idx, options, env, renderer) {
+  const token = tokens[idx]!
+  const fileLink = token.meta?.fileLink as FileLinkInfo | undefined
+  if (fileLink) {
+    const lineAttr = fileLink.line ? ` data-file-line="${fileLink.line}"` : ''
+    return `<code class="md-file-link md-file-code" data-file-path="${md.utils.escapeHtml(fileLink.path)}"${lineAttr} data-file-kind="${fileLink.kind}" title="${md.utils.escapeHtml(fileLink.title)}">${fileIconMarkup(fileLink.kind)}${md.utils.escapeHtml(token.content)}</code>`
+  }
+  return defaultCodeInlineRenderer(tokens, idx, options, env, renderer)
+}
+
+// 识别 file:// 链接和表示文件路径的行内代码，注入文件类型图标与元信息
+function fileLinksPlugin(md: MarkdownParser) {
+  md.core.ruler.after('inline', 'file_links', function (state) {
+    for (const block of state.tokens) {
+      if (block.type !== 'inline' || !block.children?.length) continue
+      const children = block.children
+      let linkDepth = 0
+      for (let i = 0; i < children.length; i += 1) {
+        const token = children[i]!
+        if (token.type === 'link_open') {
+          linkDepth += 1
+          const href = token.attrGet('href')
+          const fileInfo = typeof href === 'string' ? parseFileUri(href) : null
+          if (fileInfo) {
+            token.meta = { ...token.meta, fileLink: fileInfo }
+            // 自动链接 <file:///path/to/a.rs> 的文本与 href 相同，显示为文件名更清晰
+            const next = children[i + 1]
+            const after = children[i + 2]
+            if (
+              next &&
+              after &&
+              next.type === 'text' &&
+              after.type === 'link_close' &&
+              next.content.trim() === href
+            ) {
+              next.content = fileInfo.name
+            }
+          }
+          continue
+        }
+        if (token.type === 'link_close') {
+          linkDepth = Math.max(0, linkDepth - 1)
+          continue
+        }
+        if (token.type === 'code_inline' && linkDepth === 0) {
+          const fileInfo = inlineCodeFileInfo(token.content)
+          if (fileInfo) {
+            token.meta = { ...token.meta, fileLink: fileInfo }
+          }
+        }
+      }
+    }
+  })
 }
 
 md.renderer.rules['link_close'] = function (tokens, idx, options, env, renderer) {
@@ -508,6 +594,7 @@ md.use(strongCjkQuotePlugin)
 md.use(katexPlugin)
 md.use(prismPlugin)
 md.use(mermaidPlugin)
+md.use(fileLinksPlugin)
 
 const MARKDOWN_CACHE_SIZE = 256
 const MARKDOWN_CACHE_MAX_CHARS = 64 * 1024

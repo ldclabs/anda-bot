@@ -2926,5 +2926,26 @@
   },
   "mcpTriggerLastEvent": {
     "message": "آخر حدث $1"
+  },
+  "quoteMessage": {
+    "message": "اقتباس"
+  },
+  "sideQuestion": {
+    "message": "سؤال جانبي"
+  },
+  "selectionActions": {
+    "message": "إجراءات التحديد"
+  },
+  "quotedMessagesLabel": {
+    "message": "المقتطفات المقتبسة"
+  },
+  "removeQuote": {
+    "message": "إزالة الاقتباس"
+  },
+  "expandQuote": {
+    "message": "توسيع الاقتباس"
+  },
+  "collapseQuote": {
+    "message": "طي الاقتباس"
   }
 }

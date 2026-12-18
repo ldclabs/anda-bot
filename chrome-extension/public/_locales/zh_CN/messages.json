@@ -2926,5 +2926,26 @@
   },
   "mcpTriggerLastEvent": {
     "message": "最近事件 $1"
+  },
+  "quoteMessage": {
+    "message": "引用"
+  },
+  "sideQuestion": {
+    "message": "旁路提问"
+  },
+  "selectionActions": {
+    "message": "选中文本操作"
+  },
+  "quotedMessagesLabel": {
+    "message": "引用的对话内容"
+  },
+  "removeQuote": {
+    "message": "移除引用"
+  },
+  "expandQuote": {
+    "message": "展开引用"
+  },
+  "collapseQuote": {
+    "message": "收起引用"
   }
 }

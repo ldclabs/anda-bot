@@ -7,6 +7,7 @@ import { QuickPrompts } from '$lib/anda/client/quick-prompts.svelte'
 import { ResourceCache } from '$lib/anda/client/resources'
 import { VoiceSession } from '$lib/anda/client/voice-session.svelte'
 import { parsePromptCommand } from '$lib/anda/client/commands'
+import type { ComposerQuote } from '$lib/anda/chat/quotes'
 import { workspaceFromCliSource } from '$lib/anda/client/workspace'
 import { normalizeSettings } from '$lib/service-worker/settings'
 import { setClientPlatform } from '$lib/anda/client/platform'
@@ -122,18 +123,34 @@ export class DesktopClient extends EventTarget implements DaemonApi {
   private channelSwitchEpoch = 0
   private ephemeralWorkspace = $state<string | undefined>()
   private draftTimer?: ReturnType<typeof setTimeout>
-  private drafts = new Map<string, { text: string; attachments: ChatAttachment[] }>()
-  getDraft(source: string): { text: string; attachments: ChatAttachment[] } {
+  private drafts = new Map<
+    string,
+    { text: string; attachments: ChatAttachment[]; quotes?: ComposerQuote[] }
+  >()
+  getDraft(source: string): {
+    text: string
+    attachments: ChatAttachment[]
+    quotes?: ComposerQuote[]
+  } {
     return (
       this.drafts.get(source) || {
         text: this.preferences.drafts[source] || '',
-        attachments: []
+        attachments: [],
+        quotes: []
       }
     )
   }
-  saveDraft(source: string, draft: { text: string; attachments: ChatAttachment[] }): void {
+  saveDraft(
+    source: string,
+    draft: { text: string; attachments: ChatAttachment[]; quotes?: ComposerQuote[] }
+  ): void {
     const previous = this.drafts.get(source)
-    if (previous?.text === draft.text && previous.attachments === draft.attachments) return
+    if (
+      previous?.text === draft.text &&
+      previous.attachments === draft.attachments &&
+      previous.quotes === draft.quotes
+    )
+      return
     this.drafts.set(source, draft)
     if (draft.text) this.preferences.drafts[source] = draft.text
     else delete this.preferences.drafts[source]

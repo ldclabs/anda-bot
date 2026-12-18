@@ -2926,5 +2926,26 @@
   },
   "mcpTriggerLastEvent": {
     "message": "Последнее событие $1"
+  },
+  "quoteMessage": {
+    "message": "Цитировать"
+  },
+  "sideQuestion": {
+    "message": "Побочный вопрос"
+  },
+  "selectionActions": {
+    "message": "Действия с выделением"
+  },
+  "quotedMessagesLabel": {
+    "message": "Цитаты"
+  },
+  "removeQuote": {
+    "message": "Удалить цитату"
+  },
+  "expandQuote": {
+    "message": "Развернуть цитату"
+  },
+  "collapseQuote": {
+    "message": "Свернуть цитату"
   }
 }

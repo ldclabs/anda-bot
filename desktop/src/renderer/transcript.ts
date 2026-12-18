@@ -1,5 +1,6 @@
 import { toolCallStatus } from '$lib/anda/chat/tool-view'
 import type { ChatMessage, Json } from '$lib/anda/client/types'
+export { fileTarget, type FileTarget } from '$lib/utils/file-links'
 
 /** A file the agent changed during one turn, with the lines its edits touched. */
 export interface EditedFile {
@@ -76,50 +77,6 @@ export function workspaceRelative(path: string, workspace: string | undefined): 
   if (!workspace) return normalized
   const root = workspace.replace(/\\/g, '/').replace(/\/+$/, '')
   return normalized.startsWith(`${root}/`) ? normalized.slice(root.length + 1) : normalized
-}
-
-export interface FileTarget {
-  path: string
-  line?: number
-}
-
-// Bare file names count only with an extension people put in prose.
-const KNOWN_EXTENSIONS = new Set(
-  (
-    'c cc cfg conf cpp cs css csv go h hpp html ini java js json jsx kt lock log md mdx mjs ' +
-    'cjs mts cts php py rb rs scss sh sql svelte swift toml ts tsx txt vue xml yaml yml zsh'
-  ).split(' ')
-)
-const LINE_SUFFIX = /(?::(\d+)(?::\d+)?|#L(\d+)(?:-L?\d+)?)$/
-
-/**
- * A file named by inline code or a link in the transcript: `src/app.ts`,
- * `./a/b.rs:42`, `C:\repo\x.ts`, `README.md`. Anything with a scheme other
- * than `file:` (a web link), spaces, or call syntax is not one.
- */
-export function fileTarget(raw: string): FileTarget | null {
-  let text = raw.trim()
-  if (!text || text.length > 1024) return null
-  if (text.startsWith('file://')) {
-    try {
-      text = decodeURIComponent(new URL(text).pathname).replace(/^\/([A-Za-z]:\/)/, '$1')
-    } catch {
-      return null
-    }
-  } else if (/^[a-z][a-z0-9+.-]*:/i.test(text) && !/^[A-Za-z]:[\\/]/.test(text)) return null
-  const suffix = LINE_SUFFIX.exec(text)
-  const line = suffix ? Number(suffix[1] || suffix[2]) : undefined
-  if (suffix) text = text.slice(0, suffix.index)
-  if (!/^[\w@.+~:\\/-]+$/.test(text) || text.endsWith('/') || text.endsWith('\\')) return null
-  const name = text.split(/[\\/]/).at(-1) || ''
-  const extension = /\.([A-Za-z][A-Za-z0-9]{0,9})$/.exec(name)?.[1]?.toLowerCase()
-  const nested = /[\\/]/.test(text)
-  if (
-    nested ? !name || name === '.' || name === '..' : !extension || !KNOWN_EXTENSIONS.has(extension)
-  )
-    return null
-  if (nested && !extension && !/^\.?[\w-]+$/.test(name)) return null
-  return line ? { path: text, line } : { path: text }
 }
 
 /** The transcript as Markdown for the clipboard: who said what, in order. */

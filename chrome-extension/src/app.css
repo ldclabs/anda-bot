@@ -268,15 +268,15 @@
 
   /* 引用块 */
   .md-content blockquote {
-    margin: 1em 0;
-    padding: 0.8em 1em;
-    border-left: 4px solid var(--message-border, #dcdcdc);
-    background-color: var(--message-surface-strong, #f4f4f4);
-    border-radius: 0 0.25rem 0.25rem 0;
+    margin: 0.75em 0;
+    padding: 0.55em 0.9em;
+    border-left: 3px solid color-mix(in srgb, var(--message-border, #d4d4d4) 65%, #2563eb);
+    background-color: color-mix(in srgb, var(--message-text, #171717) 3.5%, transparent);
+    border-radius: 0.25rem 0.45rem 0.45rem 0.25rem;
   }
 
   .md-content blockquote p {
-    margin: 0.4em 0;
+    margin: 0.35em 0;
   }
 
   .md-content blockquote > :first-child {
@@ -288,16 +288,37 @@
   }
 
   .dark .md-content blockquote {
-    border-left-color: #4a4a4a;
-    background-color: #343434;
+    border-left-color: color-mix(in srgb, #60a5fa 60%, #4a4a4a);
+    background-color: color-mix(in srgb, #ffffff 5%, transparent);
+  }
+
+  /* 用户消息中的引用摘录 */
+  .chat-message-card-user .md-content blockquote {
+    margin: 0 0 0.55em 0;
+    padding: 0.45em 0.75em;
+    border-left: 3px solid color-mix(in srgb, #2563eb 62%, transparent);
+    background-color: color-mix(in srgb, #2563eb 6%, var(--message-bg, #ffffff));
+    color: color-mix(in srgb, var(--message-text, #171717) 84%, transparent);
+    font-size: 0.9em;
+    line-height: 1.5;
+  }
+
+  .chat-message-card-user .md-content blockquote:last-child {
+    margin-bottom: 0;
+  }
+
+  .dark .chat-message-card-user .md-content blockquote {
+    border-left-color: color-mix(in srgb, #60a5fa 70%, transparent);
+    background-color: color-mix(in srgb, #60a5fa 10%, var(--message-bg, #262626));
+    color: color-mix(in srgb, var(--message-text, #e8e8e2) 86%, transparent);
   }
 
   /* 行内代码 */
   .md-content code:not(pre code) {
-    background-color: var(--message-surface-strong, #f4f4f4);
-    color: #dc2626;
-    padding: 0.15em 0.35em;
-    border-radius: 0.25rem;
+    background-color: color-mix(in srgb, var(--message-text, #171717) 6.5%, transparent);
+    color: color-mix(in srgb, var(--message-text, #171717) 90%, #1e3a5f);
+    padding: 0.12em 0.36em;
+    border-radius: 0.3rem;
     font-size: 0.875em;
     font-family:
       'SF Mono', Monaco, 'Cascadia Code', 'Roboto Mono', Consolas, 'Courier New', monospace;
@@ -305,8 +326,175 @@
   }
 
   .dark .md-content code:not(pre code) {
-    background-color: #343434;
-    color: #fca5a5;
+    background-color: color-mix(in srgb, #ffffff 10%, transparent);
+    color: color-mix(in srgb, var(--message-text, #e8e8e2) 94%, #bfdbfe);
+  }
+
+  /* 文件链接（file:// 链接与文件路径行内代码） */
+  .md-content a.md-file-link,
+  .md-content code.md-file-link {
+    display: inline;
+    background-color: transparent;
+    color: #1d63b8;
+    padding: 0.06em 0.22em;
+    border-radius: 0.3rem;
+    font-family: inherit;
+    font-size: 0.96em;
+    font-weight: 500;
+    text-decoration: none;
+    cursor: pointer;
+    word-break: break-word;
+    transition:
+      background-color 140ms ease-out,
+      color 140ms ease-out;
+  }
+
+  .md-content a.md-file-link:hover,
+  .md-content code.md-file-link:hover {
+    background-color: color-mix(in srgb, #2563eb 10%, transparent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .md-content a.md-file-link:focus-visible,
+  .md-content code.md-file-link:focus-visible {
+    outline: 2px solid #2563eb;
+    outline-offset: 2px;
+  }
+
+  .md-content a.md-file-link code {
+    background: transparent;
+    color: inherit;
+    padding: 0;
+    font-family: inherit;
+    font-size: inherit;
+  }
+
+  .dark .md-content a.md-file-link,
+  .dark .md-content code.md-file-link {
+    background-color: transparent;
+    color: #60a5fa;
+  }
+
+  .dark .md-content a.md-file-link:hover,
+  .dark .md-content code.md-file-link:hover {
+    background-color: color-mix(in srgb, #60a5fa 14%, transparent);
+  }
+
+  .md-content .md-file-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1em;
+    height: 1em;
+    margin-inline-end: 0.26em;
+    vertical-align: -0.16em;
+    user-select: none;
+    color: currentColor;
+  }
+
+  .md-content .md-file-svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+
+  .md-content .md-file-icon[data-file-kind='rust'] {
+    color: #ea580c;
+  }
+  .md-content .md-file-icon[data-file-kind='ts'] {
+    color: #2563eb;
+  }
+  .md-content .md-file-icon[data-file-kind='js'] {
+    color: #ca8a04;
+  }
+  .md-content .md-file-icon[data-file-kind='svelte'] {
+    color: #ff3e00;
+  }
+  .md-content .md-file-icon[data-file-kind='vue'] {
+    color: #10b981;
+  }
+  .md-content .md-file-icon[data-file-kind='python'] {
+    color: #2563eb;
+  }
+  .md-content .md-file-icon[data-file-kind='go'] {
+    color: #0891b2;
+  }
+  .md-content .md-file-icon[data-file-kind='c'] {
+    color: #4f46e5;
+  }
+  .md-content .md-file-icon[data-file-kind='java'] {
+    color: #dc2626;
+  }
+  .md-content .md-file-icon[data-file-kind='html'] {
+    color: #ea580c;
+  }
+  .md-content .md-file-icon[data-file-kind='css'] {
+    color: #7c3aed;
+  }
+  .md-content .md-file-icon[data-file-kind='config'] {
+    color: #0d9488;
+  }
+  .md-content .md-file-icon[data-file-kind='markdown'] {
+    color: #475569;
+  }
+  .md-content .md-file-icon[data-file-kind='shell'] {
+    color: #059669;
+  }
+  .md-content .md-file-icon[data-file-kind='data'] {
+    color: #4f46e5;
+  }
+  .md-content .md-file-icon[data-file-kind='image'] {
+    color: #db2777;
+  }
+
+  .dark .md-content .md-file-icon[data-file-kind='rust'] {
+    color: #fb923c;
+  }
+  .dark .md-content .md-file-icon[data-file-kind='ts'] {
+    color: #60a5fa;
+  }
+  .dark .md-content .md-file-icon[data-file-kind='js'] {
+    color: #facc15;
+  }
+  .dark .md-content .md-file-icon[data-file-kind='svelte'] {
+    color: #ff6b4a;
+  }
+  .dark .md-content .md-file-icon[data-file-kind='vue'] {
+    color: #34d399;
+  }
+  .dark .md-content .md-file-icon[data-file-kind='python'] {
+    color: #60a5fa;
+  }
+  .dark .md-content .md-file-icon[data-file-kind='go'] {
+    color: #22d3ee;
+  }
+  .dark .md-content .md-file-icon[data-file-kind='c'] {
+    color: #818cf8;
+  }
+  .dark .md-content .md-file-icon[data-file-kind='java'] {
+    color: #f87171;
+  }
+  .dark .md-content .md-file-icon[data-file-kind='html'] {
+    color: #fb923c;
+  }
+  .dark .md-content .md-file-icon[data-file-kind='css'] {
+    color: #a78bfa;
+  }
+  .dark .md-content .md-file-icon[data-file-kind='config'] {
+    color: #2dd4bf;
+  }
+  .dark .md-content .md-file-icon[data-file-kind='markdown'] {
+    color: #94a3b8;
+  }
+  .dark .md-content .md-file-icon[data-file-kind='shell'] {
+    color: #34d399;
+  }
+  .dark .md-content .md-file-icon[data-file-kind='data'] {
+    color: #818cf8;
+  }
+  .dark .md-content .md-file-icon[data-file-kind='image'] {
+    color: #f472b6;
   }
 
   /* 代码块 */

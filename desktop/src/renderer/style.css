@@ -859,10 +859,17 @@ kbd {
     translate: 0 0;
   }
 }
-.transcript .md-content code.file-link {
+.transcript .md-content code.file-link:not(.md-file-link) {
   cursor: pointer;
   text-decoration: underline dotted;
   text-underline-offset: 3px;
+}
+.main-column .chat-selection-toolbar {
+  --message-bg: var(--desk-input);
+  --message-surface-hover: var(--desk-hover);
+  --message-border: var(--desk-border);
+  --message-text: var(--desk-text);
+  --message-muted: var(--desk-muted);
 }
 .history-button {
   display: block;

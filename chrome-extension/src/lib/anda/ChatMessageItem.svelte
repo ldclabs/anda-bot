@@ -38,7 +38,9 @@
   import { copyCodeFromClick, enhanceCodeBlocks } from '$lib/anda/chat/code-blocks'
   import { transcriptEntrances } from '$lib/anda/chat/entrance'
   import { isProcessStep } from '$lib/anda/chat/message-display'
+  import { extractSelectionQuote } from '$lib/anda/chat/quotes'
   import { base64ToBytes } from '$lib/utils/base64'
+  import type { FileTarget } from '$lib/utils/file-links'
   import { escapeHtml, formatFileSize, formatTimestamp } from '$lib/utils/format'
   import { getMessage } from '$lib/i18n'
   import { buttonClass, cardClass, cardContentClass } from '$lib/anda/ui'
@@ -57,6 +59,7 @@
     LoaderCircle,
     MoreHorizontal,
     Plus,
+    Quote,
     ShieldCheck,
     Terminal
   } from '@lucide/svelte'
@@ -67,13 +70,17 @@
     dockedActionId,
     memoryActivity,
     quickPromptActive = false,
-    onToggleQuickPrompt
+    onToggleQuickPrompt,
+    onQuote,
+    onOpenFile
   }: {
     message: ChatMessage
     dockedActionId?: string
     memoryActivity?: Activity
     quickPromptActive?: boolean
     onToggleQuickPrompt?: (text: string) => Promise<void> | void
+    onQuote?: (text: string) => void
+    onOpenFile?: (target: FileTarget) => void
   } = $props()
 
   // A message that just arrived enters (once, see chat/entrance.ts); the class
@@ -195,6 +202,46 @@
   function toggleQuickPrompt() {
     quickPromptPopped = !quickPromptActive
     void onToggleQuickPrompt?.(mainText)
+  }
+
+  function quoteMessage() {
+    if (!onQuote || !mainText) return
+    const selected = contentElement
+      ? extractSelectionQuote(window.getSelection(), [contentElement])?.text
+      : ''
+    if (selected) {
+      try {
+        window.getSelection()?.removeAllRanges()
+      } catch {
+        // Ignore selection API errors in restricted contexts.
+      }
+    }
+    onQuote(selected || mainText)
+  }
+
+  function handleContentClick(event: MouseEvent) {
+    if (copyCodeFromClick(event)) return
+    if (window.getSelection()?.toString().trim()) return
+    const fileElement = (event.target as Element | null)?.closest?.<HTMLElement>('.md-file-link')
+    const path = fileElement?.dataset.filePath
+    if (!path) return
+    event.preventDefault()
+    event.stopPropagation()
+    const lineNum = Number(fileElement.dataset.fileLine || '')
+    const target: FileTarget = Number.isFinite(lineNum) && lineNum > 0 ? { path, line: lineNum } : { path }
+    if (onOpenFile) {
+      onOpenFile(target)
+      return
+    }
+    const copyText = target.line ? `${target.path}:${target.line}` : target.path
+    void navigator.clipboard
+      ?.writeText(copyText)
+      .then(() => {
+        copyFeedback = 'copied'
+        clearTimeout(feedbackTimer)
+        feedbackTimer = window.setTimeout(() => (copyFeedback = ''), 1600)
+      })
+      .catch(() => {})
   }
 
   function printableAttachmentHtml(): string {
@@ -508,7 +555,7 @@
             bind:this={contentElement}
             dir="auto"
             class="md-content w-full min-w-0 text-pretty wrap-break-word"
-            onclick={copyCodeFromClick}
+            onclick={handleContentClick}
           >
             {@html html}
           </div>
@@ -751,6 +798,18 @@
             <Copy class="size-3.5" />
           {/if}
         </button>
+        {#if onQuote}
+          <button
+            type="button"
+            class={messageActionButtonClass}
+            aria-label={getMessage('quoteMessage')}
+            title={getMessage('quoteMessage')}
+            onmousedown={(event) => event.preventDefault()}
+            onclick={quoteMessage}
+          >
+            <Quote class="size-3.5" />
+          </button>
+        {/if}
       {/if}
       {#if canToggleQuickPrompt}
         <button

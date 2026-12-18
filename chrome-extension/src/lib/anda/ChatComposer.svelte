@@ -12,10 +12,12 @@
     VoiceRecordingInput
   } from '$lib/anda/client/types'
   import type { PromptDraftRequest } from '$lib/anda/prompt-draft'
+  import type { ComposerQuote, ComposerQuoteRequest } from '$lib/anda/chat/quotes'
 
   export interface ComposerSubmitPayload {
     text: string
     attachments: ChatAttachment[]
+    quotes?: ComposerQuote[]
   }
 
   interface ApprovalModeOption {
@@ -47,6 +49,8 @@
 
 <script lang="ts">
   import AttachmentList from '$lib/anda/composer/AttachmentList.svelte'
+  import QuoteList from '$lib/anda/composer/QuoteList.svelte'
+  import { applyQuoteToDraft, formatQuotedPrompt } from '$lib/anda/chat/quotes'
   import { prefersReducedMotion } from '$lib/anda/chat/entrance'
   import { fileToAttachment } from '$lib/anda/composer/attachments'
   import McpResourcePicker, {
@@ -130,6 +134,7 @@
     submitKeyMode = 'enter',
     incomingAttachment = null,
     incomingDraft = null,
+    incomingQuote = null,
     initialDraft,
     onDraftChange,
     skillsRevision = 0,
@@ -168,6 +173,7 @@
     onMemoryModeChange?: (mode: MemoryMode) => void
     incomingAttachment?: ChatAttachment | null
     incomingDraft?: PromptDraftRequest | null
+    incomingQuote?: ComposerQuoteRequest | null
     initialDraft?: ComposerSubmitPayload
     onDraftChange?: (draft: ComposerSubmitPayload) => void
     skillsRevision?: number
@@ -180,8 +186,9 @@
 
   let text = $state(untrack(() => initialDraft?.text || ''))
   let attachments = $state<ChatAttachment[]>(untrack(() => initialDraft?.attachments || []))
+  let quotes = $state<ComposerQuote[]>(untrack(() => initialDraft?.quotes || []))
   $effect(() => {
-    const draft = { text, attachments }
+    const draft = { text, attachments, quotes }
     untrack(() => onDraftChange?.(draft))
   })
   let attachmentError = $state('')
@@ -224,6 +231,7 @@
   let clearQuickPromptsOpen = $state(false)
   let lastIncomingAttachmentId = ''
   let lastIncomingDraftId = ''
+  let lastIncomingQuoteId = ''
   let shellElement: HTMLDivElement | null = $state(null)
   let sendButton: HTMLButtonElement | null = $state(null)
   // A sent draft lifts off the box while a ring spreads from the send button.
@@ -240,7 +248,10 @@
   let dragDepth = 0
   let draggingFiles = $state(false)
 
-  const hasDraft = $derived(Boolean(text.trim()) || attachments.length > 0)
+  const composedText = $derived(formatQuotedPrompt(text, quotes))
+  const hasDraft = $derived(
+    Boolean(text.trim()) || attachments.length > 0 || quotes.length > 0
+  )
   const memoryEnabled = $derived(memoryMode !== 'off')
   const memoryActionLabel = $derived(
     memoryEnabled ? getMessage('memoryModeDisable') : getMessage('memoryModeEnable')
@@ -252,7 +263,7 @@
         ? getMessage('memoryModeReadOnlyDescription')
         : getMessage('memoryModeOnDescription')
   )
-  const draftCommand = $derived(parsePromptCommand(text))
+  const draftCommand = $derived(parsePromptCommand(composedText))
   const draftBypassesSending = $derived(isImmediatePromptCommand(draftCommand))
   const canSend = $derived(
     hasDraft && !disabled && !preparingAttachments && (!sending || draftBypassesSending)
@@ -385,7 +396,31 @@
     lastIncomingDraftId = draft.id
     text = draft.text
     attachments = []
+    quotes = []
     attachmentError = ''
+    promptCommandDismissedKey = ''
+    caretIndex = text.length
+    if (inputMode === 'voice') {
+      void recorder.cancel()
+      inputMode = 'text'
+    }
+    void tick().then(() => {
+      resizeTextarea()
+      textareaElement?.focus()
+      textareaElement?.setSelectionRange(text.length, text.length)
+      updateTextareaCaret()
+    })
+  })
+
+  $effect(() => {
+    const request = incomingQuote
+    if (!request || request.id === lastIncomingQuoteId) {
+      return
+    }
+    lastIncomingQuoteId = request.id
+    const applied = applyQuoteToDraft(quotes, text, request)
+    quotes = applied.quotes
+    text = applied.text
     promptCommandDismissedKey = ''
     caretIndex = text.length
     if (inputMode === 'voice') {
@@ -686,7 +721,7 @@
       return
     }
     const payload: ComposerSubmitPayload = {
-      text: text.trim(),
+      text: formatQuotedPrompt(text, quotes),
       attachments
     }
     launch(payload.text)
@@ -694,8 +729,10 @@
     // the daemon) and the draft lingering in the box reads as "not sent".
     const draftText = text
     const draftAttachments = attachments
+    const draftQuotes = quotes
     text = ''
     attachments = []
+    quotes = []
     attachmentError = ''
     inputMode = 'text'
     promptCommandDismissedKey = ''
@@ -707,9 +744,10 @@
     } catch (_error) {
       // The send never reached the daemon; restore the draft for a retry
       // unless the user has already started typing something new.
-      if (!text.trim() && attachments.length === 0) {
+      if (!text.trim() && attachments.length === 0 && quotes.length === 0) {
         text = draftText
         attachments = draftAttachments
+        quotes = draftQuotes
         await tick()
         resizeTextarea()
       }
@@ -766,6 +804,19 @@
 
   function handleKeydown(event: KeyboardEvent) {
     if (handlePromptCommandKeydown(event)) {
+      return
+    }
+    if (
+      event.key === 'Backspace' &&
+      !text &&
+      quotes.length > 0 &&
+      !event.isComposing &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey
+    ) {
+      event.preventDefault()
+      quotes = quotes.slice(0, -1)
       return
     }
     if (isSubmitEvent(event)) {
@@ -875,6 +926,11 @@
 
   function removeAttachment(id: string) {
     attachments = attachments.filter((attachment) => attachment.id !== id)
+  }
+
+  function removeQuote(id: string) {
+    quotes = quotes.filter((quote) => quote.id !== id)
+    void tick().then(() => textareaElement?.focus())
   }
 
   let resourcePickerOpen = $state(false)
@@ -1051,6 +1107,7 @@
           {/if}
         </div>
       {/if}
+      <QuoteList {quotes} onRemove={removeQuote} />
       <div class="prompt-input-wrap">
         {#if promptCommandPanelOpen}
           <PromptCommandPanel
