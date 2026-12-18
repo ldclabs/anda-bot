@@ -21,6 +21,8 @@ code_mode:
 
 脚本可导入 `json`、`re`、`math`、`datetime`、`collections`、`functools`、`itertools`、`operator` 和 `heapq`。不提供 `datetime.strptime`；工作进程内的本地时间可能是 UTC，请显式指定时区。文件、网络和消息操作使用当前会话获准的宿主工具。
 
+在脚本外发现工具。已知工具名时，用 `tools_select` 一次获取多个工具的参数定义，再在 Python 中用 `tools[name](**kwargs)` 调用。调用失败会抛出 `ToolError`，可从 `error.data` 查看修复提示或部分结果。多文件补丁在写入过程中失败时，先检查 `error.data["changes"]` 中每个文件的应用状态并核对文件内容，再决定如何重试。
+
 如果你在 Code Mode 运行期间停止任务，或者运行中断，Anda 会在会话继续时报告已完成和结果不确定的工具调用，并等你回复后再调用工具。
 
 在 `request_approval` 模式下，修改脚本库或主动发送 IM 消息需要确认。`on_risk` 模式也会对跨会话发送和带附件的发送请求确认。使用 `parallel` 时可以分别批准或拒绝每个已展示的目标。下面的 `code_exec` 示例统计任务 42 的失败次数。

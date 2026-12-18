@@ -103,9 +103,6 @@ pub(super) struct Session {
     // Mirrors CompletionRunner::is_idle of this session's runner; the runner
     // is owned by the session task, so the idle monitor reads this flag.
     pub(super) runner_idle: AtomicBool,
-    // Set when a shell command remains running in the background so the runner
-    // co-loads `shell_session` on demand without inflating cold sessions.
-    pub(super) shell_session_needed: AtomicBool,
     pub(super) formation_context: Option<InputContext>,
 }
 
@@ -158,6 +155,11 @@ impl SessionRequestMeta {
 
     pub fn get(&self) -> RequestMeta {
         self.meta.read().clone()
+    }
+
+    pub(super) fn is_external_user(&self) -> bool {
+        use crate::util::request_meta::{keys, request_meta_extra_as};
+        request_meta_extra_as::<bool>(&self.meta.read(), keys::EXTERNAL_USER).unwrap_or(false)
     }
 
     pub(crate) fn set_approval_mode(&self, mode: crate::engine::action::ApprovalMode) {
@@ -635,11 +637,11 @@ impl ToolHook<CommandArgs, CommandOutput> for Session {
 
     async fn after_tool_call(
         &self,
-        _ctx: &BaseCtx,
+        ctx: &BaseCtx,
         output: ToolOutput<CommandOutput>,
     ) -> Result<ToolOutput<CommandOutput>, BoxError> {
-        if output.output.state == CommandState::Running {
-            self.shell_session_needed.store(true, Ordering::SeqCst);
+        if output.output.state == CommandState::Running || output.output.omitted_bytes > 0 {
+            super::catalog::activate_shell_session(ctx);
         }
         Ok(output)
     }
@@ -650,7 +652,6 @@ impl ToolHook<CommandArgs, CommandOutput> for Session {
 #[async_trait]
 impl ToolHook<ExecArgs, ExecOutput> for Session {
     async fn on_background_start(&self, ctx: &BaseCtx, handle: BackgroundHandle, _args: &ExecArgs) {
-        self.shell_session_needed.store(true, Ordering::SeqCst);
         let task_id = handle.task_id();
         self.background_tasks.write().insert(
             task_id.to_string(),
@@ -821,7 +822,6 @@ mod tests {
             finish_when_idle: AtomicBool::new(false),
             idle_wake: tokio::sync::Notify::new(),
             runner_idle: AtomicBool::new(false),
-            shell_session_needed: AtomicBool::new(false),
             formation_context: None,
         };
 
@@ -928,7 +928,6 @@ mod tests {
             finish_when_idle: AtomicBool::new(false),
             idle_wake: tokio::sync::Notify::new(),
             runner_idle: AtomicBool::new(true),
-            shell_session_needed: AtomicBool::new(false),
             formation_context: Some(InputContext {
                 counterparty: Some("user".to_string()),
                 agent: Some("anda_bot".to_string()),

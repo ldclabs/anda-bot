@@ -6,19 +6,57 @@
 //! consistently across `ctx.definitions`, `ctx.tool_groups`, `tools_search`,
 //! `tools_select`, `tools_groups`, and `CompletionRunner`.
 
-use anda_core::{StateFeatures, ToolProvider};
-use anda_engine::context::{BaseCtx, RequestCatalog};
-use std::sync::Arc;
+use anda_core::{AgentContext, CompletionRequest, StateFeatures, ToolProvider};
+use anda_engine::context::{AgentCtx, BaseCtx, RequestCatalog};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
-use super::{AndaBot, memory_policy::MemoryPolicy, session::SessionRequestMeta};
+use super::{
+    AndaBot, SHELL_SESSION_NAME, memory_policy::MemoryPolicy, session::SessionRequestMeta,
+};
 use crate::{
-    brain,
+    brain, cron,
     engine::{
         ActionsTool, CreateEventTriggerTool, ListMcpEventsTool, ManageEventTriggerTool,
         ManageMcpServerTool, McpConnectTool, McpServerTool, SkillLibrary,
     },
     util::request_meta::{keys, request_meta_extra_as},
 };
+
+/// The runner executes pending calls and prepares the next model request
+/// inside the same next(). Keep the definition in the runner and let its
+/// catalog expose it as soon as the shell hook reports a task or a log.
+#[derive(Clone, Default)]
+struct ShellSessionReady(Arc<AtomicBool>);
+
+pub(super) fn defer_shell_session(ctx: &AgentCtx, req: &mut CompletionRequest) {
+    if req.tools.iter().any(|def| def.name == SHELL_SESSION_NAME) {
+        return;
+    }
+    req.tools
+        .extend(ctx.tool_definitions(Some(&[SHELL_SESSION_NAME.into()])));
+    ctx.base.set_state(ShellSessionReady::default());
+}
+
+pub(super) fn activate_shell_session(ctx: &BaseCtx) {
+    if ctx.agent == AndaBot::NAME
+        && let Some(ready) = ctx.get_state::<ShellSessionReady>()
+    {
+        ready.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Only defer the root runner's automatic offer. Explicit discovery, nested
+/// agents' tool lists and permission checks keep their normal behavior.
+pub(crate) fn shell_session_deferred(ctx: &BaseCtx, name: &str) -> bool {
+    name == SHELL_SESSION_NAME
+        && ctx.agent == AndaBot::NAME
+        && ctx
+            .get_state::<ShellSessionReady>()
+            .is_some_and(|ready| !ready.0.load(Ordering::Relaxed))
+}
 
 /// Tools registered in the engine only for client/control-plane APIs (or self
 /// recursion) that should never appear in the LLM's tool catalog, discovery,
@@ -38,6 +76,11 @@ fn is_external_user_blocked_tool(lowercase_name: &str) -> bool {
         || matches!(
             lowercase_name,
             SkillLibrary::NAME
+                | cron::CreateCronTool::NAME
+                | cron::UpdateCronJobTool::NAME
+                | cron::ManageCronJobTool::NAME
+                | cron::ListCronJobsTool::NAME
+                | cron::ListCronRunsTool::NAME
                 | ListMcpEventsTool::NAME
                 | CreateEventTriggerTool::NAME
                 | ManageEventTriggerTool::NAME
@@ -47,14 +90,13 @@ fn is_external_user_blocked_tool(lowercase_name: &str) -> bool {
         )
 }
 
-fn is_external_user(ctx: &BaseCtx) -> bool {
+pub(super) fn is_external_user(ctx: &BaseCtx) -> bool {
     // Either the live request or the session it joined: an IM thread can carry
     // both the owner and external senders.
-    let session_external = ctx.get_state::<SessionRequestMeta>().is_some_and(|state| {
-        request_meta_extra_as::<bool>(&state.get(), keys::EXTERNAL_USER).unwrap_or(false)
-    });
-    session_external
-        || request_meta_extra_as::<bool>(ctx.meta(), keys::EXTERNAL_USER).unwrap_or(false)
+    request_meta_extra_as::<bool>(ctx.meta(), keys::EXTERNAL_USER).unwrap_or(false)
+        || ctx
+            .get_state::<SessionRequestMeta>()
+            .is_some_and(|state| state.is_external_user())
 }
 
 /// Single source of truth for whether `name` is visible/callable to the model
@@ -68,7 +110,7 @@ pub(crate) fn is_model_tool_visible(ctx: &BaseCtx, name: &str) -> bool {
     if !MemoryPolicy::current(ctx).allows_tool(&lowercase) {
         return false;
     }
-    if is_external_user(ctx) && is_external_user_blocked_tool(&lowercase) {
+    if is_external_user_blocked_tool(&lowercase) && is_external_user(ctx) {
         return false;
     }
     true
@@ -85,6 +127,10 @@ impl RequestCatalog for BotToolCatalog {
     }
 
     fn visible(&self, ctx: &BaseCtx, name: &str) -> bool {
+        !shell_session_deferred(ctx, name) && is_model_tool_visible(ctx, name)
+    }
+
+    fn executable(&self, ctx: &BaseCtx, name: &str) -> bool {
         is_model_tool_visible(ctx, name)
     }
 }
@@ -118,6 +164,18 @@ mod tests {
         assert!(!is_model_tool_visible(&ctx.base, SkillLibrary::NAME));
         assert!(!is_model_tool_visible(&ctx.base, "brain_attention"));
         assert!(!is_model_tool_visible(&ctx.base, "create_cron_job"));
+        for name in [
+            "create_event_trigger",
+            "manage_event_trigger",
+            "SA_review",
+            "subagents_manager",
+            "image_understanding",
+        ] {
+            assert!(!is_model_tool_visible(&ctx.base, name), "{name}");
+        }
+        for name in ["list_cron_jobs", "tools_select", "tools_call", "read_file"] {
+            assert!(is_model_tool_visible(&ctx.base, name), "{name}");
+        }
 
         ctx.base.set_state(MemoryPolicy::new(MemoryMode::Off));
         assert!(!is_model_tool_visible(&ctx.base, brain::Client::NAME));
@@ -153,6 +211,15 @@ mod tests {
         assert!(!is_model_tool_visible(&ctx.base, "brain_attention"));
         assert!(!is_model_tool_visible(&ctx.base, ListMcpEventsTool::NAME));
         assert!(!is_model_tool_visible(&ctx.base, ManageMcpServerTool::NAME));
+        for name in [
+            "create_cron_job",
+            "update_cron_job",
+            "manage_cron_job",
+            "list_cron_jobs",
+            "list_cron_runs",
+        ] {
+            assert!(!is_model_tool_visible(&ctx.base, name), "{name}");
+        }
         assert!(is_model_tool_visible(&ctx.base, brain::Client::NAME));
 
         // Even if SessionRequestMeta is later overwritten without EXTERNAL_USER,

@@ -38,7 +38,7 @@ pub(crate) enum ApprovalMode {
 }
 
 impl ApprovalMode {
-    pub(crate) fn from_meta(meta: &RequestMeta) -> Self {
+    pub(super) fn from_meta(meta: &RequestMeta) -> Self {
         match meta
             .get_extra_as::<String>(keys::APPROVAL_MODE)
             .unwrap_or_default()

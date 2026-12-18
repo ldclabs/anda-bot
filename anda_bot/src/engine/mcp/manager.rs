@@ -932,18 +932,16 @@ impl McpManager {
         }
     }
 
-    /// Up to `limit` tools of `server_id` (sorted deterministically) that may
-    /// run unattended without asking under `mode` and `external_user`. Used to
-    /// preload source-server tools when an MCP event trigger runs without
-    /// mutating pinned review state.
+    /// Prefer recently used tools of the triggering server. Only preload
+    /// complete schemas that fit and can run unattended, without pinning them.
     pub(crate) fn unattended_server_tools(
         &self,
         server_id: &str,
         mode: crate::engine::ApprovalMode,
         external_user: bool,
-        limit: usize,
+        preferred: &[String],
     ) -> Vec<String> {
-        if limit == 0 || server_id.trim().is_empty() {
+        if server_id.trim().is_empty() {
             return Vec::new();
         }
         let mut routes: Vec<McpToolRoute> = self
@@ -953,8 +951,15 @@ impl McpManager {
             .into_iter()
             .filter(|route| route.server_id == server_id)
             .collect();
-        routes.sort_by(|a, b| a.name.cmp(&b.name));
+        routes.sort_by_cached_key(|route| {
+            let rank = preferred
+                .iter()
+                .position(|name| name == &route.name)
+                .unwrap_or(usize::MAX);
+            (rank, route.name.clone())
+        });
 
+        let mut remaining = super::PRELOAD_BYTES;
         let mut allowed = Vec::new();
         for route in routes {
             let policy = self.tool_policy(&route.server_id, &route.remote_name);
@@ -978,13 +983,15 @@ impl McpManager {
                 mode,
                 reviewed,
                 super::gate::read_only(&route),
-            ) {
+            ) && super::fits_preload_budget(&mut remaining, &route.definition)
+            {
                 allowed.push(route.name);
-                if allowed.len() >= limit {
+                if allowed.len() == 6 {
                     break;
                 }
             }
         }
+        allowed.sort_unstable();
         allowed
     }
 
@@ -3834,8 +3841,12 @@ mod tests {
             .unwrap();
 
         // Under OnRisk (default MCP event mode), only reviewed read-only tools not marked `ask` run unattended.
-        let tools =
-            manager.unattended_server_tools("mock", crate::engine::ApprovalMode::OnRisk, false, 6);
+        let tools = manager.unattended_server_tools(
+            "mock",
+            crate::engine::ApprovalMode::OnRisk,
+            false,
+            &[],
+        );
         assert_eq!(tools.len(), 1);
         assert!(tools[0].ends_with("echo"), "{tools:?}");
 
@@ -3844,8 +3855,12 @@ mod tests {
         manager.inner.state.update("mock", |state| {
             state.reviewed_at = None;
         });
-        let _ =
-            manager.unattended_server_tools("mock", crate::engine::ApprovalMode::OnRisk, false, 6);
+        let _ = manager.unattended_server_tools(
+            "mock",
+            crate::engine::ApprovalMode::OnRisk,
+            false,
+            &[],
+        );
         assert!(
             manager
                 .inner
@@ -3861,14 +3876,14 @@ mod tests {
         });
         assert!(
             manager
-                .unattended_server_tools("mock", crate::engine::ApprovalMode::OnRisk, false, 6)
+                .unattended_server_tools("mock", crate::engine::ApprovalMode::OnRisk, false, &[])
                 .is_empty()
         );
 
         // External users are blocked unless the server opts in.
         assert!(
             manager
-                .unattended_server_tools("mock", crate::engine::ApprovalMode::OnRisk, true, 6)
+                .unattended_server_tools("mock", crate::engine::ApprovalMode::OnRisk, true, &[])
                 .is_empty()
         );
 
@@ -3879,7 +3894,7 @@ mod tests {
                     "mock",
                     crate::engine::ApprovalMode::RequestApproval,
                     false,
-                    6
+                    &[]
                 )
                 .is_empty()
         );

@@ -97,6 +97,41 @@ impl Tool<BaseCtx> for RecordedSend {
         Ok(ToolOutput::new(json!({"result":{"sent":target}})))
     }
 }
+
+struct PartialPatch;
+impl Tool<BaseCtx> for PartialPatch {
+    type Args = Value;
+    type Output = Value;
+    fn name(&self) -> String {
+        crate::engine::agent::APPLY_PATCH_NAME.into()
+    }
+    fn description(&self) -> String {
+        "Patch fixture".into()
+    }
+    fn definition(&self) -> FunctionDefinition {
+        FunctionDefinition {
+            name: self.name(),
+            description: self.description(),
+            parameters: schema(json!({"patch":{"type":"string"}})),
+            strict: Some(true),
+        }
+    }
+    async fn call(
+        &self,
+        _: BaseCtx,
+        _: Value,
+        _: Vec<Resource>,
+    ) -> Result<ToolOutput<Value>, BoxError> {
+        Ok(ToolOutput {
+            is_error: Some(true),
+            ..ToolOutput::new(json!({
+                "changes":[{"path":"first","applied":true},{"path":"second","applied":false}],
+                "diff":"preview", "error":"second file changed"
+            }))
+        })
+    }
+}
+
 impl Fixture {
     async fn open(home: &Path) -> Self {
         let owner = Principal::anonymous();
@@ -114,6 +149,8 @@ impl Fixture {
             .register_tool(Arc::new(CronRuns(calls.clone())))
             .unwrap()
             .register_tool(Arc::new(RecordedSend))
+            .unwrap()
+            .register_tool(Arc::new(PartialPatch))
             .unwrap();
         for name in [EXEC, REGISTER, LIST] {
             let tool = mode.tool(name);
@@ -159,6 +196,33 @@ impl Fixture {
             .take()
             .unwrap()
     }
+}
+
+#[tokio::test]
+async fn code_mode_reports_only_unapplied_paths_for_a_targeted_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let bot = Fixture::open(dir.path()).await;
+    let code = r#"try:
+    tools.apply_patch(patch="fixture")
+except ToolError as error:
+    return [item['path'] for item in error.data['changes'] if not item['applied']]"#;
+    let result = bot.call(EXEC, json!({"code":code}), None).await;
+    assert_eq!(
+        result.output["result"]["value"],
+        json!(["second"]),
+        "{result:?}"
+    );
+    assert_eq!(result.tools_usage["apply_patch"].requests, 1);
+    let result = bot
+        .call(EXEC, json!({"code":"tools.tools_groups(query='')"}), None)
+        .await;
+    assert_eq!(result.output["error"]["code"], "scope_denied");
+    assert!(
+        result.output["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("outside code_exec")
+    );
 }
 
 const SOURCE: &str = "def cron_failure_count(job_id: int, recent: int = 20) -> int:\n    \"\"\"Count recent failed cron runs.\"\"\"\n    page = tools.list_cron_runs(job_id=job_id, cursor=None, limit=recent)\n    return sum('error' in run for run in page['result'])";
@@ -837,6 +901,7 @@ async fn code_mode_interfaces_describe_builtin_return_shapes() {
     for (name, expected_fragment) in [
         ("shell", "out.get('stdout')"),
         ("edit_file", "out['replacements']"),
+        ("apply_patch", "ToolError.data['changes']"),
         ("recall_memory", "recalled memory"),
         ("skills_list", "out['skills']"),
         ("mcp_resources", "out.get('contents')"),
@@ -847,13 +912,14 @@ async fn code_mode_interfaces_describe_builtin_return_shapes() {
         let def = FunctionDefinition {
             name: name.to_string(),
             description: String::new(),
-            parameters: json!({"type": "object", "properties": {"x": {"type": "string"}}}),
+            parameters: json!({"type": "object", "properties": {"from": {"type": "string"}}}),
             strict: Some(true),
         };
         let hint = bot
             .mode
             .interface(&bot.ctx.base, &def)
             .expect("builtin tool should produce Python interface hint");
+        assert!(hint.contains("(**kwargs)") && !hint.contains("from="));
         assert!(
             hint.contains(expected_fragment),
             "expected {expected_fragment:?} in {hint:?}"

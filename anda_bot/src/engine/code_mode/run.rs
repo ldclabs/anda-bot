@@ -971,7 +971,15 @@ impl WorkerRun {
         site: CallSite,
     ) -> Result<Value, Failure> {
         let name = name.to_ascii_lowercase();
-        if !super::script_callable(&name) || !dispatch.permits(ctx, &name) {
+        if !super::script_callable(&name) {
+            return Err(Failure::new(
+                "scope_denied",
+                format!(
+                    "Call {name} outside code_exec. In Python, invoke the target directly with tools[name](**kwargs)."
+                ),
+            ));
+        }
+        if !dispatch.permits(ctx, &name) {
             return Err(Failure::new(
                 "scope_denied",
                 "tool is not permitted in this script",
@@ -1025,6 +1033,18 @@ impl WorkerRun {
         }
         let error = &output.output["error"];
         if output.is_error == Some(true) || !error.is_null() {
+            let mut data =
+                json!({"details":error.get("data"),"partial_result":output.output.get("result")});
+            if let Some(hint) = error.get("hint") {
+                data["hint"] = hint.clone();
+            }
+            // A multi-file patch can fail after earlier writes committed.
+            // Preserve each path's applied flag without echoing the full diff.
+            if name == crate::engine::agent::APPLY_PATCH_NAME
+                && let Some(changes) = output.output.get("changes")
+            {
+                data["changes"] = changes.clone();
+            }
             return Err(Failure {
                 code: error["code"].as_str().unwrap_or("tool_error").into(),
                 message: error["message"]
@@ -1033,7 +1053,7 @@ impl WorkerRun {
                     .or_else(|| output.output.as_str())
                     .unwrap_or("tool failed")
                     .into(),
-                data: json!({"details":error.get("data"),"partial_result":output.output.get("result")}),
+                data,
             });
         }
         if name.starts_with("script__") {

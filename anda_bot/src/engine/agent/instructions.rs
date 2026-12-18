@@ -7,7 +7,7 @@ use anda_engine::context::AgentCtx;
 use jiff::{Timestamp, tz::TimeZone};
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{AndaBot, catalog::is_model_tool_visible, project_instructions::ProjectInstructions};
+use super::{AndaBot, project_instructions::ProjectInstructions};
 
 static SELF_INSTRUCTIONS: &str = include_str!("../../../assets/SelfInstructions.md");
 #[cfg(feature = "code-mode")]
@@ -27,7 +27,7 @@ pub(super) struct SystemInstructionSections<'a> {
 
 pub(super) fn render_system_instructions(sections: SystemInstructionSections<'_>) -> String {
     format!(
-        "{ins}\n\n---\n\n# Runtime Context\n\n## Self Knowledge\n{knowledge}\n\n## Available Callable Names\nNames only; schemas are intentionally omitted here. Use `tools_search` or `tools_select` (by exact names or `{{\"group\": \"<group_id>\"}}`) to load missing schemas before calling.\n{tools}\n\n## Environment\n- home: {home}\n- current workspace (authoritative): {workspace}\n\nUse the current workspace for filesystem and shell operations. Workspace paths in history are historical unless the user explicitly selects them.\n{project}\n## User Profile\n{user_profile}\n\n## Current Datetime: {local_date}",
+        "{ins}\n\n---\n\n# Runtime Context\n\n## Self Knowledge\n{knowledge}\n\n## Available Callable Names\n{tools}\n\n## Environment\n- home: {home}\n- current workspace (authoritative): {workspace}\n\nUse the current workspace for filesystem and shell operations. Workspace paths in history are historical unless the user explicitly selects them.\n{project}\n## User Profile\n{user_profile}\n\n## Current Datetime: {local_date}",
         ins = SELF_INSTRUCTIONS.trim(),
         knowledge = sections.self_knowledge,
         tools = format_available_tools(sections.available_tools, sections.tool_groups),
@@ -48,7 +48,7 @@ fn format_available_tools(available_tools: &[String], tool_groups: &[ToolGroup])
         .iter()
         .any(|s| s == crate::engine::code_mode::EXEC);
 
-    let mut non_script_names = BTreeSet::new();
+    let mut names = BTreeMap::new();
     #[cfg(feature = "code-mode")]
     let mut saved_scripts = BTreeSet::new();
 
@@ -58,65 +58,43 @@ fn format_available_tools(available_tools: &[String], tool_groups: &[ToolGroup])
             saved_scripts.insert(name.as_str());
             continue;
         }
-        non_script_names.insert(name.as_str());
+        names.insert(name.to_ascii_lowercase(), name.as_str());
     }
 
-    #[allow(unused_mut)]
-    let mut directory = if non_script_names.is_empty() {
-        "none".to_string()
-    } else if tool_groups.is_empty() {
-        non_script_names
-            .iter()
-            .copied()
-            .collect::<Vec<_>>()
-            .join(", ")
-    } else {
-        let mut grouped: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        let mut assigned = BTreeSet::new();
-        for group in tool_groups {
-            for member in &group.members {
-                if let Some(&exact) = non_script_names
-                    .iter()
-                    .find(|name| name.eq_ignore_ascii_case(member))
-                {
-                    grouped.entry(group.id.as_str()).or_default().insert(exact);
-                    assigned.insert(exact);
-                }
+    let mut grouped: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for group in tool_groups {
+        for member in &group.members {
+            if let Some(name) = names.remove(&member.to_ascii_lowercase()) {
+                grouped.entry(&group.id).or_default().insert(name);
             }
         }
-        let ungrouped: Vec<&str> = non_script_names
-            .iter()
-            .copied()
-            .filter(|name| !assigned.contains(name))
-            .collect();
-        if grouped.is_empty() {
-            ungrouped.join(", ")
+    }
+    let mut lines = Vec::new();
+    for (id, members) in grouped {
+        lines.push(format!(
+            "- `{id}`: {}",
+            members.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !names.is_empty() {
+        let ungrouped = names.into_values().collect::<Vec<_>>().join(", ");
+        // Only real group IDs can be expanded by tools_select.
+        lines.push(if lines.is_empty() {
+            ungrouped
         } else {
-            let mut lines = Vec::with_capacity(grouped.len() + usize::from(!ungrouped.is_empty()));
-            for (group_id, members) in grouped {
-                let members = members.into_iter().collect::<Vec<_>>().join(", ");
-                lines.push(format!("- {group_id}: {members}"));
-            }
-            if !ungrouped.is_empty() {
-                lines.push(format!("- other: {}", ungrouped.join(", ")));
-            }
-            lines.join("\n")
-        }
-    };
+            format!("- By name only: {ungrouped}")
+        });
+    }
 
     #[cfg(feature = "code-mode")]
     if has_code_exec {
+        // code_exec's schema already explains composition and permissions.
         use crate::engine::code_mode::{LIST, REGISTER};
-        directory.push_str(
-            "\nWhen a request needs several tool calls whose intermediate results you do not need to read, such as pages, details for many items, joins, filtering, counting or one action for many targets, run one code_exec script instead of calling the tools one by one. Scripts call tools with your current permissions; use tools_search first for a tool whose parameters you do not know.",
-        );
-        if non_script_names.contains(LIST) {
-            directory.push_str(
-                " Select code_list to find saved functions, and select its schema before calling it.",
-            );
+        if available_tools.iter().any(|name| name == LIST) {
+            lines.push("Select code_list to find saved functions.".into());
         }
-        if non_script_names.contains(REGISTER) {
-            directory.push_str(" Select code_register to save a new function.");
+        if available_tools.iter().any(|name| name == REGISTER) {
+            lines.push("Select code_register to save a function.".into());
         }
         if !saved_scripts.is_empty() {
             let total = saved_scripts.len();
@@ -125,34 +103,35 @@ fn format_available_tools(available_tools: &[String], tool_groups: &[ToolGroup])
                 .take(MAX_INLINE_SAVED_SCRIPTS)
                 .collect();
             if total > MAX_INLINE_SAVED_SCRIPTS {
-                directory.push_str(&format!(
-                    "\nSaved Python tools (first {} of {}; select code_list for all): {}",
+                lines.push(format!(
+                    "Saved Python tools (first {} of {}; select code_list for all): {}",
                     MAX_INLINE_SAVED_SCRIPTS,
                     total,
                     shown.join(", ")
                 ));
             } else {
-                directory.push_str(&format!(
-                    "\nSaved Python tools (select schema with tools_select or call in code_exec): {}",
+                lines.push(format!(
+                    "Saved Python tools (select schemas before use): {}",
                     shown.join(", ")
                 ));
             }
         }
     }
 
-    directory
+    if lines.is_empty() {
+        "none".into()
+    } else {
+        lines.join("\n")
+    }
 }
 
 pub(super) async fn available_tool_names(ctx: &AgentCtx) -> Vec<String> {
-    let mut names: Vec<String> = ctx
-        .definitions(None)
+    // The request catalog filters every registry and Engine deduplicates names.
+    ctx.definitions(None)
         .await
         .into_iter()
-        .filter_map(|def| is_model_tool_visible(&ctx.base, &def.name).then_some(def.name))
-        .collect();
-    names.sort();
-    names.dedup();
-    names
+        .map(|def| def.name)
+        .collect()
 }
 
 impl AndaBot {
@@ -320,7 +299,10 @@ mod tests {
         assert!(SELF_INSTRUCTIONS.contains("tools_groups"));
         assert!(SELF_INSTRUCTIONS.contains("tools_search"));
         assert!(SELF_INSTRUCTIONS.contains("tools_select"));
-        assert!(SELF_INSTRUCTIONS.contains(r#"{ "group": "group_id" }"#));
+        assert!(
+            SELF_INSTRUCTIONS
+                .contains(r#"{"tools":["tool_name"],"query":"","group":"","limit":5}"#)
+        );
         assert!(SELF_INSTRUCTIONS.contains("Never invent tool parameters"));
         assert!(
             SELF_INSTRUCTIONS
@@ -349,7 +331,7 @@ mod tests {
         assert!(prompt.contains("# Runtime Context"));
         assert!(prompt.contains("## Available Callable Names"));
         assert!(prompt.contains("shell, tools_groups, tools_search"));
-        assert!(prompt.contains("schemas are intentionally omitted"));
+        assert!(prompt.contains("Batch known names"));
         assert!(prompt.contains("current workspace (authoritative): /workspace/current"));
         assert!(!prompt.contains("## Project Instructions"));
         assert!(!prompt.contains("\n\n\n"));
@@ -382,7 +364,7 @@ mod tests {
 
         assert_eq!(
             format_available_tools(&tools, &groups),
-            "- cron: list_cron_jobs\n- filesystem: read_file, write_file\n- other: goal"
+            "- `cron`: list_cron_jobs\n- `filesystem`: read_file, write_file\n- By name only: goal"
         );
     }
 

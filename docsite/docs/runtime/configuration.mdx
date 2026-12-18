@@ -21,6 +21,8 @@ code_mode:
 
 Scripts can import `json`, `re`, `math`, `datetime`, `collections`, `functools`, `itertools`, `operator` and `heapq`. `datetime.strptime` is not available, and local time inside the worker may be UTC, so give time zones explicitly. Use host tools for files, network access and messaging.
 
+Discover tools outside the script. Use `tools_select` to fetch several known schemas together, then call the targets in Python with `tools[name](**kwargs)`. A failed call raises `ToolError`. Check `error.data` for a recovery hint or partial result. If a multi-file patch fails during writes, check each entry in `error.data["changes"]` and verify the affected files before retrying.
+
 If you stop a task during a Code Mode run, or the run is interrupted, Anda reports its completed and uncertain tool calls when the conversation continues, and waits for your reply before making new tool calls.
 
 With `request_approval`, changes to saved functions and proactive IM sends require confirmation. In `on_risk`, sending to a different conversation or attaching a file also prompts. With `parallel`, each displayed target can be approved or denied independently. This `code_exec` example counts failed runs for job 42.

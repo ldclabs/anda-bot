@@ -11,7 +11,7 @@ pub(crate) mod worker;
 
 use super::{
     action::live_request_meta,
-    agent::catalog::is_model_tool_visible,
+    agent::catalog::{is_model_tool_visible, shell_session_deferred},
     shell_runtime::{CliWorkspaceGrants, call_workspace},
 };
 use crate::util::request_meta::{keys, request_meta_extra_as};
@@ -189,6 +189,20 @@ impl CodeMode {
         })
     }
 
+    fn permitted(&self, ctx: &BaseCtx, name: &str) -> bool {
+        // RequestCatalog callbacks already receive lowercase names.
+        if !is_model_tool_visible(ctx, name) {
+            return false;
+        }
+        if name == LIST || name == REGISTER {
+            return self.library(ctx).is_ok();
+        }
+        if name.starts_with("script__") {
+            return self.library(ctx).is_ok_and(|s| s.get(name).is_some());
+        }
+        true
+    }
+
     pub(crate) fn tool(&self, name: &'static str) -> CodeTool {
         CodeTool {
             mode: self.clone(),
@@ -230,22 +244,12 @@ impl RequestCatalog for CodeMode {
         })
     }
     fn visible(&self, ctx: &BaseCtx, name: &str) -> bool {
-        let name = name.to_ascii_lowercase();
-        if !is_model_tool_visible(ctx, &name) {
-            return false;
-        }
-        if name == LIST || name == REGISTER {
-            return self.library(ctx).is_ok();
-        }
-        if name.starts_with("script__") {
-            return self.library(ctx).is_ok_and(|s| s.get(&name).is_some());
-        }
-        true
+        !shell_session_deferred(ctx, name) && self.permitted(ctx, name)
     }
     fn executable(&self, ctx: &BaseCtx, name: &str) -> bool {
         !ctx.get_state::<RecoveryHold>()
             .is_some_and(|hold| hold.waiting())
-            && self.visible(ctx, name)
+            && self.permitted(ctx, name)
     }
     fn revision(&self, ctx: &BaseCtx, name: &str) -> Option<String> {
         if !name.starts_with("script__") {
@@ -264,11 +268,13 @@ impl RequestCatalog for CodeMode {
             "list_cron_runs" | "list_cron_jobs" => {
                 "dict: page['result'] is a list; use page.get('next_cursor')"
             }
-            "read_file" => "dict: out['content'] is the file content",
-            "search_file" => "dict: out['paths'] lists matched paths",
+            "read_file" => "out['content'], out['encoding'], out.get('truncated', False)",
+            "search_file" => "out['paths'], out['total_matches'], out.get('scan_truncated', False)",
             "edit_file" => "dict: out['replacements'], out['total_matches'], out['size']",
             "write_file" => "dict: out['size'] is bytes written",
-            "apply_patch" => "dict: out['changes'] (list), out['diff'], out.get('error')",
+            "apply_patch" => {
+                "out['changes'], out['diff']. On partial failure check ToolError.data['changes'] before retrying"
+            }
             "shell" => {
                 "dict: out.get('stdout'), out.get('stderr'), out['state'], out.get('exit_code'), out['task_id']"
             }
@@ -323,21 +329,14 @@ impl RequestCatalog for CodeMode {
             name if name.starts_with("mcp_") => {
                 "MCP: out['structured_content'], out['text'], out['resources']"
             }
-            _ => "bounded public JSON; inspect the returned fields",
+            _ => return None,
         };
-        let params = def.parameters["properties"]
-            .as_object()
-            .map(|v| {
-                v.keys()
-                    .map(|key| format!("{key}=…"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
+        // The schema alongside this hint already supplies the argument keys.
+        // MCP keys such as "from" or "page-size" require dict unpacking.
         if def.name.contains('-') {
-            Some(format!("tools[{:?}]({params}) -> {output}", def.name))
+            Some(format!("tools[{:?}](**kwargs) -> {output}", def.name))
         } else {
-            Some(format!("tools.{}({params}) -> {output}", def.name))
+            Some(format!("tools.{}(**kwargs) -> {output}", def.name))
         }
     }
 }

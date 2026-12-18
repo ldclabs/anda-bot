@@ -33,7 +33,7 @@ mod review;
 mod secrets;
 mod state;
 #[cfg(test)]
-mod test_server;
+pub(crate) mod test_server;
 mod view;
 
 pub(crate) use api::{McpApiState, is_write_method, mcp_route};
@@ -54,6 +54,22 @@ pub(crate) use secrets::{
 };
 pub(crate) use state::{MCP_STATE_FILE_NAME, McpOrigin, McpSource, McpStateStore};
 pub(crate) use view::{McpServerView, McpStatus, offline_snapshot};
+
+/// Cap complete MCP schemas added automatically to a model request.
+/// Explicit discovery still has the engine's full discovery budget.
+pub(super) const PRELOAD_BYTES: usize = 16 * 1024;
+
+pub(super) fn fits_preload_budget(
+    remaining: &mut usize,
+    def: &anda_core::FunctionDefinition,
+) -> bool {
+    let bytes = serde_json::to_vec(def).map_or(usize::MAX, |v| v.len());
+    if bytes > *remaining {
+        return false;
+    }
+    *remaining -= bytes;
+    true
+}
 
 /// A request the caller can correct, with a stable code for the API.
 pub(crate) struct McpError {

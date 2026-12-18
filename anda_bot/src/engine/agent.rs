@@ -446,7 +446,6 @@ impl AndaBot {
             ),
             idle_wake: tokio::sync::Notify::new(),
             runner_idle: AtomicBool::new(false),
-            shell_session_needed: AtomicBool::new(false),
             formation_context: Some(InputContext {
                 counterparty: Some(formation_counterparty),
                 agent: Some(AndaBot::NAME.to_string()),
@@ -954,11 +953,11 @@ impl AndaBot {
     /// 3. `read_file` and `search_file` for trusted (non-external) requests,
     /// 4. `update_plan` where a client shows the plan,
     /// 5. browser tools while the caller has a connected browser,
-    /// 6. up to three context-scoped, time-decayed top tools (sorted),
-    /// 7. request-specific `extra` tools (sorted: `/goal`, `/skill`, media, MCP triggers).
+    /// 6. up to three preferred tools, or six eligible tools for MCP events,
+    /// 7. request-specific `extra` tools for `/goal`, `/skill`, and attachments.
     fn initial_tools(
         &self,
-        caller: Principal,
+        ctx: &BaseCtx,
         meta: &RequestMeta,
         available_tools: &[String],
         mut extra: Vec<String>,
@@ -971,8 +970,8 @@ impl AndaBot {
         {
             tools.push(super::code_mode::EXEC.into());
         }
-        let external_user =
-            request_meta_extra_as::<bool>(meta, keys::EXTERNAL_USER).unwrap_or(false);
+        let external_user = catalog::is_external_user(ctx)
+            || request_meta_extra_as::<bool>(meta, keys::EXTERNAL_USER).unwrap_or(false);
         if !external_user {
             for name in [ReadFileTool::NAME, SearchFileTool::NAME] {
                 if available_tools.iter().any(|s| s == name) {
@@ -983,9 +982,29 @@ impl AndaBot {
         if plan::shown_for(meta) {
             tools.push(UpdatePlanTool::NAME.to_string());
         }
-        if self.inner.browser_manager.is_available(caller, meta) {
+        if self.inner.browser_manager.is_available(*ctx.caller(), meta) {
             tools.extend(ChromeBrowserTool::NAMES.map(String::from));
         }
+        if request_meta_extra_as::<u64>(meta, keys::MCP_TRIGGER_ID).is_some() {
+            // The event's entire automatic selection must pass the same gate.
+            // Ordinary Top-3 would add unreviewed or approval-only routes back.
+            tools.extend(self.mcp_trigger_tools(ctx, meta, now_ms));
+        } else if !external_user && memory_policy::MemoryPolicy::current(ctx).may_write() {
+            tools.extend(self.preferred_tools(meta, available_tools, &tools, &extra, now_ms));
+        }
+        extra.sort();
+        tools.extend(extra);
+        tools
+    }
+
+    fn preferred_tools(
+        &self,
+        meta: &RequestMeta,
+        available_tools: &[String],
+        tools: &[String],
+        extra: &[String],
+        now_ms: u64,
+    ) -> Vec<String> {
         // Condition- or event-gated tools are loaded only when their trigger
         // applies (visible plan, connected browser, media attachment,
         // background shell, or trusted caller) and must not sneak back in via
@@ -1010,15 +1029,43 @@ impl AndaBot {
                 })
                 .cloned(),
         );
-        let most_used =
-            self.inner
-                .conversations
-                .select_top_tools(meta, available_tools, &excluded, 3, now_ms);
-        tools.extend(most_used);
-        extra.sort();
-        extra.dedup();
-        tools.extend(extra);
-        tools
+        self.inner
+            .conversations
+            .select_top_tools(meta, available_tools, &excluded, 3, now_ms)
+    }
+
+    fn mcp_trigger_tools(&self, ctx: &BaseCtx, meta: &RequestMeta, now_ms: u64) -> Vec<String> {
+        let (Some(mcp), Some(server_id)) = (
+            &self.inner.mcp_manager,
+            request_meta_extra_as::<String>(meta, keys::MCP_TRIGGER_SERVER_ID),
+        ) else {
+            return Vec::new();
+        };
+        let scope = super::approval_scope(ctx);
+        let preferred =
+            if !scope.external_user && memory_policy::MemoryPolicy::current(ctx).may_write() {
+                self.inner.conversations.ranked_tools(meta, now_ms)
+            } else {
+                Vec::new()
+            };
+        mcp.unattended_server_tools(&server_id, scope.mode, scope.external_user, &preferred)
+    }
+
+    /// Engine resolves static tools, providers and agents in separate batches.
+    /// Restore the planned prefix after resolution. Bound automatic MCP schemas
+    /// by serialized size as well as count, leaving larger tools discoverable.
+    async fn preload_definitions(ctx: &AgentCtx, names: &[String]) -> Vec<FunctionDefinition> {
+        let mut defs = ctx.definitions(Some(names)).await;
+        defs.sort_by_cached_key(|def| {
+            names
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(&def.name))
+        });
+        let mut remaining = super::mcp::PRELOAD_BYTES;
+        defs.retain(|def| {
+            !def.name.starts_with("mcp_") || super::mcp::fits_preload_budget(&mut remaining, def)
+        });
+        defs
     }
 
     /// Installs the request's [`anda_engine::context::RequestToolCatalog`],
@@ -1529,25 +1576,19 @@ impl Agent<AgentCtx> for AndaBot {
         // Attachments reach the model as references, so load the tools that
         // can inspect them instead of making the model discover them first.
         session_tools.extend(multimodal::media_agent_names_for(&resources));
-        // Unattended MCP event runs benefit from having the triggering server's
-        // non-approval tools ready on the first turn without a discovery round.
-        if let Some(mcp) = &self.inner.mcp_manager
-            && let Some(server_id) =
-                request_meta_extra_as::<String>(ctx.meta(), keys::MCP_TRIGGER_SERVER_ID)
-        {
-            let mode = super::action::ApprovalMode::from_meta(ctx.meta());
-            let external_user =
-                request_meta_extra_as::<bool>(ctx.meta(), keys::EXTERNAL_USER).unwrap_or(false);
-            session_tools.extend(mcp.unattended_server_tools(&server_id, mode, external_user, 6));
-        }
-        let tools =
-            self.initial_tools(*caller, ctx.meta(), &available_tools, session_tools, now_ms);
+        let tools = self.initial_tools(
+            &ctx.base,
+            ctx.meta(),
+            &available_tools,
+            session_tools,
+            now_ms,
+        );
         let req = CompletionRequest {
             instructions,
             prompt,
             content,
             chat_history,
-            tools: ctx.definitions(Some(&tools)).await,
+            tools: Self::preload_definitions(&ctx, &tools).await,
             tool_choice_required: false,
             ..Default::default()
         };
@@ -1822,6 +1863,7 @@ mod tests {
     async fn initial_tools_preloads_readonly_fs_for_trusted_callers_only() {
         let dir = tempfile::tempdir().unwrap();
         let bot = build_test_bot_with_channels(dir.path().to_path_buf(), Vec::new()).await;
+        let ctx = anda_engine::engine::EngineBuilder::new().mock_ctx();
         let available = vec![
             ReadFileTool::NAME.to_string(),
             SearchFileTool::NAME.to_string(),
@@ -1829,7 +1871,7 @@ mod tests {
         ];
 
         let trusted = bot.initial_tools(
-            test_caller(),
+            &ctx.base,
             &RequestMeta::default(),
             &available,
             Vec::new(),
@@ -1870,7 +1912,7 @@ mod tests {
             .extra
             .insert(keys::EXTERNAL_USER.to_string(), json!(true));
         let external_tools =
-            bot.initial_tools(test_caller(), &external, &available, Vec::new(), unix_ms());
+            bot.initial_tools(&ctx.base, &external, &available, Vec::new(), unix_ms());
         assert!(!external_tools.contains(ReadFileTool::NAME));
         assert!(!external_tools.contains(SearchFileTool::NAME));
         assert!(!external_tools.contains(EditFileTool::NAME));
@@ -1880,6 +1922,7 @@ mod tests {
     async fn initial_tools_excludes_event_and_condition_gated_tools_from_top_affinity() {
         let dir = tempfile::tempdir().unwrap();
         let bot = build_test_bot_with_channels(dir.path().to_path_buf(), Vec::new()).await;
+        let ctx = anda_engine::engine::EngineBuilder::new().mock_ctx();
         let now_ms = unix_ms();
         let meta = RequestMeta::default();
         let bucket = bot.inner.conversations.tool_affinity_bucket(&meta).unwrap();
@@ -1928,17 +1971,26 @@ mod tests {
             multimodal::IMAGE_UNDERSTANDING_AGENT_NAME.to_string(),
             EditFileTool::NAME.to_string(),
         ];
-        let tools = bot.initial_tools(test_caller(), &meta, &available, Vec::new(), now_ms);
+        let tools = bot.initial_tools(&ctx.base, &meta, &available, Vec::new(), now_ms);
         assert!(tools.contains(EditFileTool::NAME));
         assert!(!tools.contains(SHELL_SESSION_NAME));
         assert!(!tools.contains(ChromeBrowserTool::PAGE_NAME));
         assert!(!tools.contains(multimodal::IMAGE_UNDERSTANDING_AGENT_NAME));
+        for mode in [
+            memory_policy::MemoryMode::NoStore,
+            memory_policy::MemoryMode::Off,
+        ] {
+            ctx.base.set_state(memory_policy::MemoryPolicy::new(mode));
+            let restricted = bot.initial_tools(&ctx.base, &meta, &available, Vec::new(), now_ms);
+            assert!(!restricted.contains(EditFileTool::NAME));
+        }
     }
 
     #[tokio::test]
     async fn update_plan_is_not_a_most_used_tool_where_no_client_shows_it() {
         let dir = tempfile::tempdir().unwrap();
         let bot = build_test_bot_with_channels(dir.path().to_path_buf(), Vec::new()).await;
+        let ctx = anda_engine::engine::EngineBuilder::new().mock_ctx();
         // Multi-step work makes update_plan the most used tool.
         bot.inner
             .conversations
@@ -1961,10 +2013,10 @@ mod tests {
             .insert(keys::REPLY_TARGET.to_string(), json!("chat-1"));
 
         let now_ms = unix_ms();
-        let tools = bot.initial_tools(test_caller(), &im, &available, Vec::new(), now_ms);
+        let tools = bot.initial_tools(&ctx.base, &im, &available, Vec::new(), now_ms);
         assert!(!tools.contains(UpdatePlanTool::NAME));
         let tools = bot.initial_tools(
-            test_caller(),
+            &ctx.base,
             &RequestMeta::default(),
             &available,
             Vec::new(),
@@ -2129,27 +2181,30 @@ mod tests {
         let add_mcp_server = Arc::new(McpServerTool::new(mcp_manager.clone()));
         let manage_mcp_server = Arc::new(ManageMcpServerTool::new(mcp_manager.clone()));
         let mcp_resources = Arc::new(McpResourcesTool::new(mcp_manager.clone()));
-        let mcp_events = super::super::mcp::McpEventRuntime::for_test(mcp_manager).await;
+        let mcp_events = super::super::mcp::McpEventRuntime::for_test(mcp_manager.clone()).await;
         let cron_runtime = Arc::new(
             crate::cron::CronRuntime::connect(Arc::new(EngineRef::new()), db.clone())
                 .await
                 .unwrap(),
         );
 
-        let bot = Arc::new(AndaBot::new(
-            brain_client.clone(),
-            Arc::new(Models::default()),
-            home.clone(),
-            conversations_tool.clone(),
-            resource_store.clone(),
-            vec![],
-            vec![],
-            skills.clone(),
-            Arc::new(ChromeBrowserTool::tabs(bridge.clone())),
-            None,
-            None,
-            vec![],
-        ));
+        let bot = Arc::new(
+            AndaBot::new(
+                brain_client.clone(),
+                Arc::new(Models::default()),
+                home.clone(),
+                conversations_tool.clone(),
+                resource_store.clone(),
+                vec![],
+                vec![],
+                skills.clone(),
+                Arc::new(ChromeBrowserTool::tabs(bridge.clone())),
+                None,
+                None,
+                vec![],
+            )
+            .with_mcp_manager(mcp_manager),
+        );
 
         let image = Arc::new(MediaUnderstandingAgent::image(vec![]));
         let audio = Arc::new(MediaUnderstandingAgent::audio(vec![]));
@@ -3396,6 +3451,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_events_prefer_used_eligible_tools_on_new_and_joined_requests() {
+        use crate::engine::mcp::test_server;
+        let dir = tempfile::tempdir().unwrap();
+        let mut catalog: Vec<_> = ["a", "b", "c", "d", "e", "f", "z"]
+            .map(test_server::read_only_tool)
+            .into();
+        let mut large = test_server::read_only_tool("a_large");
+        large["inputSchema"]["properties"] =
+            json!({"input":{"type":"string","description":"x".repeat(17 * 1024)}});
+        catalog.push(large);
+        let mut write = test_server::read_only_tool("write");
+        write["annotations"]["readOnlyHint"] = false.into();
+        catalog.push(write);
+        let url = test_server::serve(Arc::new(RwLock::new(catalog))).await;
+        tokio::fs::write(
+            crate::config::McpSettings::file_path(dir.path()),
+            json!({"mcpServers":{"mock":{"url":url,"startup":"eager"}}}).to_string(),
+        )
+        .await
+        .unwrap();
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (engine, bot) = build_bot_engine_with_model(
+            dir.path().into(),
+            spawn_brain_mock().await,
+            Model::new(Arc::new(RecordingCompleter(requests.clone()))),
+        )
+        .await;
+        let mut event = input_for_source("process events", "cli:events");
+        let meta = event.meta.as_mut().unwrap();
+        meta.extra.insert(keys::MCP_TRIGGER_ID.into(), 1.into());
+        meta.extra
+            .insert(keys::MCP_TRIGGER_SERVER_ID.into(), "mock".into());
+        let bucket = bot.inner.conversations.tool_affinity_bucket(meta).unwrap();
+        bot.inner
+            .conversations
+            .accumulate_tool_usage_for_bucket(
+                Some(&bucket),
+                ["mcp_mock_z", "mcp_mock_write"]
+                    .map(|name| {
+                        (
+                            name.to_string(),
+                            Usage {
+                                requests: 1,
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .into(),
+                unix_ms(),
+            )
+            .await
+            .unwrap();
+        for (i, source) in ["cli:events", "cli:joined"].into_iter().enumerate() {
+            if i == 1 {
+                let start = engine
+                    .agent_run(test_caller(), input_for_source("hello", source))
+                    .await
+                    .unwrap();
+                assert_conversation_reaches_status(
+                    &bot,
+                    start.conversation.unwrap(),
+                    ConversationStatus::Idle,
+                )
+                .await;
+                event
+                    .meta
+                    .as_mut()
+                    .unwrap()
+                    .extra
+                    .insert(keys::SOURCE.into(), source.into());
+            }
+            let seen = requests.lock().len();
+            engine
+                .agent_run(test_caller(), event.clone())
+                .await
+                .unwrap();
+            let req = first_request_after(&requests, seen).await;
+            let names: Vec<_> = req
+                .tools
+                .iter()
+                .map(|def| def.name.as_str())
+                .filter(|name| name.starts_with("mcp_mock_"))
+                .collect();
+            assert_eq!(names.len(), 6, "{names:?}");
+            assert!(names.contains(&"mcp_mock_z"));
+            assert!(!names.contains(&"mcp_mock_write"));
+            assert!(!names.contains(&"mcp_mock_a_large"));
+            assert!(req.instructions.contains("mcp_mock_a_large"));
+        }
+    }
+
+    #[tokio::test]
     async fn image_reaches_a_vision_model_inline_but_not_the_saved_conversation() {
         let dir = tempfile::tempdir().unwrap();
         let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -3516,11 +3663,10 @@ mod tests {
         .await
         .expect("the session never sent its first request");
 
-        assert!(
-            req.tools
-                .iter()
-                .any(|tool| tool.name == multimodal::IMAGE_UNDERSTANDING_AGENT_NAME)
-        );
+        let names: Vec<_> = req.tools.iter().map(|tool| tool.name.clone()).collect();
+        assert!(names.starts_with(&base_tools()), "{names:?}");
+        assert!(names.contains(&multimodal::IMAGE_UNDERSTANDING_AGENT_NAME.to_owned()));
+        assert!(!names.iter().any(|name| name == SHELL_SESSION_NAME));
         let references = req
             .content
             .iter()

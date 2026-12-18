@@ -21,6 +21,8 @@ code_mode:
 
 Les scripts peuvent importer `json`, `re`, `math`, `datetime`, `collections`, `functools`, `itertools`, `operator` et `heapq`. `datetime.strptime` n’est pas disponible et l’heure locale du processus peut être UTC, donc indiquez explicitement le fuseau horaire. Les fichiers, le réseau et les messages passent par les outils autorisés de la session.
 
+Recherchez les outils en dehors du script. Utilisez `tools_select` pour obtenir en une fois les schémas de plusieurs outils connus, puis appelez-les en Python avec `tools[name](**kwargs)`. En cas d’échec, l’appel lève une exception `ToolError`. Consultez `error.data` pour trouver un conseil ou un résultat partiel. Si l’application d’un correctif à plusieurs fichiers échoue en cours d’écriture, examinez chaque entrée de `error.data["changes"]` et vérifiez les fichiers concernés avant de réessayer.
+
 Si vous arrêtez une tâche pendant une exécution de Code Mode, ou si l’exécution est interrompue, Anda indique quand la conversation reprend les appels d’outils terminés ou au résultat incertain, puis attend votre réponse avant d’appeler de nouveaux outils.
 
 En mode `request_approval`, les modifications de fonctions enregistrées et les envois de messages proactifs demandent une confirmation. En mode `on_risk`, envoyer dans une autre conversation ou joindre un fichier demande aussi confirmation. Avec `parallel`, chaque cible affichée peut être acceptée ou refusée séparément. Cet exemple `code_exec` compte les échecs de la tâche 42.

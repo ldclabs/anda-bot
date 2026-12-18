@@ -176,6 +176,20 @@ impl MemoryPolicy {
         if self.may_write() {
             return true;
         }
+        // Session::before_agent_run and MemoryPolicyAgent reject these.
+        // Keep discovery agents available so allowed tools can still be found.
+        if name.starts_with("sa_")
+            || matches!(
+                name,
+                anda_engine::subagent::SubAgentManager::NAME
+                    | crate::engine::multimodal::IMAGE_UNDERSTANDING_AGENT_NAME
+                    | crate::engine::multimodal::AUDIO_UNDERSTANDING_AGENT_NAME
+                    | crate::engine::multimodal::VIDEO_UNDERSTANDING_AGENT_NAME
+                    | crate::engine::multimodal::OTHER_UNDERSTANDING_AGENT_NAME
+            )
+        {
+            return false;
+        }
         // Tools that persist on the owner's behalf, named by their constants so
         // a rename cannot silently reopen them.
         let persisting = [
@@ -184,6 +198,8 @@ impl MemoryPolicy {
             crate::cron::CreateCronTool::NAME,
             crate::cron::UpdateCronJobTool::NAME,
             crate::cron::ManageCronJobTool::NAME,
+            crate::engine::CreateEventTriggerTool::NAME,
+            crate::engine::ManageEventTriggerTool::NAME,
             crate::engine::BookmarksTool::NAME,
             crate::engine::SkillLibrary::NAME,
         ];

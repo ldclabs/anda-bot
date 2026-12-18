@@ -2,7 +2,7 @@
 //! daemon restart, and repair the statuses and owners recorded for their
 //! sources.
 
-use anda_core::{AgentContext, BoxError, CompletionRequest};
+use anda_core::{BoxError, CompletionRequest};
 use anda_engine::{
     context::AgentCtx,
     memory::{Conversation, ConversationStatus},
@@ -197,18 +197,12 @@ impl AndaBot {
                 now_ms,
             )
             .await?;
-        let tools = self.initial_tools(
-            conversation.user,
-            &meta,
-            &available_tools,
-            Vec::new(),
-            now_ms,
-        );
+        let tools = self.initial_tools(&ctx.base, &meta, &available_tools, Vec::new(), now_ms);
         let initial_req = CompletionRequest {
             instructions,
             prompt,
             chat_history: chat_history.clone(),
-            tools: ctx.definitions(Some(&tools)).await,
+            tools: Self::preload_definitions(&ctx, &tools).await,
             tool_choice_required: false,
             ..Default::default()
         };

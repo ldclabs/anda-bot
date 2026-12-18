@@ -574,14 +574,15 @@ impl ConversationsTool {
     /// Returns `None` for untrusted external IM users so they neither read nor
     /// write owner affinity buckets.
     pub fn tool_affinity_bucket(&self, meta: &RequestMeta) -> Option<String> {
-        use crate::util::request_meta::{keys, request_meta_extra_as};
-
         if request_meta_extra_as::<bool>(meta, keys::EXTERNAL_USER).unwrap_or(false) {
             return None;
         }
-        if request_meta_extra_as::<u64>(meta, keys::CRON_JOB_ID).is_some()
-            || request_meta_extra_as::<u64>(meta, keys::MCP_TRIGGER_ID).is_some()
-        {
+        if request_meta_extra_as::<u64>(meta, keys::MCP_TRIGGER_ID).is_some() {
+            return request_meta_extra_as::<String>(meta, keys::MCP_TRIGGER_SERVER_ID)
+                .filter(|id| !id.is_empty())
+                .map(|id| format!("mcp:{id}"));
+        }
+        if request_meta_extra_as::<u64>(meta, keys::CRON_JOB_ID).is_some() {
             return Some("automation".to_string());
         }
         if request_meta_extra_as::<String>(meta, keys::REPLY_TARGET)
@@ -593,10 +594,8 @@ impl ConversationsTool {
                 .unwrap_or_else(|| "default".to_string());
             return Some(format!("im:{source}"));
         }
-        let workspace = request_meta_extra_as::<String>(meta, keys::WORKSPACE)
-            .map(|w| w.trim().to_string())
-            .filter(|w| !w.is_empty())
-            .unwrap_or_else(|| self.default_workspace.clone());
+        // A CLI source can carry the project path without a workspace field.
+        let workspace = self.state_from_meta(meta).workspace;
         Some(format!("workspace:{workspace}"))
     }
 
@@ -614,58 +613,43 @@ impl ConversationsTool {
         if limit == 0 || available_tools.is_empty() {
             return Vec::new();
         }
+        let excluded: HashSet<&str> = excluded_tools.iter().map(String::as_str).collect();
+        let mut selected: Vec<_> = self
+            .ranked_tools(meta, now_ms)
+            .into_iter()
+            // Engine accounts by lowercase name, including SA_ callables.
+            .filter_map(|tool| {
+                available_tools
+                    .iter()
+                    .find(|s| s.eq_ignore_ascii_case(&tool))
+            })
+            .filter(|tool| !excluded.contains(tool.as_str()))
+            .take(limit)
+            .cloned()
+            .collect();
+        selected.sort_unstable();
+        selected
+    }
+
+    /// At most 64 names. Lifetime usage also counts external and restricted
+    /// requests and has no routing or expiry information, so never fall back to it.
+    pub(super) fn ranked_tools(&self, meta: &RequestMeta, now_ms: u64) -> Vec<String> {
         let Some(bucket) = self.tool_affinity_bucket(meta) else {
             return Vec::new();
         };
-        let available: HashSet<&str> = available_tools.iter().map(String::as_str).collect();
-        let excluded: HashSet<&str> = excluded_tools.iter().map(String::as_str).collect();
-
         let affinity = self.tool_affinity.read();
-        let mut selected: Vec<String> = if let Some(entries) = affinity.get(&bucket) {
-            let mut ranked: Vec<(&String, f64)> = entries
-                .iter()
-                .filter_map(|(tool, entry)| {
-                    let name = tool.as_str();
-                    if !available.contains(name) || excluded.contains(name) {
-                        return None;
-                    }
-                    let score = entry.decayed(now_ms);
-                    (score >= TOOL_AFFINITY_MIN_SCORE).then_some((tool, score))
-                })
-                .collect();
-            ranked.sort_unstable_by(|(tool_a, score_a), (tool_b, score_b)| {
-                score_b.total_cmp(score_a).then_with(|| tool_a.cmp(tool_b))
-            });
-            ranked
-                .into_iter()
-                .take(limit)
-                .map(|(tool, _)| tool.clone())
-                .collect()
-        } else if affinity.is_empty() {
-            // Backward-compatible fallback before any contextual affinity has
-            // been recorded (fresh upgrade or legacy usage-only callers).
-            let usage = self.tools_usage.read();
-            let mut ranked: Vec<(&String, u64)> = usage
-                .iter()
-                .filter_map(|(tool, u)| {
-                    let name = tool.as_str();
-                    (u.requests > 0 && available.contains(name) && !excluded.contains(name))
-                        .then_some((tool, u.requests))
-                })
-                .collect();
-            ranked.sort_unstable_by(|(tool_a, req_a), (tool_b, req_b)| {
-                req_b.cmp(req_a).then_with(|| tool_a.cmp(tool_b))
-            });
-            ranked
-                .into_iter()
-                .take(limit)
-                .map(|(tool, _)| tool.clone())
-                .collect()
-        } else {
-            Vec::new()
+        let Some(entries) = affinity.get(&bucket) else {
+            return Vec::new();
         };
-        selected.sort_unstable();
-        selected
+        let mut ranked: Vec<_> = entries
+            .iter()
+            .filter_map(|(tool, entry)| {
+                let score = entry.decayed(now_ms);
+                (score >= TOOL_AFFINITY_MIN_SCORE).then_some((tool, score))
+            })
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        ranked.into_iter().map(|(tool, _)| tool.clone()).collect()
     }
 
     /// Accumulates lifetime tool usage and, when `bucket` is given, updates
@@ -1903,6 +1887,41 @@ mod tests {
             .await
             .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn affinity_never_falls_back_to_unscoped_or_expired_usage() {
+        let tool = test_tool().await;
+        let now = anda_engine::unix_ms();
+        let owner = meta_with_extra(&[("source", json!("cli:/tmp/project"))]);
+        let bucket = tool.tool_affinity_bucket(&owner).unwrap();
+        assert_eq!(bucket, "workspace:/tmp/project");
+        let available = ["edit_file".to_string()];
+        let usage = HashMap::from([(
+            "edit_file".to_string(),
+            Usage {
+                requests: 42,
+                ..Default::default()
+            },
+        )]);
+        tool.accumulate_tool_usage_for_bucket(None, usage.clone(), now)
+            .await
+            .unwrap();
+        assert!(
+            tool.select_top_tools(&owner, &available, &[], 3, now)
+                .is_empty()
+        );
+        tool.accumulate_tool_usage_for_bucket(Some(&bucket), usage, 1)
+            .await
+            .unwrap();
+        tool.init(EngineBuilder::new().mock_ctx().base)
+            .await
+            .unwrap();
+        assert!(
+            tool.select_top_tools(&owner, &available, &[], 3, now)
+                .is_empty()
+        );
+        assert_eq!(tool.tools_usage()["edit_file"].requests, 84);
     }
 
     #[tokio::test]

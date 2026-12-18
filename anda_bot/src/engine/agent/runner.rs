@@ -35,7 +35,7 @@ use crate::engine::{
         system_runtime_prompt, system_user_message,
     },
 };
-use crate::util::request_meta::request_meta_extra_as;
+use crate::util::request_meta::keys;
 
 const CONVERSATION_IDLE_MS: u64 = 10 * 60 * 1000; // 10 minutes
 const CONVERSATION_WAIT_BACKGROUND_TASK_MS: u64 = 12 * 60 * 60 * 1000; // 12 hours
@@ -123,10 +123,7 @@ impl AndaBot {
             };
             req.content
                 .extend(multimodal::attachment_content(resources, inline));
-            let shell_session_loaded = req
-                .tools
-                .iter()
-                .any(|tool| tool.name.eq_ignore_ascii_case(super::SHELL_SESSION_NAME));
+            super::catalog::defer_shell_session(&ctx, &mut req);
             let mut runner = ctx.clone().completion_iter(req, vec![]).unbound();
             runner.set_transient_inline_data(true);
             enable_self_compaction(&mut runner);
@@ -147,7 +144,6 @@ impl AndaBot {
                 last_extra_user_context: extra_user_context,
                 wait_for_input: false,
                 plan_nudge_sent: false,
-                shell_session_loaded,
             };
             for event in initial_events {
                 sess_runner.apply_action_event_to_runner(event);
@@ -250,23 +246,9 @@ struct SessionRunner {
     // One plan check per turn: the model ended its turn with steps it never
     // marked, so it is asked once to reconcile them.
     plan_nudge_sent: bool,
-    // Tracks whether `shell_session` has already been offered to the runner.
-    shell_session_loaded: bool,
 }
 
 impl SessionRunner {
-    async fn ensure_companion_tools(&mut self) {
-        if !self.shell_session_loaded && self.session.shell_session_needed.load(Ordering::SeqCst) {
-            let defs = self
-                .ctx
-                .definitions(Some(&[super::SHELL_SESSION_NAME.to_string()]))
-                .await;
-            if !defs.is_empty() {
-                self.runner.add_tools(defs);
-                self.shell_session_loaded = true;
-            }
-        }
-    }
     async fn wait_for_work(
         &mut self,
         rx: &mut tokio::sync::mpsc::Receiver<ConversationInput>,
@@ -479,16 +461,11 @@ impl SessionRunner {
         current: &HashMap<String, Usage>,
         tools_usage_snapshot: &mut HashMap<String, Usage>,
     ) {
-        let current_tools_usage = current.clone();
-        let tools_usage_delta =
-            compute_tools_usage_delta(&current_tools_usage, tools_usage_snapshot);
+        let tools_usage_delta = compute_tools_usage_delta(current, tools_usage_snapshot);
         let live_meta = self.session.request_meta.get();
-        let external_session = request_meta_extra_as::<bool>(
-            self.ctx.meta(),
-            crate::util::request_meta::keys::EXTERNAL_USER,
-        )
-        .unwrap_or(false);
-        let bucket = if !self.session.memory_policy.may_write() || external_session {
+        let bucket = if !self.session.memory_policy.may_write()
+            || super::catalog::is_external_user(&self.ctx.base)
+        {
             None
         } else {
             self.assistant
@@ -505,7 +482,7 @@ impl SessionRunner {
         {
             log::error!("Failed to accumulate_tool_usage: {:?}", err);
         } else {
-            *tools_usage_snapshot = current_tools_usage;
+            tools_usage_snapshot.clone_from(current);
         }
     }
 
@@ -589,9 +566,6 @@ impl SessionRunner {
         continuation_prompt: Option<String>,
         tools_usage_snapshot: &mut HashMap<String, Usage>,
     ) -> Result<bool, BoxError> {
-        self.persist_tools_usage_snapshot(tools_usage_snapshot)
-            .await;
-
         let tools = self.runner.req().tools.clone();
         let (handoff, events) = drive_session_operation(
             &self.assistant,
@@ -614,11 +588,18 @@ impl SessionRunner {
         let (runner, mut output) = match handoff {
             Ok(result) => result,
             Err(err) => {
+                self.persist_tools_usage_snapshot(tools_usage_snapshot)
+                    .await;
                 self.mark_conversation_failed(format!("Compaction failed: {err}"))
                     .await;
                 return Ok(false);
             }
         };
+        // Handoff may execute pending calls. Its final output owns those
+        // counters, and the replacement runner starts counting from zero.
+        self.persist_tools_usage(&output.tools_usage, tools_usage_snapshot)
+            .await;
+        tools_usage_snapshot.clear();
         for event in events {
             apply_action_event_to_messages(&mut output.chat_history, event);
         }
@@ -646,7 +627,7 @@ impl SessionRunner {
             updated_at: now_ms,
             extra: Some({
                 let mut extra = self.session.request_meta.get().extra;
-                extra.remove(crate::util::request_meta::keys::CONVERSATION);
+                extra.remove(keys::CONVERSATION);
                 self.session.memory_policy.persist(&mut extra);
                 extra.insert(
                     "memory_source_parents".into(),
@@ -767,12 +748,6 @@ impl SessionRunner {
         runner.ctx().base.set_state(source);
         // runner 的 chat_history 作为唯一对话历史记录真相源，conversation 和 formation 都从这里获取 messages。
         self.runner = runner;
-        self.shell_session_loaded = self
-            .runner
-            .req()
-            .tools
-            .iter()
-            .any(|tool| tool.name.eq_ignore_ascii_case(super::SHELL_SESSION_NAME));
         // The engine resumes work the compaction interrupted, and delivers again
         // input the model compacted before acting on. Queued input moves the
         // task on too, so only a runner left with nothing to do needs this.
@@ -869,7 +844,7 @@ impl SessionRunner {
 
         let timestamp = rfc3339_datetime(now_ms);
         let meta = self.session.request_meta.get();
-        use crate::util::request_meta::{keys, request_meta_extra_as};
+        use crate::util::request_meta::request_meta_extra_as;
         match self
             .assistant
             .submit_formation(
@@ -1010,7 +985,6 @@ impl SessionRunner {
             .base
             .get_state::<crate::engine::code_mode::RecoveryHold>()
             && inputs.iter().any(|input| {
-                use crate::util::request_meta::keys;
                 input.new_request
                     && !matches!(
                         input.command,
@@ -1061,11 +1035,11 @@ impl SessionRunner {
                 resources,
                 mut extra,
                 usage,
-                ..
+                new_request,
             } = input;
             self.cron_receipts.push(cron_receipt);
             // Session lifecycle control is not user context for the model.
-            extra.remove(crate::util::request_meta::keys::FINISH_WHEN_IDLE);
+            extra.remove(keys::FINISH_WHEN_IDLE);
             extra.remove(super::memory_policy::MODE_KEY);
             extra.remove(super::memory_policy::POLICY_KEY);
             extra.remove("memory_source_parents");
@@ -1102,28 +1076,16 @@ impl SessionRunner {
                 self.runner
                     .add_tools(self.ctx.definitions(Some(&media_agents)).await);
             }
-            if let Some(mcp) = &self.assistant.inner.mcp_manager
-                && let Some(server_id) = extra
-                    .get(crate::util::request_meta::keys::MCP_TRIGGER_SERVER_ID)
-                    .and_then(serde_json::Value::as_str)
-            {
-                let live_meta = self.session.request_meta.get();
-                let mode = crate::engine::action::ApprovalMode::from_meta(&live_meta);
-                let external_user = request_meta_extra_as::<bool>(
-                    &live_meta,
-                    crate::util::request_meta::keys::EXTERNAL_USER,
-                )
-                .unwrap_or(false)
-                    || request_meta_extra_as::<bool>(
-                        self.ctx.meta(),
-                        crate::util::request_meta::keys::EXTERNAL_USER,
-                    )
-                    .unwrap_or(false);
-                let trigger_tools = mcp.unattended_server_tools(server_id, mode, external_user, 6);
-                if !trigger_tools.is_empty() {
-                    self.runner
-                        .add_tools(self.ctx.definitions(Some(&trigger_tools)).await);
-                }
+            if new_request && extra.contains_key(keys::MCP_TRIGGER_ID) {
+                let meta = anda_core::RequestMeta {
+                    extra: extra.clone(),
+                    ..Default::default()
+                };
+                let names = self
+                    .assistant
+                    .mcp_trigger_tools(&self.ctx.base, &meta, unix_ms());
+                self.runner
+                    .add_tools(AndaBot::preload_definitions(&self.ctx, &names).await);
             }
 
             if let Some(msg) = system_extra_user_context(&extra)
@@ -1266,7 +1228,6 @@ impl SessionRunner {
             self.runner.steer_content(steer_batch);
         }
 
-        self.ensure_companion_tools().await;
         let (next_result, mut events) = self.next_with_action_events().await?;
         while let Ok(event) = self.action_rx.try_recv() {
             events.push(event);
@@ -1298,12 +1259,6 @@ impl SessionRunner {
             {
                 trace.prepare(self.conversation._id, &res.tool_calls);
             }
-            if requests_background_shell(&res.tool_calls) {
-                self.session
-                    .shell_session_needed
-                    .store(true, Ordering::SeqCst);
-            }
-            self.ensure_companion_tools().await;
         } else {
             for event in &events {
                 self.apply_action_event_to_runner(event.clone());
@@ -1791,29 +1746,6 @@ fn is_compact_context_call(part: &ContentPart) -> bool {
 
 fn is_compact_context_output(part: &ContentPart) -> bool {
     matches!(part, ContentPart::ToolOutput { name, .. } if name == COMPACT_CONTEXT_TOOL)
-}
-
-fn requests_background_shell(calls: &[anda_core::ToolCall]) -> bool {
-    calls.iter().any(|call| {
-        call.name
-            .eq_ignore_ascii_case(anda_engine::extension::shell::ShellTool::NAME)
-            && (call
-                .args
-                .get("background")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-                || call
-                    .args
-                    .get("stdin")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false)
-                || call
-                    .args
-                    .get("tty")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false)
-                || call.args.get("yield_time_ms").is_some_and(|v| !v.is_null()))
-    })
 }
 
 fn prepend_prompt_content(content: &mut Vec<ContentPart>, prompt: String) {
@@ -2315,7 +2247,6 @@ mod tests {
             finish_when_idle: AtomicBool::new(false),
             idle_wake: tokio::sync::Notify::new(),
             runner_idle: AtomicBool::new(false),
-            shell_session_needed: AtomicBool::new(false),
             formation_context: Some(InputContext {
                 counterparty: Some("caller".to_string()),
                 agent: Some(AndaBot::NAME.to_string()),
@@ -2382,7 +2313,6 @@ mod tests {
             last_extra_user_context: None,
             wait_for_input: false,
             plan_nudge_sent: false,
-            shell_session_loaded: false,
         };
         persist_runner_conversation(&mut sess_runner).await;
         (sess_runner, rx)
@@ -3039,6 +2969,23 @@ mod tests {
         assert_eq!(persisted_usage.output_tokens, tool_usage.output_tokens);
         assert_eq!(persisted_usage.cached_tokens, tool_usage.cached_tokens);
         assert_eq!(persisted_usage.requests, tool_usage.requests);
+
+        // The replacement runner's first use cannot be subtracted from
+        // the parent runner's larger cumulative counter.
+        sess_runner.runner.accumulate_tools_usage(&HashMap::from([(
+            "browser_open".to_string(),
+            Usage {
+                requests: 1,
+                ..Default::default()
+            },
+        )]));
+        sess_runner
+            .persist_tools_usage_snapshot(&mut snapshot)
+            .await;
+        assert_eq!(
+            bot.inner.conversations.tools_usage()["browser_open"].requests,
+            3
+        );
     }
 
     /// Answers its first request with one tool call and every later one with
@@ -3120,6 +3067,75 @@ mod tests {
             .register_tool(Arc::new(ArtifactToolFixture))
             .unwrap()
             .mock_ctx()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_result_offers_session_on_the_very_next_model_request() {
+        use crate::engine::agent::{SHELL_SESSION_NAME, catalog};
+        use anda_engine::extension::shell::{
+            NativeRuntime, ShellCommandTool, ShellCommandToolHook, ShellSessionScope,
+            ShellSessionTool,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        for (args, needed) in [
+            (json!({"command":"printf hi","yield_time_ms":30000}), false),
+            (
+                json!({"command":"printf '%0400d' 1","max_output_bytes":128}),
+                true,
+            ),
+            (json!({"command":"sleep 1","background":true}), true),
+        ] {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let runtime = Arc::new(NativeRuntime::new(dir.path().into()));
+            let ctx = EngineBuilder::new()
+                .with_model(Model::new(Arc::new(ToolCallThenTextCompleter {
+                    requests: requests.clone(),
+                    tool_call: anda_core::ToolCall {
+                        name: "shell".into(),
+                        args: args.clone(),
+                        ..Default::default()
+                    },
+                    input_tokens: 10,
+                })))
+                .register_tool(Arc::new(ShellCommandTool::new(runtime.clone(), vec![])))
+                .unwrap()
+                .register_tool(Arc::new(ShellSessionTool::new(runtime)))
+                .unwrap()
+                .mock_ctx()
+                .child(AndaBot::NAME, "")
+                .unwrap();
+            let (session, _rx, _actions) = build_session();
+            session
+                .request_meta
+                .set_approval_mode(crate::engine::ApprovalMode::FullAccess);
+            ctx.base.set_state(session.request_meta.clone());
+            ctx.base.set_state(ShellSessionScope::new());
+            ctx.base.set_state(ShellCommandToolHook::new(session));
+            ctx.base
+                .set_state(anda_engine::context::RequestToolCatalog(Arc::new(
+                    catalog::BotToolCatalog,
+                )));
+            let mut req = CompletionRequest {
+                prompt: "run".into(),
+                tools: ctx.tool_definitions(Some(&["shell".into()])),
+                ..Default::default()
+            };
+            catalog::defer_shell_session(&ctx, &mut req);
+            let mut runner = ctx.completion_iter(req, vec![]);
+            runner.next().await.unwrap().unwrap();
+            let mut output = runner.next().await.unwrap().unwrap();
+            let result = output.tool_calls[0].result.take().unwrap();
+            assert_ne!(result.is_error, Some(true), "{result:?}");
+            let requests = requests.lock();
+            assert_eq!(requests.len(), 2);
+            let offered = |req: &CompletionRequest| {
+                req.tools.iter().any(|def| def.name == SHELL_SESSION_NAME)
+            };
+            assert!(!offered(&requests[0]));
+            assert_eq!(offered(&requests[1]), needed, "{args}: {result:?}");
+        }
     }
 
     fn stored_messages(conversation: &Conversation) -> Vec<Message> {
@@ -5111,122 +5127,5 @@ mod tests {
                 reason: String::new(),
             }))
             .await;
-    }
-
-    #[test]
-    fn requests_background_shell_detects_background_shell_calls() {
-        let fg = anda_core::ToolCall {
-            name: "shell".to_string(),
-            args: json!({"command": "echo hi", "background": false}),
-            ..Default::default()
-        };
-        let bg = anda_core::ToolCall {
-            name: "shell".to_string(),
-            args: json!({"command": "sleep 30", "background": true}),
-            ..Default::default()
-        };
-        let interactive = anda_core::ToolCall {
-            name: "shell".to_string(),
-            args: json!({"command": "python3", "stdin": true}),
-            ..Default::default()
-        };
-        let tty = anda_core::ToolCall {
-            name: "shell".to_string(),
-            args: json!({"command": "vim", "tty": true}),
-            ..Default::default()
-        };
-        let yielding = anda_core::ToolCall {
-            name: "shell".to_string(),
-            args: json!({"command": "cargo test", "yield_time_ms": 1000}),
-            ..Default::default()
-        };
-        let other = anda_core::ToolCall {
-            name: "read_file".to_string(),
-            args: json!({"background": true}),
-            ..Default::default()
-        };
-        assert!(!requests_background_shell(&[fg.clone(), other]));
-        assert!(requests_background_shell(&[fg.clone(), bg]));
-        assert!(requests_background_shell(&[interactive]));
-        assert!(requests_background_shell(&[tty]));
-        assert!(requests_background_shell(&[yielding]));
-    }
-
-    #[tokio::test]
-    async fn ensure_companion_tools_co_loads_shell_session_once_needed() {
-        struct FakeShellSessionTool;
-        impl anda_core::Tool<anda_engine::context::BaseCtx> for FakeShellSessionTool {
-            type Args = serde_json::Value;
-            type Output = serde_json::Value;
-            fn name(&self) -> String {
-                crate::engine::agent::SHELL_SESSION_NAME.to_string()
-            }
-            fn description(&self) -> String {
-                "fake shell_session".to_string()
-            }
-            fn definition(&self) -> anda_core::FunctionDefinition {
-                anda_core::FunctionDefinition {
-                    name: self.name(),
-                    description: self.description(),
-                    parameters: json!({"type": "object"}),
-                    strict: Some(false),
-                }
-            }
-            async fn call(
-                &self,
-                _ctx: anda_engine::context::BaseCtx,
-                _args: Self::Args,
-                _resources: Vec<Resource>,
-            ) -> Result<anda_core::ToolOutput<Self::Output>, BoxError> {
-                Ok(anda_core::ToolOutput::new(json!({})))
-            }
-        }
-
-        let bot = build_runner_bot().await;
-        let ctx = EngineBuilder::new()
-            .with_model(Model::mock_implemented())
-            .register_tool(Arc::new(FakeShellSessionTool))
-            .unwrap()
-            .mock_ctx();
-        let (session, _rx, action_rx) = build_session();
-        let runner = ctx
-            .clone()
-            .completion_iter(CompletionRequest::default(), vec![])
-            .unbound();
-        let mut sess_runner = SessionRunner {
-            cron_receipts: Default::default(),
-            ctx,
-            assistant: bot,
-            session: session.clone(),
-            conversation: Conversation {
-                _id: 1,
-                ..Default::default()
-            },
-            action_rx,
-            runner,
-            extra_user_context: None,
-            last_extra_user_context: None,
-            wait_for_input: false,
-            plan_nudge_sent: false,
-            shell_session_loaded: false,
-        };
-
-        // Before any background shell runs, shell_session stays unloaded.
-        sess_runner.ensure_companion_tools().await;
-        assert!(!sess_runner.shell_session_loaded);
-        assert!(sess_runner.runner.req().tools.is_empty());
-
-        // Once flagged by shell hook / background call, shell_session is added once.
-        session.shell_session_needed.store(true, Ordering::SeqCst);
-        sess_runner.ensure_companion_tools().await;
-        assert!(sess_runner.shell_session_loaded);
-        assert!(
-            sess_runner
-                .runner
-                .req()
-                .tools
-                .iter()
-                .any(|tool| tool.name == crate::engine::agent::SHELL_SESSION_NAME)
-        );
     }
 }
