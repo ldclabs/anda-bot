@@ -4,6 +4,13 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+## [0.16.5] — 2026-12-18
+
+### Added
+
+- Desktop and the Chrome side panel can quote conversation text. Select text and press Quote (`⌘L` / `Ctrl+L`) or Side Question (`⌘E` / `Ctrl+E`), or use a message's quote action. Quotes appear as expandable chips above the composer and are sent as Markdown blockquotes after any leading `/side`, `/new`, `/goal`, `/steer`, `/skill <name>` or `$skill` command. Desktop keeps unsent quotes in each chat's draft.
+- `file://` links and inline code that clearly names a file show a file-type icon. Clicking one opens the file in the Desktop Files panel; the Chrome extension copies the path instead. Clicks that end a text selection are ignored. A Markdown image that points to a local `file://` path appears as a file link and is never loaded.
+
 ### Changed
 
 - Updated to Anda Engine and Engine Server 0.21.0, Web3 Client 0.22.0, Brain 0.14.1 and `rmcp` 3.16.0. Recall uses Brain's strict parameter schema and validates budgets before waiting for pending memory processing.

@@ -128,6 +128,14 @@ describe('renderMarkdown', () => {
     expect(codeInsideFileLink.match(/md-file-icon/g)).toHaveLength(1)
     expect(codeInsideFileLink).not.toContain('md-file-code')
 
+    const fileImage = renderMarkdown('![chart](file:///tmp/chart.png)')
+    expect(fileImage).not.toContain('<img')
+    expect(fileImage).toContain('data-file-path="/tmp/chart.png"')
+    expect(fileImage).toContain('chart</a>')
+    const linkedFileImage = renderMarkdown('[![chart](file:///tmp/chart.png)](https://example.com)')
+    expect(linkedFileImage).not.toContain('<img')
+    expect(linkedFileImage).toContain('>chart</a>')
+
     const nonFiles = renderMarkdown(
       'Route `/pki/vetkd/derive`, ext `.share`, and `signer_vault::masters` stay normal inline code.'
     )

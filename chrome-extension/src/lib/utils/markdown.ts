@@ -124,6 +124,26 @@ function fileLinksPlugin(md: MarkdownParser) {
           linkDepth = Math.max(0, linkDepth - 1)
           continue
         }
+        if (token.type === 'image') {
+          // validateLink admits file:// for links and images alike. Never load
+          // a local file as an image; show it as a file reference instead.
+          const src = String(token.attrGet('src') ?? '')
+          const fileInfo = parseFileUri(src)
+          if (fileInfo) {
+            const text = new state.Token('text', '', 0)
+            text.content = token.content || fileInfo.name
+            if (linkDepth > 0) {
+              children.splice(i, 1, text)
+            } else {
+              const open = new state.Token('link_open', 'a', 1)
+              open.attrSet('href', src)
+              open.meta = { fileLink: fileInfo }
+              children.splice(i, 1, open, text, new state.Token('link_close', 'a', -1))
+              i += 2
+            }
+          }
+          continue
+        }
         if (token.type === 'code_inline' && linkDepth === 0) {
           const fileInfo = inlineCodeFileInfo(token.content)
           if (fileInfo) {
