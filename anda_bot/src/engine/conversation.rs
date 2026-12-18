@@ -1,7 +1,7 @@
 use crate::util::tool_response::ToolResponse as Response;
 use anda_core::{
     BoxError, Document, FunctionDefinition, Principal, RequestMeta, Resource, StateFeatures, Tool,
-    ToolOutput, Usage,
+    ToolGroupInfo, ToolOutput, Usage,
 };
 use anda_db::{collection::Collection, database::AndaDB, schema::Fv};
 use anda_engine::{
@@ -134,6 +134,34 @@ pub struct SourceStateRepair {
 /// first. Every IM thread and CLI workspace is a source, so the map would
 /// otherwise grow for the daemon's lifetime, and it is saved whole.
 const MAX_SOURCE_STATES: usize = 1024;
+const TOOL_AFFINITY_EXTENSION: &str = "tool_affinity_v1";
+/// Half-life for contextual tool affinity scores (14 days).
+const TOOL_AFFINITY_HALF_LIFE_MS: f64 = 14.0 * 24.0 * 3600.0 * 1000.0;
+const TOOL_AFFINITY_MIN_SCORE: f64 = 0.01;
+const MAX_AFFINITY_BUCKETS: usize = 64;
+const MAX_AFFINITY_TOOLS_PER_BUCKET: usize = 64;
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ToolAffinityEntry {
+    pub score: f64,
+    pub updated_at_ms: u64,
+}
+
+impl ToolAffinityEntry {
+    pub fn decayed(&self, now_ms: u64) -> f64 {
+        if !self.score.is_finite() || self.score <= 0.0 {
+            return 0.0;
+        }
+        let elapsed_ms = now_ms.saturating_sub(self.updated_at_ms) as f64;
+        if elapsed_ms <= 0.0 {
+            self.score
+        } else {
+            self.score * 0.5_f64.powf(elapsed_ms / TOOL_AFFINITY_HALF_LIFE_MS)
+        }
+    }
+}
+
+type ToolAffinityMap = HashMap<String, HashMap<String, ToolAffinityEntry>>;
 
 fn prune_source_states(states: &mut HashMap<String, SourceState>) {
     while states.len() > MAX_SOURCE_STATES {
@@ -145,6 +173,42 @@ fn prune_source_states(states: &mut HashMap<String, SourceState>) {
             break;
         };
         states.remove(&oldest);
+    }
+}
+
+fn prune_tool_affinity(affinity: &mut ToolAffinityMap, now_ms: u64) {
+    for entries in affinity.values_mut() {
+        entries.retain(|_, entry| entry.decayed(now_ms) >= TOOL_AFFINITY_MIN_SCORE);
+        if entries.len() > MAX_AFFINITY_TOOLS_PER_BUCKET {
+            let mut ranked: Vec<(String, f64)> = entries
+                .iter()
+                .map(|(tool, entry)| (tool.clone(), entry.decayed(now_ms)))
+                .collect();
+            ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let keep: HashSet<String> = ranked
+                .into_iter()
+                .take(MAX_AFFINITY_TOOLS_PER_BUCKET)
+                .map(|(tool, _)| tool)
+                .collect();
+            entries.retain(|tool, _| keep.contains(tool));
+        }
+    }
+    affinity.retain(|_, entries| !entries.is_empty());
+    while affinity.len() > MAX_AFFINITY_BUCKETS {
+        let Some(oldest_bucket) = affinity
+            .iter()
+            .min_by_key(|(_, entries)| {
+                entries
+                    .values()
+                    .map(|entry| entry.updated_at_ms)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .map(|(bucket, _)| bucket.clone())
+        else {
+            break;
+        };
+        affinity.remove(&oldest_bucket);
     }
 }
 
@@ -192,6 +256,7 @@ pub struct ConversationsTool {
     store: Arc<Collection>,
     default_workspace: String,
     tools_usage: RwLock<HashMap<String, Usage>>,
+    tool_affinity: RwLock<ToolAffinityMap>,
     source_conversation: RwLock<HashMap<String, SourceState>>,
     // Serializes extension persistence so concurrent updates cannot save
     // snapshots out of order: a stale snapshot written last would win on the
@@ -227,6 +292,7 @@ impl ConversationsTool {
             store,
             default_workspace,
             tools_usage: RwLock::new(HashMap::new()),
+            tool_affinity: RwLock::new(HashMap::new()),
             source_conversation: RwLock::new(HashMap::new()),
             extension_save_lock: tokio::sync::Mutex::new(()),
         })
@@ -503,20 +569,123 @@ impl ConversationsTool {
         self.tools_usage.read().clone()
     }
 
-    pub fn tool_usage_with<R, F>(&self, f: F) -> R
-    where
-        F: FnOnce(&HashMap<String, Usage>) -> R,
-    {
-        f(&self.tools_usage.read())
+    /// Context bucket for decayed Top-N tool preloading so coding workspaces,
+    /// IM channels, and unattended automations do not pollute one another.
+    /// Returns `None` for untrusted external IM users so they neither read nor
+    /// write owner affinity buckets.
+    pub fn tool_affinity_bucket(&self, meta: &RequestMeta) -> Option<String> {
+        use crate::util::request_meta::{keys, request_meta_extra_as};
+
+        if request_meta_extra_as::<bool>(meta, keys::EXTERNAL_USER).unwrap_or(false) {
+            return None;
+        }
+        if request_meta_extra_as::<u64>(meta, keys::CRON_JOB_ID).is_some()
+            || request_meta_extra_as::<u64>(meta, keys::MCP_TRIGGER_ID).is_some()
+        {
+            return Some("automation".to_string());
+        }
+        if request_meta_extra_as::<String>(meta, keys::REPLY_TARGET)
+            .is_some_and(|target| !target.trim().is_empty())
+        {
+            let source = request_meta_extra_as::<String>(meta, keys::SOURCE)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "default".to_string());
+            return Some(format!("im:{source}"));
+        }
+        let workspace = request_meta_extra_as::<String>(meta, keys::WORKSPACE)
+            .map(|w| w.trim().to_string())
+            .filter(|w| !w.is_empty())
+            .unwrap_or_else(|| self.default_workspace.clone());
+        Some(format!("workspace:{workspace}"))
     }
 
-    pub async fn accumulate_tool_usage(
+    /// Selects up to `limit` recently frequent tools for the request's context
+    /// bucket (excluding already-loaded/ineligible tools). Returns the chosen
+    /// names in deterministic alphabetical order to keep prompt prefixes stable.
+    pub fn select_top_tools(
         &self,
+        meta: &RequestMeta,
+        available_tools: &[String],
+        excluded_tools: &[String],
+        limit: usize,
+        now_ms: u64,
+    ) -> Vec<String> {
+        if limit == 0 || available_tools.is_empty() {
+            return Vec::new();
+        }
+        let Some(bucket) = self.tool_affinity_bucket(meta) else {
+            return Vec::new();
+        };
+        let available: HashSet<&str> = available_tools.iter().map(String::as_str).collect();
+        let excluded: HashSet<&str> = excluded_tools.iter().map(String::as_str).collect();
+
+        let affinity = self.tool_affinity.read();
+        let mut selected: Vec<String> = if let Some(entries) = affinity.get(&bucket) {
+            let mut ranked: Vec<(&String, f64)> = entries
+                .iter()
+                .filter_map(|(tool, entry)| {
+                    let name = tool.as_str();
+                    if !available.contains(name) || excluded.contains(name) {
+                        return None;
+                    }
+                    let score = entry.decayed(now_ms);
+                    (score >= TOOL_AFFINITY_MIN_SCORE).then_some((tool, score))
+                })
+                .collect();
+            ranked.sort_unstable_by(|(tool_a, score_a), (tool_b, score_b)| {
+                score_b.total_cmp(score_a).then_with(|| tool_a.cmp(tool_b))
+            });
+            ranked
+                .into_iter()
+                .take(limit)
+                .map(|(tool, _)| tool.clone())
+                .collect()
+        } else if affinity.is_empty() {
+            // Backward-compatible fallback before any contextual affinity has
+            // been recorded (fresh upgrade or legacy usage-only callers).
+            let usage = self.tools_usage.read();
+            let mut ranked: Vec<(&String, u64)> = usage
+                .iter()
+                .filter_map(|(tool, u)| {
+                    let name = tool.as_str();
+                    (u.requests > 0 && available.contains(name) && !excluded.contains(name))
+                        .then_some((tool, u.requests))
+                })
+                .collect();
+            ranked.sort_unstable_by(|(tool_a, req_a), (tool_b, req_b)| {
+                req_b.cmp(req_a).then_with(|| tool_a.cmp(tool_b))
+            });
+            ranked
+                .into_iter()
+                .take(limit)
+                .map(|(tool, _)| tool.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        selected.sort_unstable();
+        selected
+    }
+
+    /// Accumulates lifetime tool usage and, when `bucket` is given, updates
+    /// that context bucket's time-decayed tool affinity (+1.0 per distinct tool
+    /// used in the flush so a single `code_exec` loop cannot monopolize Top-N).
+    pub async fn accumulate_tool_usage_for_bucket(
+        &self,
+        bucket: Option<&str>,
         tools_usage_delta: HashMap<String, Usage>,
+        now_ms: u64,
     ) -> Result<(), BoxError> {
         if tools_usage_delta.is_empty() {
             return Ok(());
         }
+
+        let active_tools: Vec<String> = tools_usage_delta
+            .iter()
+            .filter(|(_, usage)| usage.requests > 0)
+            .map(|(tool, _)| tool.clone())
+            .collect();
 
         let _guard = self.extension_save_lock.lock().await;
         let tools_usage = {
@@ -529,6 +698,26 @@ impl ConversationsTool {
         self.store
             .save_extension("tools_usage".to_string(), tools_usage)
             .await?;
+
+        if let Some(bucket) = bucket
+            && !active_tools.is_empty()
+        {
+            let affinity_fv = {
+                let mut affinity = self.tool_affinity.write();
+                let entries = affinity.entry(bucket.to_string()).or_default();
+                for tool in active_tools {
+                    let entry = entries.entry(tool).or_default();
+                    let next = entry.decayed(now_ms) + 1.0;
+                    entry.score = next;
+                    entry.updated_at_ms = now_ms;
+                }
+                prune_tool_affinity(&mut affinity, now_ms);
+                Fv::serialized(&*affinity, None)
+            }?;
+            self.store
+                .save_extension(TOOL_AFFINITY_EXTENSION.to_string(), affinity_fv)
+                .await?;
+        }
         Ok(())
     }
 }
@@ -661,6 +850,17 @@ fn conversations_tool_parameters() -> Value {
     })
 }
 
+pub(super) fn workspace_data_tool_group() -> ToolGroupInfo {
+    ToolGroupInfo {
+        id: "workspace_data".to_string(),
+        title: "Conversations, Resources & Bookmarks".to_string(),
+        description: "Search past conversations, download stored attachment resources, and manage saved message bookmarks.".to_string(),
+        instructions: Some(
+            "Use `conversations_api` to search or read earlier conversations, `resources_api` (`DownloadResource`) to save an attachment's bytes to a workspace file for local processing, and `bookmarks_api` to list or organize saved messages.".to_string(),
+        ),
+    }
+}
+
 impl Tool<BaseCtx> for ConversationsTool {
     type Args = ConversationsToolArgs;
     type Output = Response;
@@ -688,6 +888,10 @@ impl Tool<BaseCtx> for ConversationsTool {
         }
     }
 
+    fn group(&self) -> Option<ToolGroupInfo> {
+        Some(workspace_data_tool_group())
+    }
+
     async fn init(&self, _ctx: BaseCtx) -> Result<(), BoxError> {
         let mut source_conversation: HashMap<String, SourceState> = self
             .store
@@ -700,6 +904,13 @@ impl Tool<BaseCtx> for ConversationsTool {
             .store
             .get_extension_as("tools_usage")
             .unwrap_or_default();
+
+        let mut tool_affinity: ToolAffinityMap = self
+            .store
+            .get_extension_as(TOOL_AFFINITY_EXTENSION)
+            .unwrap_or_default();
+        prune_tool_affinity(&mut tool_affinity, anda_engine::unix_ms());
+        *self.tool_affinity.write() = tool_affinity;
         Ok(())
     }
 
@@ -1217,7 +1428,9 @@ mod tests {
     async fn tool_usage_accumulates_and_persists() {
         let tool = test_tool().await;
 
-        tool.accumulate_tool_usage(HashMap::new()).await.unwrap();
+        tool.accumulate_tool_usage_for_bucket(None, HashMap::new(), 0)
+            .await
+            .unwrap();
         assert!(tool.tools_usage().is_empty());
 
         let delta = HashMap::from([(
@@ -1229,12 +1442,14 @@ mod tests {
                 requests: 1,
             },
         )]);
-        tool.accumulate_tool_usage(delta.clone()).await.unwrap();
-        tool.accumulate_tool_usage(delta).await.unwrap();
-
-        let total = tool
-            .tool_usage_with(|usage| usage.get("shell").cloned())
+        tool.accumulate_tool_usage_for_bucket(None, delta.clone(), 0)
+            .await
             .unwrap();
+        tool.accumulate_tool_usage_for_bucket(None, delta, 0)
+            .await
+            .unwrap();
+
+        let total = tool.tools_usage().get("shell").cloned().unwrap();
         assert_eq!(total.input_tokens, 10);
         assert_eq!(total.requests, 2);
     }
@@ -1687,6 +1902,144 @@ mod tests {
             )
             .await
             .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_affinity_isolates_buckets_decays_old_uses_and_caps_bursts() {
+        let db = crate::test_support::memory_db("tool_affinity").await;
+        let tool = ConversationsTool::connect(db, "bot".into(), "/tmp/default".into())
+            .await
+            .unwrap();
+        let available: Vec<String> = [
+            "edit_file",
+            "write_file",
+            "mcp_github_issue",
+            "send_im_message",
+            "list_cron_jobs",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let mut ws_meta = RequestMeta::default();
+        ws_meta
+            .extra
+            .insert("workspace".into(), json!("/tmp/repo-a"));
+        let ws_bucket = tool.tool_affinity_bucket(&ws_meta).unwrap();
+        assert_eq!(ws_bucket, "workspace:/tmp/repo-a");
+
+        let mut im_meta = RequestMeta::default();
+        im_meta.extra.insert("source".into(), json!("telegram"));
+        im_meta.extra.insert("reply_target".into(), json!("chat-1"));
+        let im_bucket = tool.tool_affinity_bucket(&im_meta).unwrap();
+        assert_eq!(im_bucket, "im:telegram");
+
+        let mut external_im_meta = im_meta.clone();
+        external_im_meta
+            .extra
+            .insert("external_user".into(), json!(true));
+        assert_eq!(tool.tool_affinity_bucket(&external_im_meta), None);
+
+        let mut cron_meta = RequestMeta::default();
+        cron_meta.extra.insert("cron_job_id".into(), json!(7));
+        assert_eq!(
+            tool.tool_affinity_bucket(&cron_meta).as_deref(),
+            Some("automation")
+        );
+
+        let day_ms: u64 = 24 * 3600 * 1000;
+        let t0 = 1_000_000_000_000u64;
+
+        // A 200-call burst in one code_exec turn counts as +1.0, not +200.
+        tool.accumulate_tool_usage_for_bucket(
+            Some(&ws_bucket),
+            HashMap::from([(
+                "mcp_github_issue".into(),
+                Usage {
+                    requests: 200,
+                    ..Default::default()
+                },
+            )]),
+            t0,
+        )
+        .await
+        .unwrap();
+
+        // Two separate turns using edit_file beat the single 200-call burst.
+        for offset in [1, 2] {
+            tool.accumulate_tool_usage_for_bucket(
+                Some(&ws_bucket),
+                HashMap::from([(
+                    "edit_file".into(),
+                    Usage {
+                        requests: 1,
+                        ..Default::default()
+                    },
+                )]),
+                t0 + offset * 1000,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            tool.select_top_tools(&ws_meta, &available, &[], 1, t0 + 3000),
+            vec!["edit_file".to_string()]
+        );
+
+        // Workspace coding tools never bleed into an untouched IM bucket.
+        assert!(
+            tool.select_top_tools(&im_meta, &available, &[], 3, t0 + 3000)
+                .is_empty()
+        );
+
+        // External users never inherit owner IM bucket tools or legacy usage.
+        tool.accumulate_tool_usage_for_bucket(
+            Some(&im_bucket),
+            HashMap::from([(
+                "send_im_message".into(),
+                Usage {
+                    requests: 5,
+                    ..Default::default()
+                },
+            )]),
+            t0 + 4000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tool.select_top_tools(&im_meta, &available, &[], 3, t0 + 5000),
+            vec!["send_im_message".to_string()]
+        );
+        assert!(
+            tool.select_top_tools(&external_im_meta, &available, &[], 3, t0 + 5000)
+                .is_empty()
+        );
+
+        // After 60 days (~4.3 half-lives), old edit_file score decays below a fresh write_file use.
+        let t_later = t0 + 60 * day_ms;
+        tool.accumulate_tool_usage_for_bucket(
+            Some(&ws_bucket),
+            HashMap::from([(
+                "write_file".into(),
+                Usage {
+                    requests: 1,
+                    ..Default::default()
+                },
+            )]),
+            t_later,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tool.select_top_tools(&ws_meta, &available, &[], 1, t_later),
+            vec!["write_file".to_string()]
+        );
+
+        // Returned top-N tools are sorted alphabetically for KV-cache stability.
+        assert_eq!(
+            tool.select_top_tools(&ws_meta, &available, &[], 2, t_later),
+            vec!["edit_file".to_string(), "write_file".to_string()]
         );
     }
 }

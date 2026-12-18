@@ -22,6 +22,7 @@ impl AndaBot {
         let mut instructions = render_system_instructions(SystemInstructionSections {
             self_knowledge: "Anda Bot",
             available_tools: &names,
+            tool_groups: &[],
             home_dir: "unavailable",
             workspace: "runner-managed task environment",
             project_instructions: None,

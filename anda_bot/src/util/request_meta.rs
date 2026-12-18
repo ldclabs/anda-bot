@@ -51,6 +51,8 @@ pub mod keys {
     pub const MCP_TRIGGER_RUN_ID: &str = "mcp_trigger_run_id";
     /// Human-readable name of the trigger. Transient.
     pub const MCP_TRIGGER_NAME: &str = "mcp_trigger_name";
+    /// Source MCP server id of the firing event trigger. Transient.
+    pub const MCP_TRIGGER_SERVER_ID: &str = "mcp_trigger_server_id";
 }
 
 /// Reads `key` from `meta.extra`, falling back to the legacy nested

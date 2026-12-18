@@ -1,4 +1,6 @@
-use anda_core::{BoxError, ByteBufB64, FunctionDefinition, Resource, Tool, ToolOutput};
+use anda_core::{
+    BoxError, ByteBufB64, FunctionDefinition, Resource, Tool, ToolGroupInfo, ToolOutput,
+};
 use anda_engine::context::BaseCtx;
 use ic_auth_types::Xid;
 use serde::{Deserialize, Serialize};
@@ -253,6 +255,17 @@ impl Tool<BaseCtx> for TtsManager {
             }),
             strict: Some(true),
         }
+    }
+
+    fn group(&self) -> Option<ToolGroupInfo> {
+        Some(ToolGroupInfo {
+            id: "voice".to_string(),
+            title: "Voice & Audio".to_string(),
+            description: "Synthesize speech audio and transcribe speech attachments.".to_string(),
+            instructions: Some(
+                "Use `synthesize_speech` to produce audio artifacts from text, and `transcribe_audio` to convert speech audio attachments into text.".to_string(),
+            ),
+        })
     }
 
     async fn call(

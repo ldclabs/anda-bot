@@ -8,7 +8,9 @@
 //! IM users reach only servers that allow them. What a server returns is
 //! untrusted, like a tool's result.
 
-use anda_core::{BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolOutput};
+use anda_core::{
+    BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolGroupInfo, ToolOutput,
+};
 use anda_engine::context::BaseCtx;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rmcp::model::SkillResources;
@@ -197,6 +199,10 @@ impl Tool<BaseCtx> for McpResourcesTool {
             }),
             strict: Some(true),
         }
+    }
+
+    fn group(&self) -> Option<ToolGroupInfo> {
+        Some(super::model_tools::mcp_management_tool_group())
     }
 
     async fn call(

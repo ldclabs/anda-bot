@@ -36,6 +36,7 @@ use std::{
     },
 };
 
+pub(crate) mod catalog;
 mod instructions;
 pub(crate) mod memory_policy;
 mod meta;
@@ -89,6 +90,7 @@ struct AndaBotInner {
     code_mode: Option<super::code_mode::CodeMode>,
     admission: Arc<crate::runtime_admission::Admission>,
     memory_access: Option<Arc<brain::MemoryAccess>>,
+    mcp_manager: Option<super::mcp::McpManager>,
     plan_owner: Option<Principal>,
     brain: brain::Client,
     models: Arc<Models>,
@@ -261,6 +263,7 @@ impl AndaBot {
                 code_mode: None,
                 admission: Arc::new(crate::runtime_admission::Admission::default()),
                 memory_access: None,
+                mcp_manager: None,
                 plan_owner: None,
                 brain,
                 models,
@@ -319,6 +322,13 @@ impl AndaBot {
         Arc::get_mut(&mut self.inner)
             .expect("configure memory access before sharing the Bot")
             .memory_access = Some(access);
+        self
+    }
+
+    pub(crate) fn with_mcp_manager(mut self, mcp: super::mcp::McpManager) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("configure MCP manager before sharing the Bot")
+            .mcp_manager = Some(mcp);
         self
     }
 
@@ -436,6 +446,7 @@ impl AndaBot {
             ),
             idle_wake: tokio::sync::Notify::new(),
             runner_idle: AtomicBool::new(false),
+            shell_session_needed: AtomicBool::new(false),
             formation_context: Some(InputContext {
                 counterparty: Some(formation_counterparty),
                 agent: Some(AndaBot::NAME.to_string()),
@@ -936,16 +947,22 @@ impl AndaBot {
         }))
     }
 
-    /// The tools a session's first request loads: the base set, `extra`,
-    /// `update_plan` where a client shows the plan, the browser tools while
-    /// the caller has a browser this request may drive, and the caller's three
-    /// most used other tools.
+    /// The tools a session's first request loads, kept in a deterministic
+    /// prefix-first order for KV prompt cache stability:
+    /// 1. Fixed `base_tools()`,
+    /// 2. `code_exec` when Code Mode is active,
+    /// 3. `read_file` and `search_file` for trusted (non-external) requests,
+    /// 4. `update_plan` where a client shows the plan,
+    /// 5. browser tools while the caller has a connected browser,
+    /// 6. up to three context-scoped, time-decayed top tools (sorted),
+    /// 7. request-specific `extra` tools (sorted: `/goal`, `/skill`, media, MCP triggers).
     fn initial_tools(
         &self,
         caller: Principal,
         meta: &RequestMeta,
         available_tools: &[String],
-        extra: Vec<String>,
+        mut extra: Vec<String>,
+        now_ms: u64,
     ) -> UniqueVec<String> {
         let mut tools = UniqueVec::from(base_tools());
         #[cfg(feature = "code-mode")]
@@ -954,20 +971,35 @@ impl AndaBot {
         {
             tools.push(super::code_mode::EXEC.into());
         }
-        tools.extend(extra);
+        let external_user =
+            request_meta_extra_as::<bool>(meta, keys::EXTERNAL_USER).unwrap_or(false);
+        if !external_user {
+            for name in [ReadFileTool::NAME, SearchFileTool::NAME] {
+                if available_tools.iter().any(|s| s == name) {
+                    tools.push(name.to_string());
+                }
+            }
+        }
         if plan::shown_for(meta) {
             tools.push(UpdatePlanTool::NAME.to_string());
         }
         if self.inner.browser_manager.is_available(caller, meta) {
             tools.extend(ChromeBrowserTool::NAMES.map(String::from));
         }
-        // Every multi-step request calls `update_plan` several times, so it
-        // ranks among the most used tools; where no client shows the plan it
-        // must not come back that way.
-        let mut loaded = tools.to_vec();
-        loaded.push(UpdatePlanTool::NAME.to_string());
+        // Condition- or event-gated tools are loaded only when their trigger
+        // applies (visible plan, connected browser, media attachment,
+        // background shell, or trusted caller) and must not sneak back in via
+        // Top-3 affinity.
+        let mut excluded = tools.to_vec();
+        excluded.extend(extra.iter().cloned());
+        excluded.push(UpdatePlanTool::NAME.to_string());
+        excluded.push(SHELL_SESSION_NAME.to_string());
+        excluded.push(ReadFileTool::NAME.to_string());
+        excluded.push(SearchFileTool::NAME.to_string());
+        excluded.extend(ChromeBrowserTool::NAMES.map(String::from));
+        excluded.extend(multimodal::media_agent_names());
         #[cfg(feature = "code-mode")]
-        loaded.extend(
+        excluded.extend(
             available_tools
                 .iter()
                 .filter(|s| {
@@ -978,12 +1010,31 @@ impl AndaBot {
                 })
                 .cloned(),
         );
-        let most_used = self
-            .inner
-            .conversations
-            .tool_usage_with(|usage| select_most_used_tools(available_tools, &loaded, usage, 3));
+        let most_used =
+            self.inner
+                .conversations
+                .select_top_tools(meta, available_tools, &excluded, 3, now_ms);
         tools.extend(most_used);
+        extra.sort();
+        extra.dedup();
+        tools.extend(extra);
         tools
+    }
+
+    /// Installs the request's [`anda_engine::context::RequestToolCatalog`],
+    /// delegating to Code Mode when enabled and falling back to
+    /// [`catalog::BotToolCatalog`] otherwise so `MemoryPolicy`, client-API
+    /// hiding, and external-user filtering always apply.
+    pub(super) async fn attach_tool_catalog(&self, ctx: &AgentCtx, _meta: &RequestMeta) {
+        #[cfg(feature = "code-mode")]
+        if let Some(mode) = &self.inner.code_mode {
+            mode.attach(ctx, _meta).await;
+            return;
+        }
+        ctx.base
+            .set_state(anda_engine::context::RequestToolCatalog(Arc::new(
+                catalog::BotToolCatalog,
+            )));
     }
 
     /// Points `source_key` at a conversation; a failed save is logged and the
@@ -1151,17 +1202,19 @@ impl Agent<AgentCtx> for AndaBot {
         ctx.base.set_state(AgentCaller);
 
         if let PromptCommand::Side { prompt } = &command {
-            // A side request names only its own tools and leaves the memory
-            // briefing for the session it does not join.
+            // A side request names only its own read-only tools and leaves the
+            // memory briefing for the session it does not join, while still
+            // enforcing `MemoryPolicy` and external-user catalog visibility.
+            ctx.base
+                .set_state(anda_engine::context::RequestToolCatalog(Arc::new(
+                    catalog::BotToolCatalog,
+                )));
+            let side_tools: Vec<String> = side::side_tool_names()
+                .into_iter()
+                .filter(|name| catalog::is_model_tool_visible(&ctx.base, name))
+                .collect();
             let instructions = self
-                .build_system_instructions(
-                    &ctx,
-                    &home_dir,
-                    &workspace,
-                    &side::side_tool_names(),
-                    false,
-                    now_ms,
-                )
+                .build_system_instructions(&ctx, &home_dir, &workspace, &side_tools, false, now_ms)
                 .await?;
             let side_conversation_id = current_conversation.as_ref().map(|conv| conv._id);
             return crate::util::boxed(self.run_side_command(
@@ -1257,12 +1310,13 @@ impl Agent<AgentCtx> for AndaBot {
             }
             if instructions.is_none() {
                 drop(guard);
+                self.attach_tool_catalog(&ctx, ctx.meta()).await;
                 #[cfg(feature = "code-mode")]
-                if let Some(mode) = &self.inner.code_mode {
-                    mode.attach(&ctx, ctx.meta()).await;
-                    if !is_new && let Some(conv) = current_conversation.as_ref() {
-                        mode.prepare_recovery(&ctx.base, ctx.meta(), conv).await;
-                    }
+                if let Some(mode) = &self.inner.code_mode
+                    && !is_new
+                    && let Some(conv) = current_conversation.as_ref()
+                {
+                    mode.prepare_recovery(&ctx.base, ctx.meta(), conv).await;
                 }
                 available_tools = available_tool_names(&ctx).await;
                 instructions = Some(
@@ -1475,7 +1529,19 @@ impl Agent<AgentCtx> for AndaBot {
         // Attachments reach the model as references, so load the tools that
         // can inspect them instead of making the model discover them first.
         session_tools.extend(multimodal::media_agent_names_for(&resources));
-        let tools = self.initial_tools(*caller, ctx.meta(), &available_tools, session_tools);
+        // Unattended MCP event runs benefit from having the triggering server's
+        // non-approval tools ready on the first turn without a discovery round.
+        if let Some(mcp) = &self.inner.mcp_manager
+            && let Some(server_id) =
+                request_meta_extra_as::<String>(ctx.meta(), keys::MCP_TRIGGER_SERVER_ID)
+        {
+            let mode = super::action::ApprovalMode::from_meta(ctx.meta());
+            let external_user =
+                request_meta_extra_as::<bool>(ctx.meta(), keys::EXTERNAL_USER).unwrap_or(false);
+            session_tools.extend(mcp.unattended_server_tools(&server_id, mode, external_user, 6));
+        }
+        let tools =
+            self.initial_tools(*caller, ctx.meta(), &available_tools, session_tools, now_ms);
         let req = CompletionRequest {
             instructions,
             prompt,
@@ -1685,36 +1751,6 @@ fn recent_text_messages(mut conversation: Conversation) -> Conversation {
     conversation
 }
 
-fn select_most_used_tools(
-    available_tools: &[String],
-    base_tools: &[String],
-    tools_usage: &HashMap<String, Usage>,
-    limit: usize,
-) -> Vec<String> {
-    let available: HashSet<&str> = available_tools.iter().map(String::as_str).collect();
-    let existing: HashSet<&str> = base_tools.iter().map(String::as_str).collect();
-    let mut ranked: Vec<(&String, &Usage)> = tools_usage
-        .iter()
-        .filter(|(tool, _)| {
-            let tool = tool.as_str();
-            available.contains(tool) && !existing.contains(tool)
-        })
-        .collect();
-
-    ranked.sort_unstable_by(|(tool_a, usage_a), (tool_b, usage_b)| {
-        usage_b
-            .requests
-            .cmp(&usage_a.requests)
-            .then_with(|| tool_a.cmp(tool_b))
-    });
-
-    ranked
-        .into_iter()
-        .take(limit)
-        .map(|(tool, _)| tool.clone())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1782,52 +1818,121 @@ mod tests {
         assert!(!base_tools().contains(&ManageMcpServerTool::NAME.to_string()));
     }
 
-    #[test]
-    fn select_most_used_tools_prefers_high_request_tools() {
-        let available_tools = vec![
-            "shell".to_string(),
-            "read_file".to_string(),
-            "write_file".to_string(),
-            "search".to_string(),
+    #[tokio::test]
+    async fn initial_tools_preloads_readonly_fs_for_trusted_callers_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let bot = build_test_bot_with_channels(dir.path().to_path_buf(), Vec::new()).await;
+        let available = vec![
+            ReadFileTool::NAME.to_string(),
+            SearchFileTool::NAME.to_string(),
+            EditFileTool::NAME.to_string(),
         ];
-        let base_tools = vec!["shell".to_string()];
-        let tools_usage = HashMap::from([
-            (
-                "shell".to_string(),
-                Usage {
-                    requests: 99,
-                    ..Default::default()
-                },
-            ),
-            (
-                "write_file".to_string(),
-                Usage {
-                    requests: 8,
-                    ..Default::default()
-                },
-            ),
-            (
-                "read_file".to_string(),
-                Usage {
-                    requests: 10,
-                    ..Default::default()
-                },
-            ),
-            (
-                "unavailable".to_string(),
-                Usage {
-                    requests: 100,
-                    ..Default::default()
-                },
-            ),
-        ]);
 
-        let selected = select_most_used_tools(&available_tools, &base_tools, &tools_usage, 2);
-
-        assert_eq!(
-            selected,
-            vec!["read_file".to_string(), "write_file".to_string()]
+        let trusted = bot.initial_tools(
+            test_caller(),
+            &RequestMeta::default(),
+            &available,
+            Vec::new(),
+            unix_ms(),
         );
+        assert!(trusted.contains(ReadFileTool::NAME));
+        assert!(trusted.contains(SearchFileTool::NAME));
+        assert!(!trusted.contains(EditFileTool::NAME));
+
+        // Even with heavy legacy/owner usage, external users must never inherit
+        // read_file/search_file or owner tools via Top-3 affinity.
+        bot.inner
+            .conversations
+            .accumulate_tool_usage_for_bucket(
+                None,
+                HashMap::from([
+                    (
+                        ReadFileTool::NAME.to_string(),
+                        Usage {
+                            requests: 50,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        EditFileTool::NAME.to_string(),
+                        Usage {
+                            requests: 40,
+                            ..Default::default()
+                        },
+                    ),
+                ]),
+                0,
+            )
+            .await
+            .unwrap();
+        let mut external = RequestMeta::default();
+        external
+            .extra
+            .insert(keys::EXTERNAL_USER.to_string(), json!(true));
+        let external_tools =
+            bot.initial_tools(test_caller(), &external, &available, Vec::new(), unix_ms());
+        assert!(!external_tools.contains(ReadFileTool::NAME));
+        assert!(!external_tools.contains(SearchFileTool::NAME));
+        assert!(!external_tools.contains(EditFileTool::NAME));
+    }
+
+    #[tokio::test]
+    async fn initial_tools_excludes_event_and_condition_gated_tools_from_top_affinity() {
+        let dir = tempfile::tempdir().unwrap();
+        let bot = build_test_bot_with_channels(dir.path().to_path_buf(), Vec::new()).await;
+        let now_ms = unix_ms();
+        let meta = RequestMeta::default();
+        let bucket = bot.inner.conversations.tool_affinity_bucket(&meta).unwrap();
+        bot.inner
+            .conversations
+            .accumulate_tool_usage_for_bucket(
+                Some(&bucket),
+                HashMap::from([
+                    (
+                        SHELL_SESSION_NAME.to_string(),
+                        Usage {
+                            requests: 10,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        ChromeBrowserTool::PAGE_NAME.to_string(),
+                        Usage {
+                            requests: 10,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        multimodal::IMAGE_UNDERSTANDING_AGENT_NAME.to_string(),
+                        Usage {
+                            requests: 10,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        EditFileTool::NAME.to_string(),
+                        Usage {
+                            requests: 1,
+                            ..Default::default()
+                        },
+                    ),
+                ]),
+                now_ms,
+            )
+            .await
+            .unwrap();
+
+        let available = vec![
+            SHELL_SESSION_NAME.to_string(),
+            ChromeBrowserTool::PAGE_NAME.to_string(),
+            multimodal::IMAGE_UNDERSTANDING_AGENT_NAME.to_string(),
+            EditFileTool::NAME.to_string(),
+        ];
+        let tools = bot.initial_tools(test_caller(), &meta, &available, Vec::new(), now_ms);
+        assert!(tools.contains(EditFileTool::NAME));
+        assert!(!tools.contains(SHELL_SESSION_NAME));
+        assert!(!tools.contains(ChromeBrowserTool::PAGE_NAME));
+        assert!(!tools.contains(multimodal::IMAGE_UNDERSTANDING_AGENT_NAME));
     }
 
     #[tokio::test]
@@ -1837,13 +1942,17 @@ mod tests {
         // Multi-step work makes update_plan the most used tool.
         bot.inner
             .conversations
-            .accumulate_tool_usage(HashMap::from([(
-                UpdatePlanTool::NAME.to_string(),
-                Usage {
-                    requests: 99,
-                    ..Default::default()
-                },
-            )]))
+            .accumulate_tool_usage_for_bucket(
+                None,
+                HashMap::from([(
+                    UpdatePlanTool::NAME.to_string(),
+                    Usage {
+                        requests: 99,
+                        ..Default::default()
+                    },
+                )]),
+                0,
+            )
             .await
             .unwrap();
         let available = vec![UpdatePlanTool::NAME.to_string()];
@@ -1851,15 +1960,44 @@ mod tests {
         im.extra
             .insert(keys::REPLY_TARGET.to_string(), json!("chat-1"));
 
-        let tools = bot.initial_tools(test_caller(), &im, &available, Vec::new());
+        let now_ms = unix_ms();
+        let tools = bot.initial_tools(test_caller(), &im, &available, Vec::new(), now_ms);
         assert!(!tools.contains(UpdatePlanTool::NAME));
         let tools = bot.initial_tools(
             test_caller(),
             &RequestMeta::default(),
             &available,
             Vec::new(),
+            now_ms,
         );
         assert!(tools.contains(UpdatePlanTool::NAME));
+    }
+
+    #[tokio::test]
+    async fn core_model_tools_declare_expected_tool_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let bot = build_test_bot_with_channels(dir.path().to_path_buf(), Vec::new()).await;
+
+        assert_eq!(
+            bot.inner.brain.group().map(|g| g.id),
+            Some("memory".to_string())
+        );
+        assert_eq!(
+            bot.inner.browser_manager.group().map(|g| g.id),
+            Some("browser".to_string())
+        );
+        assert_eq!(
+            bot.inner.conversations.group().map(|g| g.id),
+            Some("workspace_data".to_string())
+        );
+        assert_eq!(
+            bot.inner.resource_store.group().map(|g| g.id),
+            Some("workspace_data".to_string())
+        );
+        assert_eq!(
+            bot.inner.skill_library.group().map(|g| g.id),
+            Some("skill_management".to_string())
+        );
     }
 
     use crate::engine::ACTIVE_MODEL_LABEL;

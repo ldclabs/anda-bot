@@ -163,10 +163,10 @@ impl AndaBot {
 
         let agent_label = ctx.label.clone();
         let ctx = ctx.child(Self::NAME, &agent_label)?;
+        ctx.base.set_state(SessionRequestMeta::new(meta.clone()));
+        self.attach_tool_catalog(&ctx, &meta).await;
         #[cfg(feature = "code-mode")]
         let has_recovery = if let Some(mode) = &self.inner.code_mode {
-            ctx.base.set_state(SessionRequestMeta::new(meta.clone()));
-            mode.attach(&ctx, &meta).await;
             mode.prepare_recovery(&ctx.base, &meta, &conversation).await
         } else {
             false
@@ -197,7 +197,13 @@ impl AndaBot {
                 now_ms,
             )
             .await?;
-        let tools = self.initial_tools(conversation.user, &meta, &available_tools, Vec::new());
+        let tools = self.initial_tools(
+            conversation.user,
+            &meta,
+            &available_tools,
+            Vec::new(),
+            now_ms,
+        );
         let initial_req = CompletionRequest {
             instructions,
             prompt,

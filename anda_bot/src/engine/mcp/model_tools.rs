@@ -3,7 +3,7 @@
 //! then goes through [`McpManager`], like the owner API does.
 
 use crate::util::tool_response::ToolResponse as Response;
-use anda_core::{BoxError, FunctionDefinition, Resource, Tool, ToolOutput};
+use anda_core::{BoxError, FunctionDefinition, Resource, Tool, ToolGroupInfo, ToolOutput};
 use anda_engine::context::BaseCtx;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -178,6 +178,17 @@ fn server_settings(args: AddMcpServerArgs) -> Result<McpServerSettings, BoxError
     Ok(server)
 }
 
+pub(super) fn mcp_management_tool_group() -> ToolGroupInfo {
+    ToolGroupInfo {
+        id: "mcp_management".to_string(),
+        title: "MCP Servers & Resources".to_string(),
+        description: "Add, connect, inspect, and manage MCP servers and browse their resources or remote skills.".to_string(),
+        instructions: Some(
+            "Use `manage_mcp_server` to list configured servers, check status, or reconnect. Use `connect_mcp_server` for OAuth/URL servers, `add_mcp_server` for stdio or bearer/no-auth HTTP servers, and `mcp_resources` to list or read server resources and remote skills.".to_string(),
+        ),
+    }
+}
+
 impl Tool<BaseCtx> for McpServerTool {
     type Args = AddMcpServerArgs;
     type Output = Response;
@@ -203,6 +214,10 @@ impl Tool<BaseCtx> for McpServerTool {
             parameters: add_mcp_server_parameters(),
             strict: Some(false),
         }
+    }
+
+    fn group(&self) -> Option<ToolGroupInfo> {
+        Some(mcp_management_tool_group())
     }
 
     async fn call(
@@ -465,6 +480,10 @@ impl Tool<BaseCtx> for McpConnectTool {
         }
     }
 
+    fn group(&self) -> Option<ToolGroupInfo> {
+        Some(mcp_management_tool_group())
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -660,6 +679,10 @@ impl Tool<BaseCtx> for ManageMcpServerTool {
             parameters: manage_mcp_server_parameters(),
             strict: Some(true),
         }
+    }
+
+    fn group(&self) -> Option<ToolGroupInfo> {
+        Some(mcp_management_tool_group())
     }
 
     async fn call(

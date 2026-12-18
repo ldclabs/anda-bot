@@ -1187,6 +1187,10 @@ fn run_meta(trigger: &EventTrigger, run_id: Option<u64>) -> anda_core::RequestMe
         keys::MCP_TRIGGER_NAME.to_string(),
         trigger.name.clone().into(),
     );
+    meta.extra.insert(
+        keys::MCP_TRIGGER_SERVER_ID.to_string(),
+        trigger.server_id.clone().into(),
+    );
     meta
 }
 
@@ -1649,6 +1653,7 @@ pub(crate) mod tests {
             "{prompt}"
         );
         assert_eq!(meta.extra[keys::MCP_TRIGGER_ID], json!(id));
+        assert_eq!(meta.extra[keys::MCP_TRIGGER_SERVER_ID], json!("gh"));
         assert!(meta.extra.get(keys::CRON_JOB_ID).is_none());
         let runs = runtime.store().list_runs(id, 10).await.unwrap();
         assert_eq!((runs.len(), runs[0].events), (1, 2));

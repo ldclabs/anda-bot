@@ -542,6 +542,10 @@ impl Tool<BaseCtx> for ResourceStore {
         }
     }
 
+    fn group(&self) -> Option<ToolGroupInfo> {
+        Some(super::conversation::workspace_data_tool_group())
+    }
+
     async fn call(
         &self,
         ctx: BaseCtx,

@@ -932,6 +932,62 @@ impl McpManager {
         }
     }
 
+    /// Up to `limit` tools of `server_id` (sorted deterministically) that may
+    /// run unattended without asking under `mode` and `external_user`. Used to
+    /// preload source-server tools when an MCP event trigger runs without
+    /// mutating pinned review state.
+    pub(crate) fn unattended_server_tools(
+        &self,
+        server_id: &str,
+        mode: crate::engine::ApprovalMode,
+        external_user: bool,
+        limit: usize,
+    ) -> Vec<String> {
+        if limit == 0 || server_id.trim().is_empty() {
+            return Vec::new();
+        }
+        let mut routes: Vec<McpToolRoute> = self
+            .inner
+            .provider
+            .routes()
+            .into_iter()
+            .filter(|route| route.server_id == server_id)
+            .collect();
+        routes.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut allowed = Vec::new();
+        for route in routes {
+            let policy = self.tool_policy(&route.server_id, &route.remote_name);
+            if external_user && !policy.allow_external_users {
+                continue;
+            }
+            let digest = review::digest(&review::tool_definition(&route.tool));
+            let review = self.inner.state.read(&route.server_id, |state| {
+                // Not pinned yet: it will be accepted as-is on first review.
+                match state.and_then(|state| state.reviewed_at) {
+                    None => McpReview::Trusted,
+                    Some(_) => review::review(
+                        state.and_then(|state| state.tools.get(&route.remote_name)),
+                        &digest,
+                    ),
+                }
+            });
+            let reviewed = review == McpReview::Trusted;
+            if !super::gate::must_ask(
+                policy.approval,
+                mode,
+                reviewed,
+                super::gate::read_only(&route),
+            ) {
+                allowed.push(route.name);
+                if allowed.len() >= limit {
+                    break;
+                }
+            }
+        }
+        allowed
+    }
+
     /// How `route`'s definition compares with the reviewed one, and its
     /// digest. A server seen with tools for the first time has its catalog
     /// pinned as it is.
@@ -3741,6 +3797,91 @@ mod tests {
         assert_eq!(
             docs,
             &json!({ "url": "http://127.0.0.1:9/mcp", "enabled": false, "timeouts": { "custom": 1 } })
+        );
+    }
+
+    #[tokio::test]
+    async fn unattended_server_tools_selects_only_non_approval_tools_for_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        write_config(home, r#"{"mcpServers":{}}"#).await;
+        let url = mock_mcp(&["echo", "delete"]).await;
+        let manager = McpManager::for_test(home).await;
+        manager
+            .apply(
+                McpChange::Add {
+                    server: http("mock", &url),
+                    persist: true,
+                },
+                None,
+                McpSource::Manual,
+            )
+            .await
+            .unwrap();
+        wait_for(&manager, "mock", McpStatus::Ready).await;
+        // Mark `delete` as always requiring approval while `echo` stays read-only auto.
+        manager
+            .apply(
+                McpChange::SetApproval {
+                    id: "mock".into(),
+                    tool: Some("delete".into()),
+                    approval: Some(McpApproval::Ask),
+                },
+                None,
+                McpSource::Manual,
+            )
+            .await
+            .unwrap();
+
+        // Under OnRisk (default MCP event mode), only reviewed read-only tools not marked `ask` run unattended.
+        let tools =
+            manager.unattended_server_tools("mock", crate::engine::ApprovalMode::OnRisk, false, 6);
+        assert_eq!(tools.len(), 1);
+        assert!(tools[0].ends_with("echo"), "{tools:?}");
+
+        // Reading unattended tools must not mutate/pin review state on disk,
+        // and a drifted (unreviewed) tool definition must not be preloaded.
+        manager.inner.state.update("mock", |state| {
+            state.reviewed_at = None;
+        });
+        let _ =
+            manager.unattended_server_tools("mock", crate::engine::ApprovalMode::OnRisk, false, 6);
+        assert!(
+            manager
+                .inner
+                .state
+                .read("mock", |state| state.and_then(|s| s.reviewed_at))
+                .is_none()
+        );
+        manager.inner.state.update("mock", |state| {
+            state.reviewed_at = Some(1);
+            if let Some(pin) = state.tools.get_mut("echo") {
+                pin.digest = "drifted-digest".to_string();
+            }
+        });
+        assert!(
+            manager
+                .unattended_server_tools("mock", crate::engine::ApprovalMode::OnRisk, false, 6)
+                .is_empty()
+        );
+
+        // External users are blocked unless the server opts in.
+        assert!(
+            manager
+                .unattended_server_tools("mock", crate::engine::ApprovalMode::OnRisk, true, 6)
+                .is_empty()
+        );
+
+        // Under RequestApproval, even read-only tools need approval unless set to Allow.
+        assert!(
+            manager
+                .unattended_server_tools(
+                    "mock",
+                    crate::engine::ApprovalMode::RequestApproval,
+                    false,
+                    6
+                )
+                .is_empty()
         );
     }
 }

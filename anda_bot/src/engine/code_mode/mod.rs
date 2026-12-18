@@ -11,7 +11,7 @@ pub(crate) mod worker;
 
 use super::{
     action::live_request_meta,
-    agent::memory_policy::MemoryPolicy,
+    agent::catalog::is_model_tool_visible,
     shell_runtime::{CliWorkspaceGrants, call_workspace},
 };
 use crate::util::request_meta::{keys, request_meta_extra_as};
@@ -20,8 +20,8 @@ use anda_core::{
     ToolGroupInfo, ToolInput, ToolOutput, ToolProvider,
 };
 use anda_engine::context::{
-    AgentCtx, BaseCtx, RequestCatalog, RequestToolCatalog, TOOLS_CALL_NAME, TOOLS_SEARCH_NAME,
-    TOOLS_SELECT_NAME,
+    AgentCtx, BaseCtx, RequestCatalog, RequestToolCatalog, TOOLS_CALL_NAME, TOOLS_GROUPS_NAME,
+    TOOLS_SEARCH_NAME, TOOLS_SELECT_NAME,
 };
 use library::{Declaration, Library};
 use serde::{Deserialize, Serialize};
@@ -231,10 +231,7 @@ impl RequestCatalog for CodeMode {
     }
     fn visible(&self, ctx: &BaseCtx, name: &str) -> bool {
         let name = name.to_ascii_lowercase();
-        if name == "actions_api"
-            || name == super::AndaBot::NAME
-            || !MemoryPolicy::current(ctx).allows_tool(&name)
-        {
+        if !is_model_tool_visible(ctx, &name) {
             return false;
         }
         if name == LIST || name == REGISTER {
@@ -269,6 +266,51 @@ impl RequestCatalog for CodeMode {
             }
             "read_file" => "dict: out['content'] is the file content",
             "search_file" => "dict: out['paths'] lists matched paths",
+            "edit_file" => "dict: out['replacements'], out['total_matches'], out['size']",
+            "write_file" => "dict: out['size'] is bytes written",
+            "apply_patch" => "dict: out['changes'] (list), out['diff'], out.get('error')",
+            "shell" => {
+                "dict: out.get('stdout'), out.get('stderr'), out['state'], out.get('exit_code'), out['task_id']"
+            }
+            "shell_session" => "dict: out.get('command'), out.get('sessions'), out.get('log')",
+            "recall_memory" => "str: recalled memory context or bounded recall packet",
+            "skills_manager" => {
+                "dict: out['name'], out['execution'], out['base_dir'], out['content']"
+            }
+            "skills_list" => "dict: out['skills'] (list); use out.get('next_cursor')",
+            "skills_read" => "dict: out['content'], out['base_dir']; use out.get('next_cursor')",
+            "mcp_resources" => {
+                "dict: out.get('resources')/out.get('servers')/out.get('templates')/out.get('contents')/out.get('skills')/out.get('text')"
+            }
+            "synthesize_speech" => {
+                "dict: out['artifact'], out['mime_type'], out['format'], out['size']"
+            }
+            "transcribe_audio" => "dict: out['text'], out['provider'], out['file_name']",
+            "conversations_api"
+            | "resources_api"
+            | "bookmarks_api"
+            | "list_im_channels"
+            | "send_im_message"
+            | "list_mcp_events"
+            | "create_event_trigger"
+            | "manage_event_trigger"
+            | "add_mcp_server"
+            | "connect_mcp_server"
+            | "manage_mcp_server"
+            | "brain_attention"
+            | "brain_respond"
+            | "brain_runtime_status"
+            | "brain_feedback"
+            | "browser_tabs"
+            | "browser_page"
+            | "browser_input"
+            | "browser_script"
+            | "goal"
+            | "update_plan"
+            | "create_cron_job"
+            | "update_cron_job"
+            | "manage_cron_job"
+            | "skills_api" => "dict: out['result'] (and optional out.get('next_cursor'))",
             REGISTER => "dict with result.name, revision and status",
             LIST => "dict with result (list) and optional next_cursor",
             name if name.starts_with("script__") => {
@@ -304,7 +346,7 @@ impl RequestCatalog for CodeMode {
 fn script_callable(name: &str) -> bool {
     !matches!(
         name,
-        EXEC | TOOLS_SELECT_NAME | TOOLS_SEARCH_NAME | TOOLS_CALL_NAME
+        EXEC | TOOLS_SELECT_NAME | TOOLS_SEARCH_NAME | TOOLS_GROUPS_NAME | TOOLS_CALL_NAME
     )
 }
 

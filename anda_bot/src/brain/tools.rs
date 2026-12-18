@@ -1,5 +1,7 @@
 use super::{AttentionQuery, AttentionResponse, Host};
-use anda_core::{BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolOutput};
+use anda_core::{
+    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolGroupInfo, ToolOutput,
+};
 use anda_engine::context::BaseCtx;
 use serde::Deserialize;
 use serde_json::json;
@@ -77,6 +79,17 @@ impl ResponseInput {
     }
 }
 
+pub(super) fn memory_tool_group() -> ToolGroupInfo {
+    ToolGroupInfo {
+        id: "memory".to_string(),
+        title: "Memory & Brain Runtime".to_string(),
+        description: "Recall long-term memory and interact with the durable Brain inbox, runtime status, and feedback.".to_string(),
+        instructions: Some(
+            "Use `recall_memory` for past knowledge missing from the current conversation. Use `brain_attention`, `brain_respond`, `brain_runtime_status`, and `brain_feedback` for durable owner inbox items and runtime diagnostics; external users cannot access the Brain runtime.".to_string(),
+        ),
+    }
+}
+
 impl Tool<BaseCtx> for RuntimeTool {
     type Args = Json;
     type Output = Response;
@@ -120,6 +133,9 @@ impl Tool<BaseCtx> for RuntimeTool {
             parameters,
             strict: Some(true),
         }
+    }
+    fn group(&self) -> Option<ToolGroupInfo> {
+        Some(memory_tool_group())
     }
     async fn call(
         &self,

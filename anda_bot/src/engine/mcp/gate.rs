@@ -346,7 +346,7 @@ pub(super) fn must_ask(
     }
 }
 
-fn read_only(route: &McpToolRoute) -> bool {
+pub(super) fn read_only(route: &McpToolRoute) -> bool {
     route.tool.annotations.as_ref().is_some_and(|hints| {
         hints.read_only_hint == Some(true) && hints.destructive_hint != Some(true)
     })

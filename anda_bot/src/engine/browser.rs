@@ -1,6 +1,7 @@
 use crate::util::tool_response::ToolResponse as Response;
 use anda_core::{
-    BoxError, FunctionDefinition, Principal, RequestMeta, Resource, StateFeatures, Tool, ToolOutput,
+    BoxError, FunctionDefinition, Principal, RequestMeta, Resource, StateFeatures, Tool,
+    ToolGroupInfo, ToolOutput,
 };
 use anda_engine::{context::BaseCtx, unix_ms};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -721,6 +722,17 @@ impl Tool<BaseCtx> for ChromeBrowserTool {
             parameters: browser_tool_parameters(self.kind),
             strict: Some(true),
         }
+    }
+
+    fn group(&self) -> Option<ToolGroupInfo> {
+        Some(ToolGroupInfo {
+            id: "browser".to_string(),
+            title: "Browser Automation".to_string(),
+            description: "Control tabs, inspect pages, send input, and run JavaScript in the connected Anda browser.".to_string(),
+            instructions: Some(
+                "Use `browser_tabs` to list, open, switch, or launch browser tabs before acting on another tab. `browser_page`, `browser_input`, and `browser_script` operate on the active tab.".to_string(),
+            ),
+        })
     }
 
     async fn call(

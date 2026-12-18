@@ -1,4 +1,6 @@
-use anda_core::{BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolOutput};
+use anda_core::{
+    BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolGroupInfo, ToolOutput,
+};
 use anda_engine::context::BaseCtx;
 use async_trait::async_trait;
 use base64::{Engine, display::Base64Display, engine::general_purpose::STANDARD};
@@ -480,6 +482,17 @@ impl Tool<BaseCtx> for TranscriptionManager {
 
     fn supported_resource_tags(&self) -> Vec<String> {
         supported_audio_resource_tags()
+    }
+
+    fn group(&self) -> Option<ToolGroupInfo> {
+        Some(ToolGroupInfo {
+            id: "voice".to_string(),
+            title: "Voice & Audio".to_string(),
+            description: "Synthesize speech audio and transcribe speech attachments.".to_string(),
+            instructions: Some(
+                "Use `synthesize_speech` to produce audio artifacts from text, and `transcribe_audio` to convert speech audio attachments into text.".to_string(),
+            ),
+        })
     }
 
     async fn call(

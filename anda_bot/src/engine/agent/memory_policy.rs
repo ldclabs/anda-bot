@@ -185,6 +185,7 @@ impl MemoryPolicy {
             crate::cron::UpdateCronJobTool::NAME,
             crate::cron::ManageCronJobTool::NAME,
             crate::engine::BookmarksTool::NAME,
+            crate::engine::SkillLibrary::NAME,
         ];
         if crate::brain::RuntimeTool::NAMES.contains(&name) || persisting.contains(&name) {
             return false;

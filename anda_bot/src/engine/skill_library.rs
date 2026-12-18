@@ -1,6 +1,7 @@
 use crate::util::tool_response::ToolResponse as Response;
 use anda_core::{
-    BoxError, FunctionDefinition, Resource, Tool, ToolOutput, Usage, validate_function_name,
+    BoxError, FunctionDefinition, Resource, Tool, ToolGroupInfo, ToolOutput, Usage,
+    validate_function_name,
 };
 use anda_engine::{
     context::BaseCtx,
@@ -976,6 +977,17 @@ impl Tool<BaseCtx> for SkillLibrary {
             parameters: skills_api_parameters(),
             strict: Some(true),
         }
+    }
+
+    fn group(&self) -> Option<ToolGroupInfo> {
+        Some(ToolGroupInfo {
+            id: "skill_management".to_string(),
+            title: "Local Skill Package Management".to_string(),
+            description: "Author, clone, validate, enable/disable, or reload local skill packages on disk.".to_string(),
+            instructions: Some(
+                "Use `skills_manager`, `skills_list`, and `skills_read` to discover and read skills. Use `skills_api` only when creating, updating, validating, enabling/disabling, or reloading local skill packages for the owner.".to_string(),
+            ),
+        })
     }
 
     async fn call(

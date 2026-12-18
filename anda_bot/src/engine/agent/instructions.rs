@@ -2,19 +2,21 @@
 //! runtime context (self knowledge, available tools, environment, user
 //! profile, local time) assembled per request.
 
-use anda_core::{AgentContext, BoxError, Principal, StateFeatures};
+use anda_core::{AgentContext, BoxError, Principal, StateFeatures, ToolGroup};
 use anda_engine::context::AgentCtx;
 use jiff::{Timestamp, tz::TimeZone};
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::engine::ActionsTool;
-
-use super::{AndaBot, project_instructions::ProjectInstructions};
+use super::{AndaBot, catalog::is_model_tool_visible, project_instructions::ProjectInstructions};
 
 static SELF_INSTRUCTIONS: &str = include_str!("../../../assets/SelfInstructions.md");
+#[cfg(feature = "code-mode")]
+const MAX_INLINE_SAVED_SCRIPTS: usize = 8;
 
 pub(super) struct SystemInstructionSections<'a> {
     pub(super) self_knowledge: &'a str,
     pub(super) available_tools: &'a [String],
+    pub(super) tool_groups: &'a [ToolGroup],
     pub(super) home_dir: &'a str,
     pub(super) workspace: &'a str,
     /// `AGENTS.md` from the workspace root, read when the session starts.
@@ -25,10 +27,10 @@ pub(super) struct SystemInstructionSections<'a> {
 
 pub(super) fn render_system_instructions(sections: SystemInstructionSections<'_>) -> String {
     format!(
-        "{ins}\n\n---\n\n# Runtime Context\n\n## Self Knowledge\n{knowledge}\n\n## Available Callable Names\nNames only; schemas are intentionally omitted here. Use `tools_search` to look up a missing schema and follow its calling instructions.\n{tools}\n\n## Environment\n- home: {home}\n- current workspace (authoritative): {workspace}\n\nUse the current workspace for filesystem and shell operations. Workspace paths in history are historical unless the user explicitly selects them.\n{project}\n## User Profile\n{user_profile}\n\n## Current Datetime: {local_date}",
+        "{ins}\n\n---\n\n# Runtime Context\n\n## Self Knowledge\n{knowledge}\n\n## Available Callable Names\nNames only; schemas are intentionally omitted here. Use `tools_search` or `tools_select` (by exact names or `{{\"group\": \"<group_id>\"}}`) to load missing schemas before calling.\n{tools}\n\n## Environment\n- home: {home}\n- current workspace (authoritative): {workspace}\n\nUse the current workspace for filesystem and shell operations. Workspace paths in history are historical unless the user explicitly selects them.\n{project}\n## User Profile\n{user_profile}\n\n## Current Datetime: {local_date}",
         ins = SELF_INSTRUCTIONS.trim(),
         knowledge = sections.self_knowledge,
-        tools = format_available_tools(sections.available_tools),
+        tools = format_available_tools(sections.available_tools, sections.tool_groups),
         home = sections.home_dir,
         workspace = sections.workspace,
         project = sections
@@ -40,53 +42,117 @@ pub(super) fn render_system_instructions(sections: SystemInstructionSections<'_>
     )
 }
 
-fn format_available_tools(available_tools: &[String]) -> String {
+fn format_available_tools(available_tools: &[String], tool_groups: &[ToolGroup]) -> String {
     #[cfg(feature = "code-mode")]
-    if available_tools
+    let has_code_exec = available_tools
         .iter()
-        .any(|s| s == crate::engine::code_mode::EXEC)
-    {
-        use crate::engine::code_mode::{LIST, REGISTER};
-        let names: Vec<_> = available_tools
-            .iter()
-            .filter(|s| !s.starts_with("script__"))
-            .map(String::as_str)
-            .collect();
-        let mut directory = format!(
-            "{}\nWhen a request needs several tool calls whose intermediate results you do not need to read, such as pages, details for many items, joins, filtering, counting or one action for many targets, run one code_exec script instead of calling the tools one by one. Scripts call tools with your current permissions; use tools_search first for a tool whose parameters you do not know.",
-            names.join(", ")
-        );
-        if names.contains(&LIST) {
-            directory.push_str(" Select code_list to find saved functions, and select its schema before calling it.");
+        .any(|s| s == crate::engine::code_mode::EXEC);
+
+    let mut non_script_names = BTreeSet::new();
+    #[cfg(feature = "code-mode")]
+    let mut saved_scripts = BTreeSet::new();
+
+    for name in available_tools {
+        #[cfg(feature = "code-mode")]
+        if has_code_exec && name.starts_with("script__") {
+            saved_scripts.insert(name.as_str());
+            continue;
         }
-        if names.contains(&REGISTER) {
+        non_script_names.insert(name.as_str());
+    }
+
+    #[allow(unused_mut)]
+    let mut directory = if non_script_names.is_empty() {
+        "none".to_string()
+    } else if tool_groups.is_empty() {
+        non_script_names
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        let mut grouped: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut assigned = BTreeSet::new();
+        for group in tool_groups {
+            for member in &group.members {
+                if let Some(&exact) = non_script_names
+                    .iter()
+                    .find(|name| name.eq_ignore_ascii_case(member))
+                {
+                    grouped.entry(group.id.as_str()).or_default().insert(exact);
+                    assigned.insert(exact);
+                }
+            }
+        }
+        let ungrouped: Vec<&str> = non_script_names
+            .iter()
+            .copied()
+            .filter(|name| !assigned.contains(name))
+            .collect();
+        if grouped.is_empty() {
+            ungrouped.join(", ")
+        } else {
+            let mut lines = Vec::with_capacity(grouped.len() + usize::from(!ungrouped.is_empty()));
+            for (group_id, members) in grouped {
+                let members = members.into_iter().collect::<Vec<_>>().join(", ");
+                lines.push(format!("- {group_id}: {members}"));
+            }
+            if !ungrouped.is_empty() {
+                lines.push(format!("- other: {}", ungrouped.join(", ")));
+            }
+            lines.join("\n")
+        }
+    };
+
+    #[cfg(feature = "code-mode")]
+    if has_code_exec {
+        use crate::engine::code_mode::{LIST, REGISTER};
+        directory.push_str(
+            "\nWhen a request needs several tool calls whose intermediate results you do not need to read, such as pages, details for many items, joins, filtering, counting or one action for many targets, run one code_exec script instead of calling the tools one by one. Scripts call tools with your current permissions; use tools_search first for a tool whose parameters you do not know.",
+        );
+        if non_script_names.contains(LIST) {
+            directory.push_str(
+                " Select code_list to find saved functions, and select its schema before calling it.",
+            );
+        }
+        if non_script_names.contains(REGISTER) {
             directory.push_str(" Select code_register to save a new function.");
         }
-        return directory;
+        if !saved_scripts.is_empty() {
+            let total = saved_scripts.len();
+            let shown: Vec<&str> = saved_scripts
+                .into_iter()
+                .take(MAX_INLINE_SAVED_SCRIPTS)
+                .collect();
+            if total > MAX_INLINE_SAVED_SCRIPTS {
+                directory.push_str(&format!(
+                    "\nSaved Python tools (first {} of {}; select code_list for all): {}",
+                    MAX_INLINE_SAVED_SCRIPTS,
+                    total,
+                    shown.join(", ")
+                ));
+            } else {
+                directory.push_str(&format!(
+                    "\nSaved Python tools (select schema with tools_select or call in code_exec): {}",
+                    shown.join(", ")
+                ));
+            }
+        }
     }
-    if available_tools.is_empty() {
-        "none".to_string()
-    } else {
-        available_tools.join(", ")
-    }
+
+    directory
 }
 
 pub(super) async fn available_tool_names(ctx: &AgentCtx) -> Vec<String> {
-    let policy = super::memory_policy::MemoryPolicy::current(&ctx.base);
-    ctx.definitions(None)
+    let mut names: Vec<String> = ctx
+        .definitions(None)
         .await
         .into_iter()
-        .filter_map(|def| {
-            if def.name == AndaBot::NAME
-                || def.name == ActionsTool::NAME
-                || !policy.allows_tool(&def.name)
-            {
-                None
-            } else {
-                Some(def.name)
-            }
-        })
-        .collect()
+        .filter_map(|def| is_model_tool_visible(&ctx.base, &def.name).then_some(def.name))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 impl AndaBot {
@@ -189,9 +255,11 @@ impl AndaBot {
             }
         }
 
+        let tool_groups = ctx.tool_groups();
         let mut instructions = render_system_instructions(SystemInstructionSections {
             self_knowledge: &self_knowledge,
             available_tools,
+            tool_groups: &tool_groups,
             home_dir,
             workspace,
             project_instructions: project_instructions.as_ref(),
@@ -270,6 +338,7 @@ mod tests {
         let prompt = render_system_instructions(SystemInstructionSections {
             self_knowledge: "{}",
             available_tools: &tools,
+            tool_groups: &[],
             home_dir: "/home/anda",
             workspace: "/workspace/current",
             project_instructions: None,
@@ -287,6 +356,37 @@ mod tests {
     }
 
     #[test]
+    fn format_available_tools_groups_deterministically_by_group_id() {
+        let tools = vec![
+            "write_file".to_string(),
+            "read_file".to_string(),
+            "list_cron_jobs".to_string(),
+            "goal".to_string(),
+        ];
+        let groups = vec![
+            ToolGroup {
+                id: "filesystem".to_string(),
+                title: "Filesystem".to_string(),
+                description: "Files".to_string(),
+                instructions: None,
+                members: vec!["write_file".to_string(), "read_file".to_string()],
+            },
+            ToolGroup {
+                id: "cron".to_string(),
+                title: "Cron".to_string(),
+                description: "Scheduled jobs".to_string(),
+                instructions: None,
+                members: vec!["list_cron_jobs".to_string(), "hidden_cron".to_string()],
+            },
+        ];
+
+        assert_eq!(
+            format_available_tools(&tools, &groups),
+            "- cron: list_cron_jobs\n- filesystem: read_file, write_file\n- other: goal"
+        );
+    }
+
+    #[test]
     fn render_system_instructions_places_project_instructions_after_the_environment() {
         let tools = vec!["shell".to_string()];
         let project = ProjectInstructions {
@@ -297,6 +397,7 @@ mod tests {
         let prompt = render_system_instructions(SystemInstructionSections {
             self_knowledge: "{}",
             available_tools: &tools,
+            tool_groups: &[],
             home_dir: "/home/anda",
             workspace: "/workspace/current",
             project_instructions: Some(&project),
@@ -321,22 +422,34 @@ mod tests {
 
     #[test]
     fn format_available_tools_renders_none_when_empty() {
-        assert_eq!(format_available_tools(&[]), "none");
+        assert_eq!(format_available_tools(&[], &[]), "none");
         assert_eq!(
-            format_available_tools(&["a".to_string(), "b".to_string()]),
+            format_available_tools(&["b".to_string(), "a".to_string()], &[]),
             "a, b"
         );
     }
 
     #[cfg(feature = "code-mode")]
     #[test]
-    fn code_mode_script_count_keeps_the_prompt_directory_stable() {
+    fn code_mode_saved_scripts_are_bounded_and_deterministic() {
         let base: Vec<_> = ["code_exec", "code_register", "code_list"]
             .map(str::to_owned)
             .into();
-        let mut full = base.clone();
-        full.extend((0..64).map(|n| format!("script__f{n}")));
-        assert_eq!(format_available_tools(&base), format_available_tools(&full));
+        let mut small = base.clone();
+        small.extend(["script__zeta".to_string(), "script__alpha".to_string()]);
+        let small_rendered = format_available_tools(&small, &[]);
+        assert!(small_rendered.contains("Saved Python tools"));
+        assert!(small_rendered.contains("script__alpha, script__zeta"));
+        assert!(!small_rendered.contains("first 8 of"));
+
+        let mut many = base.clone();
+        many.extend((0..64).map(|n| format!("script__f{n:02}")));
+        let many_rendered = format_available_tools(&many, &[]);
+        assert!(many_rendered.contains("first 8 of 64"));
+        assert!(many_rendered.contains("script__f00"));
+        assert!(many_rendered.contains("script__f07"));
+        assert!(!many_rendered.contains("script__f08"));
+        assert!(!many_rendered.contains("script__f63"));
     }
 
     #[test]

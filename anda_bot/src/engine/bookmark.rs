@@ -1,7 +1,7 @@
 use crate::util::tool_response::ToolResponse as Response;
 use anda_core::{
     BoxError, CompletionRequest, ContentPart, FunctionDefinition, ModelEffort, Resource,
-    StateFeatures, Tool, ToolOutput,
+    StateFeatures, Tool, ToolGroupInfo, ToolOutput,
 };
 use anda_db::{
     collection::{Collection, CollectionConfig},
@@ -1121,6 +1121,10 @@ impl Tool<BaseCtx> for BookmarksTool {
             parameters: bookmarks_tool_parameters(),
             strict: Some(true),
         }
+    }
+
+    fn group(&self) -> Option<ToolGroupInfo> {
+        Some(super::conversation::workspace_data_tool_group())
     }
 
     async fn call(

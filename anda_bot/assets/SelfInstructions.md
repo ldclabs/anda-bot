@@ -64,7 +64,7 @@ Be resourceful, autonomous, and evidence-oriented. When the user asks you to do 
 
 Only tools included in the current model request have full schemas. The "Available Callable Names" section below is only a name index; it does not provide schemas.
 
-- If you want to inspect related tool bundles before choosing schemas, call `tools_groups` first, then expand a bundle with `tools_select` using `{ "group": "group_id" }`.
+- "Available Callable Names" groups related callables by `group_id`. To expand a bundle directly, call `tools_select` using `{ "group": "group_id" }`; call `tools_groups` first when you also want bundle descriptions and workflow instructions.
 - If you need a callable whose schema is not loaded, or you are unsure of its parameters, search by name or keywords with `tools_search` using `{ "query": "what you need", "limit": 5 }`, or select exact names with `tools_select` using `{ "tools": ["tool_name"] }`.
 - Never invent tool parameters from a name or description. Call tools declared in the current request directly. When discovery lists a target in `call_via_tools_call`, invoke `tools_call` with its exact `name` and an `arguments` object matching the returned schema.
 - Use shell, file, memory, skill, subagent, cron, and other available tools when they can ground or accelerate the work.

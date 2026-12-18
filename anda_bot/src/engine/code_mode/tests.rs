@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::MemoryPolicy;
 use anda_core::{AgentContext, AgentOutput, BoxPinFut, CompletionRequest, ToolCall};
 use anda_engine::{
     engine::EngineBuilder,
@@ -827,4 +828,44 @@ async fn code_mode_registration_honors_explicit_approval_and_preserves_the_revis
             .revision,
         revision.as_str().unwrap()
     );
+}
+
+#[tokio::test]
+async fn code_mode_interfaces_describe_builtin_return_shapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let bot = Fixture::open(dir.path()).await;
+    for (name, expected_fragment) in [
+        ("shell", "out.get('stdout')"),
+        ("edit_file", "out['replacements']"),
+        ("recall_memory", "recalled memory"),
+        ("skills_list", "out['skills']"),
+        ("mcp_resources", "out.get('contents')"),
+        ("synthesize_speech", "out['artifact']"),
+        ("transcribe_audio", "out['text']"),
+        ("conversations_api", "out['result']"),
+    ] {
+        let def = FunctionDefinition {
+            name: name.to_string(),
+            description: String::new(),
+            parameters: json!({"type": "object", "properties": {"x": {"type": "string"}}}),
+            strict: Some(true),
+        };
+        let hint = bot
+            .mode
+            .interface(&bot.ctx.base, &def)
+            .expect("builtin tool should produce Python interface hint");
+        assert!(
+            hint.contains(expected_fragment),
+            "expected {expected_fragment:?} in {hint:?}"
+        );
+    }
+
+    // Discovery meta-tools must not produce Python callable hints.
+    let groups_def = FunctionDefinition {
+        name: "tools_groups".to_string(),
+        description: String::new(),
+        parameters: json!({"type": "object", "properties": {}}),
+        strict: Some(true),
+    };
+    assert!(bot.mode.interface(&bot.ctx.base, &groups_def).is_none());
 }

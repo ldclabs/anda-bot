@@ -353,7 +353,14 @@ fn build_skill_registry(
     ];
     let skills_tool = Arc::new(
         skill::SkillManager::new_with_dirs(skills_dir.to_path_buf(), additional_skills_dirs)
-            .with_default_skill_tools(default_skill_tools.clone()),
+            .with_default_skill_tools(default_skill_tools.clone())
+            .with_limits(skill::SkillLimits {
+                // Keep the inline catalog compact so large skill libraries do
+                // not bloat every session's initial tool definitions; overflow
+                // remains discoverable through `skills_list`.
+                catalog_bytes: 4_000,
+                ..Default::default()
+            }),
     );
     let mut known_skill_tools = BTreeSet::from_iter(default_skill_tools.iter().cloned());
     known_skill_tools.extend(agent::base_tool_dependencies());
@@ -646,6 +653,33 @@ impl Engines {
         );
         let (skills_tool, skill_library) =
             build_skill_registry(&cfg.home_dir, &cfg.skills_dir, conversations_tool.clone());
+        // Servers' questions during a call (elicitation) reach the user the
+        // call runs for: the gate notes each call, the provider asks here.
+        let mcp_elicitations = Arc::new(mcp::McpElicitations::default());
+        let mcp_provider = {
+            // OAuth refresh tokens persist here, so servers marked `oauth` in
+            // mcp.json reconnect across restarts without a new browser flow.
+            let credential_store = Arc::new(mcp::FileMcpCredentialStore::new(
+                cfg.home_dir.join(mcp::MCP_CREDENTIALS_DIR_NAME),
+            ));
+            Arc::new(
+                McpToolProvider::builder()
+                    .credential_store(credential_store)
+                    .elicitation_handler(mcp_elicitations.clone())
+                    .build()?,
+            )
+        };
+        // Registers the mcp.json servers; the engine connects them while it
+        // initializes its providers.
+        let mcp_manager = mcp::McpManager::open(mcp::McpManagerConfig {
+            provider: mcp_provider,
+            home_dir: cfg.home_dir.clone(),
+            default_cwd: Some(default_workspace.clone()),
+            write_lock: config_write_lock.clone(),
+            gateway_addr: cfg.gateway_addr,
+            elicitation: Some(mcp_elicitations),
+        })
+        .await;
         // Put the brain to sleep (full maintenance) once the bot has been
         // fully idle and the last sleep is more than 12 hours old.
         let idle_hooks: Vec<Arc<dyn IdleHook>> =
@@ -666,7 +700,8 @@ impl Engines {
         )
         .with_plan_owner(cfg.owner)
         .with_admission(cron_runtime.admission.clone())
-        .with_memory_access(memory_access.clone());
+        .with_memory_access(memory_access.clone())
+        .with_mcp_manager(mcp_manager.clone());
         #[cfg(feature = "code-mode")]
         let code_mode = if cfg.code_mode_enabled == Some(false) {
             None
@@ -712,33 +747,6 @@ impl Engines {
                 .map(|manager| manager.supported_audio_formats())
                 .unwrap_or_default(),
         };
-        // Servers' questions during a call (elicitation) reach the user the
-        // call runs for: the gate notes each call, the provider asks here.
-        let mcp_elicitations = Arc::new(mcp::McpElicitations::default());
-        let mcp_provider = {
-            // OAuth refresh tokens persist here, so servers marked `oauth` in
-            // mcp.json reconnect across restarts without a new browser flow.
-            let credential_store = Arc::new(mcp::FileMcpCredentialStore::new(
-                cfg.home_dir.join(mcp::MCP_CREDENTIALS_DIR_NAME),
-            ));
-            Arc::new(
-                McpToolProvider::builder()
-                    .credential_store(credential_store)
-                    .elicitation_handler(mcp_elicitations.clone())
-                    .build()?,
-            )
-        };
-        // Registers the mcp.json servers; the engine connects them while it
-        // initializes its providers.
-        let mcp_manager = mcp::McpManager::open(mcp::McpManagerConfig {
-            provider: mcp_provider,
-            home_dir: cfg.home_dir.clone(),
-            default_cwd: Some(default_workspace.clone()),
-            write_lock: config_write_lock.clone(),
-            gateway_addr: cfg.gateway_addr,
-            elicitation: Some(mcp_elicitations),
-        })
-        .await;
         // MCP event automations run like cron jobs, under the same admission.
         let mcp_events = mcp::McpEventRuntime::new(mcp::McpEventRuntimeConfig {
             store: mcp::TriggerStore::connect(db.clone()).await?,
@@ -813,7 +821,9 @@ impl Engines {
             .register_tool(record_artifacts(Arc::new(skill::SkillsReadTool::new(
                 skills_tool.clone(),
             ))))?
-            .register_tool(record_artifacts(skill_library.clone()))?
+            .register_tool(record_artifacts(Arc::new(MemoryPolicyTool::new(
+                skill_library.clone(),
+            ))))?
             .register_tool(record_artifacts(add_mcp_server_tool))?
             .register_tool(record_artifacts(connect_mcp_server_tool))?
             .register_tool(record_artifacts(manage_mcp_server_tool))?

@@ -53,7 +53,7 @@ pub(super) fn scoped_external_user_name_from_meta(meta: &RequestMeta) -> String 
 /// `approval_mode` would pin it to the approval policy of a client that is no
 /// longer connected. `finish_when_idle` belongs only to a one-shot request and
 /// must not make a recovered interactive session close itself.
-const TRANSIENT_REQUEST_EXTRA_KEYS: [&str; 9] = [
+const TRANSIENT_REQUEST_EXTRA_KEYS: [&str; 10] = [
     keys::CRON_JOB_ID,
     keys::CRON_RUN_ID,
     keys::CRON_JOB_NAME,
@@ -61,6 +61,7 @@ const TRANSIENT_REQUEST_EXTRA_KEYS: [&str; 9] = [
     keys::MCP_TRIGGER_ID,
     keys::MCP_TRIGGER_RUN_ID,
     keys::MCP_TRIGGER_NAME,
+    keys::MCP_TRIGGER_SERVER_ID,
     keys::APPROVAL_MODE,
     keys::FINISH_WHEN_IDLE,
 ];
@@ -373,6 +374,8 @@ mod tests {
                 "cron_job_id": 7,
                 "cron_job_name": "nightly",
                 "cron_job_kind": "agent",
+                "mcp_trigger_id": 11,
+                "mcp_trigger_server_id": "github",
                 "approval_mode": "full_access",
                 "finish_when_idle": true,
                 CONTEXT_USAGE_KEY: {"tokens": 320_000, "window": 400_000},
@@ -386,6 +389,8 @@ mod tests {
         assert_eq!(meta.get_extra_as::<u64>("cron_job_id"), None);
         assert_eq!(meta.get_extra_as::<String>("cron_job_name"), None);
         assert_eq!(meta.get_extra_as::<String>("cron_job_kind"), None);
+        assert_eq!(meta.get_extra_as::<u64>("mcp_trigger_id"), None);
+        assert_eq!(meta.get_extra_as::<String>("mcp_trigger_server_id"), None);
         assert_eq!(meta.get_extra_as::<String>("approval_mode"), None);
         assert_eq!(meta.get_extra_as::<bool>("finish_when_idle"), None);
         // The recorded context is the conversation's, not request metadata.

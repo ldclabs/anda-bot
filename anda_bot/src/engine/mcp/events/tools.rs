@@ -3,7 +3,9 @@
 //! automation asks the user first, as it lets the agent run on its own on
 //! data from a server.
 
-use anda_core::{BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolOutput};
+use anda_core::{
+    BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolGroupInfo, ToolOutput,
+};
 use anda_engine::context::BaseCtx;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -58,6 +60,17 @@ pub struct ListMcpEventsArgs {
     pub server_id: String,
 }
 
+fn mcp_events_tool_group() -> ToolGroupInfo {
+    ToolGroupInfo {
+        id: "mcp_events".to_string(),
+        title: "MCP Event Automations".to_string(),
+        description: "Inspect MCP server event catalogs and create or manage event-triggered automations.".to_string(),
+        instructions: Some(
+            "Call `list_mcp_events` first to inspect a server's event names and argument schemas, then `create_event_trigger` to subscribe or `manage_event_trigger` to list, pause, resume, update, or delete automations.".to_string(),
+        ),
+    }
+}
+
 impl Tool<BaseCtx> for ListMcpEventsTool {
     type Args = ListMcpEventsArgs;
     type Output = Response;
@@ -90,6 +103,10 @@ impl Tool<BaseCtx> for ListMcpEventsTool {
             }),
             strict: Some(true),
         }
+    }
+
+    fn group(&self) -> Option<ToolGroupInfo> {
+        Some(mcp_events_tool_group())
     }
 
     async fn call(
@@ -195,6 +212,10 @@ impl Tool<BaseCtx> for CreateEventTriggerTool {
             }),
             strict: Some(true),
         }
+    }
+
+    fn group(&self) -> Option<ToolGroupInfo> {
+        Some(mcp_events_tool_group())
     }
 
     async fn call(
@@ -326,6 +347,10 @@ impl Tool<BaseCtx> for ManageEventTriggerTool {
             }),
             strict: Some(true),
         }
+    }
+
+    fn group(&self) -> Option<ToolGroupInfo> {
+        Some(mcp_events_tool_group())
     }
 
     async fn call(

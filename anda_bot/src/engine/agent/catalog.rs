@@ -1,0 +1,199 @@
+//! Request-scoped model tool visibility and policy catalog.
+//!
+//! Always installed on `AndaBot` session contexts (directly via
+//! [`BotToolCatalog`], or delegated through `CodeMode` when Code Mode is active)
+//! so `MemoryPolicy`, client-only API hiding, and external-user guards apply
+//! consistently across `ctx.definitions`, `ctx.tool_groups`, `tools_search`,
+//! `tools_select`, `tools_groups`, and `CompletionRunner`.
+
+use anda_core::{StateFeatures, ToolProvider};
+use anda_engine::context::{BaseCtx, RequestCatalog};
+use std::sync::Arc;
+
+use super::{AndaBot, memory_policy::MemoryPolicy, session::SessionRequestMeta};
+use crate::{
+    brain,
+    engine::{
+        ActionsTool, CreateEventTriggerTool, ListMcpEventsTool, ManageEventTriggerTool,
+        ManageMcpServerTool, McpConnectTool, McpServerTool, SkillLibrary,
+    },
+    util::request_meta::{keys, request_meta_extra_as},
+};
+
+/// Tools registered in the engine only for client/control-plane APIs (or self
+/// recursion) that should never appear in the LLM's tool catalog, discovery,
+/// or Code Mode execution.
+pub(crate) fn is_hidden_model_tool(lowercase_name: &str) -> bool {
+    matches!(
+        lowercase_name,
+        AndaBot::NAME | ActionsTool::NAME | AndaBot::TOOL_NAME
+    )
+}
+
+/// Owner-only tools that always refuse external IM users or mutate owner-only
+/// configuration. Hiding them from external-user catalogs avoids wasted calls
+/// and protects owner state.
+fn is_external_user_blocked_tool(lowercase_name: &str) -> bool {
+    brain::RuntimeTool::NAMES.contains(&lowercase_name)
+        || matches!(
+            lowercase_name,
+            SkillLibrary::NAME
+                | ListMcpEventsTool::NAME
+                | CreateEventTriggerTool::NAME
+                | ManageEventTriggerTool::NAME
+                | McpServerTool::NAME
+                | McpConnectTool::NAME
+                | ManageMcpServerTool::NAME
+        )
+}
+
+fn is_external_user(ctx: &BaseCtx) -> bool {
+    // Either the live request or the session it joined: an IM thread can carry
+    // both the owner and external senders.
+    let session_external = ctx.get_state::<SessionRequestMeta>().is_some_and(|state| {
+        request_meta_extra_as::<bool>(&state.get(), keys::EXTERNAL_USER).unwrap_or(false)
+    });
+    session_external
+        || request_meta_extra_as::<bool>(ctx.meta(), keys::EXTERNAL_USER).unwrap_or(false)
+}
+
+/// Single source of truth for whether `name` is visible/callable to the model
+/// in `ctx` under the host's client-API hiding, `MemoryPolicy`, and
+/// external-user boundaries.
+pub(crate) fn is_model_tool_visible(ctx: &BaseCtx, name: &str) -> bool {
+    let lowercase = name.to_ascii_lowercase();
+    if is_hidden_model_tool(&lowercase) {
+        return false;
+    }
+    if !MemoryPolicy::current(ctx).allows_tool(&lowercase) {
+        return false;
+    }
+    if is_external_user(ctx) && is_external_user_blocked_tool(&lowercase) {
+        return false;
+    }
+    true
+}
+
+/// Base [`RequestCatalog`] installed whenever Code Mode is inactive, so policy
+/// and client-API filtering remain active independent of `code_mode`.
+#[derive(Clone, Default)]
+pub(crate) struct BotToolCatalog;
+
+impl RequestCatalog for BotToolCatalog {
+    fn provider(&self, _ctx: &BaseCtx) -> Option<Arc<dyn ToolProvider<BaseCtx>>> {
+        None
+    }
+
+    fn visible(&self, ctx: &BaseCtx, name: &str) -> bool {
+        is_model_tool_visible(ctx, name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::agent::memory_policy::MemoryMode;
+    use anda_core::{AgentContext, RequestMeta};
+    use anda_engine::context::RequestToolCatalog;
+    use serde_json::json;
+
+    #[test]
+    fn hidden_client_apis_are_excluded_from_model_catalog() {
+        let ctx = anda_engine::engine::EngineBuilder::new().mock_ctx();
+        assert!(!is_model_tool_visible(&ctx.base, AndaBot::NAME));
+        assert!(!is_model_tool_visible(&ctx.base, ActionsTool::NAME));
+        assert!(!is_model_tool_visible(&ctx.base, AndaBot::TOOL_NAME));
+        assert!(is_model_tool_visible(&ctx.base, SkillLibrary::NAME));
+        assert!(is_model_tool_visible(&ctx.base, brain::Client::NAME));
+    }
+
+    #[test]
+    fn memory_policy_filters_catalog_even_without_code_mode() {
+        let ctx = anda_engine::engine::EngineBuilder::new().mock_ctx();
+        ctx.base
+            .set_state(RequestToolCatalog(Arc::new(BotToolCatalog)));
+
+        ctx.base.set_state(MemoryPolicy::new(MemoryMode::NoStore));
+        assert!(is_model_tool_visible(&ctx.base, brain::Client::NAME));
+        assert!(!is_model_tool_visible(&ctx.base, SkillLibrary::NAME));
+        assert!(!is_model_tool_visible(&ctx.base, "brain_attention"));
+        assert!(!is_model_tool_visible(&ctx.base, "create_cron_job"));
+
+        ctx.base.set_state(MemoryPolicy::new(MemoryMode::Off));
+        assert!(!is_model_tool_visible(&ctx.base, brain::Client::NAME));
+    }
+
+    #[tokio::test]
+    async fn external_user_hides_owner_only_tools() {
+        struct NoopAgent;
+        impl anda_core::Agent<anda_engine::context::AgentCtx> for NoopAgent {
+            fn name(&self) -> String {
+                "noop".into()
+            }
+            fn description(&self) -> String {
+                String::new()
+            }
+            async fn run(
+                &self,
+                _ctx: anda_engine::context::AgentCtx,
+                _prompt: String,
+                _resources: Vec<anda_core::Resource>,
+            ) -> Result<anda_core::AgentOutput, anda_core::BoxError> {
+                Ok(anda_core::AgentOutput::default())
+            }
+        }
+
+        let ctx = anda_engine::engine::EngineBuilder::new().mock_ctx();
+        let mut meta = RequestMeta::default();
+        meta.extra
+            .insert(keys::EXTERNAL_USER.to_string(), json!(true));
+        ctx.base.set_state(SessionRequestMeta::new(meta.clone()));
+
+        assert!(!is_model_tool_visible(&ctx.base, SkillLibrary::NAME));
+        assert!(!is_model_tool_visible(&ctx.base, "brain_attention"));
+        assert!(!is_model_tool_visible(&ctx.base, ListMcpEventsTool::NAME));
+        assert!(!is_model_tool_visible(&ctx.base, ManageMcpServerTool::NAME));
+        assert!(is_model_tool_visible(&ctx.base, brain::Client::NAME));
+
+        // Even if SessionRequestMeta is later overwritten without EXTERNAL_USER,
+        // an external-user session ctx.meta() keeps owner-only tools hidden.
+        let owner = anda_core::Principal::anonymous();
+        let engine = anda_engine::engine::EngineBuilder::new()
+            .with_management(Arc::new(anda_engine::management::BaseManagement {
+                controller: owner,
+                managers: std::collections::BTreeSet::new(),
+                visibility: anda_engine::management::Visibility::Public,
+            }))
+            .register_agent(Arc::new(NoopAgent), None)
+            .unwrap()
+            .build("noop".to_string())
+            .await
+            .unwrap();
+        let ctx_with_ext = engine.ctx_with(owner, "noop", "noop", meta).unwrap().base;
+        ctx_with_ext.set_state(SessionRequestMeta::new(RequestMeta::default()));
+        assert!(!is_model_tool_visible(&ctx_with_ext, SkillLibrary::NAME));
+        assert!(!is_model_tool_visible(&ctx_with_ext, "brain_attention"));
+    }
+
+    #[tokio::test]
+    async fn bot_tool_catalog_filters_agent_ctx_definitions() {
+        let ctx = anda_engine::engine::EngineBuilder::new()
+            .register_tool(Arc::new(brain::Client::new(
+                "http://127.0.0.1:0".into(),
+                None,
+            )))
+            .unwrap()
+            .mock_ctx();
+        ctx.base
+            .set_state(RequestToolCatalog(Arc::new(BotToolCatalog)));
+        ctx.base.set_state(MemoryPolicy::new(MemoryMode::Off));
+
+        let defs = ctx
+            .definitions(Some(&[brain::Client::NAME.to_string()]))
+            .await;
+        assert!(
+            defs.is_empty(),
+            "recall_memory schema must be hidden when MemoryMode::Off even without Code Mode"
+        );
+    }
+}
