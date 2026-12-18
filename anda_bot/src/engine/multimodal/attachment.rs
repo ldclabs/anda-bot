@@ -6,7 +6,6 @@ use anda_core::{
 use anda_engine::{
     context::{AgentCtx, TOOLS_CALL_NAME, TOOLS_SEARCH_NAME, TOOLS_SELECT_NAME},
     extension::{
-        fs::{ReadFileTool, SearchFileTool},
         shell::ShellTool,
         skill::{SkillManager, SkillsListTool, SkillsReadTool},
     },
@@ -248,7 +247,7 @@ async fn fallback(
 }
 
 pub(super) fn other_understanding_tool_names() -> Vec<String> {
-    vec![
+    let mut tools = vec![
         TOOLS_SEARCH_NAME.to_string(),
         TOOLS_SELECT_NAME.to_string(),
         TOOLS_CALL_NAME.to_string(),
@@ -258,9 +257,9 @@ pub(super) fn other_understanding_tool_names() -> Vec<String> {
         SubAgentManager::NAME.to_string(),
         ShellTool::NAME.to_string(),
         crate::engine::agent::SHELL_SESSION_NAME.to_string(),
-        ReadFileTool::NAME.to_string(),
-        SearchFileTool::NAME.to_string(),
-    ]
+    ];
+    tools.extend(crate::engine::project_fs::READ_ONLY_TOOLS.map(String::from));
+    tools
 }
 
 /// The local file the fallback's shell and file tools read.

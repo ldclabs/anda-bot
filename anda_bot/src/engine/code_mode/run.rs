@@ -1040,7 +1040,7 @@ impl WorkerRun {
             }
             // A multi-file patch can fail after earlier writes committed.
             // Preserve each path's applied flag without echoing the full diff.
-            if name == crate::engine::agent::APPLY_PATCH_NAME
+            if name == anda_engine::extension::fs::ApplyPatchTool::NAME
                 && let Some(changes) = output.output.get("changes")
             {
                 data["changes"] = changes.clone();

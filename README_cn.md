@@ -144,7 +144,9 @@ anda agent run --workspace . --prompt "介绍这个项目的结构"
 
 命令会等待任务完成，并以 JSON 输出结果。可以用 `--prompt-file` 代替 `--prompt` 从文件读取输入，用 `--output-json` 保存结果，或用 `--wait-timeout-secs 120` 限制等待时间。超时只结束 CLI 的等待，后台任务可能仍在运行。
 
-默认文件工作区是 `~/.anda/workspace`，可通过 `config.yaml` 的 `workspaces` 增加持久工作区。经过本地客户端认证并选择的项目目录也会成为该对话的 shell 工作目录，并按照审批策略开放文件读取和搜索。文件编辑工具仍限于配置的根目录，其他位置的修改通过 shell 审批处理。详见[运行时配置](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx)。
+默认文件工作区是 `~/.anda/workspace`，可通过 `config.yaml` 的 `workspaces` 增加持久工作区。经认证的本地客户端选定的项目目录会成为该对话的 shell 工作目录。审批策略决定 `read_file` 和 `search_file` 能否在该目录下读取文件、查找路径。
+
+`search_content` 支持在已配置的工作区中用正则表达式或字面文本搜索文件内容。在 `full_access` 模式下，它还可以搜索对话额外授权的项目目录。外部 IM 用户无法使用此工具。文件编辑工具仍限于配置的根目录，其他位置的修改通过 shell 审批处理。`edit_file` 默认要求唯一匹配。将 `read_file` 返回的 `sha256` 传给 `expected_sha256`，可以避免修改已发生变化的文件。详见[运行时配置](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx)。
 
 在桌面端和 Chrome 侧栏中，连续的思考、工具调用和后台通知默认收成一行，并直接说明做了什么，例如“运行了 3 个命令和读取了 2 个文件”，点击即可查看详情。计划显示在对话中最新消息之下，其后是正在进行的工作，点开这一行可以跟进正在运行的调用。计划完成后自动收起，点击计划标题可以回看步骤。
 
@@ -230,6 +232,8 @@ anda mcp reload
 ```
 
 示例 URL 是占位符，请替换为实际服务地址。本地服务通过 stdio 连接，需要预先安装相应命令或运行时；远程服务通过 HTTP 连接，并可支持 OAuth 登录。配置保存在 `~/.anda/mcp.json`，与 `config.yaml` 分开，支持 `mcpServers` 和 `servers` 两种根键。手动编辑后需要重载。
+
+如需指定 OAuth 授权服务器，可将 `oauth.expected_issuer` 设为该服务器公布的完整 issuer URL。升级后，若已保存的授权缺少匹配的 issuer，请用 `anda mcp login docs` 重新登录，将 `docs` 替换为实际服务 ID。
 
 用 `anda mcp secret set NAME` 保存密钥，再通过 `${secret:NAME}` 引用。MCP 工具受审批策略和定义变更审阅约束。可以在聊天附件选择器中浏览服务提供的资源目录。运行 `anda mcp options docs --skills on` 后，智能体可以通过 `mcp_resources` 查看该服务的远端技能清单并读取指定文件。静态技能文件会核对清单中的大小和 SHA-256 摘要。
 

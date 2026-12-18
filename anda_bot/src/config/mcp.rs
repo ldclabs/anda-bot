@@ -1034,6 +1034,9 @@ pub struct McpStreamableHttpSettings {
 /// these client settings when authorizing or refreshing the stored grant.
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct McpOAuthSettings {
+    /// Exact authorization server issuer identifier required during discovery and reconnect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_issuer: Option<String>,
     /// Pre-registered client id. Takes priority over metadata and dynamic registration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
@@ -1055,6 +1058,7 @@ pub struct McpOAuthSettings {
 impl fmt::Debug for McpOAuthSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("McpOAuthSettings")
+            .field("expected_issuer", &self.expected_issuer)
             .field("client_id", &self.client_id)
             .field(
                 "client_secret",
@@ -1079,6 +1083,7 @@ impl McpOAuthSettings {
     fn to_auth_config(&self, vars: &McpExpansionVars) -> Result<McpOAuthConfig, BoxError> {
         Ok(McpOAuthConfig::AuthorizationCode(
             OAuthAuthorizationCodeConfig {
+                expected_issuer: self.expected_issuer.clone(),
                 redirect_uri: MCP_OAUTH_REDIRECT_PLACEHOLDER.to_string(),
                 scopes: self.scopes.clone(),
                 client_name: None,
@@ -1443,6 +1448,7 @@ mod tests {
                     assert_eq!(ac.redirect_uri, MCP_OAUTH_REDIRECT_PLACEHOLDER);
                     assert_eq!(ac.scopes, vec!["events:read", "handles:read"]);
                     assert_eq!(ac.client_id, None);
+                    assert_eq!(ac.expected_issuer, None);
                 }
                 other => panic!("expected authorization_code auth, got {other:?}"),
             },
@@ -1455,7 +1461,8 @@ mod tests {
         let settings = McpSettings::parse_entry("docs", &serde_json::json!({
             "url":"https://mcp.test",
             "oauth":{"client_id":"docs-client","client_secret":"${secret:DOCS_SECRET}",
-                "application_type":"native","client_metadata_url":"https://docs.test/client.json"}
+                "application_type":"native","client_metadata_url":"https://docs.test/client.json",
+                "expected_issuer":"https://auth.docs.test/tenant"}
         })).unwrap();
         assert_eq!(
             settings.secret_names(),
@@ -1473,6 +1480,10 @@ mod tests {
             panic!("expected OAuth")
         };
         assert_eq!(auth.client_secret.as_deref(), Some("test-value"));
+        assert_eq!(
+            auth.expected_issuer.as_deref(),
+            Some("https://auth.docs.test/tenant")
+        );
         assert_eq!(auth.application_type.as_deref(), Some("native"));
         assert_eq!(
             auth.client_metadata_url.as_deref(),

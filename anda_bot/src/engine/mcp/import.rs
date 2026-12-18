@@ -1319,6 +1319,7 @@ impl Convert<'_> {
             );
         }
         for (key, alias) in [
+            ("expected_issuer", "expectedIssuer"),
             ("client_metadata_url", "clientMetadataUrl"),
             ("application_type", "applicationType"),
         ] {
@@ -1598,7 +1599,7 @@ pub(crate) mod tests {
                     "linear": {
                         "type": "http",
                         "url": "https://mcp.linear.app/mcp",
-                        "oauth": { "clientId": "public-client" }
+                        "oauth": { "clientId": "public-client", "expectedIssuer": "https://auth.example/tenant" }
                     }
                 },
                 "projects": { project.display().to_string(): { "mcpServers": {
@@ -1778,7 +1779,7 @@ bearer_token_env_var = "REMOTE_TOKEN"
         );
         assert_eq!(
             entry(linear)["oauth"],
-            json!({ "client_id": "public-client" })
+            json!({ "client_id": "public-client", "expected_issuer": "https://auth.example/tenant" })
         );
         // A variable the daemon lacks becomes a secret to set.
         let db = find(&scan, McpImportSource::ClaudeCode, "db");

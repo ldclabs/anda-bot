@@ -7,7 +7,10 @@
 //! `tools_select`, `tools_groups`, and `CompletionRunner`.
 
 use anda_core::{AgentContext, CompletionRequest, StateFeatures, ToolProvider};
-use anda_engine::context::{AgentCtx, BaseCtx, RequestCatalog};
+use anda_engine::{
+    context::{AgentCtx, BaseCtx, RequestCatalog},
+    extension::fs::SearchContentTool,
+};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -76,6 +79,7 @@ fn is_external_user_blocked_tool(lowercase_name: &str) -> bool {
         || matches!(
             lowercase_name,
             SkillLibrary::NAME
+                | SearchContentTool::NAME
                 | cron::CreateCronTool::NAME
                 | cron::UpdateCronJobTool::NAME
                 | cron::ManageCronJobTool::NAME
@@ -209,6 +213,7 @@ mod tests {
 
         assert!(!is_model_tool_visible(&ctx.base, SkillLibrary::NAME));
         assert!(!is_model_tool_visible(&ctx.base, "brain_attention"));
+        assert!(!is_model_tool_visible(&ctx.base, SearchContentTool::NAME));
         assert!(!is_model_tool_visible(&ctx.base, ListMcpEventsTool::NAME));
         assert!(!is_model_tool_visible(&ctx.base, ManageMcpServerTool::NAME));
         for name in [

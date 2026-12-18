@@ -4,6 +4,13 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+### Changed
+
+- Updated to Anda Engine and Engine Server 0.21.0, Web3 Client 0.22.0, Brain 0.14.1 and `rmcp` 3.16.0. Recall uses Brain's strict parameter schema and validates budgets before waiting for pending memory processing.
+- Added `search_content` to the read-only file tools for trusted users. Recursive search reaches additional project directories only in `full_access` mode. File searches respect `.gitignore` by default. `edit_file` now requires a unique match unless given a positive `limit` or `replace_all: true` with `limit: 0`.
+- Long sessions fold older large tool outputs in model requests while preserving the host transcript. The terminal and goal supervisor use the text preview for media results. Code Mode still receives structured data. Brain keeps structured KIP results for citations across context handoffs.
+- HTTP MCP servers accept an optional `oauth.expected_issuer`. Sign in again if a stored grant has no matching issuer. Only scopes granted by the same authorization server carry over when requesting additional access.
+
 ## [0.16.4] — 2026-12-15
 
 ### Added

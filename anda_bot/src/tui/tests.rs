@@ -707,6 +707,27 @@ fn action_helpers_find_pending_choice_and_update_response() {
 }
 
 #[test]
+fn chat_message_lines_show_tool_preview_text_without_the_envelope() {
+    let message = Message {
+        role: "tool".into(),
+        content: vec![ContentPart::ToolOutput {
+            name: "search_content".into(),
+            output: anda_core::ToolPresentation {
+                text: "lib.rs:2: fn run()".into(),
+                ..Default::default()
+            }
+            .into_output(),
+            is_error: None,
+            call_id: None,
+            remote_id: None,
+        }],
+        ..Default::default()
+    };
+    let lines = chat_message_lines_for_message(&message, 80);
+    assert!(line_text(&lines[0]).contains("← search_content: lib.rs:2: fn run()"));
+}
+
+#[test]
 fn chat_message_lines_limit_tool_output_to_three_lines() {
     let mut app = ready_app();
     app.chat.messages.push(anda_core::Message {

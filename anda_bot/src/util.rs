@@ -27,6 +27,22 @@ pub(crate) fn proxied_tool_call(
     }
 }
 
+/// Render the Engine's tagged preview for text-only consumers. Ordinary
+/// structured results keep their JSON, even when they contain a `text` key.
+pub(crate) fn tool_output_text(output: &serde_json::Value) -> std::borrow::Cow<'_, str> {
+    if let Some(view) = anda_core::ToolPresentation::from_output(output) {
+        return if view.media.is_empty() {
+            view.text.into()
+        } else {
+            view.text_fallback().into()
+        };
+    }
+    match output {
+        serde_json::Value::String(text) => text.as_str().into(),
+        other => other.to_string().into(),
+    }
+}
+
 /// Polls `future` behind a type-erased box, as an inlining barrier.
 ///
 /// An optimizer inlines an async function's state machine into its only

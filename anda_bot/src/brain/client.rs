@@ -544,80 +544,12 @@ impl Tool<BaseCtx> for Client {
     }
 
     fn definition(&self) -> FunctionDefinition {
+        // Brain owns the RecallInput schema. Describe the Bot's processing
+        // barrier here because it runs before the request reaches Brain.
         FunctionDefinition {
             name: self.name(),
             description: self.description(),
-            parameters: json!({
-              "type": "object",
-              "properties": {
-                "query": {
-                  "type": "string",
-                  "description": "A natural language question about older or out-of-context memory. Be specific and include the subject, timeframe, and topic when known. Examples: 'What do we know about the current user's communication preferences?', 'What happened in our last discussion about Project Aurora?', 'Who are the members of the engineering team?'"
-                },
-                "budget": {
-                  "type": ["object", "null"],
-                  "description": "Default to null for ordinary natural-language memory recall. Set explicit packet and cumulative input limits when a bounded structured memory packet is needed. Small budgets may return compact partial candidates; inspect coverage and warning items. Required constraints must all fit the packet. A receipt proves delivery only.",
-                  "properties": {
-                    "tokenizer": {"type":"string", "enum":[anda_brain::recall_budget::TOKENIZER]},
-                    "max_tokens": {"type":"integer", "minimum":1, "maximum":65536},
-                    "context_tokens": {"type":"integer", "minimum":1, "maximum":131072}
-                  },
-                  "required":["tokenizer","max_tokens","context_tokens"],
-                  "additionalProperties": false
-                },
-                "context": {
-                  "type": [
-                    "object",
-                    "null"
-                  ],
-                  "description": "Optional current conversational context used only to disambiguate the query within $self's memory. Pass an object, not a JSON string. It does not change the memory owner.",
-                  "properties": {
-                    "counterparty": {
-                      "type": [
-                        "string",
-                        "null"
-                      ],
-                      "description": "Preferred. Durable identifier of the current external person or organization interacting with the business agent. Useful for resolving implicit references such as 'the current user', 'they', or omitted subjects."
-                    },
-                    "agent": {
-                      "type": [
-                        "string",
-                        "null"
-                      ],
-                      "description": "The identifier of the calling business agent, if applicable. Useful for provenance or caller-specific queries, but it does not change whose memory is searched."
-                    },
-                    "source": {
-                      "type": [
-                        "string",
-                        "null"
-                      ],
-                      "description": "Identifier of the current source, thread, channel, or app context. Useful when the query refers to a previous discussion in the same place."
-                    },
-                    "topic": {
-                      "type": [
-                        "string",
-                        "null"
-                      ],
-                      "description": "The topic of the current conversation, to help disambiguate the query."
-                    }
-                  },
-                  "required": [
-                    "counterparty",
-                    "agent",
-                    "source",
-                    "topic"
-                  ],
-                  "additionalProperties": false
-                }
-              },
-              "required": [
-                "query",
-                "context",
-                "budget"
-              ],
-              "additionalProperties": false
-            }),
-            strict: Some(true),
+            ..anda_brain::agents::FUNCTION_DEFINITION.clone()
         }
     }
 
@@ -630,6 +562,9 @@ impl Tool<BaseCtx> for Client {
         use anda_core::StateFeatures;
         if !crate::engine::MemoryPolicy::current(&ctx).may_read() {
             return Err("Memory recall is disabled for this conversation".into());
+        }
+        if let Some(budget) = &request.budget {
+            budget.validate()?;
         }
         // The processing barrier (MI §5): wait, bounded, for this
         // conversation's own observed windows before recalling.
@@ -780,7 +715,30 @@ mod tests {
         let definition = client.definition();
 
         assert_eq!(definition.strict, Some(true));
+        assert_eq!(
+            definition.name,
+            anda_brain::agents::FUNCTION_DEFINITION.name
+        );
         assert_openai_strict_parameters(&definition.parameters);
+    }
+
+    #[tokio::test]
+    async fn recall_rejects_invalid_budgets_before_contacting_brain() {
+        let client = Client::new("http://127.0.0.1:0".into(), None);
+        let ctx = EngineBuilder::new().mock_ctx().base;
+        for (field, value) in [
+            ("max_tokens", 0),
+            ("max_tokens", 65_537),
+            ("context_tokens", 0),
+            ("context_tokens", 131_073),
+        ] {
+            let request = serde_json::from_value(json!({
+                "query": "What did we decide?", "context": null, "budget": { (field): value }
+            }))
+            .unwrap();
+            let error = client.call(ctx.clone(), request, vec![]).await.unwrap_err();
+            assert!(error.to_string().contains(field), "{error}");
+        }
     }
 
     #[test]

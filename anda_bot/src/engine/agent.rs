@@ -12,7 +12,7 @@ use anda_engine::{
         AgentCtx, BaseCtx, TOOLS_CALL_NAME, TOOLS_GROUPS_NAME, TOOLS_SEARCH_NAME, TOOLS_SELECT_NAME,
     },
     extension::{
-        fs::{EditFileTool, ReadFileTool, SearchFileTool, WriteFileTool},
+        fs::{ApplyPatchTool, EditFileTool, WriteFileTool},
         shell::{ShellCommandToolHook, ShellSessionScope, ShellTool, ShellToolHook},
         skill::{SkillManager, SkillToolHook, SkillsListTool, SkillsReadHook, SkillsReadTool},
     },
@@ -148,8 +148,6 @@ fn anda_bot_tool_parameters() -> Value {
     })
 }
 
-/// Name of `anda_engine`'s `ApplyPatchTool`, which has no `NAME` constant.
-pub(crate) const APPLY_PATCH_NAME: &str = "apply_patch";
 /// Name of `anda_engine`'s `ShellSessionTool`, which has no `NAME` constant.
 pub(crate) const SHELL_SESSION_NAME: &str = "shell_session";
 
@@ -165,11 +163,9 @@ pub(super) fn base_tool_dependencies() -> Vec<String> {
         SHELL_SESSION_NAME.to_string(),
         AskUserChoiceTool::NAME.to_string(),
         UpdatePlanTool::NAME.to_string(),
-        ReadFileTool::NAME.to_string(),
-        SearchFileTool::NAME.to_string(),
         EditFileTool::NAME.to_string(),
         WriteFileTool::NAME.to_string(),
-        APPLY_PATCH_NAME.to_string(),
+        ApplyPatchTool::NAME.to_string(),
         McpServerTool::NAME.to_string(),
         ManageMcpServerTool::NAME.to_string(),
         McpResourcesTool::NAME.to_string(),
@@ -186,6 +182,7 @@ pub(super) fn base_tool_dependencies() -> Vec<String> {
         cron::ListCronJobsTool::NAME.to_string(),
         cron::ListCronRunsTool::NAME.to_string(),
     ];
+    tools.extend(super::project_fs::READ_ONLY_TOOLS.map(String::from));
     tools.extend(ChromeBrowserTool::NAMES.map(String::from));
     tools.extend(multimodal::media_agent_names());
     tools
@@ -950,7 +947,7 @@ impl AndaBot {
     /// prefix-first order for KV prompt cache stability:
     /// 1. Fixed `base_tools()`,
     /// 2. `code_exec` when Code Mode is active,
-    /// 3. `read_file` and `search_file` for trusted (non-external) requests,
+    /// 3. Read-only file tools for trusted (non-external) requests,
     /// 4. `update_plan` where a client shows the plan,
     /// 5. browser tools while the caller has a connected browser,
     /// 6. up to three preferred tools, or six eligible tools for MCP events,
@@ -973,7 +970,7 @@ impl AndaBot {
         let external_user = catalog::is_external_user(ctx)
             || request_meta_extra_as::<bool>(meta, keys::EXTERNAL_USER).unwrap_or(false);
         if !external_user {
-            for name in [ReadFileTool::NAME, SearchFileTool::NAME] {
+            for name in super::project_fs::READ_ONLY_TOOLS {
                 if available_tools.iter().any(|s| s == name) {
                     tools.push(name.to_string());
                 }
@@ -1013,8 +1010,7 @@ impl AndaBot {
         excluded.extend(extra.iter().cloned());
         excluded.push(UpdatePlanTool::NAME.to_string());
         excluded.push(SHELL_SESSION_NAME.to_string());
-        excluded.push(ReadFileTool::NAME.to_string());
-        excluded.push(SearchFileTool::NAME.to_string());
+        excluded.extend(super::project_fs::READ_ONLY_TOOLS.map(String::from));
         excluded.extend(ChromeBrowserTool::NAMES.map(String::from));
         excluded.extend(multimodal::media_agent_names());
         #[cfg(feature = "code-mode")]
@@ -1797,6 +1793,7 @@ mod tests {
     use super::*;
     use crate::util::json_schema::assert_openai_strict_parameters;
     use anda_core::Usage;
+    use anda_engine::extension::fs::{ReadFileTool, SearchContentTool, SearchFileTool};
     use std::collections::HashMap;
 
     #[test]
@@ -1867,6 +1864,7 @@ mod tests {
         let available = vec![
             ReadFileTool::NAME.to_string(),
             SearchFileTool::NAME.to_string(),
+            SearchContentTool::NAME.to_string(),
             EditFileTool::NAME.to_string(),
         ];
 
@@ -1879,10 +1877,11 @@ mod tests {
         );
         assert!(trusted.contains(ReadFileTool::NAME));
         assert!(trusted.contains(SearchFileTool::NAME));
+        assert!(trusted.contains(SearchContentTool::NAME));
         assert!(!trusted.contains(EditFileTool::NAME));
 
         // Even with heavy legacy/owner usage, external users must never inherit
-        // read_file/search_file or owner tools via Top-3 affinity.
+        // read-only file tools or owner tools via Top-3 affinity.
         bot.inner
             .conversations
             .accumulate_tool_usage_for_bucket(
@@ -1915,6 +1914,7 @@ mod tests {
             bot.initial_tools(&ctx.base, &external, &available, Vec::new(), unix_ms());
         assert!(!external_tools.contains(ReadFileTool::NAME));
         assert!(!external_tools.contains(SearchFileTool::NAME));
+        assert!(!external_tools.contains(SearchContentTool::NAME));
         assert!(!external_tools.contains(EditFileTool::NAME));
     }
 
@@ -2249,13 +2249,13 @@ mod tests {
             .unwrap()
             .register_tool(Arc::new(SearchFileTool::with_workspaces(vec![])))
             .unwrap()
+            .register_tool(Arc::new(SearchContentTool::with_workspaces(vec![])))
+            .unwrap()
             .register_tool(Arc::new(EditFileTool::with_workspaces(vec![])))
             .unwrap()
             .register_tool(Arc::new(WriteFileTool::with_workspaces(vec![])))
             .unwrap()
-            .register_tool(Arc::new(
-                anda_engine::extension::fs::ApplyPatchTool::with_workspaces(vec![]),
-            ))
+            .register_tool(Arc::new(ApplyPatchTool::with_workspaces(vec![])))
             .unwrap()
             .register_tool(Arc::new(cron::CreateCronTool::new(
                 cron_runtime.store.clone(),

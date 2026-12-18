@@ -1,4 +1,4 @@
-//! `read_file` and `search_file` in the project directory a chat runs in.
+//! Read-only file tools in the project directory a chat runs in.
 //!
 //! `anda_engine`'s workspace file tools reach only the roots they were built
 //! with: request metadata may narrow those roots but never add one. So in a
@@ -15,7 +15,7 @@
 use anda_core::{BoxError, FunctionDefinition, Resource, Tool, ToolGroupInfo, ToolOutput};
 use anda_engine::{
     context::BaseCtx,
-    extension::fs::{ReadFileTool, SearchFileTool},
+    extension::fs::{ReadFileTool, SearchContentTool, SearchFileTool},
 };
 use std::path::{Path, PathBuf};
 
@@ -25,10 +25,19 @@ use super::{
 };
 use crate::util::request_meta::keys;
 
+pub(super) const READ_ONLY_TOOLS: [&str; 3] = [
+    ReadFileTool::NAME,
+    SearchFileTool::NAME,
+    SearchContentTool::NAME,
+];
+
 /// A workspace file tool that can be rebuilt over other roots.
 pub(crate) trait RootedFsTool: Tool<BaseCtx> + Sized {
     /// Appended to the description: what the tool does in a project chat.
     const PROJECT_NOTE: &'static str;
+
+    /// Recursive content search cannot run the project's per-file approval check.
+    const READS_MULTIPLE_FILES: bool = false;
 
     fn with_roots(roots: Vec<PathBuf>) -> Self;
 
@@ -52,6 +61,15 @@ impl RootedFsTool for ReadFileTool {
 
 impl RootedFsTool for SearchFileTool {
     const PROJECT_NOTE: &'static str = "In a chat opened on a project directory (anda CLI or Anda Desktop), it also searches that directory, ahead of these.";
+
+    fn with_roots(roots: Vec<PathBuf>) -> Self {
+        Self::with_workspaces(roots)
+    }
+}
+
+impl RootedFsTool for SearchContentTool {
+    const PROJECT_NOTE: &'static str = "A chat's additional project directory is searched only in full_access mode. Otherwise use search_file and read_file, or ask through the shell.";
+    const READS_MULTIPLE_FILES: bool = true;
 
     fn with_roots(roots: Vec<PathBuf>) -> Self {
         Self::with_workspaces(roots)
@@ -92,10 +110,18 @@ impl<T: RootedFsTool> Tool<BaseCtx> for ProjectFsTool<T> {
     }
 
     fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            description: self.description.clone(),
-            ..self.tool.definition()
+        let mut definition = self.tool.definition();
+        definition.description = self.description.clone();
+        // Schemars includes serde defaults in these flat argument schemas.
+        // Keep the runtime defaults and omit the keyword for strict decoders.
+        if let Some(fields) = definition.parameters["properties"].as_object_mut() {
+            for field in fields.values_mut() {
+                if let Some(schema) = field.as_object_mut() {
+                    schema.remove("default");
+                }
+            }
         }
+        definition
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {
@@ -108,10 +134,14 @@ impl<T: RootedFsTool> Tool<BaseCtx> for ProjectFsTool<T> {
         args: Self::Args,
         resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
+        let scope = approval_scope(&ctx);
+        if T::READS_MULTIPLE_FILES && scope.external_user {
+            return Err("External users cannot search workspace file contents".into());
+        }
         let Some(project) = call_workspace(Some(&self.grants), &ctx).await? else {
             return self.tool.call(ctx, args, resources).await;
         };
-        match approval_scope(&ctx).mode {
+        match scope.mode {
             ApprovalMode::RequestApproval => {
                 let name = self.tool.name();
                 return self.tool.call(ctx, args, resources).await.map_err(|err| {
@@ -122,6 +152,9 @@ impl<T: RootedFsTool> Tool<BaseCtx> for ProjectFsTool<T> {
                 });
             }
             ApprovalMode::OnRisk | ApprovalMode::Custom => {
+                if T::READS_MULTIPLE_FILES {
+                    return self.tool.call(ctx, args, resources).await;
+                }
                 if let Some(path) = T::read_path(&args) {
                     refuse_secret(&project, path).await?;
                 }
@@ -166,7 +199,7 @@ mod tests {
     use super::*;
     use crate::engine::agent::SessionRequestMeta;
     use anda_core::{Principal, RequestMeta};
-    use anda_engine::extension::fs::{ReadFileArgs, SearchFileArgs};
+    use anda_engine::extension::fs::{ReadFileArgs, SearchContentArgs, SearchFileArgs};
     use serde_json::json;
 
     struct Dirs {
@@ -249,6 +282,7 @@ mod tests {
         let owner = Principal::management_canister();
         let grants = CliWorkspaceGrants::new(owner);
         let tool = ProjectFsTool::<ReadFileTool>::new(vec![dirs.default.clone()], grants.clone());
+        crate::util::json_schema::assert_openai_strict_parameters(&tool.definition().parameters);
         let ctx = cli_ctx(owner, &dirs.project, None);
 
         let err = read(&tool, &ctx, "CHANGELOG.md").await.unwrap_err();
@@ -323,6 +357,7 @@ mod tests {
         let grants = CliWorkspaceGrants::new(owner);
         grants.register(&dirs.project).await.unwrap();
         let tool = ProjectFsTool::<SearchFileTool>::new(vec![dirs.default.clone()], grants);
+        crate::util::json_schema::assert_openai_strict_parameters(&tool.definition().parameters);
         assert!(tool.description().ends_with(SearchFileTool::PROJECT_NOTE));
         assert_eq!(
             tool.definition().description,
@@ -341,5 +376,38 @@ mod tests {
             .output
             .paths;
         assert_eq!(found, vec!["CHANGELOG.md", "notes.md"]);
+    }
+
+    #[tokio::test]
+    async fn content_search_respects_project_grants_and_approval() {
+        let dirs = dirs().await;
+        let owner = Principal::management_canister();
+        let grants = CliWorkspaceGrants::new(owner);
+        let tool =
+            ProjectFsTool::<SearchContentTool>::new(vec![dirs.default.clone()], grants.clone());
+        crate::util::json_schema::assert_openai_strict_parameters(&tool.definition().parameters);
+        let args = SearchContentArgs {
+            pattern: "Changelog|notes|API_KEY".into(),
+            include_ignored: true,
+            ..Default::default()
+        };
+        let full = cli_ctx(owner, &dirs.project, Some("full_access"));
+        assert!(tool.call(full.clone(), args.clone(), vec![]).await.is_err());
+        grants.register(&dirs.project).await.unwrap();
+        for mode in [None, Some("custom"), Some("request_approval")] {
+            let ctx = cli_ctx(owner, &dirs.project, mode);
+            let result = tool.call(ctx, args.clone(), vec![]).await.unwrap();
+            assert_eq!(result.output.matches.len(), 1);
+            assert_eq!(result.output.matches[0].path, "notes.md");
+            assert!(!result.model_output.unwrap().text.contains("API_KEY"));
+        }
+        let result = tool.call(full, args.clone(), vec![]).await.unwrap();
+        assert_eq!(result.output.files_matched, 3);
+
+        let external = anda_engine::engine::EngineBuilder::new().mock_ctx().base;
+        let mut meta = RequestMeta::default();
+        meta.extra.insert(keys::EXTERNAL_USER.into(), json!(true));
+        external.set_state(SessionRequestMeta::new(meta));
+        assert!(tool.call(external, args, vec![]).await.is_err());
     }
 }

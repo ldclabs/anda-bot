@@ -3,6 +3,7 @@ use crate::engine::MemoryPolicy;
 use anda_core::{AgentContext, AgentOutput, BoxPinFut, CompletionRequest, ToolCall};
 use anda_engine::{
     engine::EngineBuilder,
+    extension::fs::{EditFileTool, ReadFileTool, SearchContentTool},
     model::{CompletionFeaturesDyn, Model},
 };
 use std::{
@@ -103,7 +104,7 @@ impl Tool<BaseCtx> for PartialPatch {
     type Args = Value;
     type Output = Value;
     fn name(&self) -> String {
-        crate::engine::agent::APPLY_PATCH_NAME.into()
+        anda_engine::extension::fs::ApplyPatchTool::NAME.into()
     }
     fn description(&self) -> String {
         "Patch fixture".into()
@@ -146,6 +147,12 @@ impl Fixture {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut builder = EngineBuilder::new()
             .with_model(Model::new(model.clone()))
+            .register_tool(Arc::new(ReadFileTool::new(home.into())))
+            .unwrap()
+            .register_tool(Arc::new(SearchContentTool::new(home.into())))
+            .unwrap()
+            .register_tool(Arc::new(EditFileTool::new(home.into())))
+            .unwrap()
             .register_tool(Arc::new(CronRuns(calls.clone())))
             .unwrap()
             .register_tool(Arc::new(RecordedSend))
@@ -196,6 +203,31 @@ impl Fixture {
             .take()
             .unwrap()
     }
+}
+
+#[tokio::test]
+async fn code_mode_uses_structured_search_and_versioned_file_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("sample.txt");
+    tokio::fs::write(&file, "old\nold\n").await.unwrap();
+    let bot = Fixture::open(dir.path()).await;
+    let code = r#"hit = tools.search_content(pattern="old", path="sample.txt")["matches"][0]
+path = hit["path"]
+read = tools.read_file(path=path, limit=1)
+try:
+    tools.edit_file(path=path, old_string=hit["text"], new_string="new")
+except ToolError:
+    edited = tools.edit_file(path=path, old_string=hit["text"], new_string="new",
+                             expected_sha256=read["sha256"], replace_all=True, limit=0)
+    return [hit["line"], read["next_offset"], edited["replacements"],
+            edited["sha256"] != read["sha256"]]"#;
+    let result = bot.call(EXEC, json!({"code": code}), None).await;
+    assert_eq!(
+        result.output["result"]["value"],
+        json!([1, 1, 2, true]),
+        "{result:?}"
+    );
+    assert_eq!(tokio::fs::read_to_string(file).await.unwrap(), "new\nnew\n");
 }
 
 #[tokio::test]
@@ -900,10 +932,14 @@ async fn code_mode_interfaces_describe_builtin_return_shapes() {
     let bot = Fixture::open(dir.path()).await;
     for (name, expected_fragment) in [
         ("shell", "out.get('stdout')"),
+        ("read_file", "out.get('sha256')"),
+        ("search_file", "out.get('next_offset')"),
+        ("search_content", "out['matches']"),
         ("edit_file", "out['replacements']"),
         ("apply_patch", "ToolError.data['changes']"),
         ("recall_memory", "recalled memory"),
         ("skills_list", "out['skills']"),
+        ("skills_read", "out.get('resources', [])"),
         ("mcp_resources", "out.get('contents')"),
         ("synthesize_speech", "out['artifact']"),
         ("transcribe_audio", "out['text']"),

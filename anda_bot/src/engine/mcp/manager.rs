@@ -1658,6 +1658,7 @@ impl McpManager {
         let oauth = transport
             .oauth
             .get_or_insert_with(McpOAuthSettings::default);
+        oauth.expected_issuer = auth.expected_issuer.clone();
         oauth.client_id = auth.client_id.clone();
         oauth.scopes = auth.scopes.clone();
         self.commit_locked(None, McpFileEdit::Add(&server)).await?;
@@ -3370,7 +3371,8 @@ mod tests {
         store
             .save(
                 "docs",
-                StoredCredentials::new("test-client".into(), None, vec!["read".into()], None),
+                StoredCredentials::new("test-client".into(), None, vec!["read".into()], None)
+                    .with_issuer(Some(format!("{base}/tenant"))),
             )
             .await
             .unwrap();
@@ -3559,7 +3561,7 @@ mod tests {
         let home = dir.path();
         write_config(
             home,
-            r#"{"mcpServers":{"srv":{"url":"https://mcp.example.test/mcp","headers":{"X-Tenant":"${ANDA_HOME}"},"include":["read"],"approval":{"default":"ask"},"oauth":{"scopes":["old"],"client_id":"docs-client","client_secret":"${ANDA_HOME}","client_metadata_url":"https://example.test/client.json","application_type":"native"}}}}"#,
+            r#"{"mcpServers":{"srv":{"url":"https://mcp.example.test/mcp","headers":{"X-Tenant":"${ANDA_HOME}"},"include":["read"],"approval":{"default":"ask"},"oauth":{"expected_issuer":"https://auth.example.test/tenant","scopes":["old"],"client_id":"docs-client","client_secret":"${ANDA_HOME}","client_metadata_url":"https://example.test/client.json","application_type":"native"}}}}"#,
         )
         .await;
         let manager = McpManager::for_test(home).await;
@@ -3571,6 +3573,10 @@ mod tests {
         let json = read_config(home).await;
         let entry = &json["mcpServers"]["srv"];
         assert_eq!(entry["oauth"]["scopes"], json!(["new"]));
+        assert_eq!(
+            entry["oauth"]["expected_issuer"],
+            "https://auth.example.test/tenant"
+        );
         assert_eq!(entry["oauth"]["client_secret"], "${ANDA_HOME}");
         assert_eq!(entry["oauth"]["application_type"], "native");
         assert_eq!(

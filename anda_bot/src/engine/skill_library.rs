@@ -425,15 +425,14 @@ impl SkillLibrary {
         let personal_dir = home_dir.join("skills");
         let bundled_dir = home_dir.join("bundled-skills");
         let shared_dir = home_dir.join("shared-skills");
-        let default_skill_tools = vec![
+        let mut default_skill_tools = vec![
             "shell".to_string(),
             "shell_session".to_string(),
-            "read_file".to_string(),
-            "search_file".to_string(),
             "tools_search".to_string(),
             "tools_select".to_string(),
             "skills_read".to_string(),
         ];
+        default_skill_tools.extend(super::project_fs::READ_ONLY_TOOLS.map(String::from));
         let raw = Arc::new(
             SkillManager::new_with_dirs(
                 personal_dir.clone(),

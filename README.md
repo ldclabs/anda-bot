@@ -144,7 +144,9 @@ anda agent run --workspace . --prompt "Explain this project's structure"
 
 The command waits for completion and prints the result as JSON. Use `--prompt-file` instead of `--prompt` to read a file, `--output-json` to save the result, or `--wait-timeout-secs 120` to bound the wait. A timeout ends the CLI wait; the daemon may still be working.
 
-The default file workspace is `~/.anda/workspace`; configure `workspaces` in `config.yaml` to add persistent roots. A project selected by an authenticated local client also becomes that chat's shell directory and, subject to its approval policy, is available to file reading and searching. File editing tools remain limited to configured roots; changes elsewhere go through shell approval. See [configuration](docsite/docs/runtime/configuration.mdx).
+The default file workspace is `~/.anda/workspace`. Add persistent roots with `workspaces` in `config.yaml`. A project selected by an authenticated local client becomes that chat's shell directory. The approval policy controls whether `read_file` and `search_file` can read files and list paths there.
+
+`search_content` searches text in configured roots using regex or literal matches. It also searches a chat's additional project directory in `full_access` mode. External IM users cannot use this tool. File edits stay within configured roots, with changes elsewhere going through shell approval. By default, `edit_file` requires a unique match. Pass the `sha256` from `read_file` as `expected_sha256` to reject stale edits. See [configuration](docsite/docs/runtime/configuration.mdx).
 
 Desktop and the Chrome side panel group consecutive reasoning, tool calls and background updates into one expandable row that says what the work did, such as “Ran 3 commands and read 2 files”. The plan sits in the conversation under the latest message, followed by the work in progress; open that line to follow the running calls. Completed plans collapse automatically. Open the plan header to review its steps.
 
@@ -230,6 +232,8 @@ anda mcp reload
 ```
 
 The example URL is a placeholder; replace it with your server. Local servers use stdio and require their command/runtime to be installed. Remote servers use HTTP and can support OAuth sign-in. Configuration lives in `~/.anda/mcp.json`, separate from `config.yaml`; both `mcpServers` and `servers` root keys are accepted. Reload after editing it manually.
+
+To require a specific OAuth authorization server, set `oauth.expected_issuer` to its exact published issuer URL. If a saved grant lacks a matching issuer after the upgrade, sign in again with `anda mcp login docs` using your server ID.
 
 Store secrets with `anda mcp secret set NAME` and reference them as `${secret:NAME}`. MCP tools have approval policies and definition-change review. Browse resource directories from the message attachment picker. To let the agent inspect remote skills from a trusted server, run `anda mcp options docs --skills on`. It can then read manifests and individual files through `mcp_resources`. Static skill files are checked against their declared size and SHA-256 digest.
 

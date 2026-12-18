@@ -126,7 +126,7 @@ impl AndaBot {
             super::catalog::defer_shell_session(&ctx, &mut req);
             let mut runner = ctx.clone().completion_iter(req, vec![]).unbound();
             runner.set_transient_inline_data(true);
-            enable_self_compaction(&mut runner);
+            configure_session_compaction(&mut runner);
             if !reserve_chat_history.is_empty() {
                 runner = runner.reserve_chat_history(reserve_chat_history);
             }
@@ -1755,10 +1755,12 @@ fn prepend_prompt_content(content: &mut Vec<ContentPart>, prompt: String) {
     content.insert(0, prompt.into());
 }
 
-/// Lets the model compact its own context with `compact_context` at a task
-/// or phase boundary. The session loop checks `needs_compaction_with` before
-/// every step, which the engine requires of a runner that offers it.
-fn enable_self_compaction(runner: &mut CompletionRunner) {
+/// Fold large, older tool results only in model requests. The host history
+/// remains available for persistence, Formation and Code Mode recovery.
+fn configure_session_compaction(runner: &mut CompletionRunner) {
+    runner.set_stale_tool_output_pruning(Some(Default::default()));
+    // The session loop checks needs_compaction_with before each step, as
+    // required when offering compact_context to the model.
     let compaction = SelfCompaction {
         guidance: Some(SELF_COMPACTION_GUIDANCE.to_string()),
         ..Default::default()
@@ -3164,7 +3166,7 @@ mod tests {
             600,
         );
         let (mut sess_runner, _rx) = build_session_runner_with_ctx(&bot, ctx).await;
-        enable_self_compaction(&mut sess_runner.runner);
+        configure_session_compaction(&mut sess_runner.runner);
         let parent_id = sess_runner.conversation._id;
         let mut snapshot = HashMap::new();
 
@@ -3205,6 +3207,10 @@ mod tests {
         );
 
         assert_eq!(sess_runner.conversation.ancestors, Some(vec![parent_id]));
+        assert_eq!(
+            sess_runner.runner.stale_tool_output_pruning(),
+            Some(&Default::default())
+        );
         let child = stored_messages(&sess_runner.conversation);
         assert_eq!(child[0].role, "assistant");
         assert_eq!(child[0].text().as_deref(), Some(handoff.trim()));

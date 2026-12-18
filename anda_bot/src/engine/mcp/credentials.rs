@@ -150,9 +150,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = FileMcpCredentialStore::new(dir.path().join("creds"));
 
-        store.save("alink", credentials("oac_1")).await.unwrap();
+        let issuer = "https://auth.example/tenant";
+        store
+            .save(
+                "alink",
+                credentials("oac_1").with_issuer(Some(issuer.into())),
+            )
+            .await
+            .unwrap();
         let loaded = store.load("alink").await.unwrap().expect("saved");
         assert_eq!(loaded.client_id, "oac_1");
+        assert_eq!(loaded.issuer.as_deref(), Some(issuer));
         assert_eq!(loaded.granted_scopes, vec!["events:read".to_string()]);
 
         // Save replaces the previous value (token rotation).

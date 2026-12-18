@@ -1167,8 +1167,7 @@ fn user_choice_tool_parameters() -> Value {
             },
             "choices": {
                 "type": "array",
-                "minItems": 1,
-                "maxItems": 6,
+                "description": "Provide 1 to 6 choices.",
                 "items": {
                     "type": "object",
                     "properties": {

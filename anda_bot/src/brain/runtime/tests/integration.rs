@@ -275,6 +275,7 @@ async fn configured_inbox_signed_callers_independent_outcomes_and_restart() {
         RuntimeOperation::Attention,
         RuntimeOperation::Respond,
         RuntimeOperation::Status,
+        RuntimeOperation::Feedback,
     ] {
         crate::util::json_schema::assert_openai_strict_parameters(
             &RuntimeTool::new(host.clone(), operation)
@@ -286,6 +287,13 @@ async fn configured_inbox_signed_callers_independent_outcomes_and_restart() {
         .mock_ctx()
         .base
         .with_caller(keys[0].id());
+    for limit in [0, 51] {
+        let error = RuntimeTool::new(host.clone(), RuntimeOperation::Attention)
+            .call(trusted_ctx.clone(), json!({"limit": limit}), vec![])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("1..=50"), "{error}");
+    }
     let output = RuntimeTool::new(host.clone(), RuntimeOperation::Status)
         .call(trusted_ctx, json!({}), vec![])
         .await

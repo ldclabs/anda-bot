@@ -23,6 +23,8 @@ Scripts can import `json`, `re`, `math`, `datetime`, `collections`, `functools`,
 
 Discover tools outside the script. Use `tools_select` to fetch several known schemas together, then call the targets in Python with `tools[name](**kwargs)`. A failed call raises `ToolError`. Check `error.data` for a recovery hint or partial result. If a multi-file patch fails during writes, check each entry in `error.data["changes"]` and verify the affected files before retrying.
 
+`search_content` searches text files up to 2 MiB in configured workspaces. It skips `.git` and ignored files by default. A project added just for the chat is included only in `full_access` mode. External IM users cannot use `search_content`. For edits, pass the `sha256` from `read_file` as `expected_sha256` to detect changes. `edit_file` requires a unique match by default. Set `replace_all` to `true` and `limit` to `0` to replace every match.
+
 If you stop a task during a Code Mode run, or the run is interrupted, Anda reports its completed and uncertain tool calls when the conversation continues, and waits for your reply before making new tool calls.
 
 With `request_approval`, changes to saved functions and proactive IM sends require confirmation. In `on_risk`, sending to a different conversation or attaching a file also prompts. With `parallel`, each displayed target can be approved or denied independently. This `code_exec` example counts failed runs for job 42.
@@ -37,6 +39,8 @@ return sum("error" in row for row in page["result"])
 The active provider must include `family`, `model`, and `api_base`. `api_key` can be written in the config file or left empty and supplied through an environment variable.
 
 Set `context_window` to the provider's supported token window. Automatic compaction starts at 80% of that window; when it is unknown (`0`), the runtime uses a conservative 100,000-input-token threshold. ChatGPT plan model selection saves the window advertised by the account's model catalog. Startup and model reload also resolve missing windows in older ChatGPT configurations, while preserving an explicitly configured nonzero budget. If the catalog is unavailable or omits the window, the conservative fallback remains in effect.
+
+At 60% of the context window, Anda can shorten older tool results of at least 4 KiB in requests to the model. It keeps the four most recent results intact. This step leaves the saved conversation unchanged.
 
 ```yaml
 model:
@@ -188,6 +192,8 @@ For OAuth endpoints, `connect_mcp_server` runs the browser authorization and
 stores the tokens in the local credential store. A server that needs another scope can challenge a live call. Connect again to request that scope while retaining the existing grant. Use `reauthorize: true` to start a new consent flow explicitly.
 
 In an HTTP server’s `oauth` object, `client_id` selects a pre-registered client and `client_secret` can reference `${secret:NAME}` for a confidential client. With no pre-registered ID, Anda uses `client_metadata_url` when the issuer supports Client ID Metadata Documents, then falls back to dynamic registration. Set `application_type` for issuers that require it. Leaving `scopes` empty lets the engine select them from the server challenge or resource metadata and request offline access when advertised.
+
+Optionally set `oauth.expected_issuer` to the exact issuer URL published by the authorization server, such as `https://auth.example.com/tenant`. Only grants from the same server contribute existing scopes. If the saved grant has no matching issuer, sign in again with `anda mcp login <id>`.
 
 ### Managing servers with `anda mcp`
 

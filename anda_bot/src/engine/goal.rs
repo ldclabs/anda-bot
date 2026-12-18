@@ -355,10 +355,7 @@ fn evaluation_message(message: &Message) -> Option<Value> {
                 is_error,
                 ..
             } => {
-                let output = match output {
-                    Value::String(text) => Cow::Borrowed(text.as_str()),
-                    other => Cow::Owned(other.to_string()),
-                };
+                let output = crate::util::tool_output_text(output);
                 Some(json!({
                     "tool_output": name,
                     "is_error": is_error.unwrap_or(false),
@@ -486,7 +483,14 @@ mod tests {
                 role: "tool".to_string(),
                 content: vec![ContentPart::ToolOutput {
                     name: "shell".to_string(),
-                    output: json!(long_output),
+                    output: anda_core::ToolPresentation {
+                        text: long_output.clone(),
+                        media: vec![anda_core::ToolMedia {
+                            mime_type: "image/png".into(),
+                            data: anda_core::ByteBufB64(vec![1, 2, 3]),
+                        }],
+                    }
+                    .into_output(),
                     is_error: None,
                     call_id: Some("call-1".to_string()),
                     remote_id: None,
@@ -512,6 +516,8 @@ mod tests {
             "the verdict at the end is kept"
         );
         assert!(prompt.contains("bytes clipped"));
+        assert!(!prompt.contains("ToolPresentation"));
+        assert!(!prompt.contains("AQID"));
         assert!(!prompt.contains("deliberation"));
         assert!(prompt.len() < long_output.len());
     }

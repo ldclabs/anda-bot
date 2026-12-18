@@ -23,6 +23,8 @@ Los scripts pueden importar `json`, `re`, `math`, `datetime`, `collections`, `fu
 
 Busca las herramientas fuera del script. Usa `tools_select` para obtener a la vez los esquemas de varias herramientas conocidas y llámalas en Python con `tools[name](**kwargs)`. Si una llamada falla, se lanza `ToolError`. Consulta `error.data` por si contiene una sugerencia o un resultado parcial. Si falla la escritura de un parche que afecta a varios archivos, revisa cada entrada de `error.data["changes"]` y comprueba los archivos antes de volver a intentarlo.
 
+`search_content` busca en archivos de texto de hasta 2 MiB en los espacios de trabajo configurados. De forma predeterminada omite `.git` y los archivos ignorados. Solo incluye un proyecto añadido para el chat en modo `full_access`. Los usuarios externos de mensajería no pueden usar `search_content`. Al editar, pase el `sha256` de `read_file` como `expected_sha256` para detectar cambios. `edit_file` exige una coincidencia única por defecto. Para sustituirlas todas, use `replace_all` con el valor `true` y `limit` con el valor `0`.
+
 Si detienes una tarea durante una ejecución de Code Mode, o la ejecución se interrumpe, Anda informa de las llamadas a herramientas completadas o de resultado incierto cuando la conversación continúa y espera tu respuesta antes de volver a llamar a herramientas.
 
 En el modo `request_approval`, los cambios en las funciones guardadas y los envíos proactivos de mensajes necesitan confirmación. En `on_risk` también se pide confirmar un envío a otra conversación o con archivos adjuntos. Con `parallel` puedes aprobar o rechazar cada destino mostrado por separado. Este ejemplo de `code_exec` cuenta las ejecuciones fallidas de la tarea 42.
@@ -37,6 +39,8 @@ return sum("error" in row for row in page["result"])
 El proveedor activo debe incluir los campos `family`, `model` y `api_base`. La clave `api_key` se puede escribir en el archivo de configuración o dejarse vacía y suministrarse a través de una variable de entorno.
 
 Configure `context_window` con la ventana de tokens admitida por el proveedor. La compactación automática comienza al alcanzar el 80% de esa ventana; si se desconoce (`0`), se usa un umbral conservador de 100.000 tokens de entrada. Al seleccionar un modelo del plan ChatGPT se guarda la ventana publicada en el catálogo de la cuenta. El inicio y la recarga de modelos también resuelven las ventanas ausentes en configuraciones antiguas de ChatGPT, respetando los valores explícitos distintos de cero. Si el catálogo no está disponible o no indica la ventana, se mantiene el umbral conservador.
+
+Al alcanzar el 60% de la ventana de contexto, Anda puede abreviar en las solicitudes al modelo los resultados antiguos de herramientas de al menos 4 KiB. Conserva los cuatro resultados más recientes y mantiene intacta la conversación guardada.
 
 ```yaml
 model:
@@ -85,6 +89,8 @@ Anda Bot puede conectarse a servidores MCP a través de procesos secundarios std
 El selector de adjuntos MCP permite abrir directorios. El agente puede listar sus hijos con la acción `directory` de `mcp_resources`. Para habilitar las habilidades remotas de un servidor, ejecute `anda mcp options <id> --skills on`. Están desactivadas por defecto. `list_skills` enumera las habilidades, `get_skill` recibe el `skill_uri` de un `SKILL.md` y `read_skill_file` recibe además el `uri` del archivo. Anda verifica el tamaño y el SHA-256 de los archivos estáticos y limita los dinámicos al directorio de la habilidad. Las lecturas respetan los permisos del servidor y no instalan la habilidad.
 
 `limits.message_bytes` limita cada línea de stdio, respuesta HTTP JSON o evento SSE (8 MiB por defecto). También se configura con `--message-limit`. El objeto `oauth` admite `client_id` y `client_secret` (use `${secret:NAME}`), `client_metadata_url` y `application_type` para el registro dinámico. Deje `scopes` vacío para usar el desafío del servidor o los metadatos del recurso. Si el servidor solicita permisos adicionales, vuelva a conectar para ampliar los permisos concedidos. Las tareas activas y las lecturas de recursos también pueden solicitar datos en la conversación que las inició.
+
+El campo opcional `oauth.expected_issuer` debe coincidir exactamente con la URL del emisor publicada por el servidor de autorización, por ejemplo `https://auth.example.com/tenant`. Solo se conservan los permisos concedidos por ese mismo servidor. Si la autorización guardada carece de un emisor coincidente, vuelva a iniciar sesión con `anda mcp login <id>`.
 
 ```json
 {

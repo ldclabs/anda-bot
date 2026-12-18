@@ -23,6 +23,8 @@ code_mode:
 
 在脚本外发现工具。已知工具名时，用 `tools_select` 一次获取多个工具的参数定义，再在 Python 中用 `tools[name](**kwargs)` 调用。调用失败会抛出 `ToolError`，可从 `error.data` 查看修复提示或部分结果。多文件补丁在写入过程中失败时，先检查 `error.data["changes"]` 中每个文件的应用状态并核对文件内容，再决定如何重试。
 
+`search_content` 在已配置的工作区中搜索不超过 2 MiB 的文本文件，默认跳过 `.git` 和被忽略的文件。仅为当前对话添加的项目目录只在 `full_access` 模式下纳入搜索。外部 IM 用户无法使用 `search_content`。编辑时，可将 `read_file` 返回的 `sha256` 传给 `expected_sha256`，以检测文件变化。`edit_file` 默认要求唯一匹配。要替换全部匹配项，请设置 `replace_all` 为 `true`、`limit` 为 `0`。
+
 如果你在 Code Mode 运行期间停止任务，或者运行中断，Anda 会在会话继续时报告已完成和结果不确定的工具调用，并等你回复后再调用工具。
 
 在 `request_approval` 模式下，修改脚本库或主动发送 IM 消息需要确认。`on_risk` 模式也会对跨会话发送和带附件的发送请求确认。使用 `parallel` 时可以分别批准或拒绝每个已展示的目标。下面的 `code_exec` 示例统计任务 42 的失败次数。
@@ -37,6 +39,8 @@ return sum("error" in row for row in page["result"])
 active provider 必须包含 `family`、`model` 和 `api_base`。`api_key` 可以写在配置文件中，也可以留空并通过环境变量提供。
 
 将 `context_window` 设为 provider 支持的 token 窗口大小。自动压缩在达到该窗口的 80% 时触发；窗口未知（`0`）时，运行时采用保守的 100,000 输入 token 阈值。选择 ChatGPT 订阅模型时，会保存该账号模型目录公布的窗口大小；启动和重载模型时，也会为旧 ChatGPT 配置补齐缺失的窗口值，并保留显式设置的非零预算。如果目录不可用或未提供窗口大小，则继续使用保守阈值。
+
+上下文窗口用量达到 60% 时，Anda 会在发给模型的请求中折叠较早且大小达到 4 KiB 的工具结果，保留最近四条结果。此操作不会改变已保存的对话。
 
 ```yaml
 model:
@@ -102,6 +106,8 @@ Anda Bot 可以通过 stdio 子进程或 HTTP endpoint 连接 MCP 服务。把�
 在聊天的 MCP 附件选择器中可以浏览资源目录。智能体使用 `mcp_resources` 的 `directory` 操作列出子项。运行 `anda mcp options <id> --skills on` 可单独允许读取该服务的远端技能，默认关闭。`list_skills` 列出技能，`get_skill` 接受指向 `SKILL.md` 的 `skill_uri`，`read_skill_file` 还需要文件的 `uri`。静态文件按清单核对大小和 SHA-256 摘要，动态文件限定在技能目录内。读取沿用服务的审批和外部用户策略，技能不会自动安装。
 
 `limits.message_bytes` 限制单条 stdio 消息、HTTP JSON 响应或 SSE 事件的大小，默认 8 MiB，也可以用 `--message-limit` 设置。HTTP 服务的 `oauth` 支持预注册的 `client_id` 和 `client_secret`（建议用 `${secret:NAME}`）、`client_metadata_url` 和动态注册的 `application_type`。留空 `scopes` 可按服务端挑战或资源元数据选择范围。服务要求增权时，再次连接会保留原有范围并请求新增权限。运行中的任务和资源读取也可向发起对话请求输入。
+
+可选的 `oauth.expected_issuer` 必须与授权服务器公布的 issuer URL 完全一致，例如 `https://auth.example.com/tenant`。增权时只沿用同一授权服务器授予的权限。已保存的授权若缺少匹配的 issuer，请用 `anda mcp login <id>` 重新登录。
 
 ```json
 {

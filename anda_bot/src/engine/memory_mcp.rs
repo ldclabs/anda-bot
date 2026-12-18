@@ -433,9 +433,7 @@ fn tools(grant: &AgentGrant) -> Vec<Tool> {
                     },
                     "limit": {
                         "type": ["integer", "null"],
-                        "minimum": 1,
-                        "maximum": MAX_ENTITY_CLAIMS,
-                        "description": "Claims per page; null for 10."
+                        "description": format!("Claims per page, 1 to {MAX_ENTITY_CLAIMS}. Null selects 10.")
                     }
                 },
                 "required": ["id", "cursor", "limit"],

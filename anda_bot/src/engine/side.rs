@@ -1,10 +1,4 @@
-use anda_engine::{
-    extension::{
-        fs::{ReadFileTool, SearchFileTool},
-        shell::ShellTool,
-    },
-    subagent::SubAgent,
-};
+use anda_engine::{extension::shell::ShellTool, subagent::SubAgent};
 
 use crate::{brain, cron};
 
@@ -14,15 +8,15 @@ static SIDE_INSTRUCTIONS: &str = include_str!("../../assets/SideInstructions.md"
 /// admits any tool found through `tools_search` or `tools_select`, which would reopen the write
 /// tools a side request must not have.
 pub fn side_tool_names() -> Vec<String> {
-    vec![
+    let mut tools = vec![
         brain::Client::NAME.to_string(),
         ShellTool::NAME.to_string(),
         crate::engine::agent::SHELL_SESSION_NAME.to_string(),
-        ReadFileTool::NAME.to_string(),
-        SearchFileTool::NAME.to_string(),
         cron::ListCronJobsTool::NAME.to_string(),
         cron::ListCronRunsTool::NAME.to_string(),
-    ]
+    ];
+    tools.extend(super::project_fs::READ_ONLY_TOOLS.map(String::from));
+    tools
 }
 
 pub fn side_agent(instructions: String) -> SubAgent {

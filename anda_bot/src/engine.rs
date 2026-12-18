@@ -339,18 +339,16 @@ fn build_skill_registry(
     let bundled_skills_dir = home_dir.join("bundled-skills");
     let mut additional_skills_dirs = vec![bundled_skills_dir.clone()];
     additional_skills_dirs.extend(shared_skills_dirs.clone());
-    let default_skill_tools = vec![
-        "shell".to_string(),
-        agent::SHELL_SESSION_NAME.to_string(),
-        "read_file".to_string(),
-        "search_file".to_string(),
+    let mut default_skill_tools = vec!["shell".to_string(), agent::SHELL_SESSION_NAME.to_string()];
+    default_skill_tools.extend(project_fs::READ_ONLY_TOOLS.map(String::from));
+    default_skill_tools.extend([
         TOOLS_GROUPS_NAME.to_string(),
         TOOLS_SEARCH_NAME.to_string(),
         TOOLS_SELECT_NAME.to_string(),
         TOOLS_CALL_NAME.to_string(),
         skill::SkillsReadTool::NAME.to_string(),
         AskUserChoiceTool::NAME.to_string(),
-    ];
+    ]);
     let skills_tool = Arc::new(
         skill::SkillManager::new_with_dirs(skills_dir.to_path_buf(), additional_skills_dirs)
             .with_default_skill_tools(default_skill_tools.clone())
@@ -763,6 +761,8 @@ impl Engines {
             project_fs::ProjectFsTool::new(cfg.workspaces.clone(), cli_workspaces.clone());
         let search_file_tool: project_fs::ProjectFsTool<fs::SearchFileTool> =
             project_fs::ProjectFsTool::new(cfg.workspaces.clone(), cli_workspaces.clone());
+        let search_content_tool: project_fs::ProjectFsTool<fs::SearchContentTool> =
+            project_fs::ProjectFsTool::new(cfg.workspaces.clone(), cli_workspaces.clone());
         use agent::memory_policy::{MemoryPolicyAgent, MemoryPolicyTool};
         let mut hooks = anda_engine::hook::Hooks::new();
         hooks.add(Box::new(agent::memory_policy::MemoryPolicyHook));
@@ -784,6 +784,7 @@ impl Engines {
             .register_tool(record_artifacts(Arc::new(plan::UpdatePlanTool)))?
             .register_tool(record_artifacts(Arc::new(read_file_tool)))?
             .register_tool(record_artifacts(Arc::new(search_file_tool)))?
+            .register_tool(record_artifacts(Arc::new(search_content_tool)))?
             .register_tool(record_artifacts(Arc::new(
                 fs::EditFileTool::with_workspaces(cfg.workspaces.clone()),
             )))?

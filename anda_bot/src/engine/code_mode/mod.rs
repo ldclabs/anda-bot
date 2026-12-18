@@ -268,9 +268,18 @@ impl RequestCatalog for CodeMode {
             "list_cron_runs" | "list_cron_jobs" => {
                 "dict: page['result'] is a list; use page.get('next_cursor')"
             }
-            "read_file" => "out['content'], out['encoding'], out.get('truncated', False)",
-            "search_file" => "out['paths'], out['total_matches'], out.get('scan_truncated', False)",
-            "edit_file" => "dict: out['replacements'], out['total_matches'], out['size']",
+            "read_file" => {
+                "out['content'], out['encoding'], out.get('truncated', False), out.get('next_offset'), out.get('sha256')"
+            }
+            "search_file" => {
+                "out['paths'], out['total_matches'], out.get('next_offset'), out.get('scan_truncated', False)"
+            }
+            "search_content" => {
+                "out['matches'] (path, line, text), out['files_matched'], out.get('truncated', False), out.get('scan_truncated', False)"
+            }
+            "edit_file" => {
+                "dict: out['replacements'], out['total_matches'], out['size'], out.get('sha256'), out.get('diff')"
+            }
             "write_file" => "dict: out['size'] is bytes written",
             "apply_patch" => {
                 "out['changes'], out['diff']. On partial failure check ToolError.data['changes'] before retrying"
@@ -284,7 +293,9 @@ impl RequestCatalog for CodeMode {
                 "dict: out['name'], out['execution'], out['base_dir'], out['content']"
             }
             "skills_list" => "dict: out['skills'] (list); use out.get('next_cursor')",
-            "skills_read" => "dict: out['content'], out['base_dir']; use out.get('next_cursor')",
+            "skills_read" => {
+                "dict: out['content'], out['base_dir'], out.get('resources', []), out.get('next_cursor')"
+            }
             "mcp_resources" => {
                 "dict: out.get('resources')/out.get('servers')/out.get('templates')/out.get('contents')/out.get('skills')/out.get('text')"
             }
@@ -402,7 +413,7 @@ impl Tool<BaseCtx> for CodeTool {
                 json!({"action":{"type":"string","enum":["save","remove"]},"name":nullable,"source":nullable,"expected_revision":nullable})
             }
             _ => {
-                json!({"query":nullable,"cursor":nullable,"limit":{"type":["integer","null"],"minimum":1,"maximum":50},"include_source":{"type":"boolean"}})
+                json!({"query":nullable,"cursor":nullable,"limit":{"type":["integer","null"],"description":"Functions per page, 1 to 50. Null selects 20."},"include_source":{"type":"boolean"}})
             }
         };
         FunctionDefinition {

@@ -1140,18 +1140,14 @@ fn coordinate_schema(description: &str) -> Value {
 fn viewport_dimension_schema(description: &str) -> Value {
     json!({
         "type": ["integer", "null"],
-        "minimum": 1,
-        "maximum": 10000,
-        "description": description
+        "description": format!("{description} Range 1 to 10000.")
     })
 }
 
 fn device_scale_factor_schema() -> Value {
     json!({
         "type": ["number", "null"],
-        "minimum": 0.1,
-        "maximum": 5.0,
-        "description": "Device scale factor for screenshot capture. Defaults to the current page scale."
+        "description": "Device scale factor for screenshot capture, 0.1 to 5. Defaults to the current page scale."
     })
 }
 

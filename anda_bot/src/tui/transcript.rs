@@ -85,7 +85,9 @@ fn secondary_part_text(part: &ContentPart) -> (Cow<'_, str>, usize) {
                 None => format!("→ {name}({args})").into(),
             }
         }
-        ContentPart::ToolOutput { name, output, .. } => format!("← {name}: {output}").into(),
+        ContentPart::ToolOutput { name, output, .. } => {
+            format!("← {name}: {}", crate::util::tool_output_text(output)).into()
+        }
         ContentPart::FileData {
             file_uri,
             mime_type,

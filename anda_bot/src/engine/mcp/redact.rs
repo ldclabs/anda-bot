@@ -155,7 +155,7 @@ pub(crate) fn redact_entry(entry: &Value) -> Value {
                 }
                 _ => redacted_value(),
             },
-            "url" | "client_metadata_url" => match value.as_str() {
+            "url" | "client_metadata_url" | "expected_issuer" => match value.as_str() {
                 Some(url) => json!(display_url(url)),
                 None => redacted_value(),
             },
@@ -224,6 +224,7 @@ mod tests {
             "args": ["--token", "argv-secret", "--verbose"],
             "env": { "GITHUB_TOKEN": "env-secret" },
             "url": "https://alice:url-password@example.com/mcp?key=query-secret",
+            "oauth": {"expected_issuer": "https://auth.example.org/tenant?key=issuer-secret"},
             "headers": { "Authorization": "Bearer header-secret" },
             "bearer_token": "bearer-secret",
             "approval": { "default": "ask" },
@@ -244,6 +245,7 @@ mod tests {
             "alice",
             "url-password",
             "query-secret",
+            "issuer-secret",
             "header-secret",
             "bearer-secret",
             "nested-secret",

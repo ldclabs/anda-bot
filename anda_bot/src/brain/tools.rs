@@ -113,13 +113,13 @@ impl Tool<BaseCtx> for RuntimeTool {
     fn definition(&self) -> FunctionDefinition {
         let parameters = match self.operation {
             RuntimeOperation::Attention => {
-                json!({"type":"object","properties":{"cursor":{"type":["string","null"]},"limit":{"type":["integer","null"],"minimum":1,"maximum":50}},"required":["cursor","limit"],"additionalProperties":false})
+                json!({"type":"object","properties":{"cursor":{"type":["string","null"]},"limit":{"type":["integer","null"],"description":"Inbox items per page, 1 to 50. Null selects 20."}},"required":["cursor","limit"],"additionalProperties":false})
             }
             RuntimeOperation::Status => {
                 json!({"type":"object","properties":{},"required":[],"additionalProperties":false})
             }
             RuntimeOperation::Feedback => {
-                json!({"type":"object","properties":{"statement":{"type":"string","minLength":1,"maxLength":8192},"decision_ref":{"type":["string","null"]},"attempt_ref":{"type":["string","null"]}},"required":["statement","decision_ref","attempt_ref"],"additionalProperties":false})
+                json!({"type":"object","properties":{"statement":{"type":"string","description":"Nonblank report of up to 8192 UTF-8 bytes."},"decision_ref":{"type":["string","null"]},"attempt_ref":{"type":["string","null"]}},"required":["statement","decision_ref","attempt_ref"],"additionalProperties":false})
             }
             RuntimeOperation::Respond => {
                 json!({"type":"object","properties":{"id":{"type":"string"},"response":{
@@ -166,6 +166,9 @@ impl Tool<BaseCtx> for RuntimeTool {
             RuntimeOperation::Attention => {
                 // Memory attention needs no runtime bindings; the inbox does.
                 let query = serde_json::from_value::<AttentionQuery>(args)?;
+                if query.limit.is_some_and(|limit| !(1..=50).contains(&limit)) {
+                    return Err("attention limit must be 1..=50".into());
+                }
                 let (mut result, next_cursor) = if self.host.runtime_installed().await? {
                     let mut page = self.host.attention(caller, query).await?;
                     self.host

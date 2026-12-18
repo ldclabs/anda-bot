@@ -1,4 +1,4 @@
-//! Test-only check that tool parameter schemas fit OpenAI strict mode.
+//! Test-only checks for the strict schema subset shared with Engine tools.
 
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -12,10 +12,33 @@ fn assert_openai_strict_schema(schema: &Value, path: &str) {
         return;
     };
 
-    for keyword in ["anyOf", "oneOf", "allOf", "default"] {
+    for keyword in [
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "default",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minLength",
+        "maxLength",
+        "maxItems",
+        "uniqueItems",
+        "contains",
+        "minContains",
+        "maxContains",
+    ] {
         assert!(
             !object.contains_key(keyword),
             "{path} contains unsupported schema keyword {keyword}"
+        );
+    }
+    if let Some(min) = object.get("minItems") {
+        assert!(
+            matches!(min.as_u64(), Some(0 | 1)),
+            "{path} has unsupported minItems"
         );
     }
 
@@ -105,5 +128,13 @@ mod tests {
     #[should_panic(expected = "unsupported schema keyword anyOf")]
     fn panics_on_unsupported_keywords() {
         assert_openai_strict_parameters(&json!({ "anyOf": [] }));
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported schema keyword maximum")]
+    fn rejects_bounds_in_array_items() {
+        assert_openai_strict_parameters(&json!({
+            "type": "array", "items": {"type": "integer", "maximum": 50}
+        }));
     }
 }
