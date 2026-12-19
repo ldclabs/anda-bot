@@ -2947,5 +2947,41 @@
   },
   "collapseQuote": {
     "message": "Свернуть цитату"
+  },
+  "queueMessage": {
+    "message": "Добавить в очередь"
+  },
+  "queueMessagePlaceholder": {
+    "message": "Добавить сообщение в очередь…"
+  },
+  "queueWithEnter": {
+    "message": "Enter или Cmd/Ctrl + Enter — в очередь. Shift + Enter — новая строка."
+  },
+  "queueWithCmdEnter": {
+    "message": "Command + Enter — в очередь. Enter — новая строка."
+  },
+  "queueWithCtrlEnter": {
+    "message": "Control + Enter — в очередь. Enter — новая строка."
+  },
+  "queuedMessagesLabel": {
+    "message": "В очереди ($1)"
+  },
+  "queuedMessagesPaused": {
+    "message": "Пауза"
+  },
+  "steerQueuedMessage": {
+    "message": "Направить сейчас (/steer)"
+  },
+  "sendQueuedMessageNow": {
+    "message": "Отправить сейчас"
+  },
+  "editQueuedMessage": {
+    "message": "Редактировать сообщение в очереди"
+  },
+  "removeQueuedMessage": {
+    "message": "Удалить из очереди"
+  },
+  "clearQueuedMessages": {
+    "message": "Очистить очередь"
   }
 }

@@ -49,7 +49,13 @@
 
 <script lang="ts">
   import AttachmentList from '$lib/anda/composer/AttachmentList.svelte'
+  import QueuedMessages from '$lib/anda/composer/QueuedMessages.svelte'
   import QuoteList from '$lib/anda/composer/QuoteList.svelte'
+  import {
+    shouldQueuePrompt,
+    type QueuedMessage,
+    type QueuedMessageDraft
+  } from '$lib/anda/composer/message-queue'
   import { applyQuoteToDraft, formatQuotedPrompt } from '$lib/anda/chat/quotes'
   import { prefersReducedMotion } from '$lib/anda/chat/entrance'
   import { fileToAttachment } from '$lib/anda/composer/attachments'
@@ -81,6 +87,7 @@
   } from '$lib/anda/ui'
   import {
     ArrowUp,
+    CornerDownLeft,
     Keyboard,
     Check,
     LoaderCircle,
@@ -107,11 +114,18 @@
     sending = false,
     placeholder = getMessage('placeholderMessage'),
     working = false,
+    queueActive,
     stoppable = false,
+    queuedMessages = [],
+    queuePaused = false,
     voiceAvailable = false,
     voiceEnabled = true,
     voiceCapabilities = { transcription: [], daemonTts: [], chromeTts: false },
     onSend,
+    onQueue,
+    onRemoveQueued,
+    onSteerQueued,
+    onClearQueue,
     onStop,
     onVoiceSend,
     onBrowserSpeechStart,
@@ -139,6 +153,7 @@
     onDraftChange,
     skillsRevision = 0,
     mcpResources,
+    leadingActions,
     actions
   }: {
     disabled?: boolean
@@ -146,12 +161,20 @@
     sending?: boolean
     placeholder?: string
     working?: boolean
+    /** Overrides whether submitting enters queue mode (defaults to `working`). */
+    queueActive?: boolean
     stoppable?: boolean
+    queuedMessages?: QueuedMessage[]
+    queuePaused?: boolean
     voiceAvailable?: boolean
     voiceEnabled?: boolean
     voiceCapabilities?: VoiceCapabilities
     submitKeyMode?: SubmitKeyMode
     onSend: (payload: ComposerSubmitPayload) => Promise<void> | void
+    onQueue?: (draft: QueuedMessageDraft) => void
+    onRemoveQueued?: (id: string) => void
+    onSteerQueued?: (item: QueuedMessage) => Promise<void> | void
+    onClearQueue?: () => void
     onStop?: () => Promise<void> | void
     onVoiceSend?: (payload: ComposerVoicePayload) => Promise<void> | void
     onBrowserSpeechStart?: (language: string) => Promise<void>
@@ -179,6 +202,9 @@
     skillsRevision?: number
     /** The connected MCP servers' resources: with it, + also attaches one. */
     mcpResources?: McpResourceSource
+    /** Extra controls at the end of the toolbar's left side, after approval
+     * mode (the desktop puts its workspace folder picker here). */
+    leadingActions?: Snippet
     /** Extra controls at the head of the toolbar's right side, before the
      * voice and send buttons (the desktop puts its model picker here). */
     actions?: Snippet
@@ -265,17 +291,32 @@
   )
   const draftCommand = $derived(parsePromptCommand(composedText))
   const draftBypassesSending = $derived(isImmediatePromptCommand(draftCommand))
+  const isQueueActive = $derived(Boolean(onQueue) && (queueActive ?? working))
+  const willQueue = $derived(isQueueActive && shouldQueuePrompt(composedText, true))
   const canSend = $derived(
-    hasDraft && !disabled && !preparingAttachments && (!sending || draftBypassesSending)
+    hasDraft && !disabled && !preparingAttachments && (willQueue || !sending || draftBypassesSending)
   )
   const submitTitle = $derived(
-    submitKeyMode === 'modifier-enter'
-      ? isMacPlatform()
-        ? getMessage('sendWithCmdEnter')
-        : getMessage('sendWithCtrlEnter')
-      : getMessage('sendWithEnter')
+    willQueue
+      ? submitKeyMode === 'modifier-enter'
+        ? isMacPlatform()
+          ? getMessage('queueWithCmdEnter')
+          : getMessage('queueWithCtrlEnter')
+        : getMessage('queueWithEnter')
+      : submitKeyMode === 'modifier-enter'
+        ? isMacPlatform()
+          ? getMessage('sendWithCmdEnter')
+          : getMessage('sendWithCtrlEnter')
+        : getMessage('sendWithEnter')
   )
-  const showStopButton = $derived(Boolean(onStop) && stoppable && inputMode === 'text' && !hasDraft)
+  const effectivePlaceholder = $derived(
+    isQueueActive ? getMessage('queueMessagePlaceholder') : placeholder
+  )
+  const showQueueHint = $derived(
+    isQueueActive && inputMode === 'text' && !hasDraft && !disabled && !connectAction
+  )
+  const showStopButton = $derived(Boolean(onStop) && stoppable && inputMode === 'text')
+  const showSubmitButton = $derived(inputMode === 'text' && (!showStopButton || hasDraft))
   const stopTitle = $derived(
     getMessage(stopPending ? 'stoppingTask' : 'stopTask') ||
       (stopPending ? 'Stopping current task' : 'Stop current task')
@@ -502,7 +543,7 @@
   function isSubmitEvent(event: KeyboardEvent): boolean {
     if (
       disabled ||
-      (sending && !draftBypassesSending) ||
+      (!willQueue && sending && !draftBypassesSending) ||
       preparingAttachments ||
       event.isComposing
     ) {
@@ -515,9 +556,12 @@
     if (!isEnter) {
       return false
     }
+    const submitModifierPressed = isMacPlatform() ? event.metaKey : event.ctrlKey
     if (submitKeyMode === 'modifier-enter') {
-      const submitModifierPressed = isMacPlatform() ? event.metaKey : event.ctrlKey
       return submitModifierPressed && !event.shiftKey && !event.altKey
+    }
+    if (willQueue && submitModifierPressed && !event.shiftKey && !event.altKey) {
+      return true
     }
     return !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey
   }
@@ -712,12 +756,49 @@
     }, 80)
   }
 
+  async function editQueuedItem(item: QueuedMessage) {
+    if (!onRemoveQueued) return
+    if (hasDraft && onQueue) {
+      onQueue({ text, attachments, quotes })
+    }
+    onRemoveQueued(item.id)
+    text = item.text
+    attachments = [...item.attachments]
+    quotes = [...item.quotes]
+    attachmentError = ''
+    promptCommandDismissedKey = ''
+    caretIndex = text.length
+    if (inputMode === 'voice') {
+      void recorder.cancel()
+      inputMode = 'text'
+    }
+    await tick()
+    resizeTextarea()
+    textareaElement?.focus()
+    textareaElement?.setSelectionRange(text.length, text.length)
+    updateTextareaCaret()
+  }
+
   async function submitMessage() {
     if (connectAction && !disabled) {
       connectAction.run()
       return
     }
     if (!canSend) {
+      return
+    }
+    if (willQueue && onQueue) {
+      onQueue({ text, attachments, quotes })
+      text = ''
+      attachments = []
+      quotes = []
+      attachmentError = ''
+      inputMode = 'text'
+      promptCommandDismissedKey = ''
+      caretIndex = 0
+      await tick()
+      resizeTextarea()
+      textareaElement?.focus()
       return
     }
     const payload: ComposerSubmitPayload = {
@@ -790,6 +871,21 @@
     shell.style.setProperty('--spot-y', `${event.clientY - rect.top}px`)
   }
 
+  // Clicking empty padding or toolbar space inside the card focuses the input.
+  function handleShellClick(event: MouseEvent) {
+    if (inputMode !== 'text' || disabled || !textareaElement) return
+    if (window.getSelection()?.toString()) return
+    const target = event.target as HTMLElement | null
+    if (
+      target?.closest(
+        'button, a, input, textarea, select, [role="button"], [role="switch"], [role="menuitem"]'
+      )
+    ) {
+      return
+    }
+    textareaElement.focus()
+  }
+
   async function stopTask() {
     if (!onStop || stopPending) {
       return
@@ -828,6 +924,10 @@
 
   function resizeTextarea() {
     if (!textareaElement) {
+      return
+    }
+    if (typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content')) {
+      textareaElement.style.height = ''
       return
     }
     textareaElement.style.height = 'auto'
@@ -994,7 +1094,20 @@
     />
   {/if}
 
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  {#if queuedMessages.length}
+    <QueuedMessages
+      items={queuedMessages}
+      working={isQueueActive}
+      paused={queuePaused}
+      {disabled}
+      onEdit={onRemoveQueued ? editQueuedItem : undefined}
+      onRemove={onRemoveQueued}
+      onSteer={onSteerQueued}
+      onClear={onClearQueue}
+    />
+  {/if}
+
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div
     bind:this={shellElement}
     class="composer-shell"
@@ -1002,6 +1115,7 @@
     class:composer-dragging={draggingFiles}
     aria-busy={workingPersisted}
     onpointermove={trackPointer}
+    onclick={handleShellClick}
   >
     <span class="composer-spotlight" aria-hidden="true"></span>
     {#each launches as item (item.id)}
@@ -1121,12 +1235,12 @@
           bind:this={textareaElement}
           bind:value={text}
           rows={1}
-          {placeholder}
+          placeholder={effectivePlaceholder}
           spellcheck="true"
           {disabled}
           aria-haspopup="listbox"
           class={textareaClass(
-            'composer-textarea max-h-38 min-h-10 resize-none rounded-none border-0 bg-transparent px-1.5 py-1.5 leading-5 shadow-none focus-visible:ring-0 disabled:opacity-60 dark:bg-transparent'
+            'composer-textarea h-auto max-h-38 min-h-8 resize-none overflow-y-auto rounded-none border-0 bg-transparent px-1.5 py-1 leading-5.5 shadow-none focus-visible:ring-0 disabled:opacity-60 dark:bg-transparent'
           )}
           onkeydown={handleKeydown}
           oninput={handleTextareaInput}
@@ -1135,6 +1249,18 @@
           onclick={updateTextareaCaret}
           onkeyup={updateTextareaCaret}
           onselect={updateTextareaCaret}></textarea>
+        {#if showQueueHint}
+          <span class="composer-queue-hint" aria-hidden="true">
+            <span>{getMessage('queueMessage')}</span>
+            {#if submitKeyMode === 'modifier-enter'}
+              <kbd>{isMacPlatform() ? '⌘' : 'Ctrl'}</kbd><kbd>↵</kbd>
+            {:else}
+              <kbd>↵</kbd><span class="composer-queue-sep">/</span><kbd
+                >{isMacPlatform() ? '⌘' : 'Ctrl'}</kbd
+              ><kbd>↵</kbd>
+            {/if}
+          </span>
+        {/if}
       </div>
     {/if}
 
@@ -1262,6 +1388,8 @@
             </Menu.Content>
           </Menu.Portal>
         </Menu.Root>
+
+        {@render leadingActions?.()}
       </div>
 
       <div class="composer-toolbar-group">
@@ -1314,25 +1442,25 @@
               <VolumeX class="size-4" />
             {/if}
           </button>
+        {:else if connectAction}
+          <button
+            type="button"
+            {disabled}
+            class={buttonClass('default', 'sm', 'rounded-full')}
+            onclick={connectAction.run}>{connectAction.label}</button
+          >
         {:else}
           <Tooltip.Provider delayDuration={0}>
-            <Tooltip.Root>
-              <Tooltip.Trigger>
-                {#snippet child({ props })}
-                  {#if connectAction}
-                    <button
-                      type="button"
-                      {disabled}
-                      class={buttonClass('default', 'sm', 'rounded-full')}
-                      onclick={connectAction.run}>{connectAction.label}</button
-                    >
-                  {:else if showStopButton}
+            {#if showStopButton}
+              <Tooltip.Root>
+                <Tooltip.Trigger>
+                  {#snippet child({ props })}
                     <button
                       {...props}
                       type="button"
                       disabled={stopPending}
                       class={buttonClass(
-                        'default',
+                        showSubmitButton ? 'secondary' : 'default',
                         'icon-sm',
                         'composer-stop relative rounded-full'
                       )}
@@ -1345,7 +1473,24 @@
                         <Square class="size-3 fill-current" />
                       {/if}
                     </button>
-                  {:else}
+                  {/snippet}
+                </Tooltip.Trigger>
+                <Tooltip.Portal>
+                  <Tooltip.Content side="top" sideOffset={6} class={tooltipContentClass()}>
+                    {stopTitle}
+                    <Tooltip.Arrow>
+                      {#snippet child({ props })}
+                        <div class={tooltipArrowClass()} {...props}></div>
+                      {/snippet}
+                    </Tooltip.Arrow>
+                  </Tooltip.Content>
+                </Tooltip.Portal>
+              </Tooltip.Root>
+            {/if}
+            {#if showSubmitButton}
+              <Tooltip.Root>
+                <Tooltip.Trigger>
+                  {#snippet child({ props })}
                     <button
                       {...props}
                       bind:this={sendButton}
@@ -1356,28 +1501,30 @@
                         'icon-sm',
                         'composer-send rounded-full disabled:opacity-30'
                       )}
-                      aria-label={getMessage('send')}
+                      aria-label={willQueue ? getMessage('queueMessage') : getMessage('send')}
                     >
-                      {#if sending}
+                      {#if sending && !willQueue}
                         <LoaderCircle class="size-4 animate-spin" />
+                      {:else if willQueue}
+                        <CornerDownLeft class="size-4" />
                       {:else}
                         <ArrowUp class="size-4" />
                       {/if}
                     </button>
-                  {/if}
-                {/snippet}
-              </Tooltip.Trigger>
-              <Tooltip.Portal>
-                <Tooltip.Content side="top" sideOffset={6} class={tooltipContentClass()}>
-                  {showStopButton ? stopTitle : submitTitle}
-                  <Tooltip.Arrow>
-                    {#snippet child({ props })}
-                      <div class={tooltipArrowClass()} {...props}></div>
-                    {/snippet}
-                  </Tooltip.Arrow>
-                </Tooltip.Content>
-              </Tooltip.Portal>
-            </Tooltip.Root>
+                  {/snippet}
+                </Tooltip.Trigger>
+                <Tooltip.Portal>
+                  <Tooltip.Content side="top" sideOffset={6} class={tooltipContentClass()}>
+                    {submitTitle}
+                    <Tooltip.Arrow>
+                      {#snippet child({ props })}
+                        <div class={tooltipArrowClass()} {...props}></div>
+                      {/snippet}
+                    </Tooltip.Arrow>
+                  </Tooltip.Content>
+                </Tooltip.Portal>
+              </Tooltip.Root>
+            {/if}
           </Tooltip.Provider>
         {/if}
       </div>
@@ -1422,7 +1569,7 @@
     border: 1px solid var(--message-border, #e6e6e6);
     border-radius: 1.25rem;
     background: var(--message-bg, #ffffff);
-    padding: 0.625rem 0.625rem 0.5rem;
+    padding: 0.5rem 0.625rem;
     color: var(--message-text, #171717);
     box-shadow: 0 6px 24px rgba(0, 0, 0, 0.05);
     transition:
@@ -1678,6 +1825,7 @@
     border-radius: 50%;
     background: #fff;
     content: '';
+    transition: transform 160ms var(--anda-spring, ease-out);
   }
 
   .composer-memory-toggle[aria-checked='true'] .composer-memory-track {
@@ -1699,6 +1847,52 @@
   .prompt-input-wrap {
     position: relative;
     min-width: 0;
+  }
+
+  .composer-queue-hint {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-end: 0.375rem;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    color: var(--message-muted-soft, #a0a0a0);
+    font-size: 0.72rem;
+    line-height: 1;
+    pointer-events: none;
+    user-select: none;
+  }
+
+  .composer-queue-hint kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 1.25rem;
+    height: 1.2rem;
+    padding: 0 0.25rem;
+    border: 1px solid color-mix(in srgb, var(--message-border, #e6e6e6) 85%, currentColor);
+    border-radius: 0.25rem;
+    background: color-mix(in srgb, var(--message-surface, #f7f7f7) 75%, transparent);
+    color: var(--message-muted, #737373);
+    font-family: inherit;
+    font-size: 0.65rem;
+    font-weight: 500;
+  }
+
+  .composer-queue-sep {
+    opacity: 0.65;
+  }
+
+  @media (max-width: 480px) {
+    .composer-queue-hint {
+      display: none;
+    }
+  }
+
+  @container (max-width: 480px) {
+    .composer-queue-hint {
+      display: none;
+    }
   }
 
   .quick-prompts-row {

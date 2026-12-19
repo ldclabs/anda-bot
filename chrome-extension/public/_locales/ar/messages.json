@@ -2947,5 +2947,41 @@
   },
   "collapseQuote": {
     "message": "طي الاقتباس"
+  },
+  "queueMessage": {
+    "message": "إضافة إلى قائمة الانتظار"
+  },
+  "queueMessagePlaceholder": {
+    "message": "اكتب رسالة لإضافتها إلى قائمة الانتظار…"
+  },
+  "queueWithEnter": {
+    "message": "اضغط Enter أو Cmd/Ctrl + Enter للإضافة إلى القائمة، وShift + Enter لسطر جديد."
+  },
+  "queueWithCmdEnter": {
+    "message": "اضغط Command + Enter للإضافة إلى القائمة، وEnter لسطر جديد."
+  },
+  "queueWithCtrlEnter": {
+    "message": "اضغط Control + Enter للإضافة إلى القائمة، وEnter لسطر جديد."
+  },
+  "queuedMessagesLabel": {
+    "message": "في الانتظار ($1)"
+  },
+  "queuedMessagesPaused": {
+    "message": "متوقف مؤقتًا"
+  },
+  "steerQueuedMessage": {
+    "message": "توجيه الآن (/steer)"
+  },
+  "sendQueuedMessageNow": {
+    "message": "إرسال الآن"
+  },
+  "editQueuedMessage": {
+    "message": "تعديل الرسالة المنتظرة"
+  },
+  "removeQueuedMessage": {
+    "message": "إزالة من القائمة"
+  },
+  "clearQueuedMessages": {
+    "message": "مسح القائمة"
   }
 }

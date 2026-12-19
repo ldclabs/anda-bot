@@ -2947,5 +2947,41 @@
   },
   "collapseQuote": {
     "message": "Contraer cita"
+  },
+  "queueMessage": {
+    "message": "Poner mensaje en cola"
+  },
+  "queueMessagePlaceholder": {
+    "message": "Escribe un mensaje para poner en cola…"
+  },
+  "queueWithEnter": {
+    "message": "Enter o Cmd/Ctrl + Enter para poner en cola. Shift + Enter para nueva línea."
+  },
+  "queueWithCmdEnter": {
+    "message": "Command + Enter para poner en cola. Enter para nueva línea."
+  },
+  "queueWithCtrlEnter": {
+    "message": "Control + Enter para poner en cola. Enter para nueva línea."
+  },
+  "queuedMessagesLabel": {
+    "message": "En cola ($1)"
+  },
+  "queuedMessagesPaused": {
+    "message": "En pausa"
+  },
+  "steerQueuedMessage": {
+    "message": "Guiar ahora (/steer)"
+  },
+  "sendQueuedMessageNow": {
+    "message": "Enviar ahora"
+  },
+  "editQueuedMessage": {
+    "message": "Editar mensaje en cola"
+  },
+  "removeQueuedMessage": {
+    "message": "Quitar de la cola"
+  },
+  "clearQueuedMessages": {
+    "message": "Vaciar cola"
   }
 }

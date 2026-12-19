@@ -2947,5 +2947,41 @@
   },
   "collapseQuote": {
     "message": "Collapse quote"
+  },
+  "queueMessage": {
+    "message": "Queue message"
+  },
+  "queueMessagePlaceholder": {
+    "message": "Queue a follow-up message…"
+  },
+  "queueWithEnter": {
+    "message": "Enter or Cmd/Ctrl + Enter to queue. Shift + Enter for a new line."
+  },
+  "queueWithCmdEnter": {
+    "message": "Command + Enter to queue. Enter for a new line."
+  },
+  "queueWithCtrlEnter": {
+    "message": "Control + Enter to queue. Enter for a new line."
+  },
+  "queuedMessagesLabel": {
+    "message": "Queued ($1)"
+  },
+  "queuedMessagesPaused": {
+    "message": "Paused"
+  },
+  "steerQueuedMessage": {
+    "message": "Steer now (/steer)"
+  },
+  "sendQueuedMessageNow": {
+    "message": "Send now"
+  },
+  "editQueuedMessage": {
+    "message": "Edit queued message"
+  },
+  "removeQueuedMessage": {
+    "message": "Remove from queue"
+  },
+  "clearQueuedMessages": {
+    "message": "Clear queue"
   }
 }

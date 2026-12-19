@@ -2947,5 +2947,41 @@
   },
   "collapseQuote": {
     "message": "收起引用"
+  },
+  "queueMessage": {
+    "message": "加入队列"
+  },
+  "queueMessagePlaceholder": {
+    "message": "输入待排队消息…"
+  },
+  "queueWithEnter": {
+    "message": "按 Enter 或 Cmd/Ctrl + Enter 加入队列，Shift + Enter 换行。"
+  },
+  "queueWithCmdEnter": {
+    "message": "按 Command + Enter 加入队列，Enter 换行。"
+  },
+  "queueWithCtrlEnter": {
+    "message": "按 Control + Enter 加入队列，Enter 换行。"
+  },
+  "queuedMessagesLabel": {
+    "message": "待发送队列 ($1)"
+  },
+  "queuedMessagesPaused": {
+    "message": "已暂停"
+  },
+  "steerQueuedMessage": {
+    "message": "立即插队 (/steer)"
+  },
+  "sendQueuedMessageNow": {
+    "message": "立即发送"
+  },
+  "editQueuedMessage": {
+    "message": "编辑排队消息"
+  },
+  "removeQueuedMessage": {
+    "message": "从队列移除"
+  },
+  "clearQueuedMessages": {
+    "message": "清空队列"
   }
 }

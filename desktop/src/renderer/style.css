@@ -307,7 +307,8 @@ kbd {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 9px 5px 5px;
+  padding-block: 5px;
+  padding-inline: 5px 6px;
   min-width: 0;
   flex: 1;
   text-align: start;
@@ -328,10 +329,6 @@ kbd {
   flex-shrink: 0;
   color: var(--desk-muted);
 }
-.chat-state[data-state='running'] svg {
-  color: var(--desk-accent);
-  animation: spin 1.1s linear infinite;
-}
 .chat-state[data-state='approval'] {
   color: var(--desk-warning);
 }
@@ -350,14 +347,44 @@ kbd {
   }
 }
 .chat-more {
+  position: relative;
   opacity: 0;
   width: 25px;
-  margin-right: 4px;
+  margin-inline-end: 4px;
+  transition: opacity 120ms ease-out;
+}
+.chat-more-icon,
+.chat-running-icon {
+  display: inline-grid;
+  place-items: center;
+  transition: opacity 120ms ease-out;
+}
+.chat-running-icon {
+  position: absolute;
+  inset: 0;
+  color: var(--desk-accent);
+}
+.chat-running-icon svg {
+  animation: spin 1.1s linear infinite;
 }
 .chat-row:hover .chat-more,
-.chat-row:focus-within .chat-more,
-.chat-more[data-state='open'] {
+.chat-row:has(:focus-visible) .chat-more,
+.chat-more[data-state='open'],
+.chat-row.running .chat-more {
   opacity: 1;
+}
+.chat-row.running .chat-more-icon {
+  opacity: 0;
+}
+.chat-row.running:hover .chat-more-icon,
+.chat-row.running .chat-more:focus-visible .chat-more-icon,
+.chat-row.running .chat-more[data-state='open'] .chat-more-icon {
+  opacity: 1;
+}
+.chat-row.running:hover .chat-running-icon,
+.chat-row.running .chat-more:focus-visible .chat-running-icon,
+.chat-row.running .chat-more[data-state='open'] .chat-running-icon {
+  opacity: 0;
 }
 .chat-rename {
   flex: 1;
@@ -978,7 +1005,7 @@ kbd {
   background: var(--desk-text);
 }
 .composer-footer {
-  padding: 12px 30px 10px;
+  padding: 8px 30px 14px;
   flex-shrink: 0;
   /* The composer card's palette, in desktop colours. */
   --message-bg: var(--desk-input);
@@ -994,35 +1021,78 @@ kbd {
   margin: 0 auto;
   container-type: inline-size;
 }
-/* In a narrow chat column the token count and the approval label give way. */
-@container (max-width: 560px) {
-  .usage-meter,
+/* In a narrow chat column the token text and approval label give way first,
+   then the folder label collapses to its icon. */
+@container (max-width: 640px) {
+  .usage-meter-text,
   .approval-mode-button span {
     display: none;
   }
+  .composer-workspace {
+    max-width: 120px;
+  }
   .composer-model {
-    max-width: 130px;
+    max-width: 140px;
+  }
+}
+@container (max-width: 440px) {
+  .composer-workspace span {
+    display: none;
+  }
+  .composer-model {
+    max-width: 110px;
   }
 }
 .composer-container textarea {
   font-size: 14px;
-  min-height: 52px;
+  line-height: 1.5;
+  height: auto;
+  min-height: 30px;
+  max-height: 200px;
   background: transparent;
+  scrollbar-width: thin;
 }
 .composer-container textarea:focus-visible {
   outline: none;
 }
+.composer-context {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+.composer-workspace,
+.composer-model {
+  height: 32px;
+  gap: 5px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 13px;
+  transition:
+    background-color 140ms ease-out,
+    color 140ms ease-out;
+}
+.composer-workspace {
+  max-width: 170px;
+  color: var(--message-muted);
+}
 .composer-model {
   max-width: 220px;
-  padding: 0 6px;
-  font-size: 13px;
+  color: color-mix(in srgb, var(--desk-text) 85%, var(--desk-muted));
+}
+.composer-workspace:hover,
+.composer-workspace[data-state='open'],
+.composer-model:hover,
+.composer-model[data-state='open'] {
+  background: var(--message-surface-hover);
   color: var(--desk-text);
 }
 .usage-meter {
   display: inline-flex;
   align-items: center;
+  height: 28px;
   gap: 4px;
   padding: 0 6px;
+  border-radius: 999px;
   color: var(--desk-muted);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
@@ -1033,6 +1103,7 @@ kbd {
 .context-ring {
   width: 14px;
   height: 14px;
+  flex-shrink: 0;
   fill: none;
   stroke: currentColor;
   stroke-width: 2;
@@ -1042,24 +1113,6 @@ kbd {
 }
 .context-ring-fill {
   stroke-linecap: round;
-}
-.composer-context {
-  display: flex;
-  align-items: center;
-  padding: 8px 6px 0;
-  font-size: 12px;
-  color: var(--desk-muted);
-}
-.composer-context [data-slot='dropdown-menu-trigger'] {
-  max-width: 280px;
-  gap: 6px;
-  padding: 3px 6px;
-  border-radius: 6px;
-}
-.composer-context [data-slot='dropdown-menu-trigger']:hover,
-.composer-context [data-slot='dropdown-menu-trigger'][data-state='open'] {
-  background: var(--desk-hover);
-  color: var(--desk-text);
 }
 .status-banner {
   display: flex;
@@ -2710,7 +2763,7 @@ button.primary {
     font-size: 24px;
   }
   .composer-footer {
-    padding: 10px 16px 10px;
+    padding: 8px 16px 12px;
   }
   .transcript,
   .with-index .transcript {

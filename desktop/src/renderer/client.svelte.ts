@@ -552,6 +552,19 @@ export class DesktopClient extends EventTarget implements DaemonApi {
   sendPrompt(prompt: string, attachments: ChatAttachment[], speak = false): Promise<void> {
     return this.sendToChannel(this.activeChannel, this.workspace, prompt, attachments, speak)
   }
+  sendPromptToSource(
+    source: string,
+    prompt: string,
+    attachments: ChatAttachment[] = []
+  ): Promise<void> {
+    const channel =
+      this.channels.get(source) ?? (source === this.activeSource ? this.activeChannel : null)
+    const workspace =
+      this.preferences.chats.find((c) => c.source === source)?.workspace ||
+      workspaceFromCliSource(source) ||
+      (source === this.activeSource ? this.ephemeralWorkspace : undefined)
+    return this.sendToChannel(channel, workspace, prompt, attachments, false)
+  }
   private async sendToChannel(
     channel: Channel | null,
     workspace: string | undefined,

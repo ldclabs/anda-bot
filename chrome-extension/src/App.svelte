@@ -13,6 +13,14 @@
   import ChatSelectionToolbar from '$lib/anda/ChatSelectionToolbar.svelte'
   import ChatWorkingIndicator from '$lib/anda/ChatWorkingIndicator.svelte'
   import { createQuoteRequest, type ComposerQuoteRequest } from '$lib/anda/chat/quotes'
+  import {
+    canAutoDrainQueue,
+    formatQueuedMessagePrompt,
+    formatSteerQueuedMessage,
+    type QueuedMessage
+  } from '$lib/anda/composer/message-queue'
+  import { MessageQueueStore } from '$lib/anda/composer/message-queue.svelte'
+  import type { Channel } from '$lib/anda/client/channel.svelte'
   import AndaMark from '$lib/anda/AndaMark.svelte'
   import ActionDock from '$lib/anda/ActionDock.svelte'
   import ChatPlan from '$lib/anda/ChatPlan.svelte'
@@ -61,7 +69,7 @@
     Radio,
     Settings
   } from '@lucide/svelte'
-  import { onMount, tick } from 'svelte'
+  import { onMount, tick, untrack } from 'svelte'
 
   const memoryActivity = new ConversationMemoryActivity()
   let settingsOpen = $state(false)
@@ -79,6 +87,7 @@
   let pageElementComposerAttachment: ChatAttachment | null = $state(null)
   let promptDraftRequest: PromptDraftRequest | null = $state(null)
   let quoteRequest: (ComposerQuoteRequest & { source: string }) | null = $state(null)
+  const messageQueue = new MessageQueueStore()
   let lastPromptDraftRequestId = ''
   let skillsRevision = $state(0)
 
@@ -133,6 +142,50 @@
   $effect(() => {
     void activeSource
     quoteRequest = null
+  })
+
+  function channelHasPendingActions(ch: Channel | undefined): boolean {
+    if (!ch) return false
+    return (
+      ch.messageGroups.some((group) =>
+        group.messages.some((message) => message.actions?.some(actionPending))
+      ) || ch.sideMessages.some((message) => message.actions?.some(actionPending))
+    )
+  }
+
+  $effect(() => {
+    if (!andaClient.settings.token) return
+    for (const source of messageQueue.sources()) {
+      const items = messageQueue.items(source)
+      if (!items.length) continue
+      const ch =
+        andaClient.channels.get(source) ??
+        (source === activeSource ? (andaClient.activeChannel ?? undefined) : undefined)
+      const chStatus = ch?.status || (source === activeSource ? status : '')
+      if (chStatus === 'failed' || chStatus === 'cancelled') {
+        untrack(() => messageQueue.pause(source))
+        continue
+      }
+      const chSending = Boolean(ch?.sending) || (source === activeSource && andaClient.sending)
+      const chWorking = ['working', 'submitted', 'sending'].includes(chStatus) || chSending
+      if (
+        canAutoDrainQueue({
+          status: chStatus,
+          working: chWorking,
+          sending: chSending,
+          syncing: Boolean(ch?.syncing),
+          hasPendingActions: channelHasPendingActions(ch),
+          paused: messageQueue.isPaused(source),
+          queueLength: items.length
+        })
+      ) {
+        untrack(() => {
+          void messageQueue.drain(source, (item) =>
+            andaClient.sendPromptToSource(source, formatQueuedMessagePrompt(item), item.attachments)
+          )
+        })
+      }
+    }
   })
 
   $effect(() => {
@@ -436,6 +489,13 @@
     if (!andaClient.settings.token) {
       settingsOpen = true
     }
+    if (activeSource) {
+      if (command?.kind === 'stop' || command?.kind === 'cancel' || command?.kind === 'new') {
+        messageQueue.pause(activeSource)
+      } else if (command?.kind !== 'side') {
+        messageQueue.resume(activeSource)
+      }
+    }
     await andaClient.sendPrompt(payload.text, payload.attachments)
   }
 
@@ -444,7 +504,37 @@
       settingsOpen = true
       return
     }
+    if (activeSource) {
+      messageQueue.pause(activeSource)
+    }
     await andaClient.stopActiveTask()
+  }
+
+  async function steerOrSendQueued(source: string, item: QueuedMessage) {
+    if (!source) return
+    if (!andaClient.settings.token) {
+      settingsOpen = true
+      return
+    }
+    const ch =
+      andaClient.channels.get(source) ??
+      (source === activeSource ? (andaClient.activeChannel ?? undefined) : undefined)
+    const chStatus = ch?.status || (source === activeSource ? status : '')
+    const chWorking =
+      ['working', 'submitted', 'sending'].includes(chStatus) ||
+      Boolean(ch?.sending) ||
+      (source === activeSource && andaClient.sending)
+    const prompt = chWorking ? formatSteerQueuedMessage(item) : formatQueuedMessagePrompt(item)
+    if (!prompt && item.attachments.length === 0) return
+    const removed = messageQueue.remove(source, item.id)
+    if (!removed) return
+    messageQueue.resume(source)
+    try {
+      await andaClient.sendPromptToSource(source, prompt, removed.attachments)
+    } catch {
+      messageQueue.prepend(source, removed)
+      messageQueue.pause(source)
+    }
   }
 
   async function sendVoiceTurn(payload: ComposerVoicePayload) {
@@ -743,7 +833,10 @@
           : getMessage('placeholderSettings')}
         {sending}
         working={isBusy}
+        queueActive={stoppable}
         {stoppable}
+        queuedMessages={messageQueue.items(activeSource || '')}
+        queuePaused={messageQueue.isPaused(activeSource || '')}
         voiceAvailable={andaClient.voice.capabilities.transcription.length > 0}
         voiceCapabilities={andaClient.voice.capabilities}
         approvalMode={andaClient.settings.approvalMode || 'on_risk'}
@@ -755,6 +848,12 @@
           : undefined}
         submitKeyMode={andaClient.settings.submitKeyMode}
         onSend={sendPrompt}
+        onQueue={activeSource ? (draft) => messageQueue.enqueue(activeSource, draft) : undefined}
+        onRemoveQueued={activeSource ? (id) => messageQueue.remove(activeSource, id) : undefined}
+        onSteerQueued={activeSource
+          ? (item) => void steerOrSendQueued(activeSource, item)
+          : undefined}
+        onClearQueue={activeSource ? () => messageQueue.clear(activeSource) : undefined}
         onStop={stopActiveTask}
         onVoiceSend={sendVoiceTurn}
         onBrowserSpeechStart={(language) => andaClient.voice.startSpeechRecognition(language)}

@@ -478,12 +478,34 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
   }
 
   async sendPrompt(text: string, attachments: ChatAttachment[] = []): Promise<void> {
+    await this.sendPromptToChannel(this.activeChannel, text, attachments)
+  }
+
+  async sendPromptToSource(
+    source: string,
+    text: string,
+    attachments: ChatAttachment[] = []
+  ): Promise<void> {
+    const channel =
+      this.channels.get(source) ?? (source === this.activeSource ? this.activeChannel : null)
+    await this.sendPromptToChannel(channel, text, attachments)
+  }
+
+  private async sendPromptToChannel(
+    channel: Channel | null,
+    text: string,
+    attachments: ChatAttachment[] = []
+  ): Promise<void> {
     const prompt = text.trim()
-    const channel = this.activeChannel
     const epoch = this.#connectionEpoch
     const command = parsePromptCommand(prompt)
     const immediate = isImmediatePromptCommand(command)
-    if ((!prompt && attachments.length === 0) || (this.sending && !immediate) || !channel) {
+    const isActive = channel === this.activeChannel
+    if (
+      (!prompt && attachments.length === 0) ||
+      (isActive && this.sending && !immediate) ||
+      !channel
+    ) {
       return
     }
 
@@ -495,12 +517,14 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
 
     // /side runs a detached subagent inline on the daemon and can take a long
     // time; it must not hold the global sending flag and block the composer.
-    const ownsSendingFlag = !this.sending && command?.kind !== 'side'
+    const ownsSendingFlag = isActive && !this.sending && command?.kind !== 'side'
     if (ownsSendingFlag) {
       this.sending = true
     }
     try {
-      await this.refreshActiveTab()
+      if (isActive) {
+        await this.refreshActiveTab()
+      }
       const poller = await channel.sendPrompt(prompt, attachments)
       // No consumer here; close so the polling loop does not buffer messages indefinitely.
       poller?.close()

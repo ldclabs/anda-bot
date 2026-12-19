@@ -16,8 +16,8 @@
    * The chat sidebar: history buttons beside the window controls, a title
    * filter, navigation, pinned and recent chats (optionally grouped), and the
    * runtime footer, topped by the offered update's download or restart. Each
-   * chat row leads with its state: working, waiting for approval, failed or
-   * unread.
+   * chat row leads with approval, failure, unread or pin state, while running
+   * work shares the trailing menu slot.
    */
   import DropdownMenu from '$lib/anda/DropdownMenu.svelte'
   import {
@@ -192,6 +192,7 @@
   <div
     class:active={client.view === 'chat' && client.activeSource === chat.source}
     class:unread={rowState === 'unread' || rowState === 'failed'}
+    class:running={rowState === 'running'}
     class="chat-row"
   >
     {#if renameSource === chat.source}
@@ -218,9 +219,7 @@
         onclick={() => void client.switchChannel(chat.source)}
       >
         <span class="chat-state" data-state={rowState}>
-          {#if rowState === 'running'}<LoaderCircle
-              size={13}
-            />{:else if rowState === 'approval'}<ShieldAlert
+          {#if rowState === 'approval'}<ShieldAlert
               size={13}
             />{:else if rowState === 'failed'}<AlertCircle
               size={13}
@@ -240,7 +239,12 @@
       title=""
       align="end"
     >
-      {#snippet trigger()}<MoreHorizontal size={16} />{/snippet}
+      {#snippet trigger()}
+        <span class="chat-more-icon" aria-hidden="true"><MoreHorizontal size={16} /></span>
+        {#if rowState === 'running'}
+          <span class="chat-running-icon" aria-hidden="true"><LoaderCircle size={14} /></span>
+        {/if}
+      {/snippet}
     </DropdownMenu>
   </div>
 {/snippet}

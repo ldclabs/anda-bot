@@ -4,6 +4,15 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+### Added
+
+- Desktop and the Chrome side panel support a composer message queue while a run is active. Submitting a follow-up (`Enter` or `Cmd/Ctrl+Enter`) adds it to a per-chat queue above the composer instead of colliding with the running turn, while immediate commands (`/stop`, `/cancel`, `/new`, `/clear`, `/steer`, `/side`, `/btw`) still send right away. Queued items can be edited back into the composer (preserving any current draft), removed, cleared, or sent immediately via `/steer`, and automatically dispatch in order when the active turn completes cleanly (pausing on stop, failure, or pending approvals).
+
+### Changed
+
+- Anda Desktop moves the sidebar's running-chat spinner into the right-hand menu button slot (showing the spinner while idle and switching to the three-dot menu icon on hover, keyboard focus, or when open).
+- Refined the shared composer and Desktop toolbar: starts at a single-line textarea height with native `field-sizing: content` auto-growth, moves the Desktop workspace folder picker into the composer toolbar, harmonizes pill styling and narrow-pane responsive collapsing, focuses the input when clicking empty space inside the composer card, and smooths the memory toggle transition.
+
 ## [0.16.5] — 2026-12-18
 
 ### Added

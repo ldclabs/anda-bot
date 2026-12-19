@@ -2947,5 +2947,41 @@
   },
   "collapseQuote": {
     "message": "Réduire la citation"
+  },
+  "queueMessage": {
+    "message": "Mettre en file d'attente"
+  },
+  "queueMessagePlaceholder": {
+    "message": "Écrire un message à mettre en file…"
+  },
+  "queueWithEnter": {
+    "message": "Entrée ou Cmd/Ctrl + Entrée pour mettre en file. Maj + Entrée pour une nouvelle ligne."
+  },
+  "queueWithCmdEnter": {
+    "message": "Commande + Entrée pour mettre en file. Entrée pour une nouvelle ligne."
+  },
+  "queueWithCtrlEnter": {
+    "message": "Control + Entrée pour mettre en file. Entrée pour une nouvelle ligne."
+  },
+  "queuedMessagesLabel": {
+    "message": "En file ($1)"
+  },
+  "queuedMessagesPaused": {
+    "message": "En pause"
+  },
+  "steerQueuedMessage": {
+    "message": "Guider maintenant (/steer)"
+  },
+  "sendQueuedMessageNow": {
+    "message": "Envoyer maintenant"
+  },
+  "editQueuedMessage": {
+    "message": "Modifier le message en file"
+  },
+  "removeQueuedMessage": {
+    "message": "Retirer de la file"
+  },
+  "clearQueuedMessages": {
+    "message": "Vider la file"
   }
 }

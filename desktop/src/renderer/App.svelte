@@ -12,6 +12,15 @@
   import ChatSelectionToolbar from '$lib/anda/ChatSelectionToolbar.svelte'
   import ChatWorkingIndicator from '$lib/anda/ChatWorkingIndicator.svelte'
   import { createQuoteRequest, type ComposerQuoteRequest } from '$lib/anda/chat/quotes'
+  import { parsePromptCommand } from '$lib/anda/client/commands'
+  import type { Channel } from '$lib/anda/client/channel.svelte'
+  import {
+    canAutoDrainQueue,
+    formatQueuedMessagePrompt,
+    formatSteerQueuedMessage,
+    type QueuedMessage
+  } from '$lib/anda/composer/message-queue'
+  import { MessageQueueStore } from '$lib/anda/composer/message-queue.svelte'
   import ActionDock from '$lib/anda/ActionDock.svelte'
   import ChatPlan from '$lib/anda/ChatPlan.svelte'
   import {
@@ -251,6 +260,7 @@
   const CHAT_AREA = '1 / 2 / 2 / 3'
   let scrollArea = $state<HTMLElement | null>(null)
   let quoteRequest = $state<(ComposerQuoteRequest & { source: string }) | null>(null)
+  const messageQueue = new MessageQueueStore()
   let activePrompt = $state('')
   let now = $state(Date.now())
   const workingSince = new Map<string, number>()
@@ -285,6 +295,47 @@
   $effect(() => {
     void client.activeSource
     quoteRequest = null
+  })
+  function channelHasPendingActions(ch: Channel | undefined): boolean {
+    return Boolean(
+      ch?.messageGroups.some((group) =>
+        group.messages.some((message) => message.actions?.some(actionPending))
+      )
+    )
+  }
+  $effect(() => {
+    if (!client.authorized) return
+    for (const source of messageQueue.sources()) {
+      const items = messageQueue.items(source)
+      if (!items.length) continue
+      const ch = client.channels.get(source)
+      const status = ch?.status || ''
+      if (status === 'failed' || status === 'cancelled') {
+        untrack(() => messageQueue.pause(source))
+        continue
+      }
+      if (source.includes(':reply_target:')) continue
+      if (client.pending.some((p) => p.source === source && p.state === 'unknown')) continue
+      const chSending = Boolean(ch?.sending) || (source === client.activeSource && client.sending)
+      const chWorking = ['working', 'submitted', 'sending'].includes(status) || chSending
+      if (
+        canAutoDrainQueue({
+          status,
+          working: chWorking,
+          sending: chSending,
+          syncing: Boolean(ch?.syncing),
+          hasPendingActions: channelHasPendingActions(ch),
+          paused: messageQueue.isPaused(source),
+          queueLength: items.length
+        })
+      ) {
+        untrack(() => {
+          void messageQueue.drain(source, (item) =>
+            client.sendPromptToSource(source, formatQueuedMessagePrompt(item), item.attachments)
+          )
+        })
+      }
+    }
   })
   function queueQuote(text: string, mode: 'quote' | 'side' = 'quote') {
     if (composerDisabled) return
@@ -798,11 +849,40 @@
     else client.setNewChatWorkspace(value === NO_FOLDER ? undefined : value)
   }
   async function send(payload: { text: string; attachments: ChatAttachment[] }) {
+    const command = parsePromptCommand(payload.text)
+    if (command?.kind === 'stop' || command?.kind === 'cancel' || command?.kind === 'new') {
+      messageQueue.pause(client.activeSource)
+    } else if (command?.kind !== 'side') {
+      messageQueue.resume(client.activeSource)
+    }
     try {
       await client.sendPrompt(payload.text, payload.attachments)
     } catch (error) {
       client.fail(error)
       throw error
+    }
+  }
+  async function stopActiveTask() {
+    messageQueue.pause(client.activeSource)
+    await client.stopActiveTask()
+  }
+  async function steerOrSendQueued(source: string, item: QueuedMessage) {
+    const ch = client.channels.get(source)
+    const chWorking =
+      ['working', 'submitted', 'sending'].includes(ch?.status || '') ||
+      Boolean(ch?.sending) ||
+      (source === client.activeSource && client.sending)
+    const prompt = chWorking ? formatSteerQueuedMessage(item) : formatQueuedMessagePrompt(item)
+    if (!prompt && item.attachments.length === 0) return
+    const removed = messageQueue.remove(source, item.id)
+    if (!removed) return
+    messageQueue.resume(source)
+    try {
+      await client.sendPromptToSource(source, prompt, removed.attachments)
+    } catch (error) {
+      messageQueue.prepend(source, removed)
+      messageQueue.pause(source)
+      client.fail(error)
     }
   }
   function openAgentConfig() {
@@ -1549,8 +1629,14 @@
               sending={submitting}
               {working}
               stoppable={(working || client.voice.speaking) && !client.readOnly}
+              queuedMessages={messageQueue.items(client.activeSource)}
+              queuePaused={messageQueue.isPaused(client.activeSource)}
               onSend={send}
-              onStop={() => client.stopActiveTask()}
+              onQueue={(draft) => messageQueue.enqueue(client.activeSource, draft)}
+              onRemoveQueued={(id) => messageQueue.remove(client.activeSource, id)}
+              onSteerQueued={(item) => void steerOrSendQueued(client.activeSource, item)}
+              onClearQueue={() => messageQueue.clear(client.activeSource)}
+              onStop={stopActiveTask}
               voiceEnabled={pageVisible && client.authorized}
               voiceAvailable={client.authorized &&
                 client.voice.capabilities.transcription.length > 0}
@@ -1576,6 +1662,24 @@
               initialDraft={client.getDraft(client.activeSource)}
               onDraftChange={(draft) => client.saveDraft(client.activeSource, draft)}
             >
+              {#snippet leadingActions()}
+                <span class="composer-context">
+                  <DropdownMenu
+                    class="composer-workspace"
+                    items={folderItems}
+                    value={client.workspace || ''}
+                    onSelect={chooseFolder}
+                    heading={client.isNewChat ? t('workspaceFor') : t('newChatIn')}
+                    ariaLabel={t('workspaceFor')}
+                    title={client.workspace || t('noFolder')}
+                    align="start"
+                  >
+                    {#snippet trigger()}<Folder size={14} class="shrink-0" /><span class="truncate"
+                        >{client.workspace ? folderName(client.workspace) : t('noFolder')}</span
+                      ><ChevronDown size={12} class="shrink-0 opacity-70" />{/snippet}
+                  </DropdownMenu>
+                </span>
+              {/snippet}
               {#snippet actions()}
                 {#if contextUsage && contextUsage.tokens > 0}
                   {@const percent = contextPercent(contextUsage.tokens, contextUsage.window)}
@@ -1607,7 +1711,7 @@
                     use:tip={lines.join('\n')}
                   >
                     {#if percent === undefined}
-                      <Gauge size={14} />{used}
+                      <Gauge size={14} /><span class="usage-meter-text">{used}</span>
                     {:else}
                       <svg class="context-ring" viewBox="0 0 16 16" aria-hidden="true">
                         <circle cx="8" cy="8" r="6" pathLength="100" />
@@ -1620,7 +1724,7 @@
                           stroke-dasharray="{percent} 100"
                           transform="rotate(-90 8 8)"
                         />
-                      </svg>{used} / {capacity}
+                      </svg><span class="usage-meter-text">{used} / {capacity}</span>
                     {/if}
                   </span>
                 {/if}
@@ -1641,27 +1745,12 @@
                           ? modelLabel(client.modelState.activeModel)
                           : t('chooseModel')}</span
                       >
-                      <ChevronDown size={12} />
+                      <ChevronDown size={12} class="shrink-0 opacity-70" />
                     {/snippet}
                   </DropdownMenu>
                 {/if}
               {/snippet}
             </ChatComposer>{/key}
-          <div class="composer-context">
-            <DropdownMenu
-              items={folderItems}
-              value={client.workspace || ''}
-              onSelect={chooseFolder}
-              heading={client.isNewChat ? t('workspaceFor') : t('newChatIn')}
-              ariaLabel={t('workspaceFor')}
-              title={client.workspace || t('noFolder')}
-              align="start"
-            >
-              {#snippet trigger()}<Folder size={13} /><span class="truncate"
-                  >{client.workspace ? folderName(client.workspace) : t('noFolder')}</span
-                ><ChevronDown size={12} />{/snippet}
-            </DropdownMenu>
-          </div>
         </div>
       </footer>
     {:else if client.view === 'memory'}<div class="management-page"><MemoryWorkspace /></div>
