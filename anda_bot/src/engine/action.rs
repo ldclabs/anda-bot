@@ -36,12 +36,13 @@ pub(crate) use shell_policy::{ApprovalMode, references_sensitive_path};
 
 mod protocol;
 
+#[cfg(test)]
+pub(crate) use protocol::action_id_from_message;
 pub(crate) use protocol::{
     ActionApiOutput, ActionDetail, ActionStatus, ApprovalLabels, TOOL_APPROVAL_ACTION,
-    USER_CHOICE_ACTION, UserChoiceInput, UserChoiceOption, action_id_from_message,
-    action_id_from_message_value, action_message, apply_action_resolution_to_message,
-    approval_detail, is_action_message_value, payload_action_id, payload_is_pending,
-    payload_responded_at, update_action_payload_resolution,
+    USER_CHOICE_ACTION, UserChoiceInput, UserChoiceOption, action_id_from_message_value,
+    action_message, apply_action_resolution_to_message, approval_detail, is_action_message_value,
+    payload_action_id, payload_is_pending, payload_responded_at, update_action_payload_resolution,
 };
 use protocol::{ActionPayload, ActionToolRef};
 

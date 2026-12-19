@@ -24,8 +24,7 @@ use super::{
 #[cfg(test)]
 use crate::engine::SkillLibrary;
 use crate::engine::{
-    ActionEvent, CompletionHook, action_id_from_message, action_id_from_message_value,
-    apply_action_resolution_to_message,
+    ActionEvent, CompletionHook, action_id_from_message_value, apply_action_resolution_to_message,
     conversation::{ContextUsage, SourceState},
     goal::{self},
     is_action_message_value, multimodal, plan,
@@ -1617,10 +1616,10 @@ fn drop_redelivered_turn<'a>(
     }) else {
         return false;
     };
-    // Only the latest turn; action cards may follow it.
+    // Only the latest turn.
     if history[call + 1..]
         .iter()
-        .any(|message| message.role == "assistant" && action_id_from_message(message).is_none())
+        .any(|message| message.role == "assistant")
     {
         return false;
     }
@@ -1838,6 +1837,7 @@ mod tests {
     use super::*;
 
     use crate::brain;
+    use crate::engine::action_id_from_message;
     use crate::engine::agent::session::{BackgroundTaskInfo, SessionRequestMeta};
     use crate::engine::browser::{BrowserBridge, ChromeBrowserTool};
     use crate::engine::conversation::ConversationsTool;
@@ -3197,11 +3197,6 @@ mod tests {
             data: ByteBufB64(vec![1, 2, 3]),
         };
         let mut history = compact_call_turn();
-        let card = crate::engine::action::action_message(
-            crate::engine::action::USER_CHOICE_ACTION,
-            json!({"id": "act_1", "status": "pending"}),
-        );
-        history.push(card.clone());
         // Inline bytes stay in the queued copy only; later input follows it.
         let mut queued = history[2].content.clone();
         queued.insert(1, image);
@@ -3213,7 +3208,6 @@ mod tests {
             vec![
                 text_message("user", "earlier question"),
                 text_message("assistant", "earlier answer"),
-                card,
             ]
         );
     }

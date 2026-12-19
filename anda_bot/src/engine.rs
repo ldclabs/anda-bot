@@ -74,14 +74,16 @@ use crate::{
 use browser_ws::{BrowserVoiceCapabilities, BrowserWebSocketState, browser_websocket};
 use resources::record_artifacts;
 
+#[cfg(test)]
+pub(crate) use action::action_id_from_message;
 pub(crate) use action::{
     ActionApiOutput, ActionDetail, ActionEvent, ActionResponseArgs, ActionRuntime, ActionSession,
     ActionStatus, ActionsTool, ActionsToolArgs, ApprovalMode, AskUserChoiceTool, McpApprovalCard,
     McpApprovalKind, McpInputAnswer, McpInputCard, UserChoiceInput, UserChoiceOption,
-    action_id_from_message, action_id_from_message_value, apply_action_resolution_to_message,
-    approval_detail, approval_scope, is_action_message_value, payload_action_id,
-    payload_is_pending, payload_responded_at, request_mcp_resource_approval,
-    request_mcp_tool_approval, require_mcp_approval, update_action_payload_resolution,
+    action_id_from_message_value, apply_action_resolution_to_message, approval_detail,
+    approval_scope, is_action_message_value, payload_action_id, payload_is_pending,
+    payload_responded_at, request_mcp_resource_approval, request_mcp_tool_approval,
+    require_mcp_approval, update_action_payload_resolution,
 };
 pub(crate) use agent::memory_policy::{MemoryMode, MemoryPolicy};
 pub use agent::{
