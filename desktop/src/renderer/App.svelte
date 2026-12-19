@@ -310,13 +310,15 @@
       if (!items.length) continue
       const ch = client.channels.get(source)
       const status = ch?.status || ''
-      if (status === 'failed' || status === 'cancelled') {
+      const chSending = Boolean(ch?.sending) || (source === client.activeSource && client.sending)
+      // While a new prompt is in flight the channel still reports the previous
+      // turn's final status; pausing then would undo the resume it just did.
+      if (!chSending && (status === 'failed' || status === 'cancelled')) {
         untrack(() => messageQueue.pause(source))
         continue
       }
       if (source.includes(':reply_target:')) continue
       if (client.pending.some((p) => p.source === source && p.state === 'unknown')) continue
-      const chSending = Boolean(ch?.sending) || (source === client.activeSource && client.sending)
       const chWorking = ['working', 'submitted', 'sending'].includes(status) || chSending
       if (
         canAutoDrainQueue({

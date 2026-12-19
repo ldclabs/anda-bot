@@ -162,11 +162,13 @@
         andaClient.channels.get(source) ??
         (source === activeSource ? (andaClient.activeChannel ?? undefined) : undefined)
       const chStatus = ch?.status || (source === activeSource ? status : '')
-      if (chStatus === 'failed' || chStatus === 'cancelled') {
+      const chSending = Boolean(ch?.sending) || (source === activeSource && andaClient.sending)
+      // While a new prompt is in flight the channel still reports the previous
+      // turn's final status; pausing then would undo the resume it just did.
+      if (!chSending && (chStatus === 'failed' || chStatus === 'cancelled')) {
         untrack(() => messageQueue.pause(source))
         continue
       }
-      const chSending = Boolean(ch?.sending) || (source === activeSource && andaClient.sending)
       const chWorking = ['working', 'submitted', 'sending'].includes(chStatus) || chSending
       if (
         canAutoDrainQueue({
