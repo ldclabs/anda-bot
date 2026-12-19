@@ -844,8 +844,8 @@
         approvalMode={andaClient.settings.approvalMode || 'on_risk'}
         onApprovalModeChange={(mode) => andaClient.saveApprovalMode(mode)}
         memoryMode={andaClient.activeChannel?.memoryMode}
-        memoryModeChangePending={andaClient.activeChannel?.memoryModeChangePending}
-        onMemoryModeChange={andaClient.activeChannel && !andaClient.activeChannel.syncing
+        memoryModeDisabled={!andaClient.activeChannel?.canChangeMemoryMode}
+        onMemoryModeChange={andaClient.activeChannel
           ? (mode) => andaClient.activeChannel?.setMemoryMode(mode)
           : undefined}
         submitKeyMode={andaClient.settings.submitKeyMode}

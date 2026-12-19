@@ -554,6 +554,8 @@ export interface SourceState {
   status?: ConversationStatus
   t?: number
   timestamp?: number
+  f?: boolean
+  fresh?: boolean
 }
 
 export type SourceStateMap = Record<string, SourceState>

@@ -178,9 +178,9 @@ anda memory activity  # Recorded processing activity
 
 The TUI provides `/memory` and `/memory activity`. Desktop and the extension dashboard provide a **Memory** workspace with records, entity relationships, source quotes, and reviewed corrections/removals. Status checks do not call a model; recall and memory processing can.
 
-The desktop and Chrome extension composers include an **Anda Brain memory** switch, enabled by default. Turning it off disables Brain reads and writes. After switching, send a message (or `/new` followed by a message) to start a new conversation with that setting; existing conversations keep their memory policy and history.
+The desktop and Chrome extension composers include an **Anda Brain memory** switch, enabled by default. Turning it off disables Brain reads and writes. You can toggle it before the first message of a new chat (or after sending `/new`); once a conversation starts, the switch locks to keep that conversation's memory policy immutable.
 
-For a fresh conversation with restricted memory from the CLI:
+For a new conversation with restricted memory from the CLI (pass `--session-id` for a fresh session or prefix `--prompt` with `/new` explicitly when reusing an existing source):
 
 ```bash
 anda agent run --memory-mode no-store --prompt "Help without saving long-term memory"

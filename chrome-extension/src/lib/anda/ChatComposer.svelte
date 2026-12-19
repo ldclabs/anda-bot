@@ -143,7 +143,7 @@
     approvalModeDisabled,
     onApprovalModeChange,
     memoryMode = 'standard',
-    memoryModeChangePending = false,
+    memoryModeDisabled = false,
     onMemoryModeChange,
     submitKeyMode = 'enter',
     incomingAttachment = null,
@@ -192,7 +192,7 @@
     approvalModeDisabled?: boolean
     onApprovalModeChange?: (mode: ApprovalMode) => Promise<void> | void
     memoryMode?: MemoryMode
-    memoryModeChangePending?: boolean
+    memoryModeDisabled?: boolean
     onMemoryModeChange?: (mode: MemoryMode) => void
     incomingAttachment?: ChatAttachment | null
     incomingDraft?: PromptDraftRequest | null
@@ -288,6 +288,11 @@
       : memoryMode === 'no_store'
         ? getMessage('memoryModeReadOnlyDescription')
         : getMessage('memoryModeOnDescription')
+  )
+  const memoryTooltip = $derived(
+    memoryModeDisabled
+      ? `${memoryTitle}\n${getMessage('memoryModeLockedHint')}`
+      : `${memoryActionLabel}\n${memoryTitle}`
   )
   const draftCommand = $derived(parsePromptCommand(composedText))
   const draftBypassesSending = $derived(isImmediatePromptCommand(draftCommand))
@@ -1270,12 +1275,6 @@
       </div>
     {/if}
 
-    {#if memoryModeChangePending}
-      <p class="composer-memory-notice" role="status" title={memoryTitle}>
-        {memoryEnabled ? getMessage('memoryModeEnabled') : getMessage('memoryModeDisabled')}
-      </p>
-    {/if}
-
     <div class="composer-toolbar">
       <div class="composer-toolbar-group">
         {#if mcpResources}
@@ -1313,23 +1312,24 @@
         {/if}
 
         {#if onMemoryModeChange}
-          <button
-            type="button"
-            role="switch"
-            aria-checked={memoryEnabled}
-            aria-label={getMessage('memoryModeToggle')}
-            title={`${memoryActionLabel}\n${memoryTitle}`}
-            class={buttonClass(
-              'ghost',
-              'sm',
-              'composer-memory-toggle composer-icon-button h-8 gap-1.5 rounded-full px-2'
-            )}
-            disabled={disabled || sending || working || recorder.stage !== 'idle'}
-            onclick={() => onMemoryModeChange?.(memoryEnabled ? 'off' : 'standard')}
-          >
-            <MemoryIcon class="composer-memory-icon size-4.5" />
-            <span class="composer-memory-track" aria-hidden="true"></span>
-          </button>
+          <span class="inline-flex shrink-0" title={memoryTooltip}>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={memoryEnabled}
+              aria-label={getMessage('memoryModeToggle')}
+              class={buttonClass(
+                'ghost',
+                'sm',
+                'composer-memory-toggle composer-icon-button h-8 gap-1.5 rounded-full px-2'
+              )}
+              disabled={disabled || memoryModeDisabled || sending || working || recorder.stage !== 'idle'}
+              onclick={() => onMemoryModeChange?.(memoryEnabled ? 'off' : 'standard')}
+            >
+              <MemoryIcon class="composer-memory-icon size-4.5" />
+              <span class="composer-memory-track" aria-hidden="true"></span>
+            </button>
+          </span>
         {/if}
 
         <Menu.Root dir={document.documentElement.dir === 'rtl' ? 'rtl' : 'ltr'}>
@@ -1834,14 +1834,6 @@
 
   .composer-memory-toggle[aria-checked='true'] .composer-memory-track::after {
     transform: translateX(0.5rem);
-  }
-
-  .composer-memory-notice {
-    margin: 0;
-    padding: 0 0.375rem;
-    color: var(--message-muted, #737373);
-    font-size: 0.75rem;
-    line-height: 1.1rem;
   }
 
   .prompt-input-wrap {

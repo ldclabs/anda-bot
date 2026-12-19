@@ -1648,10 +1648,8 @@
               approvalModeDisabled={!client.authorized || client.readOnly}
               onApprovalModeChange={(mode) => preference({ approvalMode: mode })}
               memoryMode={channel?.memoryMode}
-              memoryModeChangePending={channel?.memoryModeChangePending}
-              onMemoryModeChange={channel && !channel.syncing
-                ? (mode) => channel?.setMemoryMode(mode)
-                : undefined}
+              memoryModeDisabled={!channel?.canChangeMemoryMode}
+              onMemoryModeChange={channel ? (mode) => channel?.setMemoryMode(mode) : undefined}
               submitKeyMode={client.preferences.submitKeyMode}
               onLoadSkills={client.authorized ? () => client.skills.listPrompts() : undefined}
               mcpResources={client.authorized ? client.mcp : undefined}

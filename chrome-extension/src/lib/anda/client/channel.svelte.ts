@@ -14,7 +14,6 @@ import {
 } from './conversations'
 import { PollConversation } from './poll-conversation'
 import { workspaceFromCliSource } from './workspace'
-import { getMessage } from '$lib/i18n'
 import type {
   AgentInput,
   AgentOutput,
@@ -98,7 +97,10 @@ export class Channel extends EventTarget {
   #restoreTimer: ReturnType<typeof setTimeout> | null = null
   #conversation: Conversation | null = $state.raw(null)
   #memoryMode: MemoryMode = $state('standard')
-  #pendingMemoryMode: MemoryMode | null = $state(null)
+  // True when a non-standard memory mode was explicitly selected for this
+  // fresh chat (or retained across a bare `/new`), so `init()` races on
+  // existing chats never send the client's default `'standard'` mode.
+  #memoryModeExplicit = false
   #approvalMode: ApprovalMode | undefined
   #approvalRevision = 0
   #approvalWrites: Promise<void> = Promise.resolve()
@@ -150,12 +152,15 @@ export class Channel extends EventTarget {
 
     const currentGroup = this.#messageGroups.find((group) => group.current)
     const lastGroup = this.#messageGroups[this.#messageGroups.length - 1]
+    const sourceStatus =
+      this.#sourceState?.f || this.#sourceState?.fresh
+        ? 'ready'
+        : this.#sourceState?.s || this.#sourceState?.status
     return (
       this.#conversation?.status ||
       currentGroup?.status ||
       lastGroup?.status ||
-      this.#sourceState?.s ||
-      this.#sourceState?.status ||
+      sourceStatus ||
       'ready'
     )
   }
@@ -176,22 +181,31 @@ export class Channel extends EventTarget {
   }
 
   get conversationId(): number {
-    return this.#conversation?._id || this.#sourceState?.c || this.#sourceState?.conv_id || 0
+    if (this.#conversation?._id) return this.#conversation._id
+    if (this.#sourceState?.f || this.#sourceState?.fresh) return 0
+    return this.#sourceState?.c || this.#sourceState?.conv_id || 0
+  }
+
+  get hasConversation(): boolean {
+    return Boolean(
+      this.#conversation ||
+        this.conversationId > 0 ||
+        this.#messageGroups.some((group) => group._id > 0)
+    )
   }
 
   get memoryMode(): MemoryMode {
-    return this.#pendingMemoryMode ?? this.#memoryMode
+    return this.#memoryMode
   }
 
-  get memoryModeChangePending(): boolean {
-    return this.#pendingMemoryMode !== null
+  get canChangeMemoryMode(): boolean {
+    return !this.#sending && !this.#syncing && !this.hasConversation
   }
 
   setMemoryMode(mode: MemoryMode): void {
-    if (this.#sending || this.#syncing || mode === this.memoryMode) return
-    // Existing policies are immutable. Keep the selection local until a
-    // message can create the new conversation atomically with its policy.
-    this.#pendingMemoryMode = this.#conversation && mode === this.#memoryMode ? null : mode
+    if (!this.canChangeMemoryMode || mode === this.#memoryMode) return
+    this.#memoryMode = mode
+    this.#memoryModeExplicit = mode !== 'standard'
   }
 
   async setApprovalMode(mode: ApprovalMode): Promise<void> {
@@ -277,8 +291,11 @@ export class Channel extends EventTarget {
           })
         ).output.result
       if (epoch !== this.#sendEpoch) return
-      const sourceConversationId = state.c || state.conv_id || 0
+      const sourceConversationId = state.f || state.fresh ? 0 : state.c || state.conv_id || 0
       if (!sourceConversationId) {
+        if (state.f || state.fresh) {
+          this.setSourceState(state)
+        }
         return
       }
 
@@ -324,7 +341,7 @@ export class Channel extends EventTarget {
     prompt: string,
     attachments: ChatAttachment[]
   ): Promise<PollConversation | null> {
-    let command = parsePromptCommand(prompt)
+    const command = parsePromptCommand(prompt)
     if (
       (this.#sending && !isImmediatePromptCommand(command)) ||
       (!prompt && attachments.length === 0)
@@ -332,22 +349,14 @@ export class Channel extends EventTarget {
       return null
     }
     const sessionControl = command?.kind === 'stop' || command?.kind === 'cancel'
-    const memoryMode = sessionControl ? this.#memoryMode : this.memoryMode
-    if (this.#pendingMemoryMode !== null && !sessionControl && command?.kind !== 'new') {
-      // Wrapping /goal, /skill or /side in /new would turn a command into
-      // literal text. Do not execute it against the old memory policy either.
-      const trimmed = prompt.trim()
-      if (
-        command ||
-        /^\/(?:goal|skill)(?:\s|$)/i.test(trimmed) ||
-        trimmed.toLowerCase() === '/ping' ||
-        /^\$\S+\s+\S/.test(trimmed)
-      ) {
-        throw new Error(getMessage('memoryModeStartWithMessage'))
-      }
-      prompt = `/new ${prompt}`
-      command = parsePromptCommand(prompt)
-    }
+    const memoryMode = this.#memoryMode
+    // Only send `memory_mode` for an explicit `/new` or an explicit non-default
+    // selection on a fresh chat. Before history finishes loading, a zero local
+    // ID can still resolve to an existing daemon session, and fresh sources
+    // already default to `standard` on the daemon.
+    const sendMemoryMode =
+      !sessionControl &&
+      (command?.kind === 'new' || (!this.hasConversation && this.#memoryModeExplicit))
     // A /side request runs a detached subagent and can take a long time; it
     // must not hold the sending flag and freeze the composer for other input.
     const ownsSendingFlag = (!this.#sending || command?.kind === 'new') && command?.kind !== 'side'
@@ -369,11 +378,10 @@ export class Channel extends EventTarget {
     try {
       const poller = new PollConversation()
       if (command && command.kind === 'new') {
-        // A bare /new does not persist a new policy on the daemon. Carry it
-        // into the first real message, including when delivery is retried.
-        if (this.#pendingMemoryMode !== null || memoryMode !== 'standard') {
-          this.#pendingMemoryMode = memoryMode
-        }
+        // Keep a non-standard selection explicit after clearing the display so
+        // a bare `/new` (or retry) preserves the displayed memory setting on
+        // the next message without ever prepending `/new`.
+        this.#memoryModeExplicit = memoryMode !== 'standard'
         this.clearConversationDisplay()
         sendEpoch = this.#sendEpoch
         if (ownsSendingFlag) {
@@ -444,10 +452,7 @@ export class Channel extends EventTarget {
           name: '',
           prompt,
           resources,
-          // Only /new selects a policy. Before history finishes loading, a
-          // zero local ID can still resolve to an existing daemon session.
-          // Fresh sources already default to standard on the daemon.
-          ...(command?.kind === 'new' ? { meta: { memory_mode: memoryMode } } : {})
+          ...(sendMemoryMode ? { meta: { memory_mode: memoryMode } } : {})
         },
         isRequestStale
       )
@@ -482,9 +487,9 @@ export class Channel extends EventTarget {
             return poller
           }
         }
-        if (command?.kind === 'new' && !output.failed_reason) {
+        if (sendMemoryMode && !output.failed_reason) {
           this.#memoryMode = memoryMode
-          this.#pendingMemoryMode = null
+          this.#memoryModeExplicit = false
         }
         this.subscribePoll(
           conversationId,
@@ -1036,6 +1041,7 @@ export class Channel extends EventTarget {
     const policy = conversation.extra?.memory_policy
     const mode = policy && typeof policy === 'object' && 'mode' in policy ? policy.mode : undefined
     this.#memoryMode = mode === 'off' || mode === 'no_store' ? mode : 'standard'
+    this.#memoryModeExplicit = false
     this.#api.updateStatus(conversation.status, null)
     const group = conversationToGroup(conversation, this.#messageCache)
     const existingGroup = this.#messageGroups.find((existing) => existing._id === conversation._id)

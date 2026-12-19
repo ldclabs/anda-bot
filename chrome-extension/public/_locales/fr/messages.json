@@ -282,13 +282,13 @@
     "message": "Mémoire Anda Brain"
   },
   "memoryModeOnDescription": {
-    "message": "Mémoire activée : Anda Brain peut consulter et enregistrer des souvenirs. Le changement ouvre une nouvelle conversation au prochain message."
+    "message": "Mémoire activée : Anda Brain peut consulter et enregistrer des souvenirs."
   },
   "memoryModeOffDescription": {
-    "message": "Mémoire désactivée : Anda Brain ne lit ni ne crée de souvenirs. Le changement ouvre une nouvelle conversation au prochain message."
+    "message": "Mémoire désactivée : Anda Brain ne lit ni ne crée de souvenirs."
   },
   "memoryModeReadOnlyDescription": {
-    "message": "Mémoire en lecture seule : Anda Brain peut consulter les souvenirs existants sans en créer. Désactivez-la pour ouvrir une conversation sans mémoire."
+    "message": "Mémoire en lecture seule : Anda Brain peut consulter les souvenirs existants sans en créer."
   },
   "memoryModeEnable": {
     "message": "Activer la mémoire"
@@ -296,14 +296,8 @@
   "memoryModeDisable": {
     "message": "Désactiver la mémoire"
   },
-  "memoryModeEnabled": {
-    "message": "Mémoire activée"
-  },
-  "memoryModeDisabled": {
-    "message": "Mémoire désactivée"
-  },
-  "memoryModeStartWithMessage": {
-    "message": "Envoyez un message ou utilisez /new suivi d’un message pour ouvrir une conversation avec le réglage choisi avant d’utiliser d’autres commandes."
+  "memoryModeLockedHint": {
+    "message": "Ouvrez une nouvelle discussion ou envoyez /new pour modifier le réglage de mémoire."
   },
   "approvalModeRequestApprovalLabel": {
     "message": "Demander l’approbation"

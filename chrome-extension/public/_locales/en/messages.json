@@ -282,13 +282,13 @@
     "message": "Anda Brain memory"
   },
   "memoryModeOnDescription": {
-    "message": "Memory on: Anda Brain can recall and save memories. Switching starts a new conversation with your next message."
+    "message": "Memory on: Anda Brain can recall and save memories."
   },
   "memoryModeOffDescription": {
-    "message": "Memory off: Anda Brain will not read or write memory. Switching starts a new conversation with your next message."
+    "message": "Memory off: Anda Brain will not read or write memory."
   },
   "memoryModeReadOnlyDescription": {
-    "message": "Memory read-only: Anda Brain can recall existing memories without saving new ones. Turn off to start a new conversation without memory."
+    "message": "Memory read-only: Anda Brain can recall existing memories without saving new ones."
   },
   "memoryModeEnable": {
     "message": "Enable memory"
@@ -296,14 +296,8 @@
   "memoryModeDisable": {
     "message": "Disable memory"
   },
-  "memoryModeEnabled": {
-    "message": "Memory enabled"
-  },
-  "memoryModeDisabled": {
-    "message": "Memory disabled"
-  },
-  "memoryModeStartWithMessage": {
-    "message": "Send a message or use /new with a message to start a conversation with the selected memory setting before using other commands."
+  "memoryModeLockedHint": {
+    "message": "Start a new chat or send /new to change memory mode."
   },
   "approvalModeRequestApprovalLabel": {
     "message": "Request approval"

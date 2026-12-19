@@ -66,7 +66,7 @@ impl AndaBot {
             // resumption; skipping them avoids scanning up to 1024 DB records
             // on every daemon start.
             if state.user.is_some()
-                && !should_auto_resume_conversation(&state.status)
+                && (state.fresh || !should_auto_resume_conversation(&state.status))
                 && state.timestamp.saturating_add(3 * 24 * 3600 * 1000) <= now_ms
             {
                 continue;
@@ -75,6 +75,7 @@ impl AndaBot {
             match self.latest_conversation_in_chain(state.conv_id, None).await {
                 Ok(None) => {}
                 Ok(Some(conversation)) => {
+                    let fresh = state.fresh;
                     if state.status != conversation.status || state.user.is_none() {
                         repairs.insert(
                             source_key.clone(),
@@ -85,7 +86,8 @@ impl AndaBot {
                             },
                         );
                     }
-                    if seen.insert(conversation._id)
+                    if !fresh
+                        && seen.insert(conversation._id)
                         && conversation.updated_at + 3 * 24 * 3600 * 1000 > now_ms
                     {
                         candidates.push(StartupConversation {

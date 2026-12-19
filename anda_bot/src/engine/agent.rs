@@ -1210,6 +1210,8 @@ impl Agent<AgentCtx> for AndaBot {
 
         let now_ms = unix_ms();
         let requested = requested_memory_mode(&ctx)?;
+        let explicit_conversation =
+            request_meta_extra_as::<u64>(ctx.meta(), keys::CONVERSATION).unwrap_or(0);
         let RequestState {
             workspace,
             source_key,
@@ -1218,17 +1220,28 @@ impl Agent<AgentCtx> for AndaBot {
             ..
         } = self.inner.conversations.state_from_meta(ctx.meta());
         let is_new = matches!(command, PromptCommand::New { .. });
+        let is_control = matches!(
+            command,
+            PromptCommand::Stop { .. } | PromptCommand::Cancel { .. } | PromptCommand::Ping
+        );
+        // After a bare `/new`, the source stays fresh until the next message
+        // starts a standalone conversation (unless the caller explicitly
+        // targets a conversation ID or sends a session control command).
+        let starts_fresh_from_source =
+            !is_new && !is_control && source_state.fresh && explicit_conversation == 0;
+        let starts_fresh = is_new || starts_fresh_from_source;
         // One chain walk serves the memory policy, a side command and the
-        // session lookup. Only `/new` may start over when the saved chain
-        // cannot be read. A source shared with another caller may point at
-        // their conversation, which this caller starts over from.
+        // session lookup. Only `/new` (or a source detached by bare `/new`) may
+        // start over when the saved chain cannot be read. A source shared with
+        // another caller may point at their conversation, which this caller
+        // starts over from.
         let mut current_conversation = if requested_conversation > 0 {
             match self
                 .latest_conversation_in_chain(requested_conversation, Some(*caller))
                 .await
             {
                 Ok(conversation) => conversation,
-                Err(err) if !is_new => return Err(err),
+                Err(err) if !starts_fresh => return Err(err),
                 Err(_) => None,
             }
         } else {
@@ -1238,7 +1251,7 @@ impl Agent<AgentCtx> for AndaBot {
             &ctx,
             &command,
             requested,
-            current_conversation.as_ref().filter(|_| !is_new),
+            current_conversation.as_ref().filter(|_| !starts_fresh),
         )?;
         let home_dir = self.inner.home_dir.to_string_lossy().to_string();
 
@@ -1259,7 +1272,11 @@ impl Agent<AgentCtx> for AndaBot {
             let instructions = self
                 .build_system_instructions(&ctx, &home_dir, &workspace, &side_tools, false, now_ms)
                 .await?;
-            let side_conversation_id = current_conversation.as_ref().map(|conv| conv._id);
+            let side_conversation_id = if starts_fresh {
+                None
+            } else {
+                current_conversation.as_ref().map(|conv| conv._id)
+            };
             return crate::util::boxed(self.run_side_command(
                 &ctx,
                 instructions,
@@ -1283,7 +1300,11 @@ impl Agent<AgentCtx> for AndaBot {
             usage: Usage::default(),
             new_request: true,
         };
-        let current_conversation_id = current_conversation.as_ref().map(|conv| conv._id);
+        let current_conversation_id = if starts_fresh_from_source {
+            None
+        } else {
+            current_conversation.as_ref().map(|conv| conv._id)
+        };
         if let Some(id) = current_conversation_id {
             input
                 .extra
@@ -1291,10 +1312,14 @@ impl Agent<AgentCtx> for AndaBot {
         }
 
         let caller_id = caller.to_string();
-        let mut sess_id = current_conversation
-            .as_ref()
-            .and_then(|conv| conv.thread)
-            .unwrap_or_else(Xid::new);
+        let mut sess_id = if starts_fresh_from_source {
+            Xid::new()
+        } else {
+            current_conversation
+                .as_ref()
+                .and_then(|conv| conv.thread)
+                .unwrap_or_else(Xid::new)
+        };
         let mut detached_existing_session = false;
         let mut detached_conversation_id = current_conversation_id.unwrap_or_default();
 
@@ -1356,7 +1381,7 @@ impl Agent<AgentCtx> for AndaBot {
                 self.attach_tool_catalog(&ctx, ctx.meta()).await;
                 #[cfg(feature = "code-mode")]
                 if let Some(mode) = &self.inner.code_mode
-                    && !is_new
+                    && !starts_fresh
                     && let Some(conv) = current_conversation.as_ref()
                 {
                     mode.prepare_recovery(&ctx.base, ctx.meta(), conv).await;
@@ -1395,7 +1420,10 @@ impl Agent<AgentCtx> for AndaBot {
         let mut initial_goal = None;
         let mut session_tools = Vec::new();
         let mut content: Vec<ContentPart> = Vec::new();
-        let mut force_standalone_conversation = false;
+        let mut force_standalone_conversation = starts_fresh_from_source;
+        if starts_fresh_from_source {
+            current_conversation = None;
+        }
         let prompt = match command {
             PromptCommand::Plain { prompt } | PromptCommand::Steer { prompt } => prompt,
             PromptCommand::Goal { prompt } => {
@@ -1430,16 +1458,24 @@ impl Agent<AgentCtx> for AndaBot {
                 }
 
                 let Some(prompt) = prompt else {
-                    if detached_conversation_id > 0
-                        && source_state.conv_id != detached_conversation_id
-                    {
+                    if detached_conversation_id > 0 {
+                        let status = if detached_existing_session {
+                            ConversationStatus::Cancelled
+                        } else if let Some(conv) = current_conversation.as_ref()
+                            && conv._id == detached_conversation_id
+                        {
+                            conv.status.clone()
+                        } else {
+                            source_state.status.clone()
+                        };
                         self.record_source_conversation(
                             &source_key,
                             SourceState {
                                 conv_id: detached_conversation_id,
-                                status: ConversationStatus::Cancelled,
+                                status,
                                 timestamp: now_ms,
                                 user: Some(*caller),
+                                fresh: true,
                             },
                         )
                         .await;
@@ -1529,7 +1565,7 @@ impl Agent<AgentCtx> for AndaBot {
             conv
         };
 
-        if source_state.conv_id != conversation._id {
+        if source_state.conv_id != conversation._id || source_state.fresh {
             self.record_source_conversation(
                 &source_key,
                 SourceState {
@@ -1537,6 +1573,7 @@ impl Agent<AgentCtx> for AndaBot {
                     status: conversation.status.clone(),
                     timestamp: now_ms,
                     user: Some(conversation.user),
+                    fresh: false,
                 },
             )
             .await;
@@ -2718,6 +2755,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bare_new_marks_source_fresh_and_next_plain_message_applies_memory_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, bot) = build_bot_engine(dir.path().to_path_buf()).await;
+        let caller = test_caller();
+        let source = "browser:bare-new-memory";
+
+        // 1. Fresh source accepts `memory_mode` without requiring `/new`.
+        let mut fresh_off = input_for_source("initial private prompt", "browser:fresh-off");
+        fresh_off
+            .meta
+            .as_mut()
+            .unwrap()
+            .extra
+            .insert("memory_mode".into(), json!("off"));
+        let fresh_out = engine.agent_run(caller, fresh_off).await.unwrap();
+        let fresh_conv = bot
+            .inner
+            .conversations
+            .conversations
+            .get_conversation(fresh_out.conversation.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            memory_policy::MemoryPolicy::from_conversation(&fresh_conv)
+                .unwrap()
+                .mode,
+            memory_policy::MemoryMode::Off
+        );
+
+        // 2. Existing standard conversation rejects a mode change without `/new`.
+        let first = engine
+            .agent_run(caller, input_for_source("first standard message", source))
+            .await
+            .unwrap();
+        let first_id = first.conversation.unwrap();
+        assert_conversation_reaches_status(&bot, first_id, ConversationStatus::Idle).await;
+
+        let mut mismatch = input_for_source("try switching in place", source);
+        mismatch
+            .meta
+            .as_mut()
+            .unwrap()
+            .extra
+            .insert("memory_mode".into(), json!("off"));
+        let err = engine.agent_run(caller, mismatch).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Change memory mode in a new conversation with /new"),
+            "{err}"
+        );
+
+        // 3. Explicit bare `/new` detaches the session and marks the source fresh.
+        let detached = engine
+            .agent_run(caller, input_for_source("/new", source))
+            .await
+            .unwrap();
+        assert_eq!(detached.conversation, Some(first_id));
+        let state = bot.inner.conversations.get_source_state(source).unwrap();
+        assert!(state.fresh);
+        assert_eq!(state.conv_id, first_id);
+
+        // 4. The next plain message (no `/new` prefix) starts a standalone conversation
+        //    with the requested memory mode and clears `fresh`.
+        let mut next = input_for_source("private after bare new", source);
+        next.meta
+            .as_mut()
+            .unwrap()
+            .extra
+            .insert("memory_mode".into(), json!("off"));
+        let second = engine.agent_run(caller, next).await.unwrap();
+        let second_id = second.conversation.unwrap();
+        assert_ne!(second_id, first_id);
+
+        let first_after = bot
+            .inner
+            .conversations
+            .conversations
+            .get_conversation(first_id)
+            .await
+            .unwrap();
+        assert_eq!(first_after.child, None);
+
+        let second_conv = bot
+            .inner
+            .conversations
+            .conversations
+            .get_conversation(second_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            memory_policy::MemoryPolicy::from_conversation(&second_conv)
+                .unwrap()
+                .mode,
+            memory_policy::MemoryMode::Off
+        );
+        assert!(
+            second_conv
+                .ancestors
+                .as_deref()
+                .unwrap_or_default()
+                .contains(&first_id)
+        );
+        let state_after = bot.inner.conversations.get_source_state(source).unwrap();
+        assert!(!state_after.fresh);
+        assert_eq!(state_after.conv_id, second_id);
+    }
+
+    #[tokio::test]
     async fn callers_sharing_a_source_keep_their_own_conversations() {
         let dir = tempfile::tempdir().unwrap();
         let (engine, bot) = build_bot_engine(dir.path().to_path_buf()).await;
@@ -3065,6 +3210,7 @@ mod tests {
                     status: ConversationStatus::Working,
                     timestamp: now_ms,
                     user: None,
+                    fresh: false,
                 },
             )
             .await
@@ -3126,6 +3272,7 @@ mod tests {
                     status: ConversationStatus::Working,
                     timestamp: now_ms,
                     user: None,
+                    fresh: false,
                 },
             )
             .await

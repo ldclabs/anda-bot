@@ -282,13 +282,13 @@
     "message": "Anda Brain 记忆"
   },
   "memoryModeOnDescription": {
-    "message": "记忆已开启：Anda Brain 可以读取和保存记忆。切换后，下一条消息将开始新对话。"
+    "message": "记忆已开启：Anda Brain 可以读取和保存记忆。"
   },
   "memoryModeOffDescription": {
-    "message": "记忆已关闭：Anda Brain 不读取也不写入记忆。切换后，下一条消息将开始新对话。"
+    "message": "记忆已关闭：Anda Brain 不读取也不写入记忆。"
   },
   "memoryModeReadOnlyDescription": {
-    "message": "记忆只读：Anda Brain 可以读取已有记忆，不保存新记忆。关闭后将开始不使用记忆的新对话。"
+    "message": "记忆只读：Anda Brain 可以读取已有记忆，不保存新记忆。"
   },
   "memoryModeEnable": {
     "message": "开启记忆"
@@ -296,14 +296,8 @@
   "memoryModeDisable": {
     "message": "关闭记忆"
   },
-  "memoryModeEnabled": {
-    "message": "已开启记忆"
-  },
-  "memoryModeDisabled": {
-    "message": "已关闭记忆"
-  },
-  "memoryModeStartWithMessage": {
-    "message": "请先发送一条消息，或使用 /new 加消息，按所选记忆设置开始新对话，再使用其他命令。"
+  "memoryModeLockedHint": {
+    "message": "请开启新对话或发送 /new 后再切换记忆设置。"
   },
   "approvalModeRequestApprovalLabel": {
     "message": "请求批准"

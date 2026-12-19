@@ -101,6 +101,10 @@ pub enum ConversationsToolArgs {
     },
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SourceState {
     #[serde(rename = "c", alias = "conv_id")]
@@ -114,6 +118,16 @@ pub struct SourceState {
     /// records it; until then they belong to nobody.
     #[serde(default, rename = "u", skip_serializing_if = "Option::is_none")]
     pub user: Option<Principal>,
+    /// Set by a bare `/new`: the previous conversation stays for ancestor
+    /// links, while the next message starts a standalone conversation with its
+    /// own memory policy instead of continuing or inheriting from it.
+    #[serde(
+        default,
+        rename = "f",
+        alias = "fresh",
+        skip_serializing_if = "is_false"
+    )]
+    pub fresh: bool,
 }
 
 impl SourceState {
@@ -1231,6 +1245,7 @@ mod tests {
                 status: ConversationStatus::Working,
                 timestamp: 1_750_000_000_000,
                 user: Some(*ctx.caller()),
+                fresh: false,
             },
         )
         .await
@@ -1238,6 +1253,22 @@ mod tests {
 
         assert_eq!(tool.get_source_state("telegram").unwrap().conv_id, id);
         assert_eq!(tool.source_conversations().len(), 1);
+
+        // `fresh: false` is omitted from serialized JSON so persisted states stay compact
+        // and legacy states without `f` default to `fresh: false`.
+        let compact = serde_json::to_value(tool.get_source_state("telegram").unwrap()).unwrap();
+        assert!(compact.get("f").is_none());
+        let legacy: SourceState = serde_json::from_value(compact).unwrap();
+        assert!(!legacy.fresh);
+        let fresh_json = serde_json::to_value(SourceState {
+            conv_id: id,
+            fresh: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(fresh_json["f"], true);
+        let decoded_fresh: SourceState = serde_json::from_value(fresh_json).unwrap();
+        assert!(decoded_fresh.fresh);
 
         // init() reloads the persisted map after the in-memory copy is lost.
         tool.source_conversation.write().clear();
@@ -1471,6 +1502,7 @@ mod tests {
                 status: ConversationStatus::Idle,
                 timestamp: 1_750_000_000_000,
                 user: Some(*ctx.caller()),
+                fresh: false,
             },
         )
         .await

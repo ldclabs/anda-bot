@@ -282,13 +282,13 @@
     "message": "ذاكرة Anda Brain"
   },
   "memoryModeOnDescription": {
-    "message": "الذاكرة مفعّلة: يمكن لـ Anda Brain قراءة الذكريات وحفظها. يبدأ التبديل محادثة جديدة عند إرسال رسالتك التالية."
+    "message": "الذاكرة مفعّلة: يمكن لـ Anda Brain قراءة الذكريات وحفظها."
   },
   "memoryModeOffDescription": {
-    "message": "الذاكرة معطّلة: لن يقرأ Anda Brain الذكريات أو يحفظها. يبدأ التبديل محادثة جديدة عند إرسال رسالتك التالية."
+    "message": "الذاكرة معطّلة: لن يقرأ Anda Brain الذكريات أو يحفظها."
   },
   "memoryModeReadOnlyDescription": {
-    "message": "الذاكرة للقراءة فقط: يمكن لـ Anda Brain قراءة الذكريات السابقة دون حفظ ذكريات جديدة. عطّلها لبدء محادثة بلا ذاكرة."
+    "message": "الذاكرة للقراءة فقط: يمكن لـ Anda Brain قراءة الذكريات السابقة دون حفظ ذكريات جديدة."
   },
   "memoryModeEnable": {
     "message": "تفعيل الذاكرة"
@@ -296,14 +296,8 @@
   "memoryModeDisable": {
     "message": "تعطيل الذاكرة"
   },
-  "memoryModeEnabled": {
-    "message": "الذاكرة مفعّلة"
-  },
-  "memoryModeDisabled": {
-    "message": "الذاكرة معطّلة"
-  },
-  "memoryModeStartWithMessage": {
-    "message": "أرسل رسالة أو استخدم /new متبوعًا برسالة لبدء محادثة بإعداد الذاكرة المحدد قبل استخدام أوامر أخرى."
+  "memoryModeLockedHint": {
+    "message": "ابدأ محادثة جديدة أو أرسل /new لتغيير إعداد الذاكرة."
   },
   "approvalModeRequestApprovalLabel": {
     "message": "طلب الموافقة"

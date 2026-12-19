@@ -282,13 +282,13 @@
     "message": "Memoria de Anda Brain"
   },
   "memoryModeOnDescription": {
-    "message": "Memoria activada: Anda Brain puede consultar y guardar recuerdos. Al cambiar, tu próximo mensaje inicia una conversación nueva."
+    "message": "Memoria activada: Anda Brain puede consultar y guardar recuerdos."
   },
   "memoryModeOffDescription": {
-    "message": "Memoria desactivada: Anda Brain no lee ni guarda recuerdos. Al cambiar, tu próximo mensaje inicia una conversación nueva."
+    "message": "Memoria desactivada: Anda Brain no lee ni guarda recuerdos."
   },
   "memoryModeReadOnlyDescription": {
-    "message": "Memoria de solo lectura: Anda Brain puede consultar recuerdos existentes sin guardar nuevos. Desactívala para iniciar una conversación sin memoria."
+    "message": "Memoria de solo lectura: Anda Brain puede consultar recuerdos existentes sin guardar nuevos."
   },
   "memoryModeEnable": {
     "message": "Activar memoria"
@@ -296,14 +296,8 @@
   "memoryModeDisable": {
     "message": "Desactivar memoria"
   },
-  "memoryModeEnabled": {
-    "message": "Memoria activada"
-  },
-  "memoryModeDisabled": {
-    "message": "Memoria desactivada"
-  },
-  "memoryModeStartWithMessage": {
-    "message": "Envía un mensaje o usa /new seguido de un mensaje para iniciar una conversación con la opción de memoria elegida antes de usar otros comandos."
+  "memoryModeLockedHint": {
+    "message": "Inicia un chat nuevo o envía /new para cambiar la configuración de memoria."
   },
   "approvalModeRequestApprovalLabel": {
     "message": "Solicitar aprobación"

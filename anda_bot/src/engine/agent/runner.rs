@@ -726,6 +726,7 @@ impl SessionRunner {
                         status: self.conversation.status.clone(),
                         timestamp: now_ms,
                         user: Some(self.conversation.user),
+                        fresh: false,
                     },
                 )
                 .await

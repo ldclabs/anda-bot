@@ -282,13 +282,13 @@
     "message": "Память Anda Brain"
   },
   "memoryModeOnDescription": {
-    "message": "Память включена: Anda Brain может читать и сохранять воспоминания. После переключения следующее сообщение начнёт новую беседу."
+    "message": "Память включена: Anda Brain может читать и сохранять воспоминания."
   },
   "memoryModeOffDescription": {
-    "message": "Память выключена: Anda Brain не читает и не сохраняет воспоминания. После переключения следующее сообщение начнёт новую беседу."
+    "message": "Память выключена: Anda Brain не читает и не сохраняет воспоминания."
   },
   "memoryModeReadOnlyDescription": {
-    "message": "Память только для чтения: Anda Brain читает прежние воспоминания, не сохраняя новые. Выключите её, чтобы начать беседу без памяти."
+    "message": "Память только для чтения: Anda Brain читает прежние воспоминания, не сохраняя новые."
   },
   "memoryModeEnable": {
     "message": "Включить память"
@@ -296,14 +296,8 @@
   "memoryModeDisable": {
     "message": "Выключить память"
   },
-  "memoryModeEnabled": {
-    "message": "Память включена"
-  },
-  "memoryModeDisabled": {
-    "message": "Память выключена"
-  },
-  "memoryModeStartWithMessage": {
-    "message": "Прежде чем использовать другие команды, отправьте сообщение или /new с сообщением, чтобы начать беседу с выбранным режимом памяти."
+  "memoryModeLockedHint": {
+    "message": "Начните новый чат или отправьте /new, чтобы изменить режим памяти."
   },
   "approvalModeRequestApprovalLabel": {
     "message": "Запрашивать одобрение"

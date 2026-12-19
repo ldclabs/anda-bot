@@ -655,15 +655,16 @@ describe('Channel live approval mode', () => {
         await vi.waitFor(() => expect(updates).toHaveLength(2))
 
         await channel.sendPrompt('/new', [])
+        expect(channel.canChangeMemoryMode).toBe(true)
         channel.setMemoryMode('off')
-        expect(channel.memoryModeChangePending).toBe(true)
+        expect(channel.memoryMode).toBe('off')
         release()
         await first
 
         expect(channel.conversationId).toBe(0)
         expect(channel.messageGroups).toEqual([])
         expect(channel.memoryMode).toBe('off')
-        expect(channel.memoryModeChangePending).toBe(true)
+        expect(channel.canChangeMemoryMode).toBe(true)
         expect(backend.statusUpdates).not.toContain('approval mode update failed')
         expect(finish).toHaveBeenCalledWith(true)
       } finally {
@@ -743,6 +744,7 @@ describe('Channel memory mode', () => {
       try {
         await vi.waitFor(() => expect(restoring).toBe(true))
         expect(channel.conversationId).toBe(0)
+        expect(channel.canChangeMemoryMode).toBe(false)
         await channel.sendPrompt(prompt, [])
         expect(agentRun).toHaveBeenCalledWith(expect.objectContaining({ prompt }))
         expect(channel.memoryMode).toBe(mode)
@@ -754,12 +756,16 @@ describe('Channel memory mode', () => {
     }
   )
 
-  it('defaults to enabled and leaves implicit creation to the daemon policy', async () => {
+  it('defaults to enabled, lets a fresh chat toggle without /new, and leaves implicit creation to the daemon', async () => {
     const agentRun = vi.fn(async () => ({ content: '', usage: conversation().usage }))
     const backend = createBackend({ agentRun })
     const channel = new Channel('browser:test', backend.api)
     try {
       expect(channel.memoryMode).toBe('standard')
+      expect(channel.canChangeMemoryMode).toBe(true)
+      // Toggling off and back on in a fresh chat leaves no implicit /new prefix or override.
+      channel.setMemoryMode('off')
+      channel.setMemoryMode('standard')
       await channel.sendPrompt('hello', [])
       expect(agentRun).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -773,7 +779,7 @@ describe('Channel memory mode', () => {
   })
 
   it.each(['standard', 'no_store', 'off'] as const)(
-    'restores the persisted %s policy without changing it on a follow-up',
+    'restores the persisted %s policy, locks the switch, and never prepends /new on follow-ups',
     async (mode) => {
       const saved = conversation({ status: 'completed', extra: { memory_policy: { mode } } })
       const agentRun = vi.fn(async (_input: AgentInput) => ({
@@ -790,7 +796,9 @@ describe('Channel memory mode', () => {
       try {
         await channel.init()
         expect(channel.memoryMode).toBe(mode)
-        expect(channel.memoryModeChangePending).toBe(false)
+        expect(channel.canChangeMemoryMode).toBe(false)
+        channel.setMemoryMode(mode === 'off' ? 'standard' : 'off')
+        expect(channel.memoryMode).toBe(mode)
         await channel.sendPrompt('continue', [])
         const input = agentRun.mock.calls[0]?.[0] as AgentInput | undefined
         expect(input?.prompt).toBe('continue')
@@ -803,51 +811,70 @@ describe('Channel memory mode', () => {
   )
 
   it.each([false, true])(
-    'starts a new conversation for both toggle directions (native transport: %s)',
+    'applies memory mode in a fresh chat and after bare /new without prepending /new (native transport: %s)',
     async (native) => {
-      const old = conversation({ status: 'completed' })
       const inputs: AgentInput[] = []
-      const backend = createBackend({ conversations: [old], sourceState: { c: old._id } })
+      let nextId = 5
+      const backend = createBackend({})
       backend.agentRun = async (input) => {
         inputs.push(input)
-        const id = old._id + inputs.length
+        if (input.prompt.trim() === '/new') {
+          const detachedId = nextId - 1
+          backend.sourceState = { c: detachedId, s: 'cancelled', f: true }
+          return { content: '', usage: conversation().usage, conversation: detachedId }
+        }
+        const id = nextId++
+        const mode = input.meta?.memory_mode || 'standard'
         backend.conversations.set(
           id,
           conversation({
             _id: id,
             status: 'completed',
-            extra: { memory_policy: { mode: input.meta?.memory_mode } }
+            extra: { memory_policy: { mode } }
           })
         )
-        return { content: '', usage: old.usage, conversation: id }
+        backend.sourceState = { c: id, s: 'completed' }
+        return { content: '', usage: conversation().usage, conversation: id }
       }
       if (native)
         backend.api.agentRun = async (input) => ({ output: await backend.agentRun(input) })
       const channel = new Channel('browser:test', backend.api)
       try {
-        await channel.init()
-        for (const mode of ['off', 'standard'] as const) {
-          channel.setMemoryMode(mode)
-          expect(channel.memoryMode).toBe(mode)
-          expect(channel.memoryModeChangePending).toBe(true)
-          await channel.sendPrompt('next message', [])
-          expect(inputs.at(-1)).toMatchObject({
-            prompt: '/new next message',
-            meta: { memory_mode: mode, source: 'browser:test' }
-          })
-          expect(channel.memoryMode).toBe(mode)
-          expect(channel.memoryModeChangePending).toBe(false)
-          expect(channel.conversationId).not.toBe(old._id)
-        }
-        expect(backend.conversations.get(old._id)).toBe(old)
+        expect(channel.canChangeMemoryMode).toBe(true)
+        channel.setMemoryMode('off')
+        await channel.sendPrompt('private first message', [])
+        expect(inputs.at(-1)).toMatchObject({
+          prompt: 'private first message',
+          meta: { memory_mode: 'off', source: 'browser:test' }
+        })
+        expect(channel.memoryMode).toBe('off')
+        expect(channel.canChangeMemoryMode).toBe(false)
+
+        // Existing conversation locks the switch; manual bare /new unlocks it.
+        channel.setMemoryMode('standard')
+        expect(channel.memoryMode).toBe('off')
+        await channel.sendPrompt('/new', [])
+        expect(channel.conversationId).toBe(0)
+        expect(channel.canChangeMemoryMode).toBe(true)
+        // Re-syncing while the source is marked fresh keeps the chat empty and unlocked.
+        await channel.init({ force: true })
+        expect(channel.conversationId).toBe(0)
+        expect(channel.canChangeMemoryMode).toBe(true)
+
+        channel.setMemoryMode('standard')
+        await channel.sendPrompt('back to standard', [])
+        expect(inputs.at(-1)?.prompt).toBe('back to standard')
+        expect(inputs.at(-1)?.meta?.memory_mode).toBeUndefined()
+        expect(channel.memoryMode).toBe('standard')
+        expect(channel.canChangeMemoryMode).toBe(false)
       } finally {
         channel.destroy()
       }
     }
   )
 
-  it('keeps a pending policy across a failed delivery and a bare /new', async () => {
-    const old = conversation({ status: 'completed' })
+  it('keeps an off memory selection across failed delivery and bare /new without prepending /new', async () => {
+    const old = conversation({ status: 'completed', extra: { memory_policy: { mode: 'off' } } })
     const next = conversation({
       _id: 6,
       status: 'completed',
@@ -860,18 +887,17 @@ describe('Channel memory mode', () => {
       .mockResolvedValueOnce({ content: '', usage: next.usage, conversation: next._id })
     const backend = createBackend({
       conversations: [old, next],
-      sourceState: { c: old._id },
+      sourceState: { c: 0 },
       agentRun
     })
     const channel = new Channel('browser:test', backend.api)
     try {
-      await channel.init()
       channel.setMemoryMode('off')
       await expect(channel.sendPrompt('private message', [])).rejects.toThrow('daemon unreachable')
       expect(channel.memoryMode).toBe('off')
-      expect(channel.memoryModeChangePending).toBe(true)
+      expect(channel.canChangeMemoryMode).toBe(true)
       await channel.sendPrompt('/new', [])
-      expect(channel.memoryModeChangePending).toBe(true)
+      expect(channel.canChangeMemoryMode).toBe(true)
       expect(channel.conversationId).toBe(0)
       const attachment = {
         id: 'file',
@@ -880,19 +906,55 @@ describe('Channel memory mode', () => {
       }
       await channel.sendPrompt('', [attachment])
       expect(agentRun.mock.calls[2]?.[0]).toMatchObject({
-        prompt: '/new ',
+        prompt: '',
         resources: [attachment.resource],
         meta: { memory_mode: 'off' }
       })
       expect(channel.memoryMode).toBe('off')
-      expect(channel.memoryModeChangePending).toBe(false)
+      expect(channel.canChangeMemoryMode).toBe(false)
     } finally {
       channel.destroy()
     }
   })
 
-  it('can cancel a pending change and keeps session controls on the current conversation', async () => {
-    const saved = conversation({ status: 'completed' })
+  it.each(['cancelled', 'failed'] as const)(
+    'never prepends /new when continuing after a %s conversation',
+    async (interruptedStatus) => {
+      const interrupted = conversation({
+        status: interruptedStatus,
+        failed_reason: interruptedStatus === 'failed' ? 'interrupted' : undefined,
+        extra: { memory_policy: { mode: 'off' } }
+      })
+      const agentRun = vi.fn(async (_input: AgentInput) => ({
+        content: '',
+        usage: interrupted.usage,
+        conversation: interrupted._id
+      }))
+      const backend = createBackend({
+        conversations: [interrupted],
+        sourceState: { c: interrupted._id, s: interruptedStatus },
+        agentRun
+      })
+      const channel = new Channel('browser:test', backend.api)
+      try {
+        await channel.init()
+        expect(channel.canChangeMemoryMode).toBe(false)
+        await channel.sendPrompt('继续', [])
+        expect(agentRun).toHaveBeenCalledWith(
+          expect.objectContaining({
+            prompt: '继续',
+            meta: expect.objectContaining({ conversation: interrupted._id })
+          })
+        )
+        expect(agentRun.mock.calls[0]?.[0]?.meta?.memory_mode).toBeUndefined()
+      } finally {
+        channel.destroy()
+      }
+    }
+  )
+
+  it('keeps session controls on the current conversation without sending memory_mode', async () => {
+    const saved = conversation({ status: 'working' })
     const agentRun = vi.fn(async (_input: AgentInput) => ({
       content: '',
       usage: saved.usage,
@@ -900,24 +962,12 @@ describe('Channel memory mode', () => {
     }))
     const backend = createBackend({
       conversations: [saved],
-      sourceState: { c: saved._id },
+      sourceState: { c: saved._id, s: 'working' },
       agentRun
     })
     const channel = new Channel('browser:test', backend.api)
     try {
       await channel.init()
-      channel.setMemoryMode('off')
-      for (const command of [
-        '/goal plan',
-        '/skill example',
-        '/side question',
-        '/steer correction',
-        '/ping',
-        '$example use this skill'
-      ]) {
-        await expect(channel.sendPrompt(command, [])).rejects.toThrow()
-      }
-      expect(agentRun).not.toHaveBeenCalled()
       for (const command of ['/stop', '/cancel']) {
         await channel.sendPrompt(command, [])
         expect(agentRun).toHaveBeenLastCalledWith(
@@ -926,41 +976,40 @@ describe('Channel memory mode', () => {
             meta: expect.objectContaining({ conversation: saved._id })
           })
         )
-        expect(channel.memoryModeChangePending).toBe(true)
+        expect(agentRun.mock.calls.at(-1)?.[0]?.meta?.memory_mode).toBeUndefined()
       }
-      channel.setMemoryMode('standard')
-      expect(channel.memoryModeChangePending).toBe(false)
-      await channel.sendPrompt('continue', [])
-      expect(agentRun).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: 'continue' }))
     } finally {
       channel.destroy()
     }
   })
 
-  it.each(['/tmp/project please inspect this folder', '/loop check the build every hour'])(
-    'preserves ordinary slash-prefixed text when switching memory: %s',
-    async (prompt) => {
-      const agentRun = vi.fn(async (_input: AgentInput) => ({
-        content: '',
-        usage: conversation().usage
-      }))
-      const channel = new Channel('browser:test', createBackend({ agentRun }).api)
-      try {
-        channel.setMemoryMode('off')
-        await channel.sendPrompt(prompt, [])
-        expect(agentRun).toHaveBeenCalledWith(
-          expect.objectContaining({
-            prompt: `/new ${prompt}`,
-            meta: expect.objectContaining({ memory_mode: 'off' })
-          })
-        )
-      } finally {
-        channel.destroy()
-      }
+  it.each([
+    '/goal plan',
+    '/skill example run',
+    '$example use this skill',
+    '/tmp/project please inspect this folder',
+    '/loop check the build every hour'
+  ])('sends slash and skill prompts verbatim when memory is off in a fresh chat: %s', async (prompt) => {
+    const agentRun = vi.fn(async (_input: AgentInput) => ({
+      content: '',
+      usage: conversation().usage
+    }))
+    const channel = new Channel('browser:test', createBackend({ agentRun }).api)
+    try {
+      channel.setMemoryMode('off')
+      await channel.sendPrompt(prompt, [])
+      expect(agentRun).toHaveBeenCalledWith(
+        expect.objectContaining({
+          prompt,
+          meta: expect.objectContaining({ memory_mode: 'off' })
+        })
+      )
+    } finally {
+      channel.destroy()
     }
-  )
+  })
 
-  it('does not turn a concurrent ordinary send into a second /new request', async () => {
+  it('does not send a concurrent ordinary message while the first is in flight', async () => {
     let finish!: (output: AgentOutput) => void
     const agentRun = vi.fn(
       (_input: AgentInput) =>
@@ -973,6 +1022,7 @@ describe('Channel memory mode', () => {
       channel.setMemoryMode('off')
       const first = channel.sendPrompt('first', [])
       await vi.waitFor(() => expect(agentRun).toHaveBeenCalledTimes(1))
+      expect(agentRun.mock.calls[0]?.[0]?.prompt).toBe('first')
       expect(await channel.sendPrompt('second', [])).toBeNull()
       expect(agentRun).toHaveBeenCalledTimes(1)
       finish({ content: '', usage: conversation().usage })

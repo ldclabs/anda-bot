@@ -535,7 +535,7 @@ async fn initialize_voice_cursor(
         let output = client.tool_call::<_, ToolResponse>(&input).await?;
         let state: crate::engine::SourceState = gateway::tool_result(output.output)
             .map_err(|err| format!("voice source state unavailable: {err}"))?;
-        conversation_id = state.conv_id;
+        conversation_id = if state.fresh { 0 } else { state.conv_id };
     }
     if conversation_id == 0 {
         return Ok(VoiceConversationCursor::default());

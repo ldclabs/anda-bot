@@ -24,7 +24,7 @@ pub enum AgentCommand {
 #[derive(Args)]
 #[command(group(ArgGroup::new("prompt_source").required(true).args(["prompt", "prompt_file"])))]
 pub struct AgentRunCommand {
-    /// Start a fresh conversation with this Brain policy (not incognito).
+    /// Brain memory policy for a new conversation (not incognito; requires a new conversation or `/new`).
     #[arg(long, value_enum)]
     memory_mode: Option<crate::engine::MemoryMode>,
     /// Agent name. Empty value uses the default agent.
@@ -71,7 +71,7 @@ pub async fn run(client: &gateway::Client, cmd: AgentCommand) -> Result<(), BoxE
 }
 
 async fn run_once(client: &gateway::Client, cmd: AgentRunCommand) -> Result<(), BoxError> {
-    let mut prompt = read_prompt(cmd.prompt.as_deref(), cmd.prompt_file.as_ref()).await?;
+    let prompt = read_prompt(cmd.prompt.as_deref(), cmd.prompt_file.as_ref()).await?;
     let workspace = cmd
         .workspace
         .as_deref()
@@ -85,7 +85,6 @@ async fn run_once(client: &gateway::Client, cmd: AgentRunCommand) -> Result<(), 
         }
         meta.extra
             .insert("memory_mode".into(), serde_json::to_value(mode)?);
-        prompt = format!("/new {prompt}");
     }
     apply_agent_meta_defaults(&mut meta, workspace.as_deref(), cmd.session_id.as_deref());
 
@@ -600,6 +599,78 @@ mod tests {
 
         let written = std::fs::read_to_string(output_path).unwrap();
         assert!(written.contains("final answer 1"));
+    }
+
+    #[tokio::test]
+    async fn run_once_passes_memory_mode_without_prepending_new() {
+        let captured = Arc::new(std::sync::Mutex::new(None::<AgentInput>));
+        let captured_for_route = captured.clone();
+        let app = Router::new().route(
+            "/engine/default",
+            routing::post(
+                move |axum::Json(request): axum::Json<anda_core::http::RPCRequest>| {
+                    let captured = captured_for_route.clone();
+                    async move {
+                        let payload = if request.method == "agent_run" {
+                            let (input,): (AgentInput,) =
+                                serde_json::from_slice(&request.params).unwrap();
+                            *captured.lock().unwrap() = Some(input);
+                            serde_json::to_vec(&AgentOutput {
+                                conversation: Some(1),
+                                ..Default::default()
+                            })
+                            .unwrap()
+                        } else {
+                            let conversation =
+                                finished_conversation(1, ConversationStatus::Completed);
+                            let (input,): (ToolInput<serde_json::Value>,) =
+                                serde_json::from_slice(&request.params).unwrap();
+                            let result = if input.args["type"] == "GetConversationDelta" {
+                                serde_json::to_value(conversation.into_delta(0, 0)).unwrap()
+                            } else {
+                                serde_json::to_value(conversation).unwrap()
+                            };
+                            serde_json::to_vec(&anda_core::ToolOutput::new(ToolResponse::Ok {
+                                result,
+                                next_cursor: None,
+                            }))
+                            .unwrap()
+                        };
+                        let rpc: anda_core::http::RPCResponse = Ok(ByteBufB64(payload));
+                        axum::Json(serde_json::to_value(rpc).unwrap())
+                    }
+                },
+            ),
+        );
+        let client = gateway::Client::new(
+            crate::test_support::spawn_http_mock(app).await,
+            String::new(),
+        );
+
+        run_once(
+            &client,
+            AgentRunCommand {
+                memory_mode: Some(crate::engine::MemoryMode::Off),
+                name: String::new(),
+                prompt: Some("keep it plain".to_string()),
+                prompt_file: None,
+                workspace: None,
+                session_id: Some("fresh-session".to_string()),
+                meta: None,
+                output_json: None,
+                wait_timeout_secs: 5,
+                poll_interval_ms: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+        let input = captured.lock().unwrap().take().unwrap();
+        assert_eq!(input.prompt, "keep it plain");
+        assert_eq!(
+            input.meta.unwrap().extra.get("memory_mode"),
+            Some(&json!("off"))
+        );
     }
 
     #[tokio::test]

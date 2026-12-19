@@ -555,7 +555,7 @@ impl ChatSession {
             .tool_call_with_timeout::<_, ToolResponse>(&input, CONVERSATION_FETCH_TIMEOUT)
             .await?;
         let state: SourceState = tool_result(output.output)?;
-        if state.conv_id == 0 {
+        if state.conv_id == 0 || state.fresh {
             return Ok(false);
         }
 
