@@ -132,50 +132,102 @@ pub(super) fn conversation_chat_history(conversation: &Conversation) -> Vec<Mess
 }
 
 fn remove_unanswered_tool_calls(messages: &mut Vec<Message>) {
-    let mut pending: Vec<(usize, usize, String, Option<String>)> = Vec::new();
+    merge_consecutive_tool_messages(messages);
 
-    for (message_idx, message) in messages.iter().enumerate() {
-        for (part_idx, part) in message.content.iter().enumerate() {
-            match part {
-                ContentPart::ToolCall { name, call_id, .. } => {
-                    pending.push((message_idx, part_idx, name.clone(), call_id.clone()));
-                }
-                ContentPart::ToolOutput { name, call_id, .. } => {
-                    if let Some(pos) =
-                        pending.iter().position(|(_, _, pending_name, pending_id)| {
-                            tool_call_matches_output(
-                                pending_name,
-                                pending_id.as_deref(),
-                                name,
-                                call_id.as_deref(),
+    let mut paired = std::collections::HashSet::<(usize, usize)>::new();
+    for message_idx in 0..messages.len() {
+        if !is_assistant_role(&messages[message_idx].role) {
+            continue;
+        }
+        let next_idx = message_idx + 1;
+        if next_idx >= messages.len() || is_assistant_role(&messages[next_idx].role) {
+            continue;
+        }
+        let mut used_outputs = vec![false; messages[next_idx].content.len()];
+        for (part_idx, part) in messages[message_idx].content.iter().enumerate() {
+            let ContentPart::ToolCall { name, call_id, .. } = part else {
+                continue;
+            };
+            if let Some(output_idx) =
+                messages[next_idx]
+                    .content
+                    .iter()
+                    .enumerate()
+                    .position(|(idx, next_part)| {
+                        !used_outputs[idx]
+                            && matches!(
+                                next_part,
+                                ContentPart::ToolOutput {
+                                    name: output_name,
+                                    call_id: output_call_id,
+                                    ..
+                                } if tool_call_matches_output(
+                                    name,
+                                    call_id.as_deref(),
+                                    output_name,
+                                    output_call_id.as_deref(),
+                                )
                             )
-                        })
-                    {
-                        pending.remove(pos);
-                    }
-                }
-                _ => {}
+                    })
+            {
+                used_outputs[output_idx] = true;
+                paired.insert((message_idx, part_idx));
+                paired.insert((next_idx, output_idx));
             }
         }
     }
 
-    if pending.is_empty() {
-        return;
-    }
-
-    let unanswered = pending
-        .into_iter()
-        .map(|(message_idx, part_idx, _, _)| (message_idx, part_idx))
-        .collect::<std::collections::HashSet<_>>();
     for (message_idx, message) in messages.iter_mut().enumerate() {
+        let mut removed_tool_call = false;
         let mut part_idx = 0;
-        message.content.retain(|_| {
-            let keep = !unanswered.contains(&(message_idx, part_idx));
+        message.content.retain(|part| {
+            let keep = match part {
+                ContentPart::ToolCall { .. } => {
+                    let keep = paired.contains(&(message_idx, part_idx));
+                    removed_tool_call |= !keep;
+                    keep
+                }
+                ContentPart::ToolOutput { .. } => paired.contains(&(message_idx, part_idx)),
+                _ => true,
+            };
             part_idx += 1;
             keep
         });
+        // Dropping an unanswered tool call can leave an assistant message with
+        // only unsigned reasoning text, which Anthropic omits into an empty
+        // content array and rejects.
+        if removed_tool_call
+            && message
+                .content
+                .iter()
+                .all(|part| matches!(part, ContentPart::Reasoning { .. }))
+        {
+            message.content.clear();
+        }
     }
     messages.retain(|message| !message.content.is_empty());
+}
+
+fn merge_consecutive_tool_messages(messages: &mut Vec<Message>) {
+    let mut merged: Vec<Message> = Vec::with_capacity(messages.len());
+    for mut message in messages.drain(..) {
+        if message.role == "tool"
+            && let Some(previous) = merged.last_mut()
+            && previous.role == "tool"
+        {
+            previous.content.append(&mut message.content);
+            if message.timestamp.is_some() {
+                previous.timestamp = message.timestamp;
+            }
+        } else {
+            merged.push(message);
+        }
+    }
+    *messages = merged;
+}
+
+fn is_assistant_role(role: &str) -> bool {
+    matches!(role, "assistant" | "model")
 }
 
 fn tool_call_matches_output(
@@ -530,6 +582,119 @@ mod tests {
         assert_eq!(messages[1].text().as_deref(), Some("I will inspect it."));
         assert!(messages[1].tool_calls().is_empty());
         assert_eq!(messages[2].role, "user");
+    }
+
+    #[test]
+    fn conversation_chat_history_enforces_adjacent_tool_pairs_and_drops_orphans() {
+        use anda_core::ContentPart;
+
+        let conversation = Conversation {
+            _id: 13,
+            messages: vec![
+                json!(Message {
+                    role: "user".to_string(),
+                    content: vec![ContentPart::Text {
+                        text: "start".to_string()
+                    }],
+                    ..Default::default()
+                }),
+                // Action card between ToolCall and ToolOutput is filtered out,
+                // and consecutive tool messages are merged so both results sit
+                // in the single message immediately after the assistant turn.
+                json!(Message {
+                    role: "assistant".to_string(),
+                    content: vec![
+                        ContentPart::ToolCall {
+                            name: "first".to_string(),
+                            args: json!({}),
+                            call_id: Some("call_1".to_string()),
+                        },
+                        ContentPart::ToolCall {
+                            name: "second".to_string(),
+                            args: json!({}),
+                            call_id: Some("call_2".to_string()),
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                json!({
+                    "role": "assistant",
+                    "name": "$action",
+                    "content": [{
+                        "type": "Action",
+                        "name": "anda.tool_approval",
+                        "payload": {"id": "act_1", "status": "approved"}
+                    }]
+                }),
+                json!(Message {
+                    role: "tool".to_string(),
+                    content: vec![ContentPart::ToolOutput {
+                        name: "first".to_string(),
+                        output: json!("ok-1"),
+                        is_error: None,
+                        call_id: Some("call_1".to_string()),
+                        remote_id: None,
+                    }],
+                    ..Default::default()
+                }),
+                json!(Message {
+                    role: "tool".to_string(),
+                    content: vec![ContentPart::ToolOutput {
+                        name: "second".to_string(),
+                        output: json!("ok-2"),
+                        is_error: None,
+                        call_id: Some("call_2".to_string()),
+                        remote_id: None,
+                    }],
+                    ..Default::default()
+                }),
+                // Non-adjacent ToolCall / ToolOutput separated by a user
+                // message must not survive as dangling tool_use / tool_result;
+                // a reasoning-only remnant is dropped as well.
+                json!(Message {
+                    role: "assistant".to_string(),
+                    content: vec![
+                        ContentPart::Reasoning {
+                            text: "thinking".to_string(),
+                        },
+                        ContentPart::ToolCall {
+                            name: "separated".to_string(),
+                            args: json!({}),
+                            call_id: Some("call_3".to_string()),
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                json!(Message {
+                    role: "user".to_string(),
+                    content: vec![ContentPart::Text {
+                        text: "intervening".to_string(),
+                    }],
+                    ..Default::default()
+                }),
+                json!(Message {
+                    role: "tool".to_string(),
+                    content: vec![ContentPart::ToolOutput {
+                        name: "separated".to_string(),
+                        output: json!("late"),
+                        is_error: None,
+                        call_id: Some("call_3".to_string()),
+                        remote_id: None,
+                    }],
+                    ..Default::default()
+                }),
+            ],
+            ..Default::default()
+        };
+
+        let messages = conversation_chat_history(&conversation);
+
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0].text().as_deref(), Some("start"));
+        assert_eq!(messages[1].tool_calls().len(), 2);
+        assert_eq!(messages[2].role, "tool");
+        assert_eq!(messages[2].content.len(), 2);
+        assert_eq!(messages[3].text().as_deref(), Some("intervening"));
     }
 
     #[test]

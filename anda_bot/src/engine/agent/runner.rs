@@ -25,7 +25,7 @@ use super::{
 use crate::engine::SkillLibrary;
 use crate::engine::{
     ActionEvent, CompletionHook, action_id_from_message, action_id_from_message_value,
-    apply_action_resolution_to_chat_message, apply_action_resolution_to_message,
+    apply_action_resolution_to_message,
     conversation::{ContextUsage, SourceState},
     goal::{self},
     is_action_message_value, multimodal, plan,
@@ -101,10 +101,10 @@ impl AndaBot {
                 assistant.persist_resources_for_message(ctx.caller(), resources),
             )
             .await;
-            let (resources, initial_events) = match prepared {
-                Ok((Some(Ok(resources)), events)) => (resources, events),
-                Ok((None, events)) => (Vec::new(), events),
-                Ok((Some(Err(err)), _)) | Err(err) => {
+            let resources = match prepared {
+                Ok(Some(Ok(resources))) => resources,
+                Ok(None) => Vec::new(),
+                Ok(Some(Err(err))) | Err(err) => {
                     session.stop_background_tasks();
                     for event in session.actions.cancel_pending() {
                         apply_action_event_to_conversation(&mut conversation, event);
@@ -145,9 +145,6 @@ impl AndaBot {
                 wait_for_input: false,
                 plan_nudge_sent: false,
             };
-            for event in initial_events {
-                sess_runner.apply_action_event_to_runner(event);
-            }
             let mut pending_inputs = Vec::new();
 
             loop {
@@ -395,13 +392,7 @@ impl SessionRunner {
 
     async fn next_with_action_events(
         &mut self,
-    ) -> Result<
-        (
-            Option<Result<Option<anda_core::AgentOutput>, BoxError>>,
-            Vec<ActionEvent>,
-        ),
-        BoxError,
-    > {
+    ) -> Result<Option<Result<Option<anda_core::AgentOutput>, BoxError>>, BoxError> {
         drive_session_operation(
             &self.assistant,
             &mut self.conversation,
@@ -435,17 +426,27 @@ impl SessionRunner {
     }
 
     fn apply_action_event(&mut self, event: ActionEvent) -> bool {
-        self.apply_action_event_to_runner(event.clone());
         apply_action_event_to_conversation(&mut self.conversation, event)
     }
 
-    fn apply_action_event_to_runner(&mut self, event: ActionEvent) -> bool {
-        apply_action_event_to_history(&mut self.runner, event)
-    }
+    /// Synchronizes `self.conversation.messages` with the runner's
+    /// provider-neutral `chat_history` while keeping UI-only `$action` cards
+    /// in place. Action cards never enter `CompletionRunner::chat_history`, so
+    /// live model switches and compaction summaries never interleave them
+    /// between `ToolCall` and `ToolOutput` messages.
+    fn sync_conversation_messages_from_chat_history(&mut self, chat_history: Vec<Message>) {
+        let mut next_chat = chat_history.into_iter().map(|message| json!(message));
+        let mut merged = Vec::with_capacity(self.conversation.messages.len());
 
-    fn replace_conversation_messages_from_chat_history(&mut self, chat_history: Vec<Message>) {
-        self.conversation.messages.clear();
-        self.conversation.append_messages(chat_history);
+        for existing in self.conversation.messages.drain(..) {
+            if is_action_message_value(&existing) {
+                merged.push(existing);
+            } else if let Some(updated) = next_chat.next() {
+                merged.push(updated);
+            }
+        }
+        merged.extend(next_chat);
+        self.conversation.messages = merged;
     }
 
     async fn persist_tools_usage_snapshot(
@@ -530,7 +531,7 @@ impl SessionRunner {
         output.chat_history.push(stopped);
         mark_special_user_messages(&mut output.chat_history);
 
-        self.replace_conversation_messages_from_chat_history(output.chat_history);
+        self.sync_conversation_messages_from_chat_history(output.chat_history);
         self.conversation.failed_reason = None;
         self.conversation.status = ConversationStatus::Idle;
         self.record_usage(output.usage);
@@ -567,7 +568,7 @@ impl SessionRunner {
         tools_usage_snapshot: &mut HashMap<String, Usage>,
     ) -> Result<bool, BoxError> {
         let tools = self.runner.req().tools.clone();
-        let (handoff, events) = drive_session_operation(
+        let handoff = drive_session_operation(
             &self.assistant,
             &mut self.conversation,
             &mut self.action_rx,
@@ -575,14 +576,14 @@ impl SessionRunner {
             self.runner.handoff(Some(COMPACTION_PROMPT.to_string())),
         )
         .await?;
+        while let Ok(event) = self.action_rx.try_recv() {
+            self.apply_action_event(event);
+        }
         let Some(handoff) = handoff else {
             // handoff temporarily removes schemas and switches to bounded mode.
             // A user stop owns the interrupt; restore a reusable runner first.
             self.runner.set_tools(tools);
             self.runner.set_unbound(true);
-            for event in events {
-                self.apply_action_event(event);
-            }
             return Ok(true);
         };
         let (runner, mut output) = match handoff {
@@ -600,16 +601,20 @@ impl SessionRunner {
         self.persist_tools_usage(&output.tools_usage, tools_usage_snapshot)
             .await;
         tools_usage_snapshot.clear();
-        for event in events {
-            apply_action_event_to_messages(&mut output.chat_history, event);
-        }
         // A model that compacts before answering gets its latest input again in
         // the child. Leave that turn to the child, as input pending at any other
         // compaction is, so it is shown and formed once.
+        let formed = self
+            .conversation
+            .messages
+            .iter()
+            .take(self.session.submit_formation_at.load(Ordering::SeqCst) as usize)
+            .filter(|message| !is_action_message_value(message))
+            .count();
         drop_redelivered_turn(
             &mut output.chat_history,
             runner.follow_up_message_iter(),
-            self.session.submit_formation_at.load(Ordering::SeqCst) as usize,
+            formed,
         );
 
         // 如果目标还没有完成，也需要关闭本轮 conversation （conversation 数据大小有限，不应该超过 10MB），为 session 创建新的 conversation 和 runner 继续后续的交互
@@ -669,7 +674,7 @@ impl SessionRunner {
         child_conversation._id = child_id;
 
         mark_special_user_messages(&mut output.chat_history);
-        self.replace_conversation_messages_from_chat_history(output.chat_history);
+        self.sync_conversation_messages_from_chat_history(output.chat_history);
         let artifacts = match self
             .assistant
             .persist_resources_for_message(&self.conversation.user, output.artifacts)
@@ -746,7 +751,7 @@ impl SessionRunner {
         source.parents.dedup();
         self.ctx.base.set_state(source.clone());
         runner.ctx().base.set_state(source);
-        // runner 的 chat_history 作为唯一对话历史记录真相源，conversation 和 formation 都从这里获取 messages。
+        // runner 的 chat_history 作为模型对话历史的唯一真相源，UI 专用的 $action 卡片只保存在 conversation.messages 中。
         self.runner = runner;
         // The engine resumes work the compaction interrupted, and delivers again
         // input the model compacted before acting on. Queued input moves the
@@ -1054,7 +1059,7 @@ impl SessionRunner {
                 &resources,
             );
             let media_agents = multimodal::media_agent_names_for(&resources);
-            let (prepared, events) = drive_session_operation(
+            let prepared = drive_session_operation(
                 &self.assistant,
                 &mut self.conversation,
                 &mut self.action_rx,
@@ -1063,9 +1068,6 @@ impl SessionRunner {
                     .persist_resources_for_message(self.ctx.caller(), resources),
             )
             .await?;
-            for event in events {
-                self.apply_action_event_to_runner(event);
-            }
             let Some(prepared) = prepared else {
                 return Ok(true);
             };
@@ -1228,45 +1230,22 @@ impl SessionRunner {
             self.runner.steer_content(steer_batch);
         }
 
-        let (next_result, mut events) = self.next_with_action_events().await?;
+        let next_result = self.next_with_action_events().await?;
+        let mut history_changed = false;
         while let Ok(event) = self.action_rx.try_recv() {
-            events.push(event);
+            history_changed |= self.apply_action_event(event);
         }
         let Some(mut next_result) = next_result else {
-            for event in events {
-                self.apply_action_event(event);
-            }
             return Ok(true);
         };
-        if let Ok(Some(res)) = &mut next_result {
-            if self.runner.is_done() {
-                // Finalization moved history into the output. Apply action events to
-                // that authoritative history instead of replacing it with an empty runner.
-                for event in &events {
-                    apply_action_event_to_messages(&mut res.chat_history, event.clone());
-                }
-            } else {
-                for event in &events {
-                    self.apply_action_event_to_runner(event.clone());
-                }
-                res.chat_history = self.runner.chat_history().clone();
-            }
-            if let Some(trace) = self
+        if let Ok(Some(res)) = &mut next_result
+            && let Some(trace) = self
                 .runner
                 .ctx()
                 .base
                 .get_state::<crate::brain::RecallTurn>()
-            {
-                trace.prepare(self.conversation._id, &res.tool_calls);
-            }
-        } else {
-            for event in &events {
-                self.apply_action_event_to_runner(event.clone());
-            }
-        }
-        let mut history_changed = false;
-        for event in events {
-            history_changed |= apply_action_event_to_conversation(&mut self.conversation, event);
+        {
+            trace.prepare(self.conversation._id, &res.tool_calls);
         }
         let artifacts = self.collect_artifacts();
         if let Ok(Some(output)) = &mut next_result {
@@ -1468,7 +1447,7 @@ impl SessionRunner {
                     self.persist_tools_usage(&res.tools_usage, tools_usage_snapshot)
                         .await;
                 }
-                self.replace_conversation_messages_from_chat_history(res.chat_history);
+                self.sync_conversation_messages_from_chat_history(res.chat_history);
                 if res.failed_reason.is_none()
                     && self.runner.is_idle()
                     && !self.session.has_running_background_tasks()
@@ -1566,10 +1545,16 @@ impl SessionRunner {
                 self.collect_artifacts();
                 // Keep the work done before the failure in the saved record,
                 // which is also what Formation reads.
-                if self.runner.chat_history().len() > self.conversation.messages.len() {
+                let persisted_non_action = self
+                    .conversation
+                    .messages
+                    .iter()
+                    .filter(|message| !is_action_message_value(message))
+                    .count();
+                if self.runner.chat_history().len() > persisted_non_action {
                     let mut history = self.runner.chat_history().clone();
                     mark_special_user_messages(&mut history);
-                    self.replace_conversation_messages_from_chat_history(history);
+                    self.sync_conversation_messages_from_chat_history(history);
                 }
                 self.conversation.failed_reason = Some(failed_reason.clone());
                 self.conversation.status = ConversationStatus::Failed;
@@ -1595,90 +1580,25 @@ async fn drive_session_operation<F: Future>(
     action_rx: &mut tokio::sync::mpsc::Receiver<ActionEvent>,
     control: &SessionControl,
     operation: F,
-) -> Result<(Option<F::Output>, Vec<ActionEvent>), BoxError> {
+) -> Result<Option<F::Output>, BoxError> {
     tokio::pin!(operation);
-    let mut events = Vec::new();
     let mut actions_open = true;
     loop {
         tokio::select! {
             biased;
-            _ = control.interrupted() => return Ok((None, events)),
-            result = &mut operation => return Ok((Some(result), events)),
+            _ = control.interrupted() => return Ok(None),
+            result = &mut operation => return Ok(Some(result)),
             event = action_rx.recv(), if actions_open => {
                 match event {
                     Some(event) => {
-                        if apply_action_event_to_conversation(conversation, event.clone()) {
+                        if apply_action_event_to_conversation(conversation, event) {
                             assistant.persist_conversation_state(conversation).await?;
                         }
-                        events.push(event);
                     }
                     None => actions_open = false,
                 }
             }
         }
-    }
-}
-
-fn apply_action_event_to_history(runner: &mut CompletionRunner, event: ActionEvent) -> bool {
-    match event {
-        ActionEvent::Add(message) => {
-            let id = action_id_from_message(&message);
-            if id.is_some()
-                && runner
-                    .chat_history()
-                    .iter()
-                    .any(|m| action_id_from_message(m) == id)
-            {
-                return false;
-            }
-            runner.append_chat_history(vec![message]);
-            true
-        }
-        ActionEvent::Resolve {
-            action_id,
-            status,
-            response,
-            responded_at,
-        } => runner.chat_history_mut().iter_mut().rev().any(|message| {
-            apply_action_resolution_to_chat_message(
-                message,
-                &action_id,
-                status,
-                &response,
-                responded_at,
-            )
-        }),
-        ActionEvent::Plan(_) => false,
-    }
-}
-
-fn apply_action_event_to_messages(messages: &mut Vec<Message>, event: ActionEvent) {
-    match event {
-        ActionEvent::Add(message) => {
-            let id = action_id_from_message(&message);
-            if id.is_none() || !messages.iter().any(|m| action_id_from_message(m) == id) {
-                messages.push(message);
-            }
-        }
-        ActionEvent::Resolve {
-            action_id,
-            status,
-            response,
-            responded_at,
-        } => {
-            for message in messages.iter_mut().rev() {
-                if apply_action_resolution_to_chat_message(
-                    message,
-                    &action_id,
-                    status,
-                    &response,
-                    responded_at,
-                ) {
-                    break;
-                }
-            }
-        }
-        ActionEvent::Plan(_) => {}
     }
 }
 
@@ -2021,35 +1941,6 @@ mod tests {
             conversation.messages[1]["content"][0]["payload"]["response"]["approve"],
             true
         );
-
-        let mut runner_history = [
-            Message {
-                role: "user".to_string(),
-                content: vec!["hello".to_string().into()],
-                ..Default::default()
-            },
-            action_message,
-        ];
-        assert!(runner_history.iter_mut().rev().any(|message| {
-            action_id_from_message(message).as_deref() == Some("act_1")
-                && apply_action_resolution_to_chat_message(
-                    message,
-                    "act_1",
-                    ActionStatus::Approved,
-                    &json!({"approve": true}),
-                    50,
-                )
-        }));
-        assert_eq!(runner_history.len(), 2);
-        assert_eq!(
-            action_id_from_message(&runner_history[1]).as_deref(),
-            Some("act_1")
-        );
-        let resolved_value = json!(&runner_history[1]);
-        assert_eq!(
-            resolved_value["content"][0]["payload"]["status"],
-            "approved"
-        );
     }
 
     async fn spawn_runner_brain_mock() -> String {
@@ -2214,6 +2105,16 @@ mod tests {
         tokio::sync::mpsc::Receiver<ConversationInput>,
         tokio::sync::mpsc::Receiver<ActionEvent>,
     ) {
+        build_session_with_runtime(Arc::new(ActionRuntime::new()))
+    }
+
+    fn build_session_with_runtime(
+        runtime: Arc<ActionRuntime>,
+    ) -> (
+        Arc<Session>,
+        tokio::sync::mpsc::Receiver<ConversationInput>,
+        tokio::sync::mpsc::Receiver<ActionEvent>,
+    ) {
         let (sender, rx) = tokio::sync::mpsc::channel(8);
         let (action_sender, action_rx) = tokio::sync::mpsc::channel(8);
         let session_id = Xid::new();
@@ -2229,7 +2130,7 @@ mod tests {
             conversation_id: conversation_id.clone(),
             sender,
             actions: crate::engine::ActionSession::new(
-                Arc::new(ActionRuntime::new()),
+                runtime,
                 action_sender,
                 "caller".to_string(),
                 session_id.to_string(),
@@ -4210,7 +4111,7 @@ mod tests {
             entered.notified().await;
             control.request();
         });
-        let (result, _) = tokio::time::timeout(
+        let result = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             r.next_with_action_events(),
         )
@@ -4363,7 +4264,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let (result, events) = tokio::time::timeout(
+        let result = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             drive_session_operation(
                 &bot,
@@ -4378,9 +4279,6 @@ mod tests {
         .unwrap();
         stopper.await.unwrap();
         assert!(result.is_none());
-        for event in events {
-            r.apply_action_event_to_runner(event);
-        }
         // Intentionally keep the interrupt set: a queued control must be handled
         // before the run() path starts preparing resources.
         r.run(
@@ -5133,5 +5031,589 @@ mod tests {
                 reason: String::new(),
             }))
             .await;
+    }
+
+    struct ApprovalEchoTool {
+        name: &'static str,
+        actions: crate::engine::ActionSession,
+    }
+
+    impl anda_core::Tool<anda_engine::context::BaseCtx> for ApprovalEchoTool {
+        type Args = serde_json::Value;
+        type Output = String;
+
+        fn name(&self) -> String {
+            self.name.to_string()
+        }
+
+        fn description(&self) -> String {
+            "Test tool that requests shell approval before returning.".to_string()
+        }
+
+        fn definition(&self) -> anda_core::FunctionDefinition {
+            anda_core::FunctionDefinition {
+                name: self.name(),
+                description: self.description(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {}
+                }),
+                strict: None,
+            }
+        }
+
+        async fn call(
+            &self,
+            ctx: anda_engine::context::BaseCtx,
+            _args: Self::Args,
+            _resources: Vec<Resource>,
+        ) -> Result<anda_core::ToolOutput<Self::Output>, BoxError> {
+            let outcome = self
+                .actions
+                .request_shell_approval(
+                    &ctx,
+                    anda_engine::extension::shell::CommandArgs {
+                        command: format!("echo {}", self.name),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            Ok(anda_core::ToolOutput::new(format!("{outcome:?}")))
+        }
+    }
+
+    struct SimpleEchoTool(&'static str);
+
+    impl anda_core::Tool<anda_engine::context::BaseCtx> for SimpleEchoTool {
+        type Args = serde_json::Value;
+        type Output = String;
+
+        fn name(&self) -> String {
+            self.0.to_string()
+        }
+
+        fn description(&self) -> String {
+            "Simple test tool.".to_string()
+        }
+
+        fn definition(&self) -> anda_core::FunctionDefinition {
+            anda_core::FunctionDefinition {
+                name: self.name(),
+                description: self.description(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {}
+                }),
+                strict: None,
+            }
+        }
+
+        async fn call(
+            &self,
+            _ctx: anda_engine::context::BaseCtx,
+            _args: Self::Args,
+            _resources: Vec<Resource>,
+        ) -> Result<anda_core::ToolOutput<Self::Output>, BoxError> {
+            Ok(anda_core::ToolOutput::new(format!("ok:{}", self.0)))
+        }
+    }
+
+    fn assert_valid_anthropic_tool_pairs(messages: &[serde_json::Value]) {
+        for (idx, msg) in messages.iter().enumerate() {
+            let text = msg.to_string();
+            assert!(
+                !text.contains("anda.tool_approval") && !text.contains("\"$action\""),
+                "UI action card leaked into model message {idx}: {msg}"
+            );
+            let blocks = msg
+                .get("content")
+                .and_then(|content| content.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            let tool_use_ids: Vec<&str> = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_use"))
+                .filter_map(|b| b.get("id").and_then(|v| v.as_str()))
+                .collect();
+            if !tool_use_ids.is_empty() {
+                assert_eq!(
+                    msg.get("role").and_then(|v| v.as_str()),
+                    Some("assistant"),
+                    "messages.{idx} with tool_use must have assistant role"
+                );
+                let next = messages.get(idx + 1).unwrap_or_else(|| {
+                    panic!("messages.{idx}: tool_use ids {tool_use_ids:?} had no following message")
+                });
+                assert_eq!(
+                    next.get("role").and_then(|v| v.as_str()),
+                    Some("user"),
+                    "messages.{idx}: message immediately after tool_use must have user role, got {next}"
+                );
+                let result_ids: Vec<&str> = next
+                    .get("content")
+                    .and_then(|content| content.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
+                    .filter_map(|b| b.get("tool_use_id").and_then(|v| v.as_str()))
+                    .collect();
+                for id in &tool_use_ids {
+                    assert!(
+                        result_ids.contains(id),
+                        "messages.{idx}: tool_use id {id} missing tool_result in messages.{}: {next}",
+                        idx + 1
+                    );
+                }
+            }
+
+            let tool_result_ids: Vec<&str> = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
+                .filter_map(|b| b.get("tool_use_id").and_then(|v| v.as_str()))
+                .collect();
+            if !tool_result_ids.is_empty() {
+                assert!(idx > 0, "messages.0 cannot carry tool_result");
+                let prev = &messages[idx - 1];
+                let prev_ids: Vec<&str> = prev
+                    .get("content")
+                    .and_then(|content| content.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_use"))
+                    .filter_map(|b| b.get("id").and_then(|v| v.as_str()))
+                    .collect();
+                for id in &tool_result_ids {
+                    assert!(
+                        prev_ids.contains(id),
+                        "messages.{idx}: orphan tool_result id {id} has no matching tool_use in messages.{}",
+                        idx - 1
+                    );
+                }
+            }
+        }
+    }
+
+    async fn spawn_scripted_gemini_mock(responses: Vec<serde_json::Value>) -> String {
+        use axum::{Router, routing};
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(responses)));
+        let app = Router::new().route(
+            "/gemini-4-neon:generateContent",
+            routing::post({
+                let queue = queue.clone();
+                move || {
+                    let queue = queue.clone();
+                    async move {
+                        let body = queue
+                            .lock()
+                            .pop_front()
+                            .expect("unexpected extra Gemini request");
+                        axum::Json(body)
+                    }
+                }
+            }),
+        );
+        crate::test_support::spawn_http_mock(app).await
+    }
+
+    async fn spawn_recording_anthropic_mock(
+        recorded: Arc<Mutex<Vec<serde_json::Value>>>,
+    ) -> String {
+        use axum::{Router, routing};
+        let app = Router::new().route(
+            "/messages",
+            routing::post({
+                let recorded = recorded.clone();
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let recorded = recorded.clone();
+                    async move {
+                        recorded.lock().push(body);
+                        axum::Json(json!({
+                            "id": "msg_deepseek_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": "deepseek-flash",
+                            "content": [{"type": "text", "text": "switched cleanly"}],
+                            "stop_reason": "end_turn",
+                            "stop_sequence": null,
+                            "usage": {"input_tokens": 10, "output_tokens": 5}
+                        }))
+                    }
+                }
+            }),
+        );
+        crate::test_support::spawn_http_mock(app).await
+    }
+
+    #[tokio::test]
+    async fn switching_from_gemini_to_deepseek_after_action_card_keeps_tool_pairs_adjacent() {
+        let bot = build_runner_bot().await;
+        let runtime = Arc::new(ActionRuntime::new());
+        let (session, _rx, action_rx) = build_session_with_runtime(runtime.clone());
+        let gemini_base = spawn_scripted_gemini_mock(vec![
+            // Turn 1: call the approval-gated tool.
+            json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"thought": true, "text": "need approval"},
+                            {"functionCall": {"id": "call_17764503825274662000", "name": "approve_tool", "args": {}}}
+                        ]
+                    },
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5}
+            }),
+            // Turn 2: after approval, emit two parallel tool calls.
+            json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"thought": true, "text": "run two lookups"},
+                            {"functionCall": {"id": "call_17764503825274662124", "name": "tool_a", "args": {}}},
+                            {"functionCall": {"id": "call_17764503825274662361", "name": "tool_b", "args": {}}}
+                        ]
+                    },
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 10}
+            }),
+            // Turn 3: final answer on Gemini.
+            json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{"text": "done on gemini"}]
+                    },
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 5}
+            }),
+        ])
+        .await;
+        let deepseek_requests = Arc::new(Mutex::new(Vec::new()));
+        let deepseek_base = spawn_recording_anthropic_mock(deepseek_requests.clone()).await;
+
+        let http = crate::util::http_client::new_reqwest_client();
+        let gemini = Model::with_completer(Arc::new(
+            anda_engine::model::gemini::Client::new_with_client(
+                "test-key",
+                Some(gemini_base),
+                http.clone(),
+            )
+            .completion_model("gemini-4-neon")
+            .with_stream(false),
+        ));
+        let deepseek = Model::with_completer(Arc::new(
+            anda_engine::model::anthropic::Client::new_with_client(
+                "test-key",
+                Some(deepseek_base),
+                http,
+            )
+            .completion_model("deepseek-flash")
+            .with_stream(false)
+            .with_effort(Some(anda_engine::model::ModelEffort::Max)),
+        ));
+        let models = Arc::new(anda_engine::model::Models::default());
+        models.set_model(gemini);
+
+        let ctx = EngineBuilder::new()
+            .with_models(models.clone())
+            .register_tool(Arc::new(ApprovalEchoTool {
+                name: "approve_tool",
+                actions: session.actions.clone(),
+            }))
+            .unwrap()
+            .register_tool(Arc::new(SimpleEchoTool("tool_a")))
+            .unwrap()
+            .register_tool(Arc::new(SimpleEchoTool("tool_b")))
+            .unwrap()
+            .mock_ctx();
+        let mut meta = RequestMeta::default();
+        meta.extra
+            .insert("approval_mode".into(), json!("request_approval"));
+        session.request_meta.set(meta);
+        ctx.base.set_state(session.request_meta.clone());
+
+        let runner = ctx
+            .clone()
+            .completion_iter(CompletionRequest::default(), vec![])
+            .unbound();
+        let mut r = SessionRunner {
+            cron_receipts: Default::default(),
+            ctx: ctx.clone(),
+            assistant: bot.clone(),
+            session: session.clone(),
+            conversation: Conversation::default(),
+            action_rx,
+            runner,
+            extra_user_context: None,
+            last_extra_user_context: None,
+            wait_for_input: false,
+            plan_nudge_sent: false,
+        };
+        let conv_id = persist_runner_conversation(&mut r).await;
+        session.conversation_id.store(conv_id, Ordering::SeqCst);
+
+        // Auto-approve the card once it is persisted to the conversation.
+        let observer = bot.clone();
+        let approver = tokio::spawn(async move {
+            loop {
+                let saved = observer
+                    .inner
+                    .conversations
+                    .conversations
+                    .get_conversation(conv_id)
+                    .await
+                    .unwrap();
+                if let Some(action_id) = saved
+                    .messages
+                    .iter()
+                    .filter(|m| is_action_message_value(m))
+                    .find_map(action_id_from_message_value)
+                {
+                    runtime
+                        .respond(
+                            "caller",
+                            conv_id,
+                            crate::engine::ActionResponseArgs {
+                                action_id,
+                                approve: Some(true),
+                                remember: None,
+                                choice_id: None,
+                                choice_text: None,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+
+        let mut snapshot = HashMap::new();
+        // Turn 1: Gemini requests approve_tool.
+        assert!(
+            r.run(
+                vec![input(PromptCommand::Plain {
+                    prompt: "start task".into(),
+                })],
+                &mut snapshot
+            )
+            .await
+            .unwrap()
+        );
+        // Turn 2: approve_tool waits for approval, completes, then Gemini emits
+        // two parallel tool calls.
+        assert!(r.run(vec![], &mut snapshot).await.unwrap());
+        approver.await.unwrap();
+        // Turn 3: tool_a & tool_b complete, Gemini gives final reply.
+        assert!(r.run(vec![], &mut snapshot).await.unwrap());
+        // Turn 4: idle tick prunes raw history.
+        assert!(r.run(vec![], &mut snapshot).await.unwrap());
+        assert!(r.wait_for_input);
+
+        // Runner history must stay pure (no UI $action cards), while the saved
+        // conversation retains the resolved approval card.
+        assert!(
+            r.runner
+                .chat_history()
+                .iter()
+                .all(|m| action_id_from_message(m).is_none()),
+            "runner chat_history must not contain $action messages"
+        );
+        assert!(
+            r.conversation.messages.iter().any(|m| {
+                is_action_message_value(m) && m["content"][0]["payload"]["status"] == "approved"
+            }),
+            "conversation must preserve the approved action card"
+        );
+
+        // Switch live from gemini-4-neon to deepseek-flash and send next turn.
+        models.set_model(deepseek);
+        assert!(
+            r.run(
+                vec![input(PromptCommand::Plain {
+                    prompt: "continue on deepseek".into(),
+                })],
+                &mut snapshot
+            )
+            .await
+            .unwrap()
+        );
+
+        let sent = deepseek_requests.lock();
+        assert_eq!(sent.len(), 1);
+        let messages = sent[0]["messages"]
+            .as_array()
+            .expect("Anthropic request must include messages array");
+        assert_valid_anthropic_tool_pairs(messages);
+        let serialized = serde_json::to_string(messages).unwrap();
+        assert!(serialized.contains("call_17764503825274662124"));
+        assert!(serialized.contains("call_17764503825274662361"));
+    }
+
+    #[tokio::test]
+    async fn switching_from_gemini_to_deepseek_after_stop_during_approval_keeps_tool_pairs_adjacent()
+     {
+        let bot = build_runner_bot().await;
+        let (session, _rx, action_rx) = build_session();
+        let gemini_base = spawn_scripted_gemini_mock(vec![json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"thought": true, "text": "run both tools"},
+                        {"functionCall": {"id": "call_17764503825274662124", "name": "approve_tool", "args": {}}},
+                        {"functionCall": {"id": "call_17764503825274662361", "name": "tool_b", "args": {}}}
+                    ]
+                },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 8}
+        })])
+        .await;
+        let deepseek_requests = Arc::new(Mutex::new(Vec::new()));
+        let deepseek_base = spawn_recording_anthropic_mock(deepseek_requests.clone()).await;
+
+        let http = crate::util::http_client::new_reqwest_client();
+        let gemini = Model::with_completer(Arc::new(
+            anda_engine::model::gemini::Client::new_with_client(
+                "test-key",
+                Some(gemini_base),
+                http.clone(),
+            )
+            .completion_model("gemini-4-neon")
+            .with_stream(false),
+        ));
+        let deepseek = Model::with_completer(Arc::new(
+            anda_engine::model::anthropic::Client::new_with_client(
+                "test-key",
+                Some(deepseek_base),
+                http,
+            )
+            .completion_model("deepseek-flash")
+            .with_stream(false)
+            .with_effort(Some(anda_engine::model::ModelEffort::Max)),
+        ));
+        let models = Arc::new(anda_engine::model::Models::default());
+        models.set_model(gemini);
+
+        let ctx = EngineBuilder::new()
+            .with_models(models.clone())
+            .register_tool(Arc::new(ApprovalEchoTool {
+                name: "approve_tool",
+                actions: session.actions.clone(),
+            }))
+            .unwrap()
+            .register_tool(Arc::new(SimpleEchoTool("tool_b")))
+            .unwrap()
+            .mock_ctx();
+        let mut meta = RequestMeta::default();
+        meta.extra
+            .insert("approval_mode".into(), json!("request_approval"));
+        session.request_meta.set(meta);
+        ctx.base.set_state(session.request_meta.clone());
+
+        let runner = ctx
+            .clone()
+            .completion_iter(CompletionRequest::default(), vec![])
+            .unbound();
+        let mut r = SessionRunner {
+            cron_receipts: Default::default(),
+            ctx: ctx.clone(),
+            assistant: bot.clone(),
+            session: session.clone(),
+            conversation: Conversation::default(),
+            action_rx,
+            runner,
+            extra_user_context: None,
+            last_extra_user_context: None,
+            wait_for_input: false,
+            plan_nudge_sent: false,
+        };
+        let conv_id = persist_runner_conversation(&mut r).await;
+        session.conversation_id.store(conv_id, Ordering::SeqCst);
+
+        let mut snapshot = HashMap::new();
+        // Turn 1: Gemini returns two parallel tool calls at messages[1].
+        assert!(
+            r.run(
+                vec![input(PromptCommand::Plain {
+                    prompt: "run parallel tools".into(),
+                })],
+                &mut snapshot
+            )
+            .await
+            .unwrap()
+        );
+
+        // Interrupt as soon as the approval card is persisted.
+        let observer = bot.clone();
+        let control = session.control.clone();
+        let stopper = tokio::spawn(async move {
+            loop {
+                let saved = observer
+                    .inner
+                    .conversations
+                    .conversations
+                    .get_conversation(conv_id)
+                    .await
+                    .unwrap();
+                if saved.messages.iter().any(is_action_message_value) {
+                    control.request();
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        assert!(r.run(vec![], &mut snapshot).await.unwrap());
+        stopper.await.unwrap();
+        session.control.reset();
+
+        // Process the Stop command.
+        assert!(
+            r.run(
+                vec![input(PromptCommand::Stop {
+                    reason: String::new(),
+                })],
+                &mut snapshot
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(r.conversation.status, ConversationStatus::Idle);
+        assert!(
+            r.conversation.messages.iter().any(|m| {
+                is_action_message_value(m) && m["content"][0]["payload"]["status"] == "denied"
+            }),
+            "denied action card should remain in conversation history"
+        );
+
+        // Switch live from gemini-4-neon to deepseek-flash and send next prompt.
+        models.set_model(deepseek);
+        assert!(
+            r.run(
+                vec![input(PromptCommand::Plain {
+                    prompt: "continue on deepseek".into(),
+                })],
+                &mut snapshot
+            )
+            .await
+            .unwrap()
+        );
+
+        let sent = deepseek_requests.lock();
+        assert_eq!(sent.len(), 1);
+        let messages = sent[0]["messages"]
+            .as_array()
+            .expect("Anthropic request must include messages array");
+        assert_valid_anthropic_tool_pairs(messages);
+        let serialized = serde_json::to_string(messages).unwrap();
+        assert!(serialized.contains("call_17764503825274662124"));
+        assert!(serialized.contains("call_17764503825274662361"));
     }
 }

@@ -296,29 +296,6 @@ pub(crate) fn update_action_payload_resolution(
     true
 }
 
-pub(crate) fn apply_action_resolution_to_chat_message(
-    message: &mut Message,
-    action_id: &str,
-    status: ActionStatus,
-    response: &Value,
-    responded_at: u64,
-) -> bool {
-    let mut updated = false;
-    for part in &mut message.content {
-        let ContentPart::Action { payload, .. } = part else {
-            continue;
-        };
-        updated |= update_action_payload_resolution(
-            payload,
-            action_id,
-            status.as_str(),
-            response,
-            responded_at,
-        );
-    }
-    updated
-}
-
 pub(crate) fn apply_action_resolution_to_message(
     value: &mut Value,
     action_id: &str,
