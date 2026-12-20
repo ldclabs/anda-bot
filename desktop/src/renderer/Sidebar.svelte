@@ -189,6 +189,8 @@
 {#snippet row(chat: ChatEntry)}
   {@const rowState = chatState(chat)}
   {@const stateLabel = stateLabels[rowState]}
+  {@const hasLeadingState =
+    rowState === 'approval' || rowState === 'failed' || rowState === 'unread' || chat.pinned}
   <div
     class:active={client.view === 'chat' && client.activeSource === chat.source}
     class:unread={rowState === 'unread' || rowState === 'failed'}
@@ -218,15 +220,17 @@
           : undefined}
         onclick={() => void client.switchChannel(chat.source)}
       >
-        <span class="chat-state" data-state={rowState}>
-          {#if rowState === 'approval'}<ShieldAlert
-              size={13}
-            />{:else if rowState === 'failed'}<AlertCircle
-              size={13}
-            />{:else if rowState === 'unread'}<span class="unread-dot"
-            ></span>{:else if chat.pinned}<Pin size={12} />{/if}
-          {#if stateLabel}<span class="sr-only">{t(stateLabel)}</span>{/if}
-        </span>
+        {#if hasLeadingState}
+          <span class="chat-state" data-state={rowState} aria-hidden="true">
+            {#if rowState === 'approval'}<ShieldAlert
+                size={13}
+              />{:else if rowState === 'failed'}<AlertCircle
+                size={13}
+              />{:else if rowState === 'unread'}<span class="unread-dot"
+              ></span>{:else if chat.pinned}<Pin size={12} />{/if}
+          </span>
+        {/if}
+        {#if stateLabel}<span class="sr-only">{t(stateLabel)}</span>{/if}
         <span class="chat-name">{chat.title}</span>
       </button>
     {/if}
