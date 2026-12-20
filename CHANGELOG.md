@@ -4,14 +4,22 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+## [0.16.6] — 2026-12-20
+
 ### Added
 
-- Desktop and the Chrome side panel support a composer message queue while a run is active. Submitting a follow-up (`Enter` or `Cmd/Ctrl+Enter`) adds it to a per-chat queue above the composer instead of colliding with the running turn, while immediate commands (`/stop`, `/cancel`, `/new`, `/clear`, `/steer`, `/side`, `/btw`) still send right away. Queued items can be edited back into the composer (preserving any current draft), removed, cleared, or sent immediately via `/steer`, and automatically dispatch in order when the active turn completes cleanly (pausing on stop, failure, or pending approvals).
+- Desktop and the Chrome side panel support a composer message queue while a run is active. Submitting a follow-up (`Enter` or `Cmd/Ctrl+Enter`) adds it to a per-chat queue above the composer instead of colliding with the running turn, while immediate commands (`/stop`, `/cancel`, `/new`, `/clear`, `/steer`, `/side`, `/btw`) still send right away. Queued items can be edited back into the composer (preserving any current draft), removed, cleared, or sent immediately via `/steer`, and automatically dispatch in order when the active turn completes cleanly (pausing on stop, failure, or pending approvals, and staying active while a resumed follow-up is in flight).
 
 ### Changed
 
 - Anda Desktop moves the sidebar's running-chat spinner into the right-hand menu button slot (showing the spinner while idle and switching to the three-dot menu icon on hover, keyboard focus, or when open).
 - Refined the shared composer and Desktop toolbar: starts at a single-line textarea height with native `field-sizing: content` auto-growth, moves the Desktop workspace folder picker into the composer toolbar, harmonizes pill styling and narrow-pane responsive collapsing, focuses the input when clicking empty space inside the composer card, and smooths the memory toggle transition.
+- Bumped `anda_bot`, Anda Desktop, and the Chrome extension to `0.16.6`.
+
+### Fixed
+
+- Kept UI-only `$action` approval and choice cards out of model `chat_history` (preserving them exclusively in persisted `Conversation::messages`), dropped obsolete runner action-history handling, and enforced immediate `ToolCall`/`ToolOutput` adjacency when restoring persisted conversations (merging consecutive tool messages and dropping orphaned outputs or reasoning-only remnants). This fixes model-switching failures after approval cards or interrupted tool rounds on providers with strict `tool_use`/`tool_result` adjacency checks.
+- Stopped automatically prepending `/new ` in Desktop, the Chrome side panel, and `anda agent run --memory-mode`; `/new` is now sent only when explicitly typed by the user, and the composer's Anda Brain memory toggle locks once a conversation has started. Bare `/new` now persists a backward-compatible `fresh` marker on daemon `SourceState` so the next plain message starts a standalone conversation with the selected `meta.memory_mode` without restoring the detached session across refreshes, restarts, TUI, or voice.
 
 ## [0.16.5] — 2026-12-18
 

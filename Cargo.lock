@@ -158,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "anda_bot"
-version = "0.16.5"
+version = "0.16.6"
 dependencies = [
  "anda_brain",
  "anda_cognitive_nexus",
