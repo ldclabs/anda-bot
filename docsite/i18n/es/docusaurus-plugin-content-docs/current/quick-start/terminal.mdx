@@ -87,7 +87,7 @@ Las tareas cron y el modo de objetivo autónomo (`/goal ...`) siempre se ejecuta
 | `anda voice --record-secs 8` | Inicia la entrada de voz; requiere la configuración de transcripción. |
 | `anda voice --continuous` | Detecta las pausas y permite interrumpir la reproducción al hablar. |
 
-Para oír la respuesta, active `tts.enabled: true`. DeepSeek reproduce PCM en el dispositivo predeterminado. Los demás proveedores y la reproducción de archivos usan `ffplay`, `afplay` de macOS o `play` de SoX en PATH. Use `--no-playback` para recibir solo texto. En modo continuo, `--record-secs` limita cada turno a 120 segundos como máximo. El modo fijo graba cinco segundos por defecto. Pulse Ctrl+C para salir. Se recomienda usar auriculares.
+Para oír la respuesta, active `tts.enabled: true`. DeepSeek, OpenAI y StepFun reproducen PCM en el dispositivo predeterminado. Los demás proveedores y la reproducción de archivos usan `ffplay`, `afplay` de macOS o `play` de SoX en PATH. Use `--no-playback` para recibir solo texto. En modo continuo, `--record-secs` limita cada turno a 120 segundos como máximo. El modo fijo graba cinco segundos por defecto. Pulse Ctrl+C para salir. Se recomienda usar auriculares.
 
 Indica exactamente una opción: `--prompt` o `--prompt-file`. `--wait-timeout-secs 120` limita el tiempo total de envío y espera del resultado; `0` (predeterminado) desactiva ese límite. Al agotarse, la CLI deja de esperar, pero la tarea del daemon puede continuar.
 

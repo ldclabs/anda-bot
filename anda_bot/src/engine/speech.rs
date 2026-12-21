@@ -11,6 +11,13 @@ use crate::{tts::SpeechEvent, util::request_meta::keys};
 
 type Input = mpsc::Receiver<SpeechEvent>;
 
+/// The model streams text much faster than it is spoken, and live TTS reads
+/// these events only as playback advances. A full queue ends the preview, so
+/// it holds a whole reply: every event but the step markers carries text that
+/// `tts.max_text_length` (4096 characters by default) bounds. Tokio allocates
+/// channel blocks on demand, not for the whole capacity.
+const PREVIEW_EVENTS: usize = 4096;
+
 #[derive(Default)]
 pub(super) struct Replies(Mutex<HashMap<(Principal, String), oneshot::Sender<Input>>>);
 
@@ -29,7 +36,7 @@ impl Replies {
         }
         let id = meta.get(keys::VOICE_STREAM)?.as_str()?;
         let pending = self.0.lock().remove(&(*caller, id.to_owned()))?;
-        let (tx, rx) = mpsc::channel(64);
+        let (tx, rx) = mpsc::channel(PREVIEW_EVENTS);
         pending.send(rx).ok()?;
         Some(SpokenReply(Arc::new(Mutex::new(Preview::new(tx)))))
     }
@@ -519,6 +526,15 @@ impl SpeechCleaner {
             self.emit_char(&mut out, ch);
         }
 
+        // An unclosed `[` holds the rest of the step; speak it as text.
+        if eof && self.in_bracket {
+            self.in_bracket = false;
+            let literal = std::mem::take(&mut self.bracket_buf);
+            if !self.bracket_is_image {
+                self.emit_clean_str(&mut out, &literal);
+            }
+            self.bracket_is_image = false;
+        }
         if eof && self.expect_link_paren {
             self.expect_link_paren = false;
             if self.bracket_is_image {
@@ -643,6 +659,38 @@ mod tests {
         assert_eq!(rx.recv().await, Some(SpeechEvent::Text("世界".into())));
         assert_eq!(rx.recv().await, Some(SpeechEvent::Finish));
         assert_eq!(rx.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn long_reply_survives_a_speaker_that_reads_behind_the_model() {
+        let replies = Replies::default();
+        let caller = Principal::anonymous();
+        let rx = replies.register(caller, "id".into());
+        let meta = json!({"voice_reply":true, "voice_stream":"id"});
+        let reply = replies.claim(&caller, meta.as_object().unwrap()).unwrap();
+        let mut rx = rx.await.unwrap();
+        let observe = reply.observer();
+        // Every clause flushes, and playback reads nothing until the model ends.
+        observe(Start);
+        for _ in 0..200 {
+            observe(Delta("好的，"));
+        }
+        reply.finish();
+        let mut texts = 0;
+        let mut last = None;
+        while let Some(event) = rx.recv().await {
+            texts += usize::from(matches!(event, SpeechEvent::Text(_)));
+            last = Some(event);
+        }
+        assert_eq!(texts, 200);
+        assert_eq!(last, Some(SpeechEvent::Finish));
+    }
+
+    #[test]
+    fn unclosed_bracket_text_is_spoken_when_the_step_ends() {
+        let mut cleaner = SpeechCleaner::default();
+        assert_eq!(cleaner.push("区间是 [0, 1"), "区间是 ");
+        assert_eq!(cleaner.finish(), "0, 1");
     }
 
     #[test]

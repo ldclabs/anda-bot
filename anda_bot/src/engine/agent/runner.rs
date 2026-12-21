@@ -1064,15 +1064,16 @@ impl SessionRunner {
                 new_request,
             } = input;
             self.cron_receipts.push(cron_receipt);
-            if new_request {
-                if !matches!(command, PromptCommand::Ping | PromptCommand::Invalid { .. }) {
-                    turn_voice_reply = Some(
-                        extra
-                            .get(keys::VOICE_REPLY)
-                            .and_then(serde_json::Value::as_bool)
-                            == Some(true),
-                    );
-                }
+            // A keepalive is not a new turn: it must not end the reply being spoken.
+            if new_request
+                && !matches!(command, PromptCommand::Ping | PromptCommand::Invalid { .. })
+            {
+                turn_voice_reply = Some(
+                    extra
+                        .get(keys::VOICE_REPLY)
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true),
+                );
                 self.speech = self
                     .assistant
                     .events()
@@ -3391,6 +3392,40 @@ mod tests {
             Some(anda_engine::model::ModelEffort::Low)
         );
         assert_eq!(recorded[1].effort, None);
+    }
+
+    #[tokio::test]
+    async fn keepalive_ping_keeps_the_spoken_reply() {
+        let bot = build_runner_bot().await;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let ctx = recording_usage_ctx_with_input_tokens(requests, 1);
+        let (mut sess_runner, _rx) = build_session_runner_with_ctx(&bot, ctx).await;
+        let audio = bot
+            .events()
+            .speech
+            .register(*sess_runner.ctx.caller(), "reply".into());
+        let mut voice = input(PromptCommand::Plain {
+            prompt: "speak".to_string(),
+        });
+        voice
+            .extra
+            .insert(keys::VOICE_REPLY.to_string(), json!(true));
+        voice
+            .extra
+            .insert(keys::VOICE_STREAM.to_string(), json!("reply"));
+
+        sess_runner
+            .run(vec![voice, input(PromptCommand::Ping)], &mut HashMap::new())
+            .await
+            .unwrap();
+
+        // The reply still finishes cleanly instead of closing without Finish.
+        let mut audio = audio.await.unwrap();
+        let mut last = None;
+        while let Some(event) = audio.recv().await {
+            last = Some(event);
+        }
+        assert_eq!(last, Some(crate::tts::SpeechEvent::Finish));
     }
 
     #[tokio::test]

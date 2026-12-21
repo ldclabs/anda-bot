@@ -91,7 +91,7 @@ Cron jobs and autonomous goal mode (`/goal ...`) always run with full access, be
 | `anda voice --record-secs 8` | Start voice input; requires transcription configuration. |
 | `anda voice --continuous` | Listen for speech and interrupt playback by speaking again. |
 
-Spoken replies require `tts.enabled: true`. DeepSeek uses the default audio device for PCM. Other providers and file fallback use `ffplay`, macOS `afplay`, or SoX `play` on PATH. Add `--no-playback` for text replies. In continuous mode, `--record-secs` caps each recording at up to 120 seconds. The default timed mode records for five seconds. Ctrl+C exits. Headphones help prevent feedback.
+Spoken replies require `tts.enabled: true`. DeepSeek, OpenAI, and StepFun play PCM on the default audio device. Other providers and file fallback use `ffplay`, macOS `afplay`, or SoX `play` on PATH. Add `--no-playback` for text replies. In continuous mode, `--record-secs` caps each recording at up to 120 seconds. The default timed mode records for five seconds. Ctrl+C exits. Headphones help prevent feedback.
 
 Provide exactly one of `--prompt` and `--prompt-file`. `--wait-timeout-secs 120` bounds submission and completion polling together; `0` (the default) disables the overall timeout. A timeout stops the CLI wait, while the daemon task may continue.
 
