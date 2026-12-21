@@ -11,11 +11,12 @@ pub async fn run_voice_loop(
 ) -> Result<(), BoxError> {
     let VoiceCommand {
         name,
+        continuous,
         record_secs,
         no_playback,
         meta,
     } = cmd;
-    let _ = (name, record_secs, no_playback, meta);
+    let _ = (name, continuous, record_secs, no_playback, meta);
 
     Err("`anda voice` is only enabled on macOS and Windows builds".into())
 }

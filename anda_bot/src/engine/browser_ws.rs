@@ -34,6 +34,8 @@ use crate::brain;
 use crate::util::locale;
 use crate::{transcription::TranscriptionManager, tts::TtsManager};
 
+mod voice;
+
 const SEC_WEBSOCKET_ACCEPT: &str = "sec-websocket-accept";
 const SEC_WEBSOCKET_KEY: &str = "sec-websocket-key";
 const SEC_WEBSOCKET_VERSION: &str = "sec-websocket-version";
@@ -70,10 +72,10 @@ struct SetApprovalMode {
     mode: super::action::ApprovalMode,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct BrowserVoiceCapabilities {
     pub transcription: Vec<String>,
-    pub tts: Vec<String>,
+    pub tts: Option<Arc<TtsManager>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,6 +134,7 @@ struct WsConnection {
     id: u64,
     actions: mpsc::Sender<BrowserCommand>,
     writer: mpsc::Sender<String>,
+    playback: voice::Playback,
 }
 
 impl WsConnection {
@@ -285,6 +288,7 @@ async fn handle_browser_websocket(
         id: connection_id,
         actions,
         writer: writer.clone(),
+        playback: Default::default(),
     });
 
     let write_task = {
@@ -530,6 +534,9 @@ async fn dispatch_browser_ws_request(
             boxed(run_agent(connection, input)).await
         }
         "tool_call" => boxed(handle_tool_call(params, connection)).await,
+        "voice/open" | "voice/read" | "voice/cancel" => {
+            boxed(voice::dispatch(connection, method, params)).await
+        }
         "set_approval_mode" => {
             let (args,): (SetApprovalMode,) = params_from_value(params)?;
             let bot = state.bot.as_ref().ok_or("Anda Bot is not available")?;
@@ -727,11 +734,7 @@ fn capabilities(connection: &WsConnection) -> Value {
     } else {
         &[]
     };
-    let tts: &[String] = if has_tool(TtsManager::NAME) {
-        &voice.tts
-    } else {
-        &[]
-    };
+    let tts = voice.tts.as_ref().filter(|_| has_tool(TtsManager::NAME));
 
     json!({
         "desktop": {
@@ -743,7 +746,11 @@ fn capabilities(connection: &WsConnection) -> Value {
             "runtime_version": env!("CARGO_PKG_VERSION"),
         },
         "transcription": transcription,
-        "tts": tts,
+        "tts": tts.map(|tts| tts.supported_audio_formats()).unwrap_or_default(),
+        "voice_playback": tts.map(|tts| json!({
+            "pcm_rate": tts.pcm_rate(),
+            "max_text_length": tts.max_text_length(),
+        })),
     })
 }
 
@@ -986,28 +993,48 @@ mod tests {
         Principal,
         crate::identity::Ed25519Key,
     ) {
+        build_ws_state_with_voice(home, None).await
+    }
+
+    async fn build_ws_state_with_voice(
+        home: PathBuf,
+        tts: Option<Arc<TtsManager>>,
+    ) -> (
+        BrowserWebSocketState,
+        Principal,
+        crate::identity::Ed25519Key,
+    ) {
         let auth_key = crate::identity::Ed25519Key::new([9u8; 32]);
 
+        let builder = Engine::builder()
+            .with_info(AgentInfo {
+                handle: "e".to_string(),
+                name: "E".to_string(),
+                description: "test".to_string(),
+                endpoint: "https://example.com/engine".to_string(),
+                ..Default::default()
+            })
+            .with_management(Arc::new(BaseManagement {
+                controller: Principal::management_canister(),
+                managers: BTreeSet::new(),
+                visibility: Visibility::Public,
+            }))
+            .with_model(Model::mock_implemented())
+            .register_tool(Arc::new(EchoTool))
+            .unwrap()
+            .register_agent(Arc::new(EchoAgent), None)
+            .unwrap();
+        let mut tools = vec!["echo_tool".to_string()];
+        let builder = match &tts {
+            Some(tts) => {
+                tools.push(TtsManager::NAME.to_string());
+                builder.register_tool(tts.clone()).unwrap()
+            }
+            None => builder,
+        };
         let engine = Arc::new(
-            Engine::builder()
-                .with_info(AgentInfo {
-                    handle: "e".to_string(),
-                    name: "E".to_string(),
-                    description: "test".to_string(),
-                    endpoint: "https://example.com/engine".to_string(),
-                    ..Default::default()
-                })
-                .with_management(Arc::new(BaseManagement {
-                    controller: Principal::management_canister(),
-                    managers: BTreeSet::new(),
-                    visibility: Visibility::Public,
-                }))
-                .with_model(Model::mock_implemented())
-                .register_tool(Arc::new(EchoTool))
-                .unwrap()
-                .register_agent(Arc::new(EchoAgent), None)
-                .unwrap()
-                .export_tools(vec!["echo_tool".to_string()])
+            builder
+                .export_tools(tools)
                 .build("echo_agent".to_string())
                 .await
                 .unwrap(),
@@ -1078,7 +1105,10 @@ mod tests {
             app,
             brain,
             bridge: Arc::new(BrowserBridge::new()),
-            voice_capabilities: BrowserVoiceCapabilities::default(),
+            voice_capabilities: BrowserVoiceCapabilities {
+                tts,
+                ..Default::default()
+            },
             home_dir: home,
             runtime_models,
             cli_workspaces: CliWorkspaceGrants::new(auth_key.id()),
@@ -1106,8 +1136,105 @@ mod tests {
             id,
             actions,
             writer,
+            playback: Default::default(),
         };
         (Arc::new(connection), frames, commands)
+    }
+
+    #[tokio::test]
+    async fn voice_stream_is_incremental_scoped_and_cancellable() {
+        use crate::config::{DeepSeekTtsConfig, TtsConfig};
+        use axum::{Router, body::Body, routing::post};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let release = Arc::new(tokio::sync::Notify::new());
+        let done = release.clone();
+        let app = Router::new().route(
+            "/tts",
+            post(
+                move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+                    let done = done.clone();
+                    async move {
+                        assert_eq!(headers["authorization"], "Bearer test");
+                        assert_eq!(headers["accept"], "audio/pcm");
+                        assert_eq!(body["format"], "pcm");
+                        let first = futures::stream::iter([
+                            Ok::<_, std::io::Error>(vec![1; 1]),
+                            Ok(vec![2; 5759]),
+                        ]);
+                        let tail = futures::stream::once(async move {
+                            done.notified().await;
+                            Ok(vec![3; 2])
+                        });
+                        (
+                            [("content-type", "audio/pcm")],
+                            Body::from_stream(first.chain(tail)),
+                        )
+                    }
+                },
+            ),
+        );
+        let base = crate::test_support::spawn_http_mock(app).await;
+        let config = TtsConfig {
+            enabled: true,
+            default_provider: "deepseek".into(),
+            max_text_length: 20,
+            deepseek: Some(DeepSeekTtsConfig {
+                api_key: "test".into(),
+                api_url: format!("{base}/tts"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let manager = TtsManager::new(&config, crate::util::http_client::new_reqwest_client())
+            .unwrap()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, key) =
+            build_ws_state_with_voice(dir.path().into(), Some(Arc::new(manager))).await;
+        let (ws, _, _) = connect(&state, key.id());
+        let (other, _, _) = connect(&state, key.id());
+        assert_eq!(capabilities(&ws)["voice_playback"]["pcm_rate"], 24000);
+        assert_eq!(capabilities(&ws)["tts"], json!(["wav"]));
+        let open = async |text: &str| {
+            voice::dispatch(&ws, "voice/open", json!([text]))
+                .await
+                .unwrap()
+        };
+        let read = async |id: &Value| voice::dispatch(&ws, "voice/read", json!([id])).await;
+        let id = open("hello").await;
+        assert!(
+            voice::dispatch(&other, "voice/read", json!([id]))
+                .await
+                .is_err()
+        );
+        let frame = tokio::time::timeout(Duration::from_secs(3), read(&id))
+            .await
+            .unwrap()
+            .unwrap();
+        let samples = STANDARD.decode(frame.as_str().unwrap()).unwrap();
+        assert_eq!(samples.len(), 5760);
+        assert_eq!(samples[0], 1);
+        assert_eq!(samples[5759], 2);
+        release.notify_one();
+        assert_eq!(read(&id).await.unwrap(), json!(STANDARD.encode([3, 3])));
+        assert_eq!(read(&id).await.unwrap(), Value::Null);
+        assert!(read(&id).await.is_err());
+        let id = open("interrupt me").await;
+        read(&id).await.unwrap();
+        let pending = read(&id);
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        voice::dispatch(&ws, "voice/cancel", json!([id]))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), pending)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        let invalid = open(&"x".repeat(21)).await;
+        assert!(read(&invalid).await.unwrap_err().contains("too long"));
     }
 
     #[tokio::test]

@@ -128,6 +128,9 @@
     onClearQueue,
     onStop,
     onVoiceSend,
+    onVoiceInterrupt,
+    voiceSpeaking = false,
+    voiceSource,
     onBrowserSpeechStart,
     onBrowserSpeechStop,
     onBrowserSpeechCancel,
@@ -176,6 +179,9 @@
     onSteerQueued?: (item: QueuedMessage) => Promise<void> | void
     onClearQueue?: () => void
     onStop?: () => Promise<void> | void
+    onVoiceInterrupt?: () => void
+    voiceSpeaking?: boolean
+    voiceSource?: string
     onVoiceSend?: (payload: ComposerVoicePayload) => Promise<void> | void
     onBrowserSpeechStart?: (language: string) => Promise<void>
     onBrowserSpeechStop?: () => Promise<string>
@@ -229,6 +235,7 @@
   const recorder = new VoiceRecorder({
     capabilities: () => voiceCapabilities,
     ttsEnabled: () => ttsEnabled,
+    interrupt: () => onVoiceInterrupt?.(),
     send: async (input) => {
       await onVoiceSend?.(input)
     },
@@ -355,11 +362,13 @@
     recorder.provider === 'chrome' ? getMessage('useBrowserVoice') : getMessage('useAndaVoice')
   )
   const voiceStatus = $derived(
-    recorder.stage === 'recording'
-      ? getMessage('listening')
-      : recorder.stage === 'processing' || sending
-        ? getMessage('working')
-        : getMessage('ready')
+    voiceSpeaking
+      ? getMessage('voiceSpeaking')
+      : recorder.stage === 'recording'
+        ? getMessage('listening')
+        : recorder.stage === 'processing' || sending
+          ? getMessage('working')
+          : getMessage('ready')
   )
   const voiceOrbStyle = $derived(`--voice-level: ${recorder.level.toFixed(3)}`)
   const promptCommandContext = $derived(readPromptCommandContext(text, caretIndex))
@@ -535,8 +544,26 @@
     }
   })
 
+  $effect(() => {
+    if (recorder.continuous && (disabled || !canUseAndaVoice || inputMode !== 'voice'))
+      void recorder.cancel()
+  })
+
+  // Never carry an open microphone across chats or hidden panels.
+  $effect(() => {
+    const source = voiceSource
+    return () => {
+      if (source && inputMode === 'voice') void recorder.cancel()
+    }
+  })
+
   onMount(() => {
+    const hide = () => {
+      if (document.hidden && recorder.continuous) void recorder.cancel()
+    }
+    document.addEventListener('visibilitychange', hide)
     browserSpeechAvailable = speechRecognitionSupported()
+    return () => document.removeEventListener('visibilitychange', hide)
   })
 
   onDestroy(() => {
@@ -1163,6 +1190,13 @@
         voiceStage={recorder.stage}
         {sending}
         {canRecordVoice}
+        continuous={recorder.continuous}
+        speaking={voiceSpeaking}
+        onInterrupt={() => onVoiceInterrupt?.()}
+        onContinuous={() => {
+          if (!recorder.continuous && selectedVoiceTtsAvailable) ttsEnabled = true
+          void recorder.toggleContinuous()
+        }}
         {voiceOrbStyle}
         {voiceStatus}
         voiceProvider={recorder.provider}
@@ -1428,13 +1462,16 @@
             )}
             disabled={disabled ||
               sending ||
-              recorder.stage === 'recording' ||
+              (recorder.stage === 'recording' && !recorder.continuous) ||
               !selectedVoiceTtsAvailable}
             aria-label={ttsEnabled ? getMessage('disablePlayback') : getMessage('enablePlayback')}
             title={selectedVoiceTtsAvailable
               ? `${voiceProviderLabel} ${ttsEnabled ? getMessage('playbackOn') : getMessage('playbackOff')}`
               : `${voiceProviderLabel} ${getMessage('playbackUnavailable')}`}
-            onclick={() => (ttsEnabled = !ttsEnabled)}
+            onclick={() => {
+              ttsEnabled = !ttsEnabled
+              if (!ttsEnabled) onVoiceInterrupt?.()
+            }}
           >
             {#if ttsEnabled}
               <Volume2 class="size-4" />

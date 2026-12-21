@@ -401,7 +401,8 @@ describe('AndaSidePanelClient.sendVoiceTurn', () => {
 
     await client.sendVoiceTurn({ transcript: 'hello', ttsEnabled: true })
 
-    expect(speak).toHaveBeenCalledTimes(1)
+    expect(client.sending).toBe(false)
+    await vi.waitFor(() => expect(speak).toHaveBeenCalledTimes(1))
     expect(speak).toHaveBeenCalledWith('spoken reply', 'chrome')
     expect(client.status).toBe('idle')
   })

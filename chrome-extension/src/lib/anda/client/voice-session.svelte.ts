@@ -1,5 +1,7 @@
 import { getMessage } from '$lib/i18n'
 import type { DaemonApi } from './daemon'
+import type { PollConversation } from './poll-conversation'
+import { playVoiceStream } from './voice-playback'
 import type {
   DaemonVoiceCapabilities,
   PageAudioResult,
@@ -13,6 +15,7 @@ import type {
 import {
   isAudioResource,
   normalizeCapabilityFormats,
+  normalTextForSpeech,
   normalizeVoiceRecordingAudio,
   playAudioArtifact,
   playVoiceTtsPipeline,
@@ -50,6 +53,9 @@ export class VoiceSession {
   #daemon: DaemonApi
   #messenger: ExtensionMessenger
   #speech?: AbortController
+  #playback?: DaemonVoiceCapabilities['voice_playback']
+  #replies?: PollConversation
+  #turn = 0
   speaking = $state(false)
 
   capabilities = $state<VoiceCapabilities>({
@@ -69,6 +75,7 @@ export class VoiceSession {
     let next: VoiceCapabilities = { transcription: [], daemonTts: [], chromeTts }
     if (this.#daemon.authorized) {
       const daemon = await this.#daemon.rpc<DaemonVoiceCapabilities>('capabilities', [])
+      this.#playback = daemon.voice_playback
       next = {
         transcription: normalizeCapabilityFormats(daemon.transcription, ['wav']),
         daemonTts: normalizeCapabilityFormats(daemon.tts, ['mp3']),
@@ -101,13 +108,58 @@ export class VoiceSession {
     return output
   }
 
+  /** Retire late playback without sending /stop to the agent. */
+  beginTurn(): number {
+    this.stopSpeaking()
+    return this.#turn
+  }
+
+  isCurrent(turn: number): boolean {
+    return turn === this.#turn
+  }
+
+  async followReplies(
+    poll: PollConversation,
+    turn: number,
+    provider: VoiceProvider,
+    onError: () => void
+  ): Promise<void> {
+    if (!this.isCurrent(turn)) return poll.close()
+    this.#replies = poll
+    try {
+      for await (const message of poll) {
+        if (!this.isCurrent(turn)) break
+        if (
+          message.role !== 'assistant' ||
+          message.noticeKind ||
+          message.tools?.length ||
+          message.actions?.length
+        )
+          continue
+        const text = normalTextForSpeech(message.text)
+        if (!text || !prepareVoiceTtsText(text)) continue
+        if (!(await this.speak(text, provider))) {
+          if (this.isCurrent(turn)) onError()
+          break
+        }
+      }
+    } finally {
+      if (this.#replies === poll) this.#replies = undefined
+      poll.close()
+    }
+  }
+
   /**
    * Speaks `text` through the preferred provider. Returns the provider that
    * spoke, or null when it was unavailable or playback failed.
    */
   async speak(text: string, preferredProvider: VoiceProvider): Promise<VoiceProvider | null> {
-    this.stopSpeaking()
-    const chunks = splitVoiceTtsText(prepareVoiceTtsText(text), voiceTtsChunkChars)
+    this.#stopAudio()
+    const max = preferredProvider === 'anda' ? this.#playback?.max_text_length : undefined
+    const chunks = splitVoiceTtsText(
+      prepareVoiceTtsText(text),
+      Math.min(max || voiceTtsChunkChars, voiceTtsChunkChars)
+    )
     if (!chunks.length) {
       return null
     }
@@ -120,6 +172,7 @@ export class VoiceSession {
       return (await this.#speakWithChromeTts(chunks, speech.signal)) ? 'chrome' : null
     } finally {
       if (this.#speech === speech) {
+        speech.abort()
         this.#speech = undefined
         this.speaking = false
       }
@@ -127,6 +180,13 @@ export class VoiceSession {
   }
 
   stopSpeaking(): void {
+    this.#turn++
+    this.#replies?.close()
+    this.#replies = undefined
+    this.#stopAudio()
+  }
+
+  #stopAudio(): void {
     if (!this.#speech) return
     this.#speech.abort()
     this.#speech = undefined
@@ -212,6 +272,10 @@ export class VoiceSession {
       return false
     }
     try {
+      if (this.#playback && typeof AudioContext !== 'undefined') {
+        await playVoiceStream(this.#daemon, chunks, this.#playback.pcm_rate, signal)
+        return true
+      }
       // Synthesis runs one chunk ahead of playback so speech stays continuous.
       await playVoiceTtsPipeline(
         chunks,

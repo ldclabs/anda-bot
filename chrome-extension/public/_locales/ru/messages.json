@@ -479,6 +479,18 @@
   "sendWithCtrlEnter": {
     "message": "Control + Enter: отправить. Enter: новая строка."
   },
+  "voiceStartContinuous": {
+    "message": "Начать разговор без рук"
+  },
+  "voiceEndContinuous": {
+    "message": "Завершить разговор без рук"
+  },
+  "voiceSpeaking": {
+    "message": "Озвучивание"
+  },
+  "voiceStopPlayback": {
+    "message": "Остановить воспроизведение"
+  },
   "listening": {
     "message": "Слушаю"
   },

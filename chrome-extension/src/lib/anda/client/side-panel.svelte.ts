@@ -55,7 +55,6 @@ import type {
   ToolOutput,
   VoiceRecordingInput
 } from './types'
-import { normalTextForSpeech } from './voice'
 
 const workspaceChannelSourcesStorageKey = 'workspaceChannelSources'
 // Anda Desktop persists language switches on disk; the daemon serves them via
@@ -178,6 +177,7 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
     const changed = connectionKey(next) !== connectionKey(this.settings)
     this.settings = next
     if (changed) {
+      this.voice.stopSpeaking()
       this.#connectionEpoch++
       this.#channelSwitchEpoch++
       for (const channel of this.channels.values()) channel.destroy()
@@ -232,6 +232,7 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
   }
 
   destroy(): void {
+    this.voice.stopSpeaking()
     this.#destroyed = true
     this.#connectionEpoch++
     this.#resources.clear()
@@ -329,6 +330,7 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
     }
 
     const channel = this.ensureChannel(nextSource)
+    if (channel !== this.activeChannel) this.voice.stopSpeaking()
     this.activeChannel = channel
     this.updateStatus(channel.status, null)
     // A background channel polls at a slow cadence; skip the remaining sleep
@@ -540,6 +542,7 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
   }
 
   async stopActiveTask(): Promise<void> {
+    this.voice.stopSpeaking()
     const channel = this.activeChannel
     if (!channel) {
       return
@@ -583,53 +586,43 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
       return
     }
 
+    const turn = this.voice.beginTurn()
     this.sending = true
     try {
       const prompt = await this.voiceTurnPrompt(recording)
+      if (recording.signal?.aborted || epoch !== this.#connectionEpoch) return
       if (!prompt) {
-        this.updateStatus('idle', {
-          kind: 'error',
-          text: getMessage('noVoiceCaptured')
-        })
+        this.updateStatus('idle', { kind: 'error', text: getMessage('noVoiceCaptured') })
         return
       }
 
       await this.refreshActiveTab()
-      const poller = await channel.sendPrompt(prompt, [])
-      if (!poller) {
-        return
-      }
-      if (!recording.ttsEnabled) {
-        poller.close()
-        return
-      }
-
-      for await (const message of poller) {
-        let responseText = normalTextForSpeech(message?.text)
-        if (!responseText?.trim()) {
-          continue
-        }
-
-        this.updateStatus('speaking', null)
-        const spokenBy = await this.voice.speak(responseText, recording.voiceProvider || 'chrome')
-        if (!spokenBy) {
-          const service =
-            recording.voiceProvider === 'anda'
-              ? getMessage('andaVoiceService')
-              : getMessage('browserVoiceService')
-          this.updateStatus('playback failed', {
-            kind: 'error',
-            text: getMessage('playbackUnavailable') + `: ${service}`
-          })
-          return
-        }
-      }
+      if (recording.signal?.aborted || epoch !== this.#connectionEpoch) return
+      const poller = await channel.sendPrompt(
+        prompt,
+        [],
+        recording.ttsEnabled && this.voice.isCurrent(turn)
+      )
+      if (!poller) return
+      if (!recording.ttsEnabled) return poller.close()
+      // A turn owns its reply subscription. Release the composer as soon as
+      // submission succeeds, including while the speaker is still playing.
+      void this.voice.followReplies(poller, turn, recording.voiceProvider || 'chrome', () => {
+        const service =
+          recording.voiceProvider === 'anda'
+            ? getMessage('andaVoiceService')
+            : getMessage('browserVoiceService')
+        this.updateStatus('playback failed', {
+          kind: 'error',
+          text: getMessage('playbackUnavailable') + `: ${service}`
+        })
+      })
     } catch (error) {
       this.updateStatus('voice failed', { kind: 'error', text: errorToMessage(error) })
     } finally {
       if (epoch !== this.#connectionEpoch) return
       this.sending = false
-      if (this.status === 'transcribing' || this.status === 'speaking') {
+      if (this.status === 'transcribing') {
         this.updateStatus('idle', null)
       }
     }
@@ -673,6 +666,7 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
   private async voiceTurnPrompt(recording: VoiceRecordingInput): Promise<string> {
     const transcript = recording.transcript?.trim()
     if (transcript) {
+      this.updateStatus('idle', null)
       return transcript
     }
 
@@ -704,6 +698,7 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
     // scripts (senders with a tab) cannot trigger the read.
     this.#runtimeMessageListener = (message, sender) => {
       if (message.type === daemonStateChangedMessageType && !sender.tab) {
+        this.activeChannel?.wakePolling()
         this.scheduleChannelRefresh()
       }
       return false

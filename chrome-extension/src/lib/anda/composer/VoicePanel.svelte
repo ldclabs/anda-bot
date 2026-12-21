@@ -10,6 +10,10 @@
     voiceStage,
     sending,
     canRecordVoice,
+    continuous,
+    speaking,
+    onInterrupt,
+    onContinuous,
     voiceOrbStyle,
     voiceStatus,
     voiceProvider,
@@ -22,6 +26,10 @@
     voiceStage: VoiceStage
     sending: boolean
     canRecordVoice: boolean
+    continuous: boolean
+    speaking: boolean
+    onInterrupt: () => void
+    onContinuous: () => void
     voiceOrbStyle: string
     voiceStatus: string
     voiceProvider: VoiceProvider
@@ -53,11 +61,17 @@
       } ${voiceStage === 'processing' || sending ? 'processing' : ''}`
     )}
     style={voiceOrbStyle}
-    disabled={!canRecordVoice}
-    aria-label={voiceStage === 'recording'
-      ? getMessage('stopRecording')
-      : getMessage('startRecording')}
-    title={voiceStage === 'recording' ? getMessage('stopRecording') : getMessage('startRecording')}
+    disabled={!continuous && !canRecordVoice}
+    aria-label={continuous
+      ? getMessage('voiceEndContinuous')
+      : voiceStage === 'recording'
+        ? getMessage('stopRecording')
+        : getMessage('startRecording')}
+    title={continuous
+      ? getMessage('voiceEndContinuous')
+      : voiceStage === 'recording'
+        ? getMessage('stopRecording')
+        : getMessage('startRecording')}
     onclick={onToggleRecording}
   >
     <span class="voice-orb-core"></span>
@@ -121,9 +135,33 @@
     <span class="voice-service-label"
       >{voiceProvider === 'chrome'
         ? getMessage('browserVoiceService')
-        : getMessage('andaVoiceService')}</span
-    >
+        : getMessage('andaVoiceService')}
+    </span>
   </div>
+  {#if (voiceProvider === 'anda' && canUseAndaVoice) || speaking}
+    <div class="relative z-10 flex flex-wrap justify-center gap-2 text-xs">
+      {#if voiceProvider === 'anda' && canUseAndaVoice}
+        <button
+          type="button"
+          class="rounded-full border border-emerald-300/40 px-3 py-1.5 text-emerald-50 hover:bg-emerald-50/10 disabled:opacity-50"
+          disabled={!continuous && (!canRecordVoice || voiceStage !== 'idle')}
+          aria-pressed={continuous}
+          onclick={onContinuous}
+        >
+          {continuous ? getMessage('voiceEndContinuous') : getMessage('voiceStartContinuous')}
+        </button>
+      {/if}
+      {#if speaking}
+        <button
+          type="button"
+          class="rounded-full border border-white/30 px-3 py-1.5 hover:bg-white/10"
+          onclick={onInterrupt}
+        >
+          {getMessage('voiceStopPlayback')}
+        </button>
+      {/if}
+    </div>
+  {/if}
   {#if voiceTranscript}
     <div
       class="voice-transcript relative z-10 max-w-full truncate px-3 text-center text-xs text-emerald-50/90"

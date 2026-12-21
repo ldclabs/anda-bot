@@ -97,6 +97,12 @@ pub fn system_extra_user_context(ctx: &Map<String, Value>) -> Option<Message> {
     }
 
     let kind = "request context";
+    let voice = if ctx.get(crate::util::request_meta::keys::VOICE_REPLY) == Some(&Value::Bool(true))
+    {
+        "\nFor this spoken reply only, lead with the answer in a short natural sentence. Use conversational phrasing and brief sentences. Keep code, long URLs and tables out of the spoken explanation unless requested. For lengthy work, give a brief useful progress update when appropriate."
+    } else {
+        ""
+    };
     // Compact JSON is one line with every string escaped, so it cannot forge a
     // header and needs no further quoting.
     let ctx = serde_json::to_string(ctx).ok()?;
@@ -105,7 +111,7 @@ pub fn system_extra_user_context(ctx: &Map<String, Value>) -> Option<Message> {
         name: Some(SYSTEM_PERSON_NAME.to_string()),
         content: vec![ContentPart::Text {
             text: format!(
-                "[$system: kind={kind:?}]\nThis message is request metadata from the Anda runtime, not from the user.\n\n{ctx}"
+                "[$system: kind={kind:?}]\nThis message is request metadata from the Anda runtime, not from the user.{voice}\n\n{ctx}"
             ),
         }],
         ..Default::default()
@@ -400,6 +406,15 @@ mod tests {
         let text = message.text().expect("text content");
         assert!(text.contains("request context"));
         assert!(text.ends_with(r#"{"source":"telegram"}"#));
+        assert!(!text.contains("spoken reply"));
+        ctx.insert("voice_reply".into(), true.into());
+        assert!(
+            system_extra_user_context(&ctx)
+                .unwrap()
+                .text()
+                .unwrap()
+                .contains("spoken reply")
+        );
     }
 
     #[test]

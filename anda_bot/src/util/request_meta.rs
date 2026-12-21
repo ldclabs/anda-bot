@@ -34,6 +34,8 @@ pub mod keys {
     /// soon as it becomes idle. Used by one-shot clients such as `agent run`.
     /// Transient: dropped on conversation recovery.
     pub const FINISH_WHEN_IDLE: &str = "finish_when_idle";
+    /// This turn's answer is intended for speech playback.
+    pub const VOICE_REPLY: &str = "voice_reply";
     /// Id of the cron job that fired this request. Marks the run as
     /// unattended. Transient: dropped on conversation recovery.
     pub const CRON_JOB_ID: &str = "cron_job_id";

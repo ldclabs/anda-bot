@@ -82,6 +82,9 @@ const rpcMethods = new Set([
   'register_workspace',
   'agent_run',
   'tool_call',
+  'voice/open',
+  'voice/read',
+  'voice/cancel',
   'brain_attention',
   'brain_respond',
   'brain_runtime_status',
@@ -170,6 +173,8 @@ export function validateRpc(method: unknown, params: unknown): asserts params is
   if (!Array.isArray(params) || params.length > 8) throw new Error('Invalid RPC arguments')
   if (Buffer.byteLength(JSON.stringify(params)) > 32 * 1024 * 1024)
     throw new Error('Request exceeds 32 MiB')
+  if (method.startsWith('voice/') && (params.length !== 1 || typeof params[0] !== 'string'))
+    throw new Error('Invalid voice request')
   if (method === 'tool_call') {
     const input = params[0] as
       { name?: unknown; args?: unknown; meta?: { source?: unknown } } | undefined

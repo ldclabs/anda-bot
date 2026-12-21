@@ -1,8 +1,11 @@
 //! CLI voice input/output helpers.
 //!
 //! `anda voice` records a bounded microphone turn, sends its transcript to the
-//! agent and speaks the reply. Wake-word detection is not handled here; a
-//! future wake model can decide when to start a turn.
+//! agent and speaks the reply. Continuous mode listens for the next utterance
+//! during playback, without interrupting the agent task.
+
+mod continuous;
+mod pcm;
 
 use anda_core::{AgentInput, BoxError, ByteBufB64, Message, RequestMeta, Resource, ToolInput};
 use anda_engine::memory::ConversationStatus;
@@ -28,9 +31,7 @@ use crate::{
 
 const VOICE_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const VOICE_STATUS_INTERVAL: Duration = Duration::from_millis(120);
-const VOICE_TTS_CHUNK_CHARS: usize = 800;
-const VOICE_TTS_SHORT_CHUNK_CHARS: usize = 80;
-const VOICE_TTS_MAX_SHORT_LINES: usize = 4;
+const VOICE_TTS_CHUNK_CHARS: usize = 120;
 
 pub use super::voice_args::VoiceCommand;
 
@@ -54,14 +55,38 @@ pub async fn run_voice_loop(
     let runtime = build_voice_runtime(cfg, !cmd.no_playback)?;
     let mut base_meta = parse_request_meta(cmd.meta)?.unwrap_or_default();
     add_cli_voice_context(&mut base_meta);
+    if runtime.tts.is_some() {
+        base_meta
+            .extra
+            .insert(keys::VOICE_REPLY.to_string(), true.into());
+    }
     let mut cursor = initialize_voice_cursor(client, &base_meta).await?;
+    // Share the TUI's authenticated listener and keep timed polls as a fallback.
+    let mut changes = gateway::ChatSession::new(client.clone());
+    changes.ensure_state_invalidation();
+    let wake = changes.state_notify();
+    let mut previous = None;
 
     eprintln!("Starting voice conversation. Press Ctrl-C to stop.");
     for turn in 1u64.. {
-        eprintln!("Listening for {}s (turn {turn})...", cmd.record_secs);
-        let audio = tokio::select! {
-            result = record_microphone_audio(Duration::from_secs(cmd.record_secs)) => result?,
-            _ = tokio::signal::ctrl_c() => break,
+        let audio = if cmd.continuous {
+            let Some(audio) = continuous::listen(
+                runtime.tts.as_ref(),
+                previous.take(),
+                turn,
+                cmd.record_secs.min(120),
+            )
+            .await?
+            else {
+                break;
+            };
+            audio
+        } else {
+            eprintln!("Listening for {}s (turn {turn})...", cmd.record_secs);
+            tokio::select! {
+                result = record_microphone_audio(Duration::from_secs(cmd.record_secs)) => result?,
+                _ = tokio::signal::ctrl_c() => break,
+            }
         };
         match run_voice_turn(
             client,
@@ -70,14 +95,25 @@ pub async fn run_voice_loop(
             &base_meta,
             &mut cursor,
             audio,
-            turn,
+            &wake,
         )
         .await
         {
-            Ok(true) => {}
-            Ok(false) => break,
-            // One failed turn (STT, agent, TTS or playback) must not end the
-            // conversation; the next recording starts a fresh attempt.
+            Ok(None) => break,
+            Ok(Some(reply)) if !reply.is_empty() => {
+                if let Some(tts) = &runtime.tts {
+                    if cmd.continuous {
+                        previous = Some(reply);
+                    } else {
+                        match play_voice_response(tts, &reply, turn).await {
+                            Ok(false) => break,
+                            Err(err) => eprintln!("Voice playback failed: {err}"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
             Err(err) => eprintln!("Voice turn failed: {err}"),
         }
     }
@@ -86,8 +122,7 @@ pub async fn run_voice_loop(
     Ok(())
 }
 
-/// Transcribes, sends and speaks one recorded turn. `Ok(false)` means Ctrl-C
-/// stopped the conversation.
+/// Transcribe and submit one recording. None means Ctrl-C stopped the session.
 async fn run_voice_turn(
     client: &gateway::Client,
     runtime: &VoiceRuntime,
@@ -95,20 +130,20 @@ async fn run_voice_turn(
     base_meta: &RequestMeta,
     cursor: &mut VoiceConversationCursor,
     audio: Resource,
-    turn: u64,
-) -> Result<bool, BoxError> {
+    wake: &tokio::sync::Notify,
+) -> Result<Option<String>, BoxError> {
     let Some(prompt) = wait_with_voice_status(
         "Transcribing voice turn",
         transcribe_voice_resource(&runtime.transcription, audio),
     )
     .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let prompt = prompt.trim();
     if prompt.is_empty() {
         eprintln!("No speech was transcribed for this turn.");
-        return Ok(true);
+        return Ok(Some(String::new()));
     }
     println!("You: {prompt}");
 
@@ -126,7 +161,7 @@ async fn run_voice_turn(
     )
     .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     if let Some(reason) = &output.failed_reason {
         eprintln!("Agent failed: {reason}");
@@ -136,23 +171,20 @@ async fn run_voice_turn(
         .ok_or("agent response did not include a conversation id")?;
     let Some(response) = wait_with_voice_status(
         "Waiting for assistant response",
-        poll_voice_response(client, cursor, conversation_id),
+        poll_voice_response(client, cursor, conversation_id, wake),
     )
     .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let response = response.trim();
     if response.is_empty() {
         eprintln!("No assistant response was found for this turn.");
-        return Ok(true);
+        return Ok(Some(String::new()));
     }
 
     println!("Anda: {response}");
-    match &runtime.tts {
-        Some(tts) => play_voice_response(tts, response, turn).await,
-        None => Ok(true),
-    }
+    Ok(Some(response.to_string()))
 }
 
 fn build_voice_runtime(cfg: &config::Config, playback: bool) -> Result<VoiceRuntime, BoxError> {
@@ -168,7 +200,7 @@ fn build_voice_runtime(cfg: &config::Config, playback: bool) -> Result<VoiceRunt
         )?;
         // Check before the first turn: otherwise a missing player surfaces
         // only after recording, transcription and paid speech synthesis.
-        if audio_players().is_empty() {
+        if tts.pcm_rate().is_none() && audio_players().is_empty() {
             return Err("anda voice playback requires `ffplay`, `afplay`, or `play` on PATH; use --no-playback to disable speech output".into());
         }
         Some(tts)
@@ -205,11 +237,23 @@ async fn play_voice_response_inner(
     cancel: &CancellationToken,
 ) -> Result<(), BoxError> {
     let speech_text = prepare_voice_tts_text(text);
-    let chunks = split_voice_tts_text(&speech_text, VOICE_TTS_CHUNK_CHARS);
+    let chunks = split_voice_tts_text(
+        &speech_text,
+        VOICE_TTS_CHUNK_CHARS.min(tts.max_text_length()),
+    );
     let Some(first_chunk) = chunks.first() else {
         return Err("assistant response did not contain speakable text".into());
     };
 
+    if let Some(rate) = tts.pcm_rate() {
+        match pcm::Output::open(rate) {
+            Ok(output) => return output.play(tts, &chunks, cancel).await,
+            Err(err) if !audio_players().is_empty() => {
+                eprintln!("PCM output unavailable ({err}), using the file player.");
+            }
+            Err(err) => return Err(err),
+        }
+    }
     let total = chunks.len();
     eprintln!("Synthesizing speech in {total} segment(s)...");
     let Some(mut current_artifact) =
@@ -348,106 +392,69 @@ fn split_voice_tts_text(text: &str, max_chars: usize) -> Vec<String> {
     if max_chars == 0 {
         return Vec::new();
     }
-
+    let chars: Vec<char> = text.trim().chars().collect();
     let mut chunks = Vec::new();
-    let mut current_lines = Vec::new();
-    let mut current_chars = 0usize;
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let line_chars = line.chars().count();
-        if line_chars > max_chars {
-            push_voice_tts_lines(&mut chunks, &mut current_lines, &mut current_chars);
-            chunks.extend(split_long_voice_tts_line(line, max_chars));
-            continue;
+    let mut start = 0;
+    while start < chars.len() {
+        let limit = max_chars.min(match chunks.len() {
+            0 => 30,
+            1 => 60,
+            _ => 120,
+        });
+        let min = limit
+            .div_ceil(2)
+            .min(if chunks.is_empty() { 12 } else { 60 });
+        let end = chars.len().min(start + limit);
+        let mut soft = start;
+        let mut space = start;
+        let mut cut = end;
+        let mut sentence = false;
+        for i in start..end {
+            let c = chars[i];
+            if c.is_whitespace() {
+                space = i + 1;
+            }
+            if matches!(c, '.' | ',') && chars.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                continue;
+            }
+            if is_tts_sentence_boundary(c) {
+                if i + 1 - start >= min {
+                    cut = i + 1;
+                    sentence = true;
+                    break;
+                }
+                soft = i + 1;
+            } else if matches!(c, '，' | '、' | ',' | '；' | ';' | '：' | ':') {
+                soft = i + 1;
+            }
         }
-
-        let separator_chars = usize::from(!current_lines.is_empty());
-        let next_chars = current_chars + separator_chars + line_chars;
-        if !current_lines.is_empty()
-            && (next_chars > max_chars
-                || current_lines.len() >= VOICE_TTS_MAX_SHORT_LINES
-                || current_lines.len() >= 2 && current_chars >= VOICE_TTS_SHORT_CHUNK_CHARS)
-        {
-            push_voice_tts_lines(&mut chunks, &mut current_lines, &mut current_chars);
+        if !sentence && end < chars.len() {
+            if soft - start >= min.min(8) {
+                cut = soft;
+            } else if space > start {
+                cut = space;
+            } else {
+                let word = |c: char| c.is_ascii_alphanumeric() || c == '.';
+                while cut < chars.len()
+                    && cut - start < max_chars
+                    && word(chars[cut - 1])
+                    && word(chars[cut])
+                {
+                    cut += 1;
+                }
+            }
         }
-
-        current_chars += usize::from(!current_lines.is_empty()) + line_chars;
-        current_lines.push(line.to_string());
+        let chunk = chars[start..cut].iter().collect::<String>();
+        if !chunk.trim().is_empty() {
+            chunks.push(chunk.trim().to_string());
+        }
+        start = cut;
+        while start < chars.len() && chars[start].is_whitespace() {
+            start += 1;
+        }
     }
-    push_voice_tts_lines(&mut chunks, &mut current_lines, &mut current_chars);
-
     chunks
-}
-
-fn push_voice_tts_lines(
-    chunks: &mut Vec<String>,
-    current_lines: &mut Vec<String>,
-    current_chars: &mut usize,
-) {
-    if !current_lines.is_empty() {
-        chunks.push(current_lines.join("\n"));
-        current_lines.clear();
-        *current_chars = 0;
-    }
-}
-
-fn split_long_voice_tts_line(line: &str, max_chars: usize) -> Vec<String> {
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-    for segment in line.split_inclusive(is_tts_sentence_boundary) {
-        push_voice_tts_segment(&mut chunks, &mut current, segment, max_chars);
-    }
-    if !current.trim().is_empty() {
-        chunks.push(current.trim().to_string());
-    }
-    chunks
-}
-
-fn push_voice_tts_segment(
-    chunks: &mut Vec<String>,
-    current: &mut String,
-    segment: &str,
-    max_chars: usize,
-) {
-    let segment = segment.trim();
-    if segment.is_empty() {
-        return;
-    }
-
-    let current_chars = current.chars().count();
-    let segment_chars = segment.chars().count();
-    let separator_chars = usize::from(!current.is_empty());
-    if current_chars + separator_chars + segment_chars <= max_chars {
-        if !current.is_empty() {
-            current.push(' ');
-        }
-        current.push_str(segment);
-        return;
-    }
-
-    if !current.is_empty() {
-        chunks.push(current.trim().to_string());
-        current.clear();
-    }
-
-    if segment_chars <= max_chars {
-        current.push_str(segment);
-        return;
-    }
-
-    let mut hard_chunk = String::new();
-    let mut hard_chars = 0;
-    for ch in segment.chars() {
-        if hard_chars >= max_chars {
-            chunks.push(hard_chunk.trim().to_string());
-            hard_chunk.clear();
-            hard_chars = 0;
-        }
-        hard_chunk.push(ch);
-        hard_chars += 1;
-    }
-    if !hard_chunk.trim().is_empty() {
-        current.push_str(hard_chunk.trim());
-    }
 }
 
 fn is_tts_sentence_boundary(ch: char) -> bool {
@@ -564,6 +571,7 @@ async fn poll_voice_response(
     client: &gateway::Client,
     cursor: &mut VoiceConversationCursor,
     conversation_id: u64,
+    wake: &tokio::sync::Notify,
 ) -> Result<String, BoxError> {
     let mut conversation_id = conversation_id;
     reset_voice_cursor_if_needed(cursor, conversation_id);
@@ -630,7 +638,10 @@ async fn poll_voice_response(
             return Ok(response_text);
         }
 
-        tokio::time::sleep(VOICE_POLL_INTERVAL).await;
+        tokio::select! {
+            _ = wake.notified() => {}
+            _ = tokio::time::sleep(VOICE_POLL_INTERVAL) => {}
+        }
     }
 }
 
@@ -1135,20 +1146,30 @@ mod tests {
     }
 
     #[test]
-    fn split_voice_tts_text_groups_short_lines() {
-        let chunks = split_voice_tts_text("一。\n二。\n三。\n四。\n五。", VOICE_TTS_CHUNK_CHARS);
-
-        assert_eq!(chunks, vec!["一。\n二。\n三。\n四。", "五。"]);
+    fn voice_keeps_decimals_intact_at_the_first_boundary() {
+        let text = "The measurement today was 123.45 millimeters and is stable.";
+        let chunks = split_voice_tts_text(text, VOICE_TTS_CHUNK_CHARS);
+        assert_eq!(chunks.join(" "), text);
+        assert!(chunks.iter().any(|part| part.contains("123.45")));
     }
 
     #[test]
-    fn split_voice_tts_text_prefers_two_lines_once_substantial() {
+    fn split_voice_tts_text_groups_short_lines() {
+        let chunks = split_voice_tts_text("一。\n二。\n三。\n四。\n五。", VOICE_TTS_CHUNK_CHARS);
+
+        assert_eq!(chunks.join(""), "一。\n二。\n三。\n四。五。");
+    }
+
+    #[test]
+    fn voice_first_phrase_is_short_and_later_chunks_grow() {
         let line =
             "这是一行足够长的语音合成分段测试内容，用来触发两行一段的策略，并保持单行不超过限制。";
         let chunks =
             split_voice_tts_text(&format!("{line}\n{line}\n{line}"), VOICE_TTS_CHUNK_CHARS);
 
-        assert_eq!(chunks, vec![format!("{line}\n{line}"), line.to_string()]);
+        assert!(chunks[0].chars().count() <= 30);
+        assert!(chunks[0].ends_with('，'));
+        assert_eq!(chunks.join("").replace('\n', ""), line.repeat(3));
     }
 
     #[test]
@@ -1204,14 +1225,14 @@ mod tests {
     }
 
     #[test]
-    fn split_long_voice_tts_line_breaks_on_sentences_and_hard_limit() {
+    fn voice_breaks_on_sentences_and_hard_limit() {
         let line = "First sentence. Second sentence! Third?";
-        let chunks = split_long_voice_tts_line(line, 16);
+        let chunks = split_voice_tts_text(line, 16);
         assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 16));
         assert!(!chunks.is_empty());
 
         // A single oversized token is hard-split.
-        let hard = split_long_voice_tts_line(&"x".repeat(50), 10);
+        let hard = split_voice_tts_text(&"x".repeat(50), 10);
         assert!(hard.iter().all(|chunk| chunk.chars().count() <= 10));
     }
 
@@ -1350,11 +1371,16 @@ mod tests {
             (7, idle),
         ])));
         let observed = script.clone();
+        // A notification racing the HTTP read must wake the next wait. Four
+        // timer-only reads would take 4.5 seconds.
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let changed = wake.clone();
         let app = Router::new().route(
             "/engine/default",
             routing::post(
                 move |axum::Json(request): axum::Json<anda_core::http::RPCRequest>| {
                     let script = observed.clone();
+                    changed.notify_one();
                     async move {
                         let (input,): (ToolInput<serde_json::Value>,) =
                             serde_json::from_slice(&request.params).unwrap();
@@ -1380,7 +1406,13 @@ mod tests {
             seen_messages: 5,
             seen_artifacts: 0,
         };
-        let answer = poll_voice_response(&client, &mut cursor, 1).await.unwrap();
+        let answer = tokio::time::timeout(
+            Duration::from_secs(3),
+            poll_voice_response(&client, &mut cursor, 1, &wake),
+        )
+        .await
+        .expect("state push did not wake voice polling")
+        .unwrap();
         assert_eq!(answer, "The answer is 42.");
         assert!(script.lock().is_empty());
         assert_eq!(cursor.seen_messages, 7);
@@ -1397,7 +1429,9 @@ mod tests {
         let client = spawn_voice_gateway(HashMap::from([(1, parent), (2, child)])).await;
         let mut cursor = VoiceConversationCursor::default();
         assert_eq!(
-            poll_voice_response(&client, &mut cursor, 1).await.unwrap(),
+            poll_voice_response(&client, &mut cursor, 1, &tokio::sync::Notify::new())
+                .await
+                .unwrap(),
             "Final answer"
         );
         assert_eq!(cursor.conversation_id, Some(2));
@@ -1408,9 +1442,14 @@ mod tests {
             delta.messages = vec![assistant_message("Partial output")];
             let client = spawn_voice_gateway(HashMap::from([(3, delta)])).await;
             assert!(
-                poll_voice_response(&client, &mut VoiceConversationCursor::default(), 3)
-                    .await
-                    .is_err()
+                poll_voice_response(
+                    &client,
+                    &mut VoiceConversationCursor::default(),
+                    3,
+                    &tokio::sync::Notify::new()
+                )
+                .await
+                .is_err()
             );
         }
     }
@@ -1566,7 +1605,7 @@ mod tests {
         .await;
         let mut cursor = VoiceConversationCursor::default();
 
-        let err = poll_voice_response(&client, &mut cursor, 1)
+        let err = poll_voice_response(&client, &mut cursor, 1, &tokio::sync::Notify::new())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("cycle"), "{err}");

@@ -231,6 +231,25 @@ describe('normalTextForSpeech', () => {
 })
 
 describe('splitVoiceTtsText', () => {
+  it('starts at a short clause and grows later segments without losing text', () => {
+    const lead = '今天北京天气不错，'
+    const text = lead + '建议下午出门时带上雨伞。'.repeat(18)
+    const chunks = splitVoiceTtsText(text, voiceTtsChunkChars)
+    expect(chunks[0].length).toBeLessThanOrEqual(30)
+    expect(chunks[0].endsWith('。')).toBe(true)
+    expect(chunks[1].length).toBeLessThanOrEqual(60)
+    expect(chunks[2].length).toBeGreaterThan(chunks[0].length)
+    expect(chunks.join('')).toBe(text)
+  })
+
+  it('keeps English words and decimals together at a preferred boundary', () => {
+    const text = 'The measurement today was 123.45 millimeters and is stable.'
+    const chunks = splitVoiceTtsText(text, voiceTtsChunkChars)
+    expect(chunks.join(' ')).toBe(text)
+    expect(chunks.some((part) => part.includes('123.45'))).toBe(true)
+    expect(splitVoiceTtsText(text, 0)).toEqual([])
+  })
+
   it('splits long lines on sentence boundaries before the hard limit', () => {
     expect(splitVoiceTtsText('Alpha beta. Gamma delta? Final line.', 20)).toEqual([
       'Alpha beta.',

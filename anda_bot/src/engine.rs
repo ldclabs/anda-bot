@@ -742,10 +742,7 @@ impl Engines {
                 .as_ref()
                 .map(|manager| manager.supported_audio_formats())
                 .unwrap_or_default(),
-            tts: tts_manager
-                .as_ref()
-                .map(|manager| manager.supported_audio_formats())
-                .unwrap_or_default(),
+            tts: tts_manager.clone(),
         };
         // MCP event automations run like cron jobs, under the same admission.
         let mcp_events = mcp::McpEventRuntime::new(mcp::McpEventRuntimeConfig {

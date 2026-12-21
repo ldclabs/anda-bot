@@ -841,6 +841,9 @@
         queuePaused={messageQueue.isPaused(activeSource || '')}
         voiceAvailable={andaClient.voice.capabilities.transcription.length > 0}
         voiceCapabilities={andaClient.voice.capabilities}
+        voiceSpeaking={andaClient.voice.speaking}
+        voiceSource={andaClient.activeSource || undefined}
+        onVoiceInterrupt={() => andaClient.voice.stopSpeaking()}
         approvalMode={andaClient.settings.approvalMode || 'on_risk'}
         onApprovalModeChange={(mode) => andaClient.saveApprovalMode(mode)}
         memoryMode={andaClient.activeChannel?.memoryMode}

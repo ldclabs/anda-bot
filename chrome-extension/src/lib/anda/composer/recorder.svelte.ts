@@ -1,3 +1,4 @@
+import { listenContinuously } from './continuous-voice'
 import { getMessage } from '$lib/i18n'
 import type {
   PageAudioResult,
@@ -71,6 +72,7 @@ export interface VoiceRecorderOptions {
   ttsEnabled(): boolean
   /** Delivers the finished turn; rejecting surfaces as `error`. */
   send(input: VoiceRecordingInput): Promise<void>
+  interrupt?: () => void
   page?: () => PageCaptureBridge
   platform?: VoicePlatform
 }
@@ -92,6 +94,8 @@ export interface VoiceRecorderOptions {
  */
 export class VoiceRecorder {
   #generation = 0
+  #listener?: AbortController
+  continuous = $state(false)
   #starting = false
   #permissionDenied = false
   #options: VoiceRecorderOptions
@@ -132,8 +136,53 @@ export class VoiceRecorder {
     this.error = ''
   }
 
+  async toggleContinuous(): Promise<void> {
+    if (this.continuous) return this.cancel()
+    if (this.stage !== 'idle' || this.provider !== 'anda' || this.#starting) return
+    this.error = ''
+    this.transcript = ''
+    this.continuous = true
+    this.stage = 'processing'
+    const generation = ++this.#generation
+    const listener = new AbortController()
+    this.#listener = listener
+    const failed = (error?: unknown) => {
+      if (generation !== this.#generation) return
+      void this.cancel()
+      this.error = audioCaptureErrorMessage(
+        error ? errorText(error) : getMessage('andaVoiceStartFailed')
+      )
+    }
+    try {
+      await listenContinuously(listener.signal, {
+        ready: () => {
+          this.stage = 'recording'
+        },
+        start: () => this.#options.interrupt?.(),
+        level: (level) => {
+          this.level = level
+        },
+        busy: () => this.stage === 'processing',
+        utterance: (audioBase64) => {
+          void this.#deliver({
+            signal: listener.signal,
+            voiceProvider: 'anda',
+            audioBase64,
+            fileName: this.#audioFileName('audio/wav'),
+            mimeType: 'audio/wav',
+            ttsEnabled: this.#options.ttsEnabled()
+          })
+        },
+        failed
+      })
+    } catch (error) {
+      failed(error)
+    }
+  }
+
   /** Starts recording, or stops an in-progress recording and sends it. */
   async toggle(): Promise<void> {
+    if (this.continuous) return this.cancel()
     if (this.stage === 'recording') {
       await this.stop()
       return
@@ -143,6 +192,7 @@ export class VoiceRecorder {
 
   async start(): Promise<void> {
     if (this.stage !== 'idle' || this.#starting) return
+    this.#options.interrupt?.()
     this.#starting = true
     const generation = ++this.#generation
     try {
@@ -207,6 +257,10 @@ export class VoiceRecorder {
   /** Abandons the recording without sending anything. */
   async cancel(): Promise<void> {
     this.#generation++
+    this.#listener?.abort()
+    this.#listener = undefined
+    this.continuous = false
+    this.#options.interrupt?.()
     this.#starting = false
     this.#discardRecognition = true
     this.#discardRecording = true
@@ -582,7 +636,7 @@ export class VoiceRecorder {
     } catch (error) {
       if (generation === this.#generation) this.error = errorText(error)
     } finally {
-      if (generation === this.#generation) this.stage = 'idle'
+      if (generation === this.#generation) this.stage = this.continuous ? 'recording' : 'idle'
     }
   }
 

@@ -266,13 +266,16 @@ channels:
 
 两项[语音服务](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx#deepseek)都可以单独选择 `deepseek`，官方接口可共用 `DEEPSEEK_API_KEY`。DeepSeek 支持转写 16 位 PCM WAV 或 Ogg Opus，朗读回复时可选择 `stella` 或 `tide` 音色。
 
-在 macOS 和 Windows 上，可以通过 CLI 使用麦克风输入：
+在桌面端或 Chrome 扩展的语音面板选择 **Anda**，点击「开启连续对话」。说完稍作停顿，Anda 会自动提交这段语音进行转写。朗读时可以插话，打断播放不会终止智能体任务。点击「结束连续对话」会释放麦克风。仍可用麦克风按钮手动录音。
+
+macOS 和 Windows 的 CLI 支持连续对话和定时录音。
 
 ```bash
+anda voice --continuous
 anda voice --record-secs 8 --no-playback
 ```
 
-去掉 `--no-playback` 可播放语音回复，需要配置 TTS，并在 `PATH` 中提供 `ffplay`、macOS 的 `afplay` 或 SoX 的 `play`。Edge TTS 需要 `edge-tts`。Linux 未启用 CLI 录音。详见[语音配置](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx)。
+语音回复需要配置 TTS。DeepSeek 将 PCM 流直接送到音频设备，其他服务使用 `PATH` 中的 `ffplay`、macOS 的 `afplay` 或 SoX 的 `play`。Edge 还需要 `edge-tts`。建议佩戴耳机减少回声，按 Ctrl+C 退出。Linux 未启用 CLI 录音。详见[语音配置](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx)。
 
 ## 技能与定时任务
 

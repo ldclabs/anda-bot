@@ -7,10 +7,7 @@ import { getMessage } from '$lib/i18n'
 import MarkdownIt, { type Token } from 'markdown-it'
 import type { Resource, VoiceRecordingInput } from './types'
 
-export const voiceTtsChunkChars = 320
-const voiceTtsShortChunkChars = 80
-const voiceTtsPreferredChunkChars = 120
-const voiceTtsMaxShortLines = 3
+export const voiceTtsChunkChars = 120
 
 type NormalizedVoiceRecording = {
   audioBase64: string
@@ -194,7 +191,7 @@ async function audioBlobToWavBytes(blob: Blob): Promise<Uint8Array> {
   }
 }
 
-function audioBufferToWavBytes(audioBuffer: AudioBuffer): Uint8Array<ArrayBuffer> {
+export function audioBufferToWavBytes(audioBuffer: AudioBuffer): Uint8Array<ArrayBuffer> {
   const channelCount = Math.min(audioBuffer.numberOfChannels || 1, 2)
   const sampleRate = audioBuffer.sampleRate
   const bytesPerSample = 2
@@ -393,43 +390,52 @@ function normalizeVoiceTtsCharacter(character: string): string | null {
   return character
 }
 
+/** A short first phrase reduces time to first audio. Let later segments
+ * grow so we don't pay a request (and reset prosody) for every clause. */
 export function splitVoiceTtsText(text: string, maxChars: number): string[] {
-  if (maxChars <= 0) {
-    return []
-  }
+  if (maxChars < 1) return []
+  const chars = Array.from(text.trim())
   const chunks: string[] = []
-  let currentLines: string[] = []
-  let currentChars = 0
-  for (const line of text
-    .split(/\r?\n/)
-    .map((value) => value.trim())
-    .filter(Boolean)) {
-    const lineChars = Array.from(line).length
-    if (lineChars > maxChars) {
-      pushVoiceTtsLines(chunks, currentLines)
-      currentLines = []
-      currentChars = 0
-      chunks.push(...splitLongVoiceTtsLine(line, maxChars))
-      continue
+  let start = 0
+  while (start < chars.length) {
+    const limit = Math.min(maxChars, chunks.length === 0 ? 30 : chunks.length === 1 ? 60 : 120)
+    const end = Math.min(chars.length, start + limit)
+    const minimum = Math.min(Math.ceil(limit / 2), chunks.length ? 60 : 12)
+    let cut = end
+    let sentence = false
+    let soft = 0
+    let space = 0
+    for (let i = start; i < end; i++) {
+      const c = chars[i]
+      const next = chars[i + 1] || ''
+      if (/\s/u.test(c)) space = i + 1
+      if (/[.,]/.test(c) && /[a-zA-Z0-9]/.test(next)) continue
+      if (/[。！？.!?\n]/u.test(c) && i + 1 - start >= minimum) {
+        cut = i + 1
+        sentence = true
+        break
+      }
+      if (/[，、,；;：:。！？.!?\n]/u.test(c)) soft = i + 1
     }
-
-    const separatorChars = currentLines.length ? 1 : 0
-    const nextChars = currentChars + separatorChars + lineChars
-    if (
-      currentLines.length &&
-      (nextChars > maxChars ||
-        currentLines.length >= voiceTtsMaxShortLines ||
-        (currentLines.length >= 2 && currentChars >= voiceTtsShortChunkChars))
-    ) {
-      pushVoiceTtsLines(chunks, currentLines)
-      currentLines = []
-      currentChars = 0
+    if (!sentence && end < chars.length) {
+      if (soft - start >= Math.min(minimum, 8)) cut = soft
+      else if (space > start) cut = space
+      else {
+        // A long English word or number may cross the preferred limit.
+        while (
+          cut < chars.length &&
+          cut - start < maxChars &&
+          /[a-zA-Z0-9.]/.test(chars[cut - 1]) &&
+          /[a-zA-Z0-9.]/.test(chars[cut])
+        )
+          cut++
+      }
     }
-
-    currentChars += (currentLines.length ? 1 : 0) + lineChars
-    currentLines.push(line)
+    const chunk = chars.slice(start, cut).join('').trim()
+    if (chunk) chunks.push(chunk)
+    start = cut
+    while (start < chars.length && /\s/u.test(chars[start])) start++
   }
-  pushVoiceTtsLines(chunks, currentLines)
   return chunks
 }
 
@@ -450,35 +456,4 @@ export async function playVoiceTtsPipeline<TArtifact>(
     current = await next
   }
   await play(current, chunks.length - 1)
-}
-
-function pushVoiceTtsLines(chunks: string[], lines: string[]): void {
-  if (lines.length) {
-    chunks.push(lines.join('\n'))
-  }
-}
-
-function splitLongVoiceTtsLine(line: string, maxChars: number): string[] {
-  const chunks: string[] = []
-  let current = ''
-  const boundaryThreshold = Math.min(voiceTtsPreferredChunkChars, Math.ceil(maxChars / 2))
-  for (const character of Array.from(line)) {
-    if (Array.from(current).length >= maxChars) {
-      chunks.push(current.trim())
-      current = ''
-    }
-    current += character
-    if (isTtsSentenceBoundary(character) && Array.from(current).length >= boundaryThreshold) {
-      chunks.push(current.trim())
-      current = ''
-    }
-  }
-  if (current.trim()) {
-    chunks.push(current.trim())
-  }
-  return chunks
-}
-
-function isTtsSentenceBoundary(character: string): boolean {
-  return ['.', '!', '?', '。', '！', '？'].includes(character)
 }

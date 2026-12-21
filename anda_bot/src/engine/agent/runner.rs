@@ -632,6 +632,7 @@ impl SessionRunner {
             extra: Some({
                 let mut extra = self.session.request_meta.get().extra;
                 extra.remove(keys::CONVERSATION);
+                extra.remove(keys::VOICE_REPLY);
                 self.session.memory_policy.persist(&mut extra);
                 extra.insert(
                     "memory_source_parents".into(),
@@ -1091,7 +1092,9 @@ impl SessionRunner {
             }
 
             if let Some(msg) = system_extra_user_context(&extra)
-                && self.last_extra_user_context.as_ref() != Some(&msg)
+                && (self.last_extra_user_context.as_ref() != Some(&msg)
+                    || new_request
+                        && extra.get(keys::VOICE_REPLY).and_then(|v| v.as_bool()) == Some(true))
             {
                 self.extra_user_context = Some(msg.clone());
                 self.last_extra_user_context = Some(msg);

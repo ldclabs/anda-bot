@@ -1,0 +1,116 @@
+import workletUrl from './voice-capture.worklet.ts?worker&url'
+import { audioBufferToWavBytes } from '../client/voice'
+import { bytesToBase64 } from '$lib/utils/base64'
+
+const rate = 16_000
+const frameSamples = 320
+
+/** Adaptive energy gate for 20 ms mono frames. Retain the leading consonant,
+ * require sustained speech, then trim the silence that ended the turn. */
+export class VoiceDetector {
+  private noise = 0.003
+  private frames: Float32Array[] = []
+  private loud = 0
+  private silent = 0
+  private voiced = 0
+
+  constructor(private readonly start: () => void) {}
+
+  push(frame: Float32Array, level: number): Float32Array | null {
+    const speech = level >= Math.max(0.012, this.noise * 3)
+    this.frames.push(frame)
+    if (!this.voiced) {
+      if (this.frames.length > 19) this.frames.shift()
+      this.loud = speech ? this.loud + 1 : 0
+      if (!speech) this.noise += (level - this.noise) * 0.04
+      if (this.loud < 4) return null
+      this.voiced = this.loud
+      this.start()
+    } else if (speech) {
+      this.voiced++
+      this.silent = 0
+    } else this.silent++
+
+    if (this.silent < 25 && this.frames.length < 6000) return null
+    const frames = this.frames.slice(0, this.frames.length - Math.max(0, this.silent - 5))
+    const valid = this.voiced >= 10
+    this.frames = []
+    this.voiced = this.loud = this.silent = 0
+    if (!valid) return null
+    const samples = new Float32Array(frames.length * frameSamples)
+    frames.forEach((chunk, i) => samples.set(chunk, i * frameSamples))
+    return samples
+  }
+}
+
+/** Only an explicit hands-free session opens this local microphone. No
+ * microphone stream or raw audio crosses into the web page. */
+export async function listenContinuously(
+  signal: AbortSignal,
+  callbacks: {
+    ready: () => void
+    start: () => void
+    level: (value: number) => void
+    utterance: (audioBase64: string) => void
+    failed: () => void
+    busy: () => boolean
+  }
+): Promise<void> {
+  const context = new AudioContext({ sampleRate: rate })
+  let stream: MediaStream | undefined
+  let node: AudioWorkletNode | undefined
+  const cleanup = () => {
+    node?.port.close()
+    node?.disconnect()
+    stream?.getTracks().forEach((track) => track.stop())
+    if (context.state !== 'closed') void context.close().catch(() => {})
+  }
+  signal.addEventListener('abort', cleanup, { once: true })
+  try {
+    // Load the processor before opening the mic, especially on a cold start.
+    await Promise.all([context.resume(), context.audioWorklet.addModule(workletUrl)])
+    signal.throwIfAborted()
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true
+      }
+    })
+    signal.throwIfAborted()
+    const detector = new VoiceDetector(callbacks.start)
+    node = new AudioWorkletNode(context, 'anda-voice-capture', {
+      channelCount: 1,
+      channelCountMode: 'explicit'
+    })
+    let ready = false
+    node.port.onmessage = ({ data }: MessageEvent<Float32Array>) => {
+      if (signal.aborted) return
+      // Opening a device can precede the first captured samples by hundreds
+      // of milliseconds. Only signal readiness when input actually arrives.
+      if (!ready) {
+        ready = true
+        callbacks.ready()
+      }
+      if (callbacks.busy()) return
+      let energy = 0
+      for (const value of data) energy += value * value
+      const level = Math.sqrt(energy / data.length)
+      callbacks.level(Math.min(1, level * 8))
+      const samples = detector.push(data, level)
+      if (!samples) return
+      const audio = context.createBuffer(1, samples.length, rate)
+      audio.getChannelData(0).set(samples)
+      callbacks.utterance(bytesToBase64(audioBufferToWavBytes(audio)))
+    }
+    node.onprocessorerror = callbacks.failed
+    stream.getAudioTracks()[0].onended = callbacks.failed
+    context.createMediaStreamSource(stream).connect(node)
+    // The processor never copies microphone input to its output.
+    node.connect(context.destination)
+  } catch (error) {
+    cleanup()
+    throw error
+  }
+}

@@ -1,7 +1,8 @@
 use anda_core::BoxError;
 use icu_properties::{CodePointSetData, props::UnifiedIdeograph};
-use reqwest::header::ACCEPT;
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde::Serialize;
+use tokio::sync::mpsc;
 
 use super::{TTS_TIMEOUT, TtsProvider};
 use crate::{
@@ -48,13 +49,12 @@ struct SpeechRequest<'a> {
     filter_markdown: bool,
 }
 
-#[async_trait::async_trait]
-impl TtsProvider for DeepSeekTtsProvider {
-    fn audio_format(&self) -> &'static str {
-        "wav"
-    }
-
-    async fn synthesize(&self, text: &str) -> Result<Vec<u8>, BoxError> {
+impl DeepSeekTtsProvider {
+    async fn request(
+        &self,
+        text: &str,
+        format: &'static str,
+    ) -> Result<reqwest::Response, BoxError> {
         // Han characters count twice. Even with six-byte JSON escapes, this
         // limit keeps the request (including the fixed fields) below 64 KiB.
         let han = CodePointSetData::new::<UnifiedIdeograph>();
@@ -70,11 +70,11 @@ impl TtsProvider for DeepSeekTtsProvider {
             .http
             .post(self.api_url.clone())
             .bearer_auth(&self.api_key)
-            .header(ACCEPT, "audio/wav")
+            .header(ACCEPT, format!("audio/{format}"))
             .json(&SpeechRequest {
                 text,
                 voice_id: &self.voice_id,
-                format: self.audio_format(),
+                format,
                 filter_markdown: self.filter_markdown,
             })
             .timeout(TTS_TIMEOUT)
@@ -87,9 +87,66 @@ impl TtsProvider for DeepSeekTtsProvider {
                 )
             })?;
 
-        // Await the complete HTTP stream so an interrupted synthesis never
-        // becomes a partial audio artifact.
-        let resp = check_http_response(resp, "DeepSeek TTS").await?;
+        check_http_response(resp, "DeepSeek TTS").await
+    }
+}
+
+#[async_trait::async_trait]
+impl TtsProvider for DeepSeekTtsProvider {
+    fn audio_format(&self) -> &'static str {
+        "wav"
+    }
+
+    fn pcm_rate(&self) -> Option<u32> {
+        Some(24_000)
+    }
+
+    async fn play(&self, text: &str, audio: mpsc::Sender<Vec<u8>>) -> Result<(), BoxError> {
+        let mut response = self.request(text, "pcm").await?;
+        let mime = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .unwrap_or_default()
+            .trim();
+        if !mime.eq_ignore_ascii_case("audio/pcm") {
+            return Err("DeepSeek TTS expected audio/pcm".into());
+        }
+
+        // HTTP chunks can split a sample. Reblock into 120 ms frames, so
+        // the first frame can play while the rest is still being synthesized.
+        const FRAME_BYTES: usize = 24_000 * 2 * 120 / 1000;
+        let mut frame = Vec::with_capacity(FRAME_BYTES);
+        let mut sent = false;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| format!("Failed to read DeepSeek PCM stream: {:?}", e.without_url()))?
+        {
+            let mut data = chunk.as_ref();
+            while !data.is_empty() {
+                let n = data.len().min(FRAME_BYTES - frame.len());
+                frame.extend_from_slice(&data[..n]);
+                data = &data[n..];
+                if frame.len() == FRAME_BYTES {
+                    audio.send(frame).await.map_err(|_| "Playback stopped")?;
+                    sent = true;
+                    frame = Vec::with_capacity(FRAME_BYTES);
+                }
+            }
+        }
+        if (!sent && frame.is_empty()) || !frame.len().is_multiple_of(2) {
+            return Err("DeepSeek TTS returned empty or truncated PCM audio".into());
+        }
+        if !frame.is_empty() {
+            audio.send(frame).await.map_err(|_| "Playback stopped")?;
+        }
+        Ok(())
+    }
+
+    async fn synthesize(&self, text: &str) -> Result<Vec<u8>, BoxError> {
+        let resp = self.request(text, self.audio_format()).await?;
         let bytes = resp.bytes().await.map_err(|err| {
             format!(
                 "Failed to read DeepSeek TTS response: {:?}",
@@ -185,6 +242,48 @@ mod tests {
         assert!(err.to_string().contains("10001 billed characters"));
         config.voice_id = "unknown".into();
         assert!(DeepSeekTtsProvider::new(&config, new_reqwest_client()).is_err());
+    }
+
+    #[tokio::test]
+    async fn pcm_rejects_empty_truncated_and_unexpected_responses() {
+        let app = Router::new()
+            .route(
+                "/empty",
+                post(|| async { ([("content-type", "audio/pcm")], "") }),
+            )
+            .route(
+                "/short",
+                post(|| async { ([("content-type", "audio/pcm")], vec![1; 3]) }),
+            )
+            .route(
+                "/error",
+                post(|| async { Json(json!({"error": "not audio"})) }),
+            )
+            .route(
+                "/busy",
+                post(|| async { (http::StatusCode::SERVICE_UNAVAILABLE, "busy") }),
+            );
+        let base = crate::test_support::spawn_http_mock(app).await;
+        for (path, expected) in [
+            ("empty", "empty"),
+            ("short", "truncated"),
+            ("error", "audio/pcm"),
+            ("busy", "503"),
+        ] {
+            let provider = DeepSeekTtsProvider::new(
+                &config::DeepSeekTtsConfig {
+                    api_key: "test".into(),
+                    api_url: format!("{base}/{path}"),
+                    ..Default::default()
+                },
+                new_reqwest_client(),
+            )
+            .unwrap();
+            let (tx, mut rx) = mpsc::channel(1);
+            let err = provider.play("test", tx).await.unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+            assert!(rx.recv().await.is_none());
+        }
     }
 
     #[tokio::test]

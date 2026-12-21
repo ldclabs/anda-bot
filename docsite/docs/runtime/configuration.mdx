@@ -90,12 +90,14 @@ Enable `transcription.enabled` for speech input and `tts.enabled` for speech out
 - Google STT accepts WAV/FLAC through its synchronous API. The Chrome extension converts unsupported recording formats to WAV. Requests must fit within 10 MB including Base64/JSON, and audio must be at most 60 seconds. Anda rejects oversized requests and known WAV/FLAC header durations above this limit; files without a known duration are still subject to Google's limit. Longer audio requires another provider or a shorter recording.
 - `local_whisper.max_audio_bytes` controls the self-hosted endpoint's upload limit independently of the cloud limit.
 - `tts.max_text_length` is a character limit (default 4096); provider limits also apply. Google TTS permits up to 5000 UTF-8 bytes and StepFun permits up to 1000 characters per call. Voice conversations already split replies into shorter segments.
-- `tts.default_format` selects StepFun output (`mp3`, `opus`, `wav`, or `flac`). DeepSeek outputs WAV. Edge, OpenAI, and Google output MP3. Anda rejects unknown formats and raw `pcm`. Use `wav` for PCM samples so clients can play them. Artifact extensions always match the produced audio.
+- `tts.default_format` selects StepFun output (`mp3`, `opus`, `wav`, or `flac`). DeepSeek attachments use WAV. Edge, OpenAI, and Google output MP3. This setting rejects unknown formats and raw `pcm`. Use `wav` for PCM samples so clients can play them. Artifact extensions always match the produced audio.
 - If the `tts.default_provider` or `transcription.default_provider` section is missing or invalid, startup fails with that provider's error. Other invalid provider sections are skipped with a warning.
 - Edge requires `edge-tts` on PATH (`pip install edge-tts`). Set `tts.edge.binary_path` to `edge-tts`; the `edge-playback` wrapper is not supported. Cancelling or timing out synthesis terminates the subprocess.
 - StepFun ASR requires a final `transcript.text.done` event. A stream that ends with only partial text returns an error.
 
 The unused `transcription.max_duration_secs`, `transcription.transcribe_non_ptt_audio`, and `transcription.groq.language_code` settings have been removed from the configuration form and example. Old configuration files still load; these keys are ignored. Use `transcription.groq.language` for a Groq language hint.
+
+In Desktop or the Chrome extension, select **Anda** and **Start hands-free conversation**. The client asks for microphone access and turns on spoken replies if available. You can mute playback. A local detector keeps 300 ms of lead-in and submits a 16 kHz mono WAV to your transcription provider after about half a second of quiet, or after 120 seconds. It pauses input during transcription and submission. Speak during playback or select **Stop playback** to silence the reply while the agent keeps working. Ending the session, hiding the panel or switching chats releases the mic. Use headphones in a noisy room. Manual recording remains available.
 
 ### DeepSeek
 
@@ -117,7 +119,7 @@ transcription:
 
 Each `deepseek` block accepts an explicit `api_key` that takes precedence over the environment. To use a custom server, set the full `api_url` and an explicit key. Anda only uses the environment key for `https://api.deepseek.com`.
 
-- [Speech synthesis](https://api-docs.deepseek.com/guides/tts/) sends each text segment to `POST /v1/tools/tts` and collects the streamed WAV audio for playback. Choose `stella` (female, default) or `tide` (male). Set `filter_markdown: false` to turn off DeepSeek's Markdown filter. Each request allows 10,000 billed characters, counting each Han character twice. The `tts.max_text_length` limit also applies.
+- [Speech synthesis](https://api-docs.deepseek.com/guides/tts/) sends each text segment to `POST /v1/tools/tts`. Live conversations start playback as 24 kHz mono PCM arrives. The `synthesize_speech` tool still returns a complete WAV file. Choose `stella` (female, default) or `tide` (male). Set `filter_markdown: false` to turn off DeepSeek's Markdown filter. Each request allows 10,000 billed characters, counting each Han character twice. The `tts.max_text_length` limit also applies.
 - [Speech recognition](https://api-docs.deepseek.com/guides/asr/) uploads one file to `POST /v1/tools/asr` and detects the language automatically. Use 16-bit PCM WAV or Ogg Opus, up to 8 MiB and 120 seconds. WAV sample rates can be 8, 16, 22.05, 24, 32, 44.1 or 48 kHz. For stereo recordings, only the left channel is transcribed. Desktop and the Chrome extension convert WebM microphone recordings to 16 kHz WAV.
 
 ## MCP Servers

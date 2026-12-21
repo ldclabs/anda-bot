@@ -84,6 +84,8 @@ GLM_API_KEY
 
 ## Services vocaux DeepSeek
 
+Dans l’application de bureau ou l’extension Chrome, choisissez **Anda** et **Démarrer la conversation mains libres**. Autorisez le microphone. Vous pouvez désactiver la lecture automatique. Le détecteur local conserve les 300 ms précédant la parole et envoie un WAV mono à 16 kHz au service de transcription après une demi-seconde de silence ou 120 secondes d’enregistrement. La capture est suspendue pendant la transcription et l’envoi. Parlez ou choisissez **Arrêter la lecture** pour interrompre la voix sans arrêter l’agent. Terminer la session, masquer le panneau ou changer de conversation libère le microphone. La saisie manuelle reste disponible.
+
 Définissez `DEEPSEEK_API_KEY` dans l’environnement qui lance Anda, modifiez les sections correspondantes de `~/.anda/config.yaml`, puis exécutez `anda restart`. Vous pouvez activer chaque service séparément.
 
 ```yaml
@@ -102,7 +104,7 @@ transcription:
 
 La clé `api_key` de chaque bloc `deepseek` est prioritaire. Anda utilise la variable d’environnement uniquement pour `https://api.deepseek.com`. Pour un autre serveur, indiquez l’URL complète dans `api_url` et sa clé dans `api_key`.
 
-- La [synthèse vocale](https://api-docs.deepseek.com/guides/tts/) envoie chaque segment à `POST /v1/tools/tts` et reçoit le flux WAV complet avant la lecture. Choisissez `stella` (voix féminine par défaut) ou `tide` (voix masculine). Définissez `filter_markdown: false` pour désactiver le filtre Markdown de DeepSeek. Chaque requête accepte jusqu’à 10 000 caractères facturables. Chaque caractère chinois compte double. La limite `tts.max_text_length` s’applique également.
+- La [synthèse vocale](https://api-docs.deepseek.com/guides/tts/) envoie chaque segment à `POST /v1/tools/tts`. En conversation, la lecture démarre dès réception du flux PCM mono à 24 kHz. L’outil `synthesize_speech` renvoie toujours un fichier WAV complet. Choisissez `stella` (voix féminine par défaut) ou `tide` (voix masculine). Définissez `filter_markdown: false` pour désactiver le filtre Markdown de DeepSeek. Chaque requête accepte jusqu’à 10 000 caractères facturables. Chaque caractère chinois compte double. La limite `tts.max_text_length` s’applique également.
 - La [reconnaissance vocale](https://api-docs.deepseek.com/guides/asr/) envoie le fichier entier à `POST /v1/tools/asr` et détecte automatiquement la langue. Utilisez un fichier WAV PCM 16 bits ou Ogg Opus de 8 Mio et 120 secondes au maximum. Les fréquences WAV acceptées sont 8, 16, 22,05, 24, 32, 44,1 et 48 kHz. En stéréo, seul le canal gauche est transcrit. L’application de bureau et l’extension Chrome convertissent les enregistrements WebM du microphone en WAV à 16 kHz.
 
 ## Serveurs MCP

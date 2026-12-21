@@ -479,6 +479,18 @@
   "sendWithCtrlEnter": {
     "message": "Control + Enter للإرسال. Enter لسطر جديد."
   },
+  "voiceStartContinuous": {
+    "message": "بدء محادثة دون استخدام اليدين"
+  },
+  "voiceEndContinuous": {
+    "message": "إنهاء المحادثة دون استخدام اليدين"
+  },
+  "voiceSpeaking": {
+    "message": "جارٍ التحدث"
+  },
+  "voiceStopPlayback": {
+    "message": "إيقاف التشغيل"
+  },
   "listening": {
     "message": "جارٍ الاستماع"
   },

@@ -479,6 +479,18 @@
   "sendWithCtrlEnter": {
     "message": "按 Control + Enter 发送，Enter 换行"
   },
+  "voiceStartContinuous": {
+    "message": "开启连续对话"
+  },
+  "voiceEndContinuous": {
+    "message": "结束连续对话"
+  },
+  "voiceSpeaking": {
+    "message": "正在朗读"
+  },
+  "voiceStopPlayback": {
+    "message": "停止朗读"
+  },
   "listening": {
     "message": "正在倾听"
   },

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { DaemonApi } from './daemon'
+import { PollConversation } from './poll-conversation'
 import { VoiceSession, type ExtensionMessenger } from './voice-session.svelte'
 
 /**
@@ -117,6 +118,35 @@ describe('VoiceSession.transcribe', () => {
 })
 
 describe('VoiceSession.speak', () => {
+  it('drops buffered replies on interruption without stopping the agent or the new turn', async () => {
+    const { session, rpc } = createSession()
+    const poll = new PollConversation()
+    const late = Promise.withResolvers<'anda'>()
+    const speak = vi
+      .spyOn(session, 'speak')
+      .mockImplementationOnce(() => late.promise)
+      .mockResolvedValue('anda')
+    const msg = { id: '1', conversation: 1, role: 'assistant' as const, text: 'first' }
+    poll.push({ ...msg, noticeKind: 'compact' }, { ...msg, tools: [{ name: 'example' }] }, msg, {
+      ...msg,
+      text: 'discard'
+    })
+    const error = vi.fn()
+    const old = session.followReplies(poll, session.beginTurn(), 'anda', error)
+    await vi.waitFor(() => expect(speak).toHaveBeenCalledWith('first', 'anda'))
+    const next = new PollConversation()
+    const turn = session.beginTurn()
+    next.push({ ...msg, text: 'second' })
+    next.finish()
+    await session.followReplies(next, turn, 'anda', error)
+    late.resolve('anda')
+    await old
+    expect(speak.mock.calls.map(([text]) => text)).toEqual(['first', 'second'])
+    expect(error).not.toHaveBeenCalled()
+    expect(rpc).not.toHaveBeenCalled()
+    expect(poll.done).toBe(true)
+  })
+
   it('returns null for text that has nothing speakable', async () => {
     const { session, send } = createSession({ chromeTts: true })
 

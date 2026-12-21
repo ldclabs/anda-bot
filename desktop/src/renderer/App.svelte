@@ -1643,6 +1643,9 @@
               voiceAvailable={client.authorized &&
                 client.voice.capabilities.transcription.length > 0}
               voiceCapabilities={client.voice.capabilities}
+              voiceSpeaking={client.voice.speaking}
+              voiceSource={client.activeSource || undefined}
+              onVoiceInterrupt={() => client.voice.stopSpeaking()}
               onVoiceSend={(recording) => client.sendVoiceTurn(recording)}
               approvalMode={client.preferences.approvalMode}
               approvalModeDisabled={!client.authorized || client.readOnly}

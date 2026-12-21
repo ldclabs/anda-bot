@@ -90,12 +90,14 @@ GLM_API_KEY
 - Google STT 通过同步接口接受 WAV/FLAC。Chrome 扩展会把不支持的录音格式转换为 WAV。包含 Base64/JSON 的完整请求不得超过 10 MB，音频不得超过 60 秒。Anda 会拒绝超大请求，以及能从 WAV/FLAC 文件头确定的超时长音频；无法确定时长的文件仍受 Google 限制。更长的音频应使用其他 provider 或缩短录音。
 - `local_whisper.max_audio_bytes` 独立控制自托管接口的上传大小，不受云端默认上限约束。
 - `tts.max_text_length` 按字符计数，默认 4096；同时遵守 provider 自身限制。Google TTS 每次最多 5000 个 UTF-8 字节，StepFun 每次最多 1000 个字符。语音对话已将回复分成较短的片段。
-- `tts.default_format` 选择 StepFun 的输出格式，可选 `mp3`、`opus`、`wav` 或 `flac`。DeepSeek 输出 WAV，Edge、OpenAI 和 Google 输出 MP3。Anda 会拒绝未知格式和裸 `pcm`。如需播放 PCM 音频，请使用 `wav`。生成附件的后缀始终与实际音频一致。
+- `tts.default_format` 选择 StepFun 的输出格式，可选 `mp3`、`opus`、`wav` 或 `flac`。DeepSeek 的音频附件为 WAV，Edge、OpenAI 和 Google 输出 MP3。`tts.default_format` 不接受未知格式和裸 `pcm`。如需播放 PCM 音频，请使用 `wav`。生成附件的后缀始终与实际音频一致。
 - 如果 `tts.default_provider` 或 `transcription.default_provider` 对应的配置缺失或无效，启动时会报出该服务自身的错误；其他无效的服务配置会被跳过并记录警告。
 - Edge 需要 PATH 中存在 `edge-tts`（`pip install edge-tts`）。`tts.edge.binary_path` 应为 `edge-tts`，不支持 `edge-playback` 包装程序。取消或超时会终止合成子进程。
 - StepFun ASR 必须收到最终的 `transcript.text.done` 事件。流结束时如果只有部分文本，会返回错误。
 
 未生效的 `transcription.max_duration_secs`、`transcription.transcribe_non_ptt_audio` 和 `transcription.groq.language_code` 已从配置表单和示例移除。旧配置仍可加载，这些字段会被忽略。Groq 的语言提示请使用 `transcription.groq.language`。
+
+在桌面端或 Chrome 扩展选择 **Anda**，点击「开启连续对话」。客户端会申请麦克风权限，有可用的 TTS 时会开启朗读，可随时静音。设备会在本地检测语音，保留开口前约 300 毫秒的声音。停顿约半秒或录满 120 秒后，客户端会把本段 16 kHz 单声道 WAV 发给配置的转写服务，转写和提交期间暂停收音。朗读时直接插话或点击「停止朗读」即可打断，智能体任务继续运行。结束连续对话、隐藏面板或切换聊天都会释放麦克风。建议佩戴耳机减少回声，也可以继续使用手动录音。
 
 ### DeepSeek
 
@@ -117,7 +119,7 @@ transcription:
 
 每个 `deepseek` 区块都可以单独填写 `api_key`，优先于环境变量。使用自定义服务器时，请填写完整的 `api_url` 和对应的密钥。Anda 只对 `https://api.deepseek.com` 使用环境变量中的密钥。
 
-- [语音合成](https://api-docs.deepseek.com/zh-cn/guides/tts/)将每段文字发送到 `POST /v1/tools/tts`，收齐流式返回的 WAV 音频后播放。可选 `stella`（默认女声，海星）或 `tide`（男声，暗潮）。设置 `filter_markdown: false` 可关闭 DeepSeek 的 Markdown 过滤。每次请求最多 10,000 个计费字符，汉字按两个字符计算，同时受 `tts.max_text_length` 限制。
+- [语音合成](https://api-docs.deepseek.com/zh-cn/guides/tts/)将每段文字发送到 `POST /v1/tools/tts`。语音对话会边接收边播放 24 kHz 单声道 PCM，`synthesize_speech` 工具仍返回完整 WAV 文件。可选 `stella`（默认女声，海星）或 `tide`（男声，暗潮）。设置 `filter_markdown: false` 可关闭 DeepSeek 的 Markdown 过滤。每次请求最多 10,000 个计费字符，汉字按两个字符计算，同时受 `tts.max_text_length` 限制。
 - [语音识别](https://api-docs.deepseek.com/zh-cn/guides/asr/)将完整音频上传到 `POST /v1/tools/asr`，自动识别语种。音频须为 16 位 PCM WAV 或 Ogg Opus，最大 8 MiB，最长 120 秒。WAV 采样率支持 8、16、22.05、24、32、44.1 和 48 kHz。双声道录音只转写左声道。桌面端和 Chrome 扩展会将麦克风录制的 WebM 转换为 16 kHz WAV。
 
 ## MCP 服务

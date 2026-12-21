@@ -479,6 +479,18 @@
   "sendWithCtrlEnter": {
     "message": "Control + Enter para enviar. Enter para nueva línea."
   },
+  "voiceStartContinuous": {
+    "message": "Iniciar conversación manos libres"
+  },
+  "voiceEndContinuous": {
+    "message": "Finalizar conversación manos libres"
+  },
+  "voiceSpeaking": {
+    "message": "Hablando"
+  },
+  "voiceStopPlayback": {
+    "message": "Detener reproducción"
+  },
   "listening": {
     "message": "Escuchando"
   },

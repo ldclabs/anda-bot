@@ -6,6 +6,7 @@ use ic_auth_types::Xid;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
+use tokio::sync::mpsc;
 
 use crate::config;
 
@@ -39,6 +40,21 @@ pub trait TtsProvider: Send + Sync {
 
     /// Synthesize `text`, returning raw audio bytes.
     async fn synthesize(&self, text: &str) -> Result<Vec<u8>, BoxError>;
+
+    /// Live playback can consume mono signed 16-bit little-endian PCM.
+    /// Providers without a PCM stream deliver one encoded file per segment.
+    fn pcm_rate(&self) -> Option<u32> {
+        None
+    }
+
+    async fn play(&self, text: &str, audio: mpsc::Sender<Vec<u8>>) -> Result<(), BoxError> {
+        let bytes = self.synthesize(text).await?;
+        if bytes.is_empty() {
+            return Err("TTS provider returned empty audio".into());
+        }
+        audio.send(bytes).await.map_err(|_| "Playback stopped")?;
+        Ok(())
+    }
 }
 
 // ── TtsManager ───────────────────────────────────────────────────
@@ -146,6 +162,15 @@ impl TtsManager {
                 self.available_providers().join(", ")
             )
         })?;
+        self.validate_text(text)?;
+        let audio = tts.synthesize(text).await?;
+        if audio.is_empty() {
+            return Err(format!("TTS provider '{provider}' returned empty audio").into());
+        }
+        Ok((audio, tts.audio_format()))
+    }
+
+    fn validate_text(&self, text: &str) -> Result<(), BoxError> {
         if text.trim().is_empty() {
             return Err("TTS text must not be empty".into());
         }
@@ -158,11 +183,24 @@ impl TtsManager {
             .into());
         }
 
-        let audio = tts.synthesize(text).await?;
-        if audio.is_empty() {
-            return Err(format!("TTS provider '{provider}' returned empty audio").into());
-        }
-        Ok((audio, tts.audio_format()))
+        Ok(())
+    }
+
+    pub fn max_text_length(&self) -> usize {
+        self.max_text_length
+    }
+
+    pub fn pcm_rate(&self) -> Option<u32> {
+        self.providers[&self.default_provider].pcm_rate()
+    }
+
+    /// Ephemeral playback never creates a stored artifact. Dropping this
+    /// future on interruption also drops the upstream request.
+    pub async fn play(&self, text: &str, audio: mpsc::Sender<Vec<u8>>) -> Result<(), BoxError> {
+        self.validate_text(text)?;
+        self.providers[&self.default_provider]
+            .play(text, audio)
+            .await
     }
 
     /// List names of all initialized providers.

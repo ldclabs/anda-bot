@@ -119,7 +119,6 @@ export class DesktopClient extends EventTarget implements DaemonApi {
   private seenStatuses = new Map<string, string>()
   private receiptRecovery: Promise<void> = Promise.resolve()
   private activeSubmissions = new Set<string>()
-  private speechEpoch = 0
   private channelSwitchEpoch = 0
   private ephemeralWorkspace = $state<string | undefined>()
   private draftTimer?: ReturnType<typeof setTimeout>
@@ -465,6 +464,7 @@ export class DesktopClient extends EventTarget implements DaemonApi {
         : source
   }
   newChat(workspace?: string): void {
+    this.voice.stopSpeaking()
     this.channelSwitchEpoch++
     this.incomingDraft = null
     this.ephemeralWorkspace = workspace
@@ -474,6 +474,7 @@ export class DesktopClient extends EventTarget implements DaemonApi {
     this.systemMessage = null
   }
   async switchChannel(source: string): Promise<void> {
+    if (source !== this.activeSource) this.voice.stopSpeaking()
     const epoch = ++this.channelSwitchEpoch
     const channel = this.ensureChannel(source)
     this.incomingDraft = null
@@ -570,7 +571,8 @@ export class DesktopClient extends EventTarget implements DaemonApi {
     workspace: string | undefined,
     prompt: string,
     attachments: ChatAttachment[],
-    speak: boolean
+    speak: boolean,
+    voiceTurn?: number
   ): Promise<void> {
     if (!channel || !this.authorized) throw new Error('Connect to the local daemon before sending')
     if (!this.preferences.chats.some((c) => c.source === channel.source)) {
@@ -592,20 +594,16 @@ export class DesktopClient extends EventTarget implements DaemonApi {
       channel === this.activeChannel && !this.sending && parsePromptCommand(prompt)?.kind !== 'side'
     if (ownsSending) this.sending = true
     try {
-      const poll = await channel.sendPrompt(prompt, attachments)
-      if (speak && poll) {
-        const epoch = this.speechEpoch
-        for await (const message of poll) {
-          if (message.role === 'assistant' && message.text.trim()) {
-            const played = await this.voice.speak(message.text, 'anda')
-            // Stop ends this turn's playback; it is not a playback failure.
-            if (epoch !== this.speechEpoch) break
-            if (!played)
-              this.fail(
-                'Speech playback is unavailable. Configure a daemon TTS provider in Settings.'
-              )
-          }
-        }
+      const turn = voiceTurn ?? (speak ? this.voice.beginTurn() : undefined)
+      const poll = await channel.sendPrompt(
+        prompt,
+        attachments,
+        speak && turn !== undefined && this.voice.isCurrent(turn)
+      )
+      if (speak && poll && turn !== undefined) {
+        void this.voice.followReplies(poll, turn, 'anda', () =>
+          this.fail('Speech playback is unavailable. Configure a daemon TTS provider in Settings.')
+        )
       } else poll?.close()
       const now = Date.now()
       await this.updateChat(channel.source, {
@@ -625,7 +623,6 @@ export class DesktopClient extends EventTarget implements DaemonApi {
     }
   }
   async stopActiveTask(): Promise<void> {
-    this.speechEpoch++
     this.voice.stopSpeaking()
     if (
       this.sending ||
@@ -660,9 +657,11 @@ export class DesktopClient extends EventTarget implements DaemonApi {
     // A first voice turn can outlive the selection and its unsaved workspace.
     const channel = this.activeChannel
     const workspace = this.workspace
+    const turn = this.voice.beginTurn()
     const text =
       recording.transcript?.trim() || (await this.voice.transcribe(recording)).text.trim()
-    if (text) await this.sendToChannel(channel, workspace, text, [], recording.ttsEnabled)
+    if (text && !recording.signal?.aborted)
+      await this.sendToChannel(channel, workspace, text, [], recording.ttsEnabled, turn)
   }
   toolCall<Result>(
     name: string,

@@ -28,6 +28,7 @@ pub(super) fn request_meta_for_conversation(
 pub(super) fn conversation_extra_without_id(meta: &RequestMeta) -> Map<String, Value> {
     let mut extra = meta.extra.clone();
     extra.remove(keys::CONVERSATION);
+    extra.remove(keys::VOICE_REPLY);
     extra
 }
 
@@ -53,7 +54,8 @@ pub(super) fn scoped_external_user_name_from_meta(meta: &RequestMeta) -> String 
 /// `approval_mode` would pin it to the approval policy of a client that is no
 /// longer connected. `finish_when_idle` belongs only to a one-shot request and
 /// must not make a recovered interactive session close itself.
-const TRANSIENT_REQUEST_EXTRA_KEYS: [&str; 10] = [
+const TRANSIENT_REQUEST_EXTRA_KEYS: [&str; 11] = [
+    keys::VOICE_REPLY,
     keys::CRON_JOB_ID,
     keys::CRON_RUN_ID,
     keys::CRON_JOB_NAME,
@@ -430,6 +432,7 @@ mod tests {
                 "mcp_trigger_server_id": "github",
                 "approval_mode": "full_access",
                 "finish_when_idle": true,
+                "voice_reply": true,
                 CONTEXT_USAGE_KEY: {"tokens": 320_000, "window": 400_000},
                 PLAN_KEY: [{"content": "Run tests", "status": "in_progress"}],
             })),
@@ -445,6 +448,7 @@ mod tests {
         assert_eq!(meta.get_extra_as::<String>("mcp_trigger_server_id"), None);
         assert_eq!(meta.get_extra_as::<String>("approval_mode"), None);
         assert_eq!(meta.get_extra_as::<bool>("finish_when_idle"), None);
+        assert_eq!(meta.get_extra_as::<bool>("voice_reply"), None);
         // The recorded context is the conversation's, not request metadata.
         assert!(!meta.extra.contains_key(CONTEXT_USAGE_KEY));
         assert!(!meta.extra.contains_key(PLAN_KEY));

@@ -71,6 +71,12 @@ describe('desktop host boundaries', () => {
       expect(() => loopbackBaseUrl(url)).toThrow()
   })
   it('restricts renderer RPC and tool selection', () => {
+    for (const method of ['voice/open', 'voice/read', 'voice/cancel']) {
+      expect(() => validateRpc(method, ['value'])).not.toThrow()
+      expect(() => validateRpc(method, [{}])).toThrow()
+      expect(() => validateRpc(method, ['a', 'b'])).toThrow()
+    }
+    expect(() => validateRpc('voice/other', ['value'])).toThrow()
     expect(() =>
       validateRpc('set_approval_mode', [
         {

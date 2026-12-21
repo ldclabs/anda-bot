@@ -84,6 +84,8 @@ GLM_API_KEY
 
 ## Voz con DeepSeek
 
+En la aplicación de escritorio o la extensión de Chrome, seleccione **Anda** e **Iniciar conversación manos libres**. Conceda acceso al micrófono. Puede silenciar la lectura automática. El detector local conserva los 300 ms previos al habla y envía un WAV mono de 16 kHz al servicio de transcripción tras medio segundo de silencio o 120 segundos de grabación. La captura se pausa durante la transcripción y el envío. Hable o pulse **Detener reproducción** para interrumpir la voz sin detener al agente. Al finalizar, ocultar el panel o cambiar de chat se libera el micrófono. Se mantiene la grabación manual.
+
 Defina `DEEPSEEK_API_KEY` en el entorno que inicia Anda, actualice las secciones correspondientes de `~/.anda/config.yaml` y ejecute `anda restart`. Puede activar cada servicio por separado.
 
 ```yaml
@@ -102,7 +104,7 @@ transcription:
 
 En cada bloque `deepseek`, la clave `api_key` explícita tiene prioridad. Anda solo usa la variable de entorno con `https://api.deepseek.com`. Para otro servidor, indique la `api_url` completa y su clave.
 
-- La [síntesis](https://api-docs.deepseek.com/guides/tts/) envía cada segmento a `POST /v1/tools/tts` y reúne el audio WAV antes de reproducirlo. Elija `stella` (voz femenina predeterminada) o `tide` (voz masculina). Use `filter_markdown: false` para desactivar el filtro Markdown de DeepSeek. Cada solicitud admite hasta 10 000 caracteres facturables. Cada ideograma chino cuenta como dos caracteres. También se aplica `tts.max_text_length`.
+- La [síntesis](https://api-docs.deepseek.com/guides/tts/) envía cada segmento a `POST /v1/tools/tts`. La conversación reproduce el flujo PCM mono de 24 kHz en cuanto llega. La herramienta `synthesize_speech` sigue devolviendo un archivo WAV completo. Elija `stella` (voz femenina predeterminada) o `tide` (voz masculina). Use `filter_markdown: false` para desactivar el filtro Markdown de DeepSeek. Cada solicitud admite hasta 10 000 caracteres facturables. Cada ideograma chino cuenta como dos caracteres. También se aplica `tts.max_text_length`.
 - El [reconocimiento](https://api-docs.deepseek.com/guides/asr/) envía un archivo completo a `POST /v1/tools/asr` y detecta el idioma automáticamente. Admite WAV PCM de 16 bits u Ogg Opus de hasta 8 MiB y 120 segundos. Las frecuencias WAV admitidas son 8, 16, 22,05, 24, 32, 44,1 y 48 kHz. En estéreo solo se transcribe el canal izquierdo. La aplicación de escritorio y la extensión de Chrome convierten las grabaciones WebM del micrófono a WAV de 16 kHz.
 
 ## Servidores MCP

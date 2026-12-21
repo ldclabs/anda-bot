@@ -266,13 +266,16 @@ Enable `transcription` for speech input and `tts` for spoken replies. These are 
 
 Choose `deepseek` for either or both [speech providers](docsite/docs/runtime/configuration.mdx#deepseek). The official endpoints can share `DEEPSEEK_API_KEY`. DeepSeek transcribes 16-bit PCM WAV or Ogg Opus and reads replies aloud in the `stella` or `tide` voice.
 
-On macOS and Windows, you can use microphone input from the CLI:
+For hands-free conversation, select **Anda** in the Desktop or Chrome extension voice panel and choose **Start hands-free conversation**. After a short pause, Anda sends the utterance for transcription. Speak again to interrupt playback without stopping the agent. **End hands-free conversation** releases the microphone. The microphone button still supports manual turns.
+
+On macOS and Windows, use the CLI for hands-free or timed input.
 
 ```bash
+anda voice --continuous
 anda voice --record-secs 8 --no-playback
 ```
 
-Remove `--no-playback` for spoken replies; this requires configured TTS and `ffplay`, macOS `afplay`, or SoX `play` on `PATH`. Edge TTS requires `edge-tts`. CLI recording is not enabled on Linux. See [speech configuration](docsite/docs/runtime/configuration.mdx#speech-providers).
+Spoken replies require configured TTS. DeepSeek streams PCM directly to the audio device. Other providers use `ffplay`, macOS `afplay`, or SoX `play` on `PATH`. Edge also requires `edge-tts`. Use headphones to avoid echo and Ctrl+C to exit. CLI recording is unavailable on Linux. See [speech configuration](docsite/docs/runtime/configuration.mdx#speech-providers).
 
 ## Skills and scheduled tasks
 

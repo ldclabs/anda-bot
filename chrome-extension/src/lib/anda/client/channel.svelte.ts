@@ -339,7 +339,8 @@ export class Channel extends EventTarget {
 
   async sendPrompt(
     prompt: string,
-    attachments: ChatAttachment[]
+    attachments: ChatAttachment[],
+    voiceReply = false
   ): Promise<PollConversation | null> {
     const command = parsePromptCommand(prompt)
     if (
@@ -452,7 +453,14 @@ export class Channel extends EventTarget {
           name: '',
           prompt,
           resources,
-          ...(sendMemoryMode ? { meta: { memory_mode: memoryMode } } : {})
+          ...(sendMemoryMode || voiceReply
+            ? {
+                meta: {
+                  ...(sendMemoryMode ? { memory_mode: memoryMode } : {}),
+                  ...(voiceReply ? { voice_reply: true } : {})
+                }
+              }
+            : {})
         },
         isRequestStale
       )

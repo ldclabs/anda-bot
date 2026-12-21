@@ -252,6 +252,8 @@ export type ConversationStatus =
   'submitted' | 'working' | 'idle' | 'completed' | 'cancelled' | 'failed'
 
 export interface VoiceRecordingInput {
+  /** Local lifetime of an automatic capture. Never sent to the daemon. */
+  signal?: AbortSignal
   voiceProvider?: VoiceProvider
   transcript?: string
   audioBase64?: string
@@ -569,6 +571,7 @@ export interface RpcOutput<Result> {
 export interface DaemonVoiceCapabilities {
   transcription?: boolean | string[]
   tts?: boolean | string[]
+  voice_playback?: { pcm_rate: number | null; max_text_length: number } | null
 }
 
 export interface TranscriptionToolOutput {

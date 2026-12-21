@@ -85,8 +85,9 @@ Les tâches cron et le mode objectif autonome (`/goal ...`) s'exécutent toujour
 | `anda autostart status` | Indiquer si le démarrage automatique à la connexion est enregistré. |
 | `anda agent run --prompt "..."` | Envoyer une requête et attendre le résultat complet sans ouvrir l'interface utilisateur. |
 | `anda voice --record-secs 8` | Démarrer la saisie vocale ; requiert la configuration de la transcription. |
+| `anda voice --continuous` | Détecte les pauses et permet d’interrompre la lecture en parlant. |
 
-La lecture vocale requiert également `tts.enabled: true` et un lecteur audio dans le PATH (`ffplay`, `afplay` sous macOS ou `play` de SoX), vérifié avant le premier enregistrement. Si vous souhaitez uniquement une entrée vocale et une sortie textuelle, ajoutez `--no-playback`. Si un tour échoue, l’erreur est signalée et l’enregistrement suivant commence.
+Activez `tts.enabled: true` pour les réponses vocales. DeepSeek lit le PCM sur la sortie audio par défaut. Les autres fournisseurs et la lecture de fichiers utilisent `ffplay`, `afplay` sur macOS ou `play` de SoX dans le PATH. Ajoutez `--no-playback` pour les réponses écrites. En mode continu, `--record-secs` limite chaque prise à 120 secondes au maximum. Le mode fixe enregistre cinq secondes par défaut. Ctrl+C quitte la session. Un casque réduit l’écho.
 
 Fournissez exactement une option parmi `--prompt` et `--prompt-file`. `--wait-timeout-secs 120` limite la durée totale de soumission et d’attente ; `0` (par défaut) désactive cette limite. À expiration, la CLI cesse d’attendre, mais la tâche du daemon peut continuer.
 
