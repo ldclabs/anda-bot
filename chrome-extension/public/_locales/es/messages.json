@@ -1523,6 +1523,9 @@
   "configFieldMaxTextLength": {
     "message": "Longitud máxima del texto"
   },
+  "configFieldVoiceEffort": {
+    "message": "Esfuerzo de respuesta por voz"
+  },
   "configFieldBinaryPath": {
     "message": "Ruta del ejecutable"
   },
@@ -1573,6 +1576,9 @@
   },
   "configFieldLiveAsrUrl": {
     "message": "URL WebSocket de transcripción en directo (opcional)"
+  },
+  "configFieldLiveAsrModel": {
+    "message": "Modelo ASR en directo"
   },
   "configFieldPCMCodec": {
     "message": "Códec PCM"

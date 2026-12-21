@@ -39,6 +39,13 @@ anda_cognitive_nexus = "0.16"
 anydoc = "0.2"
 base64 = "0.23"
 cpal = { version = "0.18" }
+wasmi = { version = "2", default-features = false, features = [
+  "stable",
+  "std",
+  "validate",
+  "auto-dispatch",
+  "simd",
+] }
 cbor2 = "1"
 cose2 = "1"
 ed25519-dalek = "3"
@@ -199,6 +206,8 @@ opt-level = 2
 [profile.release.package.rustpython-vm]
 opt-level = 2
 [profile.release.package.serde_json]
+opt-level = 2
+[profile.release.package.wasmi]
 opt-level = 2
 
 # Keep the existing profile name available for packaging scripts.

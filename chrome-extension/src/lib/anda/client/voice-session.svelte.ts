@@ -1,7 +1,7 @@
 import { getMessage } from '$lib/i18n'
 import type { DaemonApi } from './daemon'
 import type { PollConversation } from './poll-conversation'
-import { playVoiceStream } from './voice-playback'
+import { playVoiceStream, type PlaybackGainController } from './voice-playback'
 import { LiveTranscription } from './live-transcription'
 import type {
   DaemonVoiceCapabilities,
@@ -56,6 +56,7 @@ export class VoiceSession {
   #speech?: AbortController
   #playback?: DaemonVoiceCapabilities['voice_playback']
   #audioContext?: AudioContext
+  #playbackGain?: PlaybackGainController
   #replies?: PollConversation
   #turn = 0
   #liveAsr = false
@@ -139,6 +140,52 @@ export class VoiceSession {
     }
   }
 
+  /** Soft-ducks active playback to ~15% on early speech onset so brief coughs
+   * or noise do not abruptly kill the assistant's reply. */
+  duckSpeaking(): void {
+    this.#playbackGain?.duck()
+  }
+
+  /** Smoothly restores ducked playback to 100% if speech onset was a false alarm. */
+  unduckSpeaking(): void {
+    this.#playbackGain?.unduck()
+  }
+
+  /** Subtle local synthesized audio cue (~35 ms) acknowledging a committed
+   * hands-free utterance before the LLM's first spoken token arrives. */
+  playCommitCue(): void {
+    const context = this.#sharedAudioContext()
+    if (
+      !context ||
+      typeof context.createOscillator !== 'function' ||
+      typeof context.createGain !== 'function'
+    ) {
+      return
+    }
+    try {
+      void context.resume?.().catch(() => {})
+      const now = context.currentTime
+      const osc = context.createOscillator()
+      const gain = context.createGain()
+      osc.type = 'sine'
+      osc.frequency.setValueAtTime(660, now)
+      osc.frequency.exponentialRampToValueAtTime?.(880, now + 0.035)
+      gain.gain.setValueAtTime(0.0001, now)
+      gain.gain.linearRampToValueAtTime?.(0.035, now + 0.008)
+      gain.gain.exponentialRampToValueAtTime?.(0.0001, now + 0.04)
+      osc.connect(gain)
+      gain.connect(context.destination)
+      osc.start(now)
+      osc.stop(now + 0.042)
+      osc.onended = () => {
+        osc.disconnect()
+        gain.disconnect()
+      }
+    } catch {
+      // Non-critical earcon; ignore on restricted audio devices.
+    }
+  }
+
   #sharedAudioContext(): AudioContext | undefined {
     if (typeof AudioContext === 'undefined') return undefined
     if (!this.#audioContext || this.#audioContext.state === 'closed') {
@@ -200,7 +247,12 @@ export class VoiceSession {
             this.speaking = true
           }
         },
-        this.#sharedAudioContext()
+        this.#sharedAudioContext(),
+        (controller) => {
+          if (this.#speech === speech || !controller) {
+            this.#playbackGain = controller ?? undefined
+          }
+        }
       )
     } catch {
       if (!speech.signal.aborted && heard) onError()
@@ -298,6 +350,7 @@ export class VoiceSession {
   }
 
   #stopAudio(): void {
+    this.#playbackGain = undefined
     if (!this.#speech) return
     this.#speech.abort()
     this.#speech = undefined
@@ -390,7 +443,12 @@ export class VoiceSession {
           this.#playback.pcm_rate,
           signal,
           undefined,
-          this.#sharedAudioContext()
+          this.#sharedAudioContext(),
+          (controller) => {
+            if (!signal.aborted || !controller) {
+              this.#playbackGain = controller ?? undefined
+            }
+          }
         )
         return true
       }

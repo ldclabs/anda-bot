@@ -844,6 +844,9 @@
         voiceSpeaking={andaClient.voice.speaking}
         voiceSource={andaClient.activeSource || undefined}
         onVoiceInterrupt={() => andaClient.voice.stopSpeaking()}
+        onVoiceDuck={() => andaClient.voice.duckSpeaking()}
+        onVoiceUnduck={() => andaClient.voice.unduckSpeaking()}
+        onVoiceCommitCue={() => andaClient.voice.playCommitCue()}
         openSpeechInput={(signal, caption) => andaClient.voice.openTranscription(signal, caption)}
         warmSpeechInput={() => andaClient.voice.warmTranscription()}
         approvalMode={andaClient.settings.approvalMode || 'on_risk'}

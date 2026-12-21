@@ -105,6 +105,7 @@ struct AndaBotInner {
     skill_library: Arc<SkillLibrary>,
     browser_manager: Arc<ChromeBrowserTool>,
     transcription_manager: Option<Arc<TranscriptionManager>>,
+    voice_effort: Option<anda_engine::model::ModelEffort>,
     active_im_channels: HashSet<String>,
     session_creation_lock: tokio::sync::Mutex<()>,
 }
@@ -275,6 +276,7 @@ impl AndaBot {
                 skill_library,
                 browser_manager,
                 transcription_manager,
+                voice_effort: None,
                 active_im_channels: active_im_channels.into_iter().collect(),
                 session_creation_lock: tokio::sync::Mutex::new(()),
             }),
@@ -296,6 +298,20 @@ impl AndaBot {
             .expect("configure plan owner before sharing")
             .plan_owner = Some(owner);
         self
+    }
+
+    pub(crate) fn with_voice_effort(
+        mut self,
+        effort: Option<anda_engine::model::ModelEffort>,
+    ) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("configure voice effort before sharing")
+            .voice_effort = effort;
+        self
+    }
+
+    pub(super) fn voice_effort(&self) -> Option<anda_engine::model::ModelEffort> {
+        self.inner.voice_effort
     }
 
     #[cfg(feature = "code-mode")]

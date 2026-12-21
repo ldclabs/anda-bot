@@ -8,6 +8,7 @@ mod continuous;
 mod echo;
 mod live;
 mod pcm;
+mod vad;
 
 use anda_core::{AgentInput, BoxError, ByteBufB64, Message, RequestMeta, Resource, ToolInput};
 use anda_engine::memory::ConversationStatus;
@@ -80,16 +81,29 @@ pub async fn run_voice_loop(
         None
     };
     let mut previous = None;
+    let agent_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     eprintln!("Starting voice conversation. Press Ctrl-C to stop.");
     for turn in 1u64.. {
+        let mut steer_active = false;
         let recording = if let Some(mic) = mic.as_mut() {
             let cancel = CancellationToken::new();
+            let gain = pcm::PlaybackGain::new();
             let (reference, filter) = echo::channel();
-            let playback = session.respond(previous.take(), turn - 1, &cancel, Some(reference));
+            let playback = session.respond(
+                previous.take(),
+                turn - 1,
+                &cancel,
+                Some(reference),
+                Some(gain.clone()),
+                Some(agent_active.clone()),
+            );
             let Some(recording) = continuous::listen(
                 mic,
                 playback,
-                &cancel,
+                continuous::PlaybackControl {
+                    cancel: &cancel,
+                    gain,
+                },
                 filter,
                 runtime.transcription.live.as_ref(),
                 turn,
@@ -99,6 +113,7 @@ pub async fn run_voice_loop(
             else {
                 break;
             };
+            steer_active = agent_active.swap(false, std::sync::atomic::Ordering::SeqCst);
             recording
         } else {
             eprintln!("Listening for {}s (turn {turn})...", cmd.record_secs);
@@ -109,15 +124,18 @@ pub async fn run_voice_loop(
         };
         match wait_with_voice_status(
             "Submitting voice turn",
-            session.submit(&cmd.name, &base_meta, recording),
+            session.submit(&cmd.name, &base_meta, recording, steer_active),
         )
         .await
         {
             Ok(None) => break,
-            Ok(Some(reply)) if cmd.continuous => previous = reply,
+            Ok(Some(reply)) if cmd.continuous => {
+                agent_active.store(true, std::sync::atomic::Ordering::SeqCst);
+                previous = reply;
+            }
             Ok(Some(reply)) => {
                 let cancel = CancellationToken::new();
-                let operation = session.respond(reply, turn, &cancel, None);
+                let operation = session.respond(reply, turn, &cancel, None, None, None);
                 tokio::pin!(operation);
                 tokio::select! {
                     result = &mut operation => if let Err(err) = result { eprintln!("Voice reply failed: {err}"); },
@@ -159,6 +177,7 @@ impl VoiceSession<'_> {
         name: &str,
         base: &RequestMeta,
         recording: Recording,
+        steer_active: bool,
     ) -> Result<Option<Reply>, BoxError> {
         let prompt = match recording {
             Recording::Text(text) => text,
@@ -172,6 +191,11 @@ impl VoiceSession<'_> {
             return Ok(None);
         }
         println!("You: {prompt}");
+        let wire_prompt = if steer_active && !prompt.starts_with('/') {
+            format!("/steer {prompt}")
+        } else {
+            prompt.to_owned()
+        };
         let want_live = self
             .runtime
             .tts
@@ -197,7 +221,7 @@ impl VoiceSession<'_> {
             meta.extra
                 .insert(keys::VOICE_STREAM.into(), stream.id.clone().into());
         }
-        let mut input = AgentInput::new(name.to_owned(), prompt.to_owned());
+        let mut input = AgentInput::new(name.to_owned(), wire_prompt);
         input.meta = Some(meta);
         let output = self.client.agent_run_in_cli_workspace(&input).await?;
         if let Some(reason) = output.failed_reason {
@@ -219,15 +243,29 @@ impl VoiceSession<'_> {
         turn: u64,
         cancel: &CancellationToken,
         reference: Option<echo::Reference>,
+        gain: Option<pcm::PlaybackGain>,
+        agent_active: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<(), BoxError> {
-        let Some(reply) = reply else { return Ok(()) };
+        let Some(reply) = reply else {
+            if let Some(flag) = &agent_active {
+                flag.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            return Ok(());
+        };
         let live = async {
             match reply.stream {
-                Some(stream) => stream.play(cancel, reference.clone()).await,
+                Some(stream) => stream.play(cancel, reference.clone(), gain.clone()).await,
                 None => false,
             }
         };
-        let response = poll_voice_response(self.client, self.cursor, reply.conversation, self.wake);
+        let response = async {
+            let res =
+                poll_voice_response(self.client, self.cursor, reply.conversation, self.wake).await;
+            if let Some(flag) = &agent_active {
+                flag.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            res
+        };
         let (response, heard) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
@@ -240,7 +278,7 @@ impl VoiceSession<'_> {
         }
         println!("Anda: {response}");
         if !heard && let Some(tts) = &self.runtime.tts {
-            play_voice_response_inner(tts, &response, turn, cancel, reference).await?;
+            play_voice_response_inner(tts, &response, turn, cancel, reference, gain).await?;
         }
         Ok(())
     }
@@ -276,6 +314,7 @@ async fn play_voice_response_inner(
     turn: u64,
     cancel: &CancellationToken,
     reference: Option<echo::Reference>,
+    gain: Option<pcm::PlaybackGain>,
 ) -> Result<(), BoxError> {
     let speech_text = prepare_voice_tts_text(text);
     let chunks = split_voice_tts_text(
@@ -287,7 +326,7 @@ async fn play_voice_response_inner(
     };
 
     if let Some(rate) = tts.pcm_rate() {
-        match pcm::Output::open(rate, reference) {
+        match pcm::Output::open(rate, reference, gain) {
             Ok(output) => return output.play(tts, &chunks, cancel).await,
             Err(err) if !audio_players().is_empty() => {
                 eprintln!("PCM output unavailable ({err}), using the file player.");

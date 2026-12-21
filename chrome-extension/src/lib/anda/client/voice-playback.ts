@@ -3,13 +3,24 @@ import type { DaemonApi } from './daemon'
 import { playVoiceTtsPipeline } from './voice'
 import { voiceEcho } from './voice-echo'
 
-/** Pull only as playback advances. An abort during open must also retire the id
- * that arrives afterwards. */
+const duckedGain = 0.15
+const duckAttackSecs = 0.03
+const duckReleaseSecs = 0.08
+
+/** Controls live playback gain for two-stage barge-in (soft duck before hard cancel). */
+export interface PlaybackGainController {
+  duck(): void
+  unduck(): void
+}
+
+/** Pull only as playback advances, overlapping the next frame read with decode
+ * and scheduling when streaming multi-frame audio. An abort during open must
+ * also retire the id that arrives afterwards. */
 async function readSegment(
   daemon: DaemonApi,
   text: string | { id: string } | Promise<string>,
   signal: AbortSignal,
-  consume: (bytes: Uint8Array<ArrayBuffer>) => Promise<void>
+  consume: (bytes: Uint8Array<ArrayBuffer>, prefetchNext: () => void) => Promise<void>
 ): Promise<void> {
   signal.throwIfAborted()
   const id =
@@ -26,15 +37,22 @@ async function readSegment(
   }
   signal.addEventListener('abort', cancel, { once: true })
   try {
+    let pendingRead: Promise<string | null> | undefined
+    const prefetchNext = () => {
+      if (closed || signal.aborted || pendingRead) return
+      pendingRead = daemon.rpc<string | null>('voice/read', [id])
+      pendingRead.catch(() => undefined)
+    }
     while (true) {
       signal.throwIfAborted()
-      const frame = await daemon.rpc<string | null>('voice/read', [id])
+      const frame = await (pendingRead ?? daemon.rpc<string | null>('voice/read', [id]))
+      pendingRead = undefined
       signal.throwIfAborted()
       if (frame === null) {
         closed = true
         break
       }
-      await consume(base64ToBytes(frame))
+      await consume(base64ToBytes(frame), prefetchNext)
     }
   } finally {
     signal.removeEventListener('abort', cancel)
@@ -75,9 +93,11 @@ function openPrefetchedSegment(
     abandon: () => {
       signal.removeEventListener('abort', cancel)
       cancel()
-      void id.then((opened) => {
-        if (!claimed) void daemon.rpc('voice/cancel', [opened]).catch(() => {})
-      }).catch(() => {})
+      void id
+        .then((opened) => {
+          if (!claimed) void daemon.rpc('voice/cancel', [opened]).catch(() => {})
+        })
+        .catch(() => {})
     }
   }
 }
@@ -103,20 +123,53 @@ export async function playVoiceStream(
   pcmRate: number | null,
   signal: AbortSignal,
   reply?: { id: string; started(): void },
-  sharedContext?: AudioContext
+  sharedContext?: AudioContext,
+  onGainControl?: (controller: PlaybackGainController | null) => void
 ): Promise<void> {
   signal.throwIfAborted()
   const ownsContext = !sharedContext
   const context = sharedContext ?? new AudioContext({ latencyHint: 'interactive' })
+  const gainNode = typeof context.createGain === 'function' ? context.createGain() : undefined
+  if (gainNode) {
+    gainNode.gain.value = 1
+    gainNode.connect(context.destination)
+    onGainControl?.({
+      duck: () => {
+        if (signal.aborted) return
+        const now = context.currentTime
+        gainNode.gain.cancelScheduledValues?.(now)
+        gainNode.gain.setValueAtTime?.(gainNode.gain.value, now)
+        if (typeof gainNode.gain.linearRampToValueAtTime === 'function') {
+          gainNode.gain.linearRampToValueAtTime(duckedGain, now + duckAttackSecs)
+        } else {
+          gainNode.gain.value = duckedGain
+        }
+      },
+      unduck: () => {
+        if (signal.aborted) return
+        const now = context.currentTime
+        gainNode.gain.cancelScheduledValues?.(now)
+        gainNode.gain.setValueAtTime?.(gainNode.gain.value, now)
+        if (typeof gainNode.gain.linearRampToValueAtTime === 'function') {
+          gainNode.gain.linearRampToValueAtTime(1, now + duckReleaseSecs)
+        } else {
+          gainNode.gain.value = 1
+        }
+      }
+    })
+  }
+  const outputNode: AudioNode = gainNode ?? context.destination
   const pending = new Map<AudioBufferSourceNode, () => void>()
   let end = 0
   let drained = Promise.resolve()
   const stop = () => {
+    onGainControl?.(null)
     voiceEcho.clear()
     for (const [node, finish] of pending) {
       node.stop()
       finish()
     }
+    gainNode?.disconnect()
     if (ownsContext) void context.close().catch(() => {})
   }
   signal.addEventListener('abort', stop, { once: true })
@@ -124,7 +177,7 @@ export async function playVoiceStream(
     signal.throwIfAborted()
     const source = context.createBufferSource()
     source.buffer = buffer
-    source.connect(context.destination)
+    source.connect(outputNode)
     const start = Math.max(end, context.currentTime + (end ? 0 : 0.025))
     end = start + buffer.duration
     drained = new Promise<void>((resolve) => {
@@ -155,7 +208,7 @@ export async function playVoiceStream(
   try {
     await context.resume()
     if (reply) {
-      await readSegment(daemon, reply, signal, async (bytes) => {
+      await readSegment(daemon, reply, signal, async (bytes, prefetchNext) => {
         const buffer = pcmRate
           ? decodePcm(context, bytes, pcmRate)
           : await context.decodeAudioData(
@@ -165,6 +218,7 @@ export async function playVoiceStream(
             )
         schedule(buffer)
         reply.started()
+        prefetchNext()
         await throttle()
       })
     } else if (pcmRate) {
@@ -174,8 +228,9 @@ export async function playVoiceStream(
           const source = prefetched ? prefetched.id : chunks[index]
           prefetched = undefined
           const nextChunk = chunks[index + 1]
-          await readSegment(daemon, source, signal, async (frame) => {
+          await readSegment(daemon, source, signal, async (frame, prefetchNext) => {
             schedule(decodePcm(context, frame, pcmRate))
+            prefetchNext()
             // Once enough audio is buffered (>= 350 ms), start opening the next
             // chunk so its synthesis overlaps playback without premature work
             // on an interrupted first frame.

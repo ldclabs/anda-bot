@@ -90,6 +90,7 @@ GLM_API_KEY
 - Google STT 通过同步接口接受 WAV/FLAC。Chrome 扩展会把不支持的录音格式转换为 WAV。包含 Base64/JSON 的完整请求不得超过 10 MB，音频不得超过 60 秒。Anda 会拒绝超大请求，以及能从 WAV/FLAC 文件头确定的超时长音频；无法确定时长的文件仍受 Google 限制。更长的音频应使用其他 provider 或缩短录音。
 - `local_whisper.max_audio_bytes` 独立控制自托管接口的上传大小，不受云端默认上限约束。
 - `tts.max_text_length` 按字符计数，默认 4096；同时遵守 provider 自身限制。Google TTS 每次最多 5000 个 UTF-8 字节，StepFun 每次最多 1000 个字符。语音对话已将回复分成较短的片段。
+- `tts.voice_effort` 可选地为 `voice_reply` 语音轮次单独覆盖推理强度（`minimal`、`low`、`medium`、`high` 或 `max`），显著降低语音首字延迟，同时保持普通文字对话沿用模型默认 `effort`。
 - `tts.default_format` 选择 StepFun 的输出格式，可选 `mp3`、`opus`、`wav` 或 `flac`。DeepSeek 的音频附件为 WAV，Edge、OpenAI 和 Google 输出 MP3。`tts.default_format` 不接受未知格式和裸 `pcm`。如需播放 PCM 音频，请使用 `wav`。生成附件的后缀始终与实际音频一致。
 - 如果 `tts.default_provider` 或 `transcription.default_provider` 对应的配置缺失或无效，启动时会报出该服务自身的错误；其他无效的服务配置会被跳过并记录警告。
 - Edge 需要 PATH 中存在 `edge-tts`（`pip install edge-tts`）。`tts.edge.binary_path` 应为 `edge-tts`，不支持 `edge-playback` 包装程序。取消或超时会终止合成子进程。
@@ -97,23 +98,29 @@ GLM_API_KEY
 
 未生效的 `transcription.max_duration_secs`、`transcription.transcribe_non_ptt_audio` 和 `transcription.groq.language_code` 已从配置表单和示例移除。旧配置仍可加载，这些字段会被忽略。Groq 的语言提示请使用 `transcription.groq.language`。
 
-在桌面端或 Chrome 扩展选择 **Anda**，点击「开启连续对话」。客户端会申请麦克风权限，有可用的 TTS 时会开启朗读，可随时静音。默认情况下，设备会在本地检测语音，保留开口前约 300 毫秒的声音。停顿约半秒或录满 120 秒后，客户端会把本段 16 kHz 单声道 WAV 发给配置的转写服务，转写和提交期间暂停收音。朗读时直接插话或点击「停止朗读」即可打断，智能体任务继续运行。结束连续对话、隐藏面板或切换聊天都会释放麦克风。建议佩戴耳机减少回声，也可以继续使用手动录音。
+在桌面端或 Chrome 扩展选择 **Anda**，点击「开启连续对话」。客户端会申请麦克风权限，有可用的 TTS 时会开启朗读，可随时静音。本地检测器集成 TEN VAD（加载失败时自动回退自适应能量门控），保留开口前约 300 毫秒的声音，并根据实时字幕动态调整停顿判定（句末标点约 300 ms 即可提交，逗号或犹豫停顿延长至约 900 ms，最长 120 秒）。朗读时插话采用两段式打断：开口先柔和压低播放音量，短暂杂音后自动恢复，确认持续说话或实时识别出文字后立即终止播报，并在智能体仍在生成时自动引导当前回复。结束连续对话、隐藏面板或切换聊天都会释放麦克风。建议佩戴耳机减少回声，也可以继续使用手动录音。
 
 ### 实时字幕与边生成边朗读
 
-桌面端、Chrome 扩展（连续对话和手动录音）以及 `anda voice --continuous` 可选用 [StepFun 流式识别](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream)。修改 `~/.anda/config.yaml` 后执行 `anda restart`。开启后，说话时就会向 StepFun 发送 16 kHz 单声道 PCM，并实时推送 `stepaudio-2.5-asr-stream` 的字幕修订结果。停顿或停止录音后，只有最终转写结果会提交给智能体。如果流式识别失败，Anda 会把本段录音交给同一服务重试。省略 `stream_url` 可保持整段转写。
+桌面端、Chrome 扩展（连续对话和手动录音）以及 `anda voice --continuous` 可选用 [StepFun 流式识别](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) 或 OpenAI Realtime Transcription（`wss://api.openai.com/v1/realtime?intent=transcription`）。修改 `~/.anda/config.yaml` 后执行 `anda restart`。开启后，说话时就会流式发送 16 kHz 单声道 PCM（OpenAI Realtime 自动重采样为 24 kHz），并实时推送字幕修订结果。停顿或停止录音后，只有最终转写结果会提交给智能体。如果流式识别失败，Anda 会把本段录音交给同一服务重试。省略 `stream_url` 可保持整段转写。
 
 ```yaml
 transcription:
   enabled: true
-  default_provider: stepfun
+  default_provider: stepfun # 或 openai
   stepfun:
     api_key: "YOUR_STEPFUN_API_KEY"
     language: zh
     stream_url: wss://api.stepfun.com/v1/realtime/asr/stream
+  # openai:
+  #   api_key: "YOUR_OPENAI_API_KEY"
+  #   model: whisper-1
+  #   stream_url: wss://api.openai.com/v1/realtime?intent=transcription
+  #   stream_model: gpt-4o-mini-transcribe
+  #   language: zh
 ```
 
-聊天模型配置了 `stream: true` 时，所有已配置的 TTS 服务均支持边生成边朗读：DeepSeek 会在首字生成阶段预建 WebSocket 并在工具调用边界安全分段刷新；OpenAI 和 StepFun 按句并发预取并流式返回 PCM；Edge 和 Google 在桌面端与 Chrome 扩展中按句流水线播报。首段音频到达前若流式播放失败，Anda 会回退为朗读已保存的完整回复。已开始播放的内容不会自动从头重播。连续对话在等待回复和播放期间都能收音，并利用实际播放的音频参考抑制回声。回声较强时建议佩戴耳机。
+聊天模型配置了 `stream: true` 时，所有已配置的 TTS 服务均支持边生成边朗读：DeepSeek 会在首字生成阶段预建 WebSocket 并在工具调用边界安全分段刷新；OpenAI 和 StepFun 按句并发预取并流式返回 PCM；Edge 和 Google 在桌面端与 Chrome 扩展中按句流水线播报。首段音频到达前若流式播放失败，Anda 会回退为朗读已保存的完整回复。已开始播放的内容不会自动从头重播。连续对话在等待回复和播放期间都能收音，并利用延迟对齐的多抽头自适应滤波器抑制残留回声。回声较强时建议佩戴耳机。
 
 ### DeepSeek
 

@@ -672,16 +672,23 @@ export class DesktopClient extends EventTarget implements DaemonApi {
     const turn = this.voice.beginTurn()
     const text =
       recording.transcript?.trim() || (await this.voice.transcribe(recording)).text.trim()
-    if (text && !recording.signal?.aborted)
+    if (text && !recording.signal?.aborted) {
+      const wirePrompt =
+        channel &&
+        ['working', 'submitted', 'sending'].includes(channel.status) &&
+        !text.startsWith('/')
+          ? `/steer ${text}`
+          : text
       await this.sendToChannel(
         channel,
         workspace,
-        text,
+        wirePrompt,
         [],
         recording.ttsEnabled,
         turn,
         recording.signal
       )
+    }
   }
   toolCall<Result>(
     name: string,

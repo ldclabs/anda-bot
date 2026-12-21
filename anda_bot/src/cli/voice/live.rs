@@ -80,20 +80,58 @@ impl Stream {
         mut self,
         cancel: &CancellationToken,
         reference: Option<echo::Reference>,
+        gain: Option<pcm::PlaybackGain>,
     ) -> bool {
         let mut heard = false;
         let mut clean_eof = false;
         let result = async {
-            let output = pcm::Output::open(self.rate, reference)?;
+            let output = pcm::Output::open(self.rate, reference, gain)?;
             let tx = output.sender();
             let heard = &mut heard;
             let clean_eof = &mut clean_eof;
             let socket = &mut self.socket;
             let id = &self.id;
             let receive = async move {
-                loop {
-                    let data = request(socket, "voice/read", json!([id])).await?;
+                // Pipeline up to 3 `voice/read` calls in flight so frames stream
+                // back-to-back without paying an RPC RTT between consecutive chunks.
+                const READ_WINDOW: usize = 3;
+                let mut next_id: u64 = 1;
+                let mut in_flight: std::collections::VecDeque<u64> =
+                    std::collections::VecDeque::with_capacity(READ_WINDOW);
+                let mut results: std::collections::HashMap<u64, Result<Value, String>> =
+                    std::collections::HashMap::new();
+                while in_flight.len() < READ_WINDOW {
+                    let req_id = next_id;
+                    next_id += 1;
+                    send_request(socket, req_id, "voice/read", json!([id])).await?;
+                    in_flight.push_back(req_id);
+                }
+                while let Some(expected_id) = in_flight.pop_front() {
+                    let data = loop {
+                        if let Some(value) = results.remove(&expected_id) {
+                            break value?;
+                        }
+                        let (reply_id, value) = recv_response(socket).await?;
+                        if reply_id == expected_id {
+                            break value?;
+                        }
+                        results.insert(reply_id, value);
+                    };
                     if data.is_null() {
+                        // Drain responses for any already-issued speculative reads
+                        // so the reusable socket stays clean for the next turn.
+                        for remaining_id in in_flight.drain(..) {
+                            if results.remove(&remaining_id).is_some() {
+                                continue;
+                            }
+                            loop {
+                                let (rid, val) = recv_response(socket).await?;
+                                if rid == remaining_id {
+                                    break;
+                                }
+                                results.insert(rid, val);
+                            }
+                        }
                         *clean_eof = true;
                         return Ok::<_, BoxError>(());
                     }
@@ -103,7 +141,12 @@ impl Stream {
                     }
                     tx.send(pcm).await.map_err(|_| "Playback stopped")?;
                     *heard = true;
+                    let req_id = next_id;
+                    next_id += 1;
+                    send_request(socket, req_id, "voice/read", json!([id])).await?;
+                    in_flight.push_back(req_id);
                 }
+                Ok::<_, BoxError>(())
             };
             output.play_stream(receive, cancel).await
         }
@@ -120,23 +163,47 @@ impl Stream {
     }
 }
 
-async fn request(socket: &mut Socket, method: &str, params: Value) -> Result<Value, BoxError> {
-    // Requests are serialized on this socket, so only one id is in flight.
-    let req = json!({"id": 1, "method":method, "params":params});
+async fn send_request(
+    socket: &mut Socket,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Result<(), BoxError> {
+    let req = json!({"id": id, "method": method, "params": params});
     socket.send(Message::text(req.to_string())).await?;
+    Ok(())
+}
+
+async fn recv_response(socket: &mut Socket) -> Result<(u64, Result<Value, String>), BoxError> {
     loop {
         match socket.next().await.ok_or("Voice socket closed")?? {
             Message::Text(text) => {
                 let reply: Value = serde_json::from_str(&text)?;
-                if reply["id"] == 1 && reply.get("method").is_none() {
-                    return reply
-                        .get("result")
-                        .cloned()
-                        .ok_or_else(|| "Voice stream unavailable".into());
+                if reply.get("method").is_none()
+                    && let Some(id) = reply["id"].as_u64()
+                {
+                    if let Some(result) = reply.get("result") {
+                        return Ok((id, Ok(result.clone())));
+                    }
+                    let err = reply["error"]["message"]
+                        .as_str()
+                        .unwrap_or("Voice stream unavailable")
+                        .to_owned();
+                    return Ok((id, Err(err)));
                 }
             }
             Message::Close(_) => return Err("Voice socket closed".into()),
             _ => {}
+        }
+    }
+}
+
+async fn request(socket: &mut Socket, method: &str, params: Value) -> Result<Value, BoxError> {
+    send_request(socket, 1, method, params).await?;
+    loop {
+        let (id, result) = recv_response(socket).await?;
+        if id == 1 {
+            return result.map_err(Into::into);
         }
     }
 }

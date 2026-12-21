@@ -617,7 +617,11 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
       if (typeof reply === 'string') {
         this.voice.startPreparedReply(turn, onPlaybackError)
       }
-      const poller = await channel.sendPrompt(prompt, [], reply)
+      const wirePrompt =
+        ['working', 'submitted', 'sending'].includes(channel.status) && !prompt.startsWith('/')
+          ? `/steer ${prompt}`
+          : prompt
+      const poller = await channel.sendPrompt(wirePrompt, [], reply)
       if (!poller) return
       if (!recording.ttsEnabled) return poller.close()
       // A turn owns its reply subscription. Release the composer as soon as

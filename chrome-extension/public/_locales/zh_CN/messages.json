@@ -1523,6 +1523,9 @@
   "configFieldMaxTextLength": {
     "message": "最大文本长度"
   },
+  "configFieldVoiceEffort": {
+    "message": "语音回复推理强度"
+  },
   "configFieldBinaryPath": {
     "message": "可执行文件路径"
   },
@@ -1573,6 +1576,9 @@
   },
   "configFieldLiveAsrUrl": {
     "message": "流式语音识别 WebSocket 地址（可选）"
+  },
+  "configFieldLiveAsrModel": {
+    "message": "流式语音识别模型"
   },
   "configFieldPCMCodec": {
     "message": "PCM 编码"

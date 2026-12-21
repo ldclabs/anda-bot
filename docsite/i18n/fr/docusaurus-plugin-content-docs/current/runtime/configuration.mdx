@@ -84,23 +84,29 @@ GLM_API_KEY
 
 ## Services vocaux
 
-Dans l’application de bureau ou l’extension Chrome, choisissez **Anda** et **Démarrer la conversation mains libres**. Autorisez le microphone. Vous pouvez désactiver la lecture automatique. Par défaut, le détecteur local conserve les 300 ms précédant la parole et envoie un WAV mono à 16 kHz au service de transcription après une demi-seconde de silence ou 120 secondes d’enregistrement. La capture est suspendue pendant la transcription et l’envoi. Parlez ou choisissez **Arrêter la lecture** pour interrompre la voix sans arrêter l’agent. Terminer la session, masquer le panneau ou changer de conversation libère le microphone. La saisie manuelle reste disponible.
+Dans l’application de bureau ou l’extension Chrome, choisissez **Anda** et **Démarrer la conversation mains libres**. Autorisez le microphone. Vous pouvez désactiver la lecture automatique. Un détecteur local (propulsé par TEN VAD, avec repli automatique sur seuil d’énergie) conserve 300 ms d’amorce et adapte dynamiquement la pause finale aux sous-titres en direct (~300 ms après une ponctuation finale, ~900 ms après une hésitation, jusqu’à 120 secondes). Parler pendant la lecture déclenche une interruption en deux étapes : le volume baisse brièvement dès le début de la voix, remonte s’il s’agissait d’un bruit passager, puis coupe la lecture et redirige la réponse en cours dès que la parole soutenue est confirmée. Terminer la session, masquer le panneau ou changer de conversation libère le microphone. La saisie manuelle reste disponible.
 
 ### Sous-titres en direct et lecture
 
-En mode mains libres sur ordinateur, dans Chrome ou avec `anda voice --continuous`, vous pouvez activer la [transcription en direct de StepFun](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream). Modifiez `~/.anda/config.yaml` et lancez `anda restart`. Anda transmet du PCM mono à 16 kHz à StepFun pendant que vous parlez. Le modèle `stepaudio-2.5-asr-stream` corrige les sous-titres. Seule la transcription finale est soumise après une pause. En cas d’échec, Anda envoie l’enregistrement au même service. Omettez `stream_url` pour limiter les envois aux fichiers.
+En mode mains libres ou manuel sur ordinateur, dans Chrome ou avec `anda voice --continuous`, vous pouvez activer la [transcription en direct de StepFun](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) ou OpenAI Realtime Transcription (`wss://api.openai.com/v1/realtime?intent=transcription`). Modifiez `~/.anda/config.yaml` et lancez `anda restart`. Anda transmet du PCM mono à 16 kHz pendant que vous parlez (rééchantillonné à 24 kHz pour OpenAI Realtime) et pousse les sous-titres intermédiaires. Seule la transcription finale est soumise après une pause. En cas d’échec, Anda envoie l’enregistrement au même service. Omettez `stream_url` pour limiter les envois aux fichiers. Vous pouvez aussi définir `tts.voice_effort` (`minimal`, `low`, `medium`, `high`, `max`) pour accélérer les tours vocaux.
 
 ```yaml
 transcription:
   enabled: true
-  default_provider: stepfun
+  default_provider: stepfun # ou openai
   stepfun:
     api_key: "YOUR_STEPFUN_API_KEY"
     language: zh
     stream_url: wss://api.stepfun.com/v1/realtime/asr/stream
+  # openai:
+  #   api_key: "YOUR_OPENAI_API_KEY"
+  #   model: whisper-1
+  #   stream_url: wss://api.openai.com/v1/realtime?intent=transcription
+  #   stream_model: gpt-4o-mini-transcribe
+  #   language: fr
 ```
 
-Avec un modèle de discussion configuré avec `stream: true`, Anda diffuse les phrases nettoyées au fil de la génération sur l’ensemble des fournisseurs TTS : DeepSeek pré-établit la connexion WebSocket et segmente proprement autour des appels d’outils ; OpenAI et StepFun diffusent des trames PCM avec préchargement ordonné ; Edge et Google enchaînent les segments dans le bureau et Chrome. Avant le premier son, Anda peut se rabattre sur la réponse enregistrée. La lecture ne reprend jamais automatiquement depuis le début. Le microphone reste actif pendant l’attente et la lecture, et l’audio programmé sert de référence pour réduire l’écho.
+Avec un modèle de discussion configuré avec `stream: true`, Anda diffuse les phrases nettoyées au fil de la génération sur l’ensemble des fournisseurs TTS : DeepSeek pré-établit la connexion WebSocket et segmente proprement autour des appels d’outils ; OpenAI et StepFun diffusent des trames PCM avec préchargement ordonné ; Edge et Google enchaînent les segments dans le bureau et Chrome. Avant le premier son, Anda peut se rabattre sur la réponse enregistrée. La lecture ne reprend jamais automatiquement depuis le début. Le microphone reste actif pendant l’attente et la lecture, avec un filtre adaptatif multi-prises réduisant l’écho résiduel.
 
 ### DeepSeek
 

@@ -123,6 +123,17 @@ impl AndaBot {
             };
             req.content
                 .extend(multimodal::attachment_content(resources, inline));
+            if req.effort.is_none()
+                && ctx
+                    .meta()
+                    .extra
+                    .get(keys::VOICE_REPLY)
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                && let Some(voice_effort) = assistant.voice_effort()
+            {
+                req.effort = Some(voice_effort);
+            }
             super::catalog::defer_shell_session(&ctx, &mut req);
             let mut runner = ctx.clone().completion_iter(req, vec![]).unbound();
             runner.set_transient_inline_data(true);
@@ -1041,6 +1052,7 @@ impl SessionRunner {
         // current run and skips pending tool calls, unlike follow-up content which waits for the
         // next safe turn. Keep it out of the follow-up batch so /steer keeps its redirect semantics.
         let mut steer_batch: Vec<ContentPart> = Vec::new();
+        let mut turn_voice_reply: Option<bool> = None;
 
         for input in inputs {
             let ConversationInput {
@@ -1053,6 +1065,14 @@ impl SessionRunner {
             } = input;
             self.cron_receipts.push(cron_receipt);
             if new_request {
+                if !matches!(command, PromptCommand::Ping | PromptCommand::Invalid { .. }) {
+                    turn_voice_reply = Some(
+                        extra
+                            .get(keys::VOICE_REPLY)
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true),
+                    );
+                }
                 self.speech = self
                     .assistant
                     .events()
@@ -1237,6 +1257,13 @@ impl SessionRunner {
             {
                 return Ok(false);
             }
+        }
+
+        if let Some(voice_effort) = self.assistant.voice_effort()
+            && let Some(is_voice) = turn_voice_reply
+        {
+            self.runner
+                .set_effort(if is_voice { Some(voice_effort) } else { None });
         }
 
         if self.session.control.is_pending() {
@@ -3326,6 +3353,44 @@ mod tests {
             Some(compaction_continue_prompt().as_str())
         );
         assert_eq!(resume.name.as_deref(), Some(SYSTEM_PERSON_NAME));
+    }
+
+    #[tokio::test]
+    async fn session_runner_applies_voice_effort_only_on_voice_reply_turns() {
+        let bot = build_runner_bot()
+            .await
+            .with_voice_effort(Some(anda_engine::model::ModelEffort::Low));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let ctx = recording_usage_ctx_with_input_tokens(requests.clone(), 1);
+        let (mut sess_runner, _rx) = build_session_runner_with_ctx(&bot, ctx).await;
+        let mut snapshot = HashMap::new();
+
+        let mut voice_input = input(PromptCommand::Plain {
+            prompt: "quick voice question".to_string(),
+        });
+        voice_input
+            .extra
+            .insert(keys::VOICE_REPLY.to_string(), json!(true));
+        sess_runner
+            .run(vec![voice_input], &mut snapshot)
+            .await
+            .unwrap();
+
+        let text_input = input(PromptCommand::Plain {
+            prompt: "deep text question".to_string(),
+        });
+        sess_runner
+            .run(vec![text_input], &mut snapshot)
+            .await
+            .unwrap();
+
+        let recorded = requests.lock();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[0].effort,
+            Some(anda_engine::model::ModelEffort::Low)
+        );
+        assert_eq!(recorded[1].effort, None);
     }
 
     #[tokio::test]

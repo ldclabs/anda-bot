@@ -1,3 +1,4 @@
+use anda_engine::model::ModelEffort;
 use serde::{Deserialize, Serialize};
 
 /// Text-to-Speech configuration (`[tts]`).
@@ -13,6 +14,9 @@ pub struct TtsConfig {
     pub default_format: String,
     /// Maximum input text length in characters (default 4096).
     pub max_text_length: usize,
+    /// Optional reasoning/thinking effort override for `voice_reply` turns
+    /// (e.g. `"minimal"` or `"low"`) to lower time-to-first-word latency.
+    pub voice_effort: Option<ModelEffort>,
     /// OpenAI TTS provider configuration.
     pub openai: Option<OpenAiTtsConfig>,
     /// Google Cloud TTS provider configuration.
@@ -32,6 +36,7 @@ impl Default for TtsConfig {
             default_provider: "edge".into(),
             default_format: "mp3".into(),
             max_text_length: 4096,
+            voice_effort: None,
             openai: None,
             google: None,
             edge: None,
@@ -189,6 +194,7 @@ mod tests {
         assert_eq!(config.default_provider, "edge");
         assert_eq!(config.default_format, "mp3");
         assert_eq!(config.max_text_length, 4096);
+        assert_eq!(config.voice_effort, None);
         assert!(config.openai.is_none());
         assert!(config.google.is_none());
         assert!(config.edge.is_none());

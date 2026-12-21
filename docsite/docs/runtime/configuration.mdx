@@ -90,6 +90,7 @@ Enable `transcription.enabled` for speech input and `tts.enabled` for speech out
 - Google STT accepts WAV/FLAC through its synchronous API. The Chrome extension converts unsupported recording formats to WAV. Requests must fit within 10 MB including Base64/JSON, and audio must be at most 60 seconds. Anda rejects oversized requests and known WAV/FLAC header durations above this limit; files without a known duration are still subject to Google's limit. Longer audio requires another provider or a shorter recording.
 - `local_whisper.max_audio_bytes` controls the self-hosted endpoint's upload limit independently of the cloud limit.
 - `tts.max_text_length` is a character limit (default 4096); provider limits also apply. Google TTS permits up to 5000 UTF-8 bytes and StepFun permits up to 1000 characters per call. Voice conversations already split replies into shorter segments.
+- `tts.voice_effort` optionally overrides the reasoning/thinking effort (`minimal`, `low`, `medium`, `high`, or `max`) on `voice_reply` turns so spoken responses start faster while text chats keep each provider's default `effort`.
 - `tts.default_format` selects StepFun output (`mp3`, `opus`, `wav`, or `flac`). DeepSeek attachments use WAV. Edge, OpenAI, and Google output MP3. This setting rejects unknown formats and raw `pcm`. Use `wav` for PCM samples so clients can play them. Artifact extensions always match the produced audio.
 - If the `tts.default_provider` or `transcription.default_provider` section is missing or invalid, startup fails with that provider's error. Other invalid provider sections are skipped with a warning.
 - Edge requires `edge-tts` on PATH (`pip install edge-tts`). Set `tts.edge.binary_path` to `edge-tts`; the `edge-playback` wrapper is not supported. Cancelling or timing out synthesis terminates the subprocess.
@@ -97,23 +98,29 @@ Enable `transcription.enabled` for speech input and `tts.enabled` for speech out
 
 The unused `transcription.max_duration_secs`, `transcription.transcribe_non_ptt_audio`, and `transcription.groq.language_code` settings have been removed from the configuration form and example. Old configuration files still load; these keys are ignored. Use `transcription.groq.language` for a Groq language hint.
 
-In Desktop or the Chrome extension, select **Anda** and **Start hands-free conversation**. The client asks for microphone access and turns on spoken replies if available. You can mute playback. By default a local detector keeps 300 ms of lead-in and submits a 16 kHz mono WAV to your transcription provider after about half a second of quiet, or after 120 seconds. It pauses input during transcription and submission. Speak during playback or select **Stop playback** to silence the reply while the agent keeps working. Ending the session, hiding the panel or switching chats releases the mic. Use headphones in a noisy room. Manual recording remains available.
+In Desktop or the Chrome extension, select **Anda** and **Start hands-free conversation**. The client asks for microphone access and turns on spoken replies if available. You can mute playback. A local detector (powered by TEN VAD, with automatic energy-gate fallback) keeps 300 ms of lead-in and adapts the trailing pause dynamically to live captions (~300 ms after terminal punctuation, ~900 ms after mid-sentence pauses or hesitations, up to 120 seconds). Speak during playback for two-stage barge-in: playback ducks softly on speech onset, restores if a brief noise passes, and hard-cancels once sustained speech or a live word is confirmed, steering any active generation instead of queueing behind it. Ending the session, hiding the panel or switching chats releases the mic. Use headphones in a noisy room. Manual recording remains available.
 
 ### Live captions and spoken replies
 
-In hands-free and manual recording on Desktop, Chrome, and `anda voice --continuous`, you can opt into [StepFun streaming ASR](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream). Set these fields in `~/.anda/config.yaml` and run `anda restart`. This sends 16 kHz mono PCM to StepFun while you speak and pushes interim captions as `stepaudio-2.5-asr-stream` revises them. Only the final transcript is submitted after you pause or stop. If the stream fails, Anda retries the recording with the same provider. Omit `stream_url` for file input only.
+In hands-free and manual recording on Desktop, Chrome, and `anda voice --continuous`, you can opt into [StepFun streaming ASR](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) or OpenAI Realtime Transcription (`wss://api.openai.com/v1/realtime?intent=transcription`). Set these fields in `~/.anda/config.yaml` and run `anda restart`. Anda streams 16 kHz mono PCM while you speak (automatically upsampled to 24 kHz for OpenAI Realtime) and pushes interim captions as they arrive. Only the final transcript is submitted after you pause or stop. If the stream fails, Anda retries the recording with the same provider. Omit `stream_url` for file input only.
 
 ```yaml
 transcription:
   enabled: true
-  default_provider: stepfun
+  default_provider: stepfun # or openai
   stepfun:
     api_key: "YOUR_STEPFUN_API_KEY"
     language: zh
     stream_url: wss://api.stepfun.com/v1/realtime/asr/stream
+  # openai:
+  #   api_key: "YOUR_OPENAI_API_KEY"
+  #   model: whisper-1
+  #   stream_url: wss://api.openai.com/v1/realtime?intent=transcription
+  #   stream_model: gpt-4o-mini-transcribe
+  #   language: en
 ```
 
-With a chat model configured with `stream: true`, Anda streams sanitized spoken clauses as the model generates them across configured TTS providers: DeepSeek pre-connects over WebSocket and flushes cleanly across tool-calling steps; OpenAI and StepFun stream PCM chunks with ordered phrase prefetching; Edge and Google pipeline encoded audio segments in Desktop and Chrome. If no audio arrives, Anda falls back to reading the saved reply. Once playback starts, it never automatically replays the beginning. The microphone stays active while waiting for the reply and during playback, and Anda uses scheduled playback audio to reduce residual echo. Headphones help in reflective rooms.
+With a chat model configured with `stream: true`, Anda streams sanitized spoken clauses as the model generates them across configured TTS providers: DeepSeek pre-connects over WebSocket and flushes cleanly across tool-calling steps; OpenAI and StepFun stream PCM chunks with ordered phrase prefetching; Edge and Google pipeline encoded audio segments in Desktop and Chrome. If no audio arrives, Anda falls back to reading the saved reply. Once playback starts, it never automatically replays the beginning. The microphone stays active while waiting for the reply and during playback, and Anda uses a lag-aligned multi-tap adaptive filter against scheduled playback audio to reduce residual echo. Headphones help in reflective rooms.
 
 ### DeepSeek
 

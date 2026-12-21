@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { listenContinuously, VoiceDetector } from './continuous-voice'
+import { endpointSilenceFrames, listenContinuously, VoiceDetector } from './continuous-voice'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -94,5 +94,60 @@ describe('hands-free endpointing', () => {
     for (let n = 0; n < 10; n++) detector.push(frame, 0.1)
     for (let n = 0; n < 25; n++) samples = detector.push(frame, 0)
     expect(samples).toHaveLength(15 * 320)
+  })
+
+  it('uses two-stage barge-in: ducks on onset, unducks on brief noise, hard-cancels on sustained speech', () => {
+    const start = vi.fn()
+    const duck = vi.fn()
+    const unduck = vi.fn()
+    const prepare = vi.fn()
+    const discard = vi.fn()
+    const detector = new VoiceDetector(start, undefined, prepare, discard, duck, unduck)
+    const frame = new Float32Array(320).fill(0.05)
+
+    // 3 frames (60 ms) of transient sound triggers duck + ASR pre-open, not hard cancel.
+    for (let n = 0; n < 3; n++) expect(detector.push(frame, 0.05, 0.85)).toBeNull()
+    expect(duck).toHaveBeenCalledOnce()
+    expect(prepare).toHaveBeenCalledOnce()
+    expect(start).not.toHaveBeenCalled()
+
+    // False alarm drops back to silence -> unduck + discard without interrupting playback.
+    expect(detector.push(new Float32Array(320), 0.001, 0.05)).toBeNull()
+    expect(unduck).toHaveBeenCalledOnce()
+    expect(discard).toHaveBeenCalledOnce()
+    expect(start).not.toHaveBeenCalled()
+
+    // Sustained speech (8 frames = 160 ms) escalates from ducking to hard cancel.
+    for (let n = 1; n <= 8; n++) {
+      expect(detector.push(frame, 0.05, 0.9)).toBeNull()
+      expect(start).toHaveBeenCalledTimes(n >= 8 ? 1 : 0)
+    }
+  })
+
+  it('adapts trailing silence dynamically to live ASR captions and escalates barge-in on words', () => {
+    expect(endpointSilenceFrames('')).toBe(25)
+    expect(endpointSilenceFrames('好的。')).toBe(15)
+    expect(endpointSilenceFrames('Done!')).toBe(15)
+    expect(endpointSilenceFrames('我想说那个')).toBe(45)
+    expect(endpointSilenceFrames('Wait,')).toBe(45)
+    expect(endpointSilenceFrames('I think um')).toBe(45)
+    expect(endpointSilenceFrames('今天天气怎么样')).toBe(26)
+
+    const start = vi.fn()
+    const duck = vi.fn()
+    const detector = new VoiceDetector(start, undefined, undefined, undefined, duck, vi.fn())
+    const speechFrame = new Float32Array(320).fill(0.05)
+    const quietFrame = new Float32Array(320)
+
+    // 4 frames (80 ms) plus a live ASR word triggers immediate hard cancel before 160 ms.
+    for (let n = 0; n < 4; n++) detector.push(speechFrame, 0.05, 0.9)
+    expect(start).not.toHaveBeenCalled()
+    detector.setCaption('好的。')
+    expect(start).toHaveBeenCalledOnce()
+
+    for (let n = 4; n < 10; n++) detector.push(speechFrame, 0.05, 0.9)
+    // Complete sentence with terminal punctuation commits in 15 frames (300 ms).
+    for (let n = 0; n < 14; n++) expect(detector.push(quietFrame, 0.001, 0.05)).toBeNull()
+    expect(detector.push(quietFrame, 0.001, 0.05)).not.toBeNull()
   })
 })

@@ -71,6 +71,14 @@ pub struct OpenAiSttConfig {
     pub api_key: String,
     /// Whisper model name (default: "whisper-1").
     pub model: String,
+    /// Optional OpenAI Realtime Transcription WebSocket endpoint for hands-free
+    /// streaming ASR (e.g. `"wss://api.openai.com/v1/realtime?intent=transcription"`).
+    pub stream_url: Option<String>,
+    /// Transcription model used on the Realtime WebSocket stream
+    /// (default: `"gpt-4o-mini-transcribe"`).
+    pub stream_model: String,
+    /// Optional ISO-639-1 language hint for Realtime transcription (e.g. `"zh"`, `"en"`).
+    pub language: Option<String>,
 }
 
 impl Default for OpenAiSttConfig {
@@ -78,6 +86,9 @@ impl Default for OpenAiSttConfig {
         Self {
             api_key: String::new(),
             model: "whisper-1".into(),
+            stream_url: None,
+            stream_model: "gpt-4o-mini-transcribe".into(),
+            language: None,
         }
     }
 }

@@ -1523,6 +1523,9 @@
   "configFieldMaxTextLength": {
     "message": "Максимальная длина текста"
   },
+  "configFieldVoiceEffort": {
+    "message": "Уровень рассуждения для голоса"
+  },
   "configFieldBinaryPath": {
     "message": "Путь к исполняемому файлу"
   },
@@ -1573,6 +1576,9 @@
   },
   "configFieldLiveAsrUrl": {
     "message": "URL WebSocket для распознавания речи в реальном времени (необязательно)"
+  },
+  "configFieldLiveAsrModel": {
+    "message": "Модель потокового распознавания"
   },
   "configFieldPCMCodec": {
     "message": "Кодек PCM"

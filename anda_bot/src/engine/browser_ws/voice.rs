@@ -8,7 +8,10 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -25,10 +28,25 @@ struct LiveUtterance {
     _caption_task: AbortOnDropHandle<()>,
 }
 
+/// Maximum pipelined `voice/read` RPCs allowed in flight per segment.
+/// Keeps frames flowing back-to-back without letting a slow client exhaust the
+/// shared WebSocket writer.
+const MAX_CONCURRENT_READS: usize = 4;
+
 struct Segment {
     audio: Arc<AsyncMutex<mpsc::Receiver<Vec<u8>>>>,
     task: AbortOnDropHandle<Result<(), BoxError>>,
     last_read: Instant,
+    pending_reads: Arc<AtomicUsize>,
+    finished_cleanly: Arc<AtomicBool>,
+}
+
+struct PendingReadGuard(Arc<AtomicUsize>);
+
+impl Drop for PendingReadGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub(super) async fn dispatch(
@@ -69,7 +87,8 @@ pub(super) async fn dispatch(
             // A renderer can go away without closing its shared host socket;
             // keep segments whose read RPC is currently waiting on audio.
             segments.retain(|_, segment| {
-                segment.audio.try_lock().is_err()
+                segment.pending_reads.load(Ordering::Acquire) > 0
+                    || segment.audio.try_lock().is_err()
                     || segment.last_read.elapsed() < Duration::from_secs(65)
             });
             if segments.len() >= 4 {
@@ -112,6 +131,8 @@ pub(super) async fn dispatch(
                     audio: Arc::new(AsyncMutex::new(rx)),
                     task,
                     last_read: Instant::now(),
+                    pending_reads: Arc::new(AtomicUsize::new(0)),
+                    finished_cleanly: Arc::new(AtomicBool::new(false)),
                 },
             );
             Ok(json!(id))
@@ -126,15 +147,29 @@ pub(super) async fn dispatch(
 
 impl Playback {
     async fn read(&self, id: &str) -> Result<Value, String> {
-        let audio = {
+        let (audio, pending_reads, finished_cleanly) = {
             let mut segments = self.segments.lock();
             let segment = segments.get_mut(id).ok_or("Unknown voice segment")?;
+            let current = segment.pending_reads.load(Ordering::Acquire);
+            if current >= MAX_CONCURRENT_READS {
+                return Err("Too many concurrent voice reads".into());
+            }
+            segment.pending_reads.fetch_add(1, Ordering::AcqRel);
             segment.last_read = Instant::now();
-            segment.audio.clone()
+            (
+                segment.audio.clone(),
+                segment.pending_reads.clone(),
+                segment.finished_cleanly.clone(),
+            )
         };
-        let mut rx = audio.try_lock().map_err(|_| "Concurrent voice read")?;
+        let _guard = PendingReadGuard(pending_reads);
+        let mut rx = audio.lock().await;
         if let Some(frame) = rx.recv().await {
             return Ok(json!(STANDARD.encode(frame)));
+        }
+        // A preceding pipelined read already observed clean EOF and retired the segment.
+        if finished_cleanly.load(Ordering::Acquire) {
+            return Ok(Value::Null);
         }
         // EOF is successful only after a clean upstream finish. Cancellation
         // or disconnect drops the task even when a read is still pending.
@@ -148,6 +183,7 @@ impl Playback {
             .await
             .map_err(|err| err.to_string())?
             .map_err(|err| err.to_string())?;
+        finished_cleanly.store(true, Ordering::Release);
         Ok(Value::Null)
     }
 }

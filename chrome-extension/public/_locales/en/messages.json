@@ -1523,6 +1523,9 @@
   "configFieldMaxTextLength": {
     "message": "Max text length"
   },
+  "configFieldVoiceEffort": {
+    "message": "Voice reply effort"
+  },
   "configFieldBinaryPath": {
     "message": "Binary path"
   },
@@ -1573,6 +1576,9 @@
   },
   "configFieldLiveAsrUrl": {
     "message": "Live ASR WebSocket URL (optional)"
+  },
+  "configFieldLiveAsrModel": {
+    "message": "Live ASR model"
   },
   "configFieldPCMCodec": {
     "message": "PCM codec"

@@ -1,4 +1,9 @@
-import { captureLivePcm, listenContinuously, type LivePcmCapture } from './continuous-voice'
+import {
+  captureLivePcm,
+  listenContinuously,
+  type ContinuousVoiceHandle,
+  type LivePcmCapture
+} from './continuous-voice'
 import type { OpenSpeechInput, SpeechInput } from '../client/live-transcription'
 import { pcmFramesToWavBytes } from '../client/voice'
 import { bytesToBase64 } from '$lib/utils/base64'
@@ -85,6 +90,9 @@ export interface VoiceRecorderOptions {
   /** Delivers the finished turn; rejecting surfaces as `error`. */
   send(input: VoiceRecordingInput): Promise<void>
   interrupt?: () => void
+  duck?: () => void
+  unduck?: () => void
+  commitCue?: () => void
   openSpeechInput?: OpenSpeechInput
   warmSpeechInput?: () => void
   page?: () => PageCaptureBridge
@@ -173,6 +181,7 @@ export class VoiceRecorder {
     let stream: SpeechInput | undefined
     let streamAbort: AbortController | undefined
     let attempted = false
+    let continuousHandle: ContinuousVoiceHandle | undefined
     const openUtteranceStream = () => {
       if (attempted || listener.signal.aborted) return
       attempted = true
@@ -180,7 +189,10 @@ export class VoiceRecorder {
       const abortOnEnd = () => streamAbort?.abort()
       listener.signal.addEventListener('abort', abortOnEnd, { once: true })
       stream = this.#options.openSpeechInput?.(streamAbort.signal, (text) => {
-        if (!listener.signal.aborted && !streamAbort?.signal.aborted) this.transcript = text
+        if (!listener.signal.aborted && !streamAbort?.signal.aborted) {
+          this.transcript = text
+          continuousHandle?.setCaption(text)
+        }
       })
     }
     const discardUtteranceStream = () => {
@@ -188,10 +200,14 @@ export class VoiceRecorder {
       streamAbort = undefined
       stream = undefined
       attempted = false
-      if (!listener.signal.aborted) this.transcript = ''
+      if (!listener.signal.aborted) {
+        this.transcript = ''
+        continuousHandle?.setCaption('')
+      }
     }
     const submit = async (encodeWav: () => string) => {
       this.stage = 'processing'
+      this.#options.commitCue?.()
       const transcript = await stream?.commit().catch(() => undefined)
       streamAbort = undefined
       stream = undefined
@@ -218,12 +234,14 @@ export class VoiceRecorder {
       if (!listener.signal.aborted) this.#options.warmSpeechInput?.()
     }
     try {
-      await listenContinuously(listener.signal, {
+      continuousHandle = await listenContinuously(listener.signal, {
         ready: () => {
           this.stage = 'recording'
           this.#options.warmSpeechInput?.()
         },
         start: () => this.#options.interrupt?.(),
+        duck: () => this.#options.duck?.(),
+        unduck: () => this.#options.unduck?.(),
         prepare: openUtteranceStream,
         discard: discardUtteranceStream,
         level: (level) => {

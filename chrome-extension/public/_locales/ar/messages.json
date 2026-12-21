@@ -1523,6 +1523,9 @@
   "configFieldMaxTextLength": {
     "message": "الحد الأقصى لطول النص"
   },
+  "configFieldVoiceEffort": {
+    "message": "جهد التفكير للرد الصوتي"
+  },
   "configFieldBinaryPath": {
     "message": "مسار الملف التنفيذي"
   },
@@ -1573,6 +1576,9 @@
   },
   "configFieldLiveAsrUrl": {
     "message": "عنوان WebSocket للتعرّف الفوري على الكلام (اختياري)"
+  },
+  "configFieldLiveAsrModel": {
+    "message": "نموذج التعرّف الفوري على الكلام"
   },
   "configFieldPCMCodec": {
     "message": "ترميز PCM"

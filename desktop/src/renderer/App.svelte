@@ -1646,6 +1646,9 @@
               voiceSpeaking={client.voice.speaking}
               voiceSource={client.activeSource || undefined}
               onVoiceInterrupt={() => client.voice.stopSpeaking()}
+              onVoiceDuck={() => client.voice.duckSpeaking()}
+              onVoiceUnduck={() => client.voice.unduckSpeaking()}
+              onVoiceCommitCue={() => client.voice.playCommitCue()}
               openSpeechInput={(signal, caption) => client.voice.openTranscription(signal, caption)}
               warmSpeechInput={() => client.voice.warmTranscription()}
               onVoiceSend={(recording) => client.sendVoiceTurn(recording)}

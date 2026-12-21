@@ -203,3 +203,78 @@ it('streams live encoded segments when pcm_rate is null and starts reading in pa
   session.dispose()
   expect(audio.close).toHaveBeenCalledOnce()
 })
+
+it('routes audio through a GainNode for smooth two-stage ducking and unducking', async () => {
+  const ramps: [number, number][] = []
+  const gainParam = {
+    value: 1,
+    cancelScheduledValues: vi.fn(),
+    setValueAtTime: vi.fn(),
+    linearRampToValueAtTime: vi.fn((target: number, at: number) => {
+      ramps.push([target, at])
+      gainParam.value = target
+    })
+  }
+  const gainNode = {
+    gain: gainParam,
+    connect: vi.fn(),
+    disconnect: vi.fn()
+  }
+  const nodes: { onended?: () => void; connect: ReturnType<typeof vi.fn> }[] = []
+  vi.stubGlobal(
+    'AudioContext',
+    class {
+      currentTime = 2
+      destination = {}
+      resume = async () => {}
+      close = vi.fn(async () => {})
+      createGain = () => gainNode
+      createBuffer(_channels: number, length: number, rate: number) {
+        return { duration: length / rate, sampleRate: rate, getChannelData: () => new Float32Array(length) }
+      }
+      createBufferSource() {
+        const node = {
+          onended: undefined,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          stop: vi.fn(),
+          start: vi.fn()
+        }
+        nodes.push(node)
+        return node
+      }
+    }
+  )
+  const gate = Promise.withResolvers<string | null>()
+  const rpc = vi
+    .fn()
+    .mockResolvedValueOnce('seg')
+    .mockResolvedValueOnce('AAA=')
+    .mockReturnValueOnce(gate.promise)
+  let ctrl: { duck(): void; unduck(): void } | null = null
+  const stream = playVoiceStream(
+    { rpc } as unknown as DaemonApi,
+    ['hi'],
+    24_000,
+    new AbortController().signal,
+    undefined,
+    undefined,
+    (next) => {
+      ctrl = next
+    }
+  )
+  await vi.waitFor(() => expect(nodes).toHaveLength(1))
+  expect(nodes[0].connect).toHaveBeenCalledWith(gainNode)
+  expect(ctrl).not.toBeNull()
+  ctrl!.duck()
+  ctrl!.unduck()
+  expect(ramps).toEqual([
+    [0.15, 2.03],
+    [1, 2.08]
+  ])
+  gate.resolve(null)
+  await vi.waitFor(() => expect(rpc).toHaveBeenCalledTimes(3))
+  nodes.forEach((n) => n.onended?.())
+  await stream
+  expect(ctrl).toBeNull()
+})

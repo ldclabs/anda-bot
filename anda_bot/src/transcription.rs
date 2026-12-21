@@ -336,15 +336,20 @@ impl TranscriptionManager {
             register(&mut providers, &default_provider, "local_whisper", provider)?;
         }
 
-        let live = if default_provider == "stepfun" {
-            config
+        let live = match default_provider.as_str() {
+            "stepfun" => config
                 .stepfun
                 .as_ref()
                 .map(LiveAsr::from_config)
                 .transpose()?
-                .flatten()
-        } else {
-            None
+                .flatten(),
+            "openai" => config
+                .openai
+                .as_ref()
+                .map(|cfg| LiveAsr::from_openai_config(cfg, prompt))
+                .transpose()?
+                .flatten(),
+            _ => None,
         };
         let manager = Self {
             live,

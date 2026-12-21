@@ -205,6 +205,8 @@ tts:
   # StepFun output format. DeepSeek returns WAV. Edge, OpenAI, and Google return MP3.
   default_format: mp3
   max_text_length: 4096
+  # Optional reasoning/thinking effort override for voice_reply turns (minimal, low, medium, high, max).
+  # voice_effort: low
   # edge:
   #   binary_path: edge-tts
   #   voice: en-US-AriaNeural
@@ -246,6 +248,10 @@ transcription:
   # openai:
   #   api_key: ""
   #   model: whisper-1
+  #   # Optional OpenAI Realtime Transcription WebSocket for hands-free live captions.
+  #   # stream_url: wss://api.openai.com/v1/realtime?intent=transcription
+  #   # stream_model: gpt-4o-mini-transcribe
+  #   # language: en
   # Optional vocabulary prompt for Groq/OpenAI Whisper.
   initial_prompt:
   # google:

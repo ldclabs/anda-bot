@@ -1283,8 +1283,11 @@ mod tests {
                             Ok::<_, std::io::Error>(vec![1; 1]),
                             Ok(vec![2; 5759]),
                         ]);
+                        let wait = body["text"] != "pipelined";
                         let tail = futures::stream::once(async move {
-                            done.notified().await;
+                            if wait {
+                                done.notified().await;
+                            }
                             Ok(vec![3; 2])
                         });
                         (
@@ -1361,6 +1364,17 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+        // Pipelined concurrent reads deliver frames in FIFO order and return
+        // clean Null EOF to speculative trailing reads.
+        let piped = open("pipelined").await;
+        let (f1, f2, f3) = tokio::join!(read(&piped), read(&piped), read(&piped));
+        let b1 = STANDARD.decode(f1.unwrap().as_str().unwrap()).unwrap();
+        let b2 = STANDARD.decode(f2.unwrap().as_str().unwrap()).unwrap();
+        assert_eq!(b1.len(), 2880);
+        assert_eq!(b1[0], 1);
+        assert_eq!(b2.len(), 2882);
+        assert_eq!(&b2[2880..], &[3, 3]);
+        assert_eq!(f3.unwrap(), Value::Null);
         let invalid = open(&"x".repeat(21)).await;
         assert!(read(&invalid).await.unwrap_err().contains("too long"));
     }

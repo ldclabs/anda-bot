@@ -130,6 +130,9 @@
     onStop,
     onVoiceSend,
     onVoiceInterrupt,
+    onVoiceDuck,
+    onVoiceUnduck,
+    onVoiceCommitCue,
     openSpeechInput,
     warmSpeechInput,
     voiceSpeaking = false,
@@ -183,6 +186,9 @@
     onClearQueue?: () => void
     onStop?: () => Promise<void> | void
     onVoiceInterrupt?: () => void
+    onVoiceDuck?: () => void
+    onVoiceUnduck?: () => void
+    onVoiceCommitCue?: () => void
     openSpeechInput?: OpenSpeechInput
     warmSpeechInput?: () => void
     voiceSpeaking?: boolean
@@ -241,6 +247,9 @@
     capabilities: () => voiceCapabilities,
     ttsEnabled: () => ttsEnabled,
     interrupt: () => onVoiceInterrupt?.(),
+    duck: () => onVoiceDuck?.(),
+    unduck: () => onVoiceUnduck?.(),
+    commitCue: () => onVoiceCommitCue?.(),
     openSpeechInput: (signal, caption) => openSpeechInput?.(signal, caption),
     warmSpeechInput: () => warmSpeechInput?.(),
     send: async (input) => {

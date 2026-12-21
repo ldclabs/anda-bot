@@ -210,6 +210,15 @@ export const ttsFields: FieldSchema[] = [
     key: 'max_text_length',
     label: getMessage('configFieldMaxTextLength') || 'Max text length',
     kind: 'number'
+  },
+  {
+    key: 'voice_effort',
+    get label() {
+      return getMessage('configFieldVoiceEffort') || 'Voice reply effort'
+    },
+    kind: 'select',
+    options: ['minimal', 'low', 'medium', 'high', 'max'],
+    nullable: true
   }
 ]
 
@@ -327,7 +336,28 @@ export const transcriptionProviderSchemas: Record<string, FieldSchema[]> = {
   ],
   openai: [
     { key: 'api_key', label: getMessage('configFieldAPIKey') || 'API key', kind: 'secret' },
-    { key: 'model', label: getMessage('configFieldModel') || 'Model', kind: 'text' }
+    { key: 'model', label: getMessage('configFieldModel') || 'Model', kind: 'text' },
+    {
+      key: 'stream_url',
+      label: getMessage('configFieldLiveAsrUrl') || 'Live ASR WebSocket URL (optional)',
+      kind: 'text',
+      nullable: true,
+      placeholder: 'wss://api.openai.com/v1/realtime?intent=transcription'
+    },
+    {
+      key: 'stream_model',
+      get label() {
+        return getMessage('configFieldLiveAsrModel') || 'Live ASR model'
+      },
+      kind: 'text',
+      placeholder: 'gpt-4o-mini-transcribe'
+    },
+    {
+      key: 'language',
+      label: getMessage('configFieldLanguage') || 'Language',
+      kind: 'text',
+      nullable: true
+    }
   ],
   google: [
     { key: 'api_key', label: getMessage('configFieldAPIKey') || 'API key', kind: 'secret' },
@@ -747,7 +777,13 @@ export function createTranscriptionProvider(provider: string): JsonObject {
         language_code: 'en-US'
       }
     case 'openai':
-      return { api_key: '', model: 'whisper-1' }
+      return {
+        api_key: '',
+        model: 'whisper-1',
+        stream_url: null,
+        stream_model: 'gpt-4o-mini-transcribe',
+        language: null
+      }
     case 'google':
       return { api_key: '', language_code: 'en-US' }
     case 'stepfun':

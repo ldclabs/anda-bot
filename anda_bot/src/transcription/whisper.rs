@@ -138,6 +138,7 @@ mod tests {
         let config = config::OpenAiSttConfig {
             api_key: "  ".to_string(),
             model: "whisper-1".to_string(),
+            ..Default::default()
         };
         assert!(
             error(WhisperApiProvider::openai(&config, None, http()))
@@ -146,6 +147,7 @@ mod tests {
         let config = config::OpenAiSttConfig {
             api_key: "sk-test".to_string(),
             model: " ".to_string(),
+            ..Default::default()
         };
         assert!(
             error(WhisperApiProvider::openai(&config, None, http()))
@@ -170,6 +172,7 @@ mod tests {
         let config = config::OpenAiSttConfig {
             api_key: " sk-test ".to_string(),
             model: "whisper-large".to_string(),
+            ..Default::default()
         };
         let provider =
             WhisperApiProvider::openai(&config, Some("  project names  "), new_reqwest_client())

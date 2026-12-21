@@ -84,23 +84,29 @@ GLM_API_KEY
 
 ## Servicios de voz
 
-En la aplicación de escritorio o la extensión de Chrome, seleccione **Anda** e **Iniciar conversación manos libres**. Conceda acceso al micrófono. Puede silenciar la lectura automática. Por defecto, el detector local conserva los 300 ms previos al habla y envía un WAV mono de 16 kHz al servicio de transcripción tras medio segundo de silencio o 120 segundos de grabación. La captura se pausa durante la transcripción y el envío. Hable o pulse **Detener reproducción** para interrumpir la voz sin detener al agente. Al finalizar, ocultar el panel o cambiar de chat se libera el micrófono. Se mantiene la grabación manual.
+En la aplicación de escritorio o la extensión de Chrome, seleccione **Anda** e **Iniciar conversación manos libres**. Conceda acceso al micrófono. Puede silenciar la lectura automática. Un detector local (impulsado por TEN VAD, con respaldo automático por energía) conserva 300 ms previos al habla y ajusta dinámicamente la pausa final según los subtítulos en directo (~300 ms tras puntuación final, ~900 ms en pausas o dudas, hasta 120 segundos). Hablar durante la reproducción activa una interrupción en dos fases: el volumen baja suavemente al inicio de la voz, se recupera si fue un ruido breve y corta la reproducción al confirmarse habla sostenida, redirigiendo la respuesta activa. Al finalizar, ocultar el panel o cambiar de chat se libera el micrófono. Se mantiene la grabación manual.
 
 ### Subtítulos en directo y lectura
 
-En el modo manos libres de escritorio, Chrome o `anda voice --continuous`, puede activar el [reconocimiento en directo de StepFun](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream). Actualice `~/.anda/config.yaml` y ejecute `anda restart`. Mientras habla, Anda envía PCM mono de 16 kHz a StepFun. El modelo `stepaudio-2.5-asr-stream` corrige los subtítulos. Solo se envía al agente el resultado final tras una pausa. Si falla la conexión, Anda reintenta con la grabación en el mismo servicio. Omita `stream_url` para usar solo archivos.
+En el modo manos libres o manual de escritorio, Chrome o `anda voice --continuous`, puede activar el [reconocimiento en directo de StepFun](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) o OpenAI Realtime Transcription (`wss://api.openai.com/v1/realtime?intent=transcription`). Actualice `~/.anda/config.yaml` y ejecute `anda restart`. Mientras habla, Anda envía PCM mono de 16 kHz (remuestreado a 24 kHz para OpenAI Realtime) y actualiza los subtítulos al instante. Solo se envía al agente el resultado final tras una pausa. Si falla la conexión, Anda reintenta con la grabación en el mismo servicio. Omita `stream_url` para usar solo archivos. También puede configurar `tts.voice_effort` (`minimal`, `low`, `medium`, `high`, `max`) para reducir la latencia en respuestas de voz.
 
 ```yaml
 transcription:
   enabled: true
-  default_provider: stepfun
+  default_provider: stepfun # o openai
   stepfun:
     api_key: "YOUR_STEPFUN_API_KEY"
     language: zh
     stream_url: wss://api.stepfun.com/v1/realtime/asr/stream
+  # openai:
+  #   api_key: "YOUR_OPENAI_API_KEY"
+  #   model: whisper-1
+  #   stream_url: wss://api.openai.com/v1/realtime?intent=transcription
+  #   stream_model: gpt-4o-mini-transcribe
+  #   language: es
 ```
 
-Con un modelo de chat con `stream: true`, Anda transmite frases limpias a medida que se generan en cualquier proveedor TTS configurado: DeepSeek preconecta el WebSocket y cierra cada tramo en los pasos de herramientas; OpenAI y StepFun transmiten PCM con precarga ordenada; Edge y Google encadenan segmentos en escritorio y Chrome. Si aún no ha recibido audio, puede leer la respuesta guardada. La lectura nunca se reinicia automáticamente. El micrófono permanece activo mientras espera y escucha la respuesta, y el audio reproducido reduce el eco residual.
+Con un modelo de chat con `stream: true`, Anda transmite frases limpias a medida que se generan en cualquier proveedor TTS configurado: DeepSeek preconecta el WebSocket y cierra cada tramo en los pasos de herramientas; OpenAI y StepFun transmiten PCM con precarga ordenada; Edge y Google encadenan segmentos en escritorio y Chrome. Si aún no ha recibido audio, puede leer la respuesta guardada. La lectura nunca se reinicia automáticamente. El micrófono permanece activo mientras espera y escucha la respuesta, usando un filtro adaptativo multitoma para reducir el eco residual.
 
 ### DeepSeek
 

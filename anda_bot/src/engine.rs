@@ -700,6 +700,7 @@ impl Engines {
             active_im_channels,
         )
         .with_plan_owner(cfg.owner)
+        .with_voice_effort(cfg.tts.voice_effort)
         .with_admission(cron_runtime.admission.clone())
         .with_memory_access(memory_access.clone())
         .with_mcp_manager(mcp_manager.clone());
