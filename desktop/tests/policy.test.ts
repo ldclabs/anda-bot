@@ -71,11 +71,24 @@ describe('desktop host boundaries', () => {
       expect(() => loopbackBaseUrl(url)).toThrow()
   })
   it('restricts renderer RPC and tool selection', () => {
-    for (const method of ['voice/open', 'voice/read', 'voice/cancel']) {
+    for (const method of [
+      'voice/open',
+      'voice/read',
+      'voice/cancel',
+      'voice/asr_commit',
+      'voice/asr_cancel'
+    ]) {
       expect(() => validateRpc(method, ['value'])).not.toThrow()
       expect(() => validateRpc(method, [{}])).toThrow()
       expect(() => validateRpc(method, ['a', 'b'])).toThrow()
     }
+    for (const method of ['voice/reply', 'voice/asr_open']) {
+      expect(() => validateRpc(method, [])).not.toThrow()
+      expect(() => validateRpc(method, ['id'])).toThrow()
+    }
+    expect(() => validateRpc('voice/asr_append', ['id', 'AA=='])).not.toThrow()
+    expect(() => validateRpc('voice/asr_append', ['id', {}])).toThrow()
+    expect(() => validateRpc('voice/asr_append', ['id', 'A'.repeat(42669)])).toThrow()
     expect(() => validateRpc('voice/other', ['value'])).toThrow()
     expect(() =>
       validateRpc('set_approval_mode', [

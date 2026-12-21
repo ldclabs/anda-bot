@@ -73,6 +73,7 @@ pub struct SubmissionRead {
 pub struct AppEvents {
     pub instance: String,
     callers: Mutex<HashMap<String, watch::Sender<u64>>>,
+    pub(super) speech: super::speech::Replies,
 }
 
 impl Default for AppEvents {
@@ -80,6 +81,7 @@ impl Default for AppEvents {
         Self {
             instance: ic_auth_types::Xid::new().to_string(),
             callers: Mutex::new(HashMap::new()),
+            speech: Default::default(),
         }
     }
 }

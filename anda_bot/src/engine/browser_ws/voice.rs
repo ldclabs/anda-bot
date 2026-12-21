@@ -15,7 +15,10 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio_util::task::AbortOnDropHandle;
 
 #[derive(Default)]
-pub(super) struct Playback(Mutex<HashMap<String, Segment>>);
+pub(super) struct Playback {
+    segments: Mutex<HashMap<String, Segment>>,
+    utterances: Mutex<HashMap<String, crate::transcription::Utterance>>,
+}
 
 struct Segment {
     audio: Arc<AsyncMutex<mpsc::Receiver<Vec<u8>>>>,
@@ -28,10 +31,22 @@ pub(super) async fn dispatch(
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
-    let (arg,): (String,) = params_from_value(params)?;
+    if method.starts_with("voice/asr_") {
+        return recognition(connection, method, params).await;
+    }
+    let live = method == "voice/reply";
+    let arg = if live {
+        if params != json!([]) {
+            return Err("Unexpected voice reply parameters".into());
+        }
+        String::new()
+    } else {
+        let (arg,): (String,) = params_from_value(params)?;
+        arg
+    };
     let playback = &connection.playback;
     match method {
-        "voice/open" => {
+        "voice/open" | "voice/reply" => {
             let tts = connection
                 .state
                 .voice_capabilities
@@ -45,7 +60,7 @@ pub(super) async fn dispatch(
                 })
                 .ok_or("Speech playback unavailable")?;
             let permit = connection.state.admission.enter().map_err(str::to_string)?;
-            let mut segments = playback.0.lock();
+            let mut segments = playback.segments.lock();
             // A renderer can go away without closing its shared host socket.
             segments.retain(|_, segment| segment.last_read.elapsed() < Duration::from_secs(65));
             if segments.len() >= 4 {
@@ -53,11 +68,34 @@ pub(super) async fn dispatch(
             }
             let (tx, rx) = mpsc::channel(4);
             let id = Xid::new().to_string();
+            let reply = if live {
+                if !tts.supports_live() {
+                    return Err("Incremental speech unavailable".into());
+                }
+                Some(
+                    connection
+                        .state
+                        .events
+                        .speech
+                        .register(connection.caller, id.clone()),
+                )
+            } else {
+                None
+            };
             let task = AbortOnDropHandle::new(tokio::spawn(async move {
                 let _permit = permit;
-                tokio::time::timeout(Duration::from_secs(65), tts.play(&arg, tx))
-                    .await
-                    .map_err(|_| "Voice playback timed out")?
+                if let Some(reply) = reply {
+                    let input = tokio::time::timeout(Duration::from_secs(15), reply)
+                        .await
+                        .map_err(|_| "Voice reply was not submitted")??;
+                    tokio::time::timeout(Duration::from_secs(300), tts.play_live(input, tx))
+                        .await
+                        .map_err(|_| "Voice reply timed out")?
+                } else {
+                    tokio::time::timeout(Duration::from_secs(65), tts.play(&arg, tx))
+                        .await
+                        .map_err(|_| "Voice playback timed out")?
+                }
             }));
             segments.insert(
                 id.clone(),
@@ -70,7 +108,7 @@ pub(super) async fn dispatch(
             Ok(json!(id))
         }
         "voice/cancel" => {
-            playback.0.lock().remove(&arg);
+            playback.segments.lock().remove(&arg);
             Ok(json!(true))
         }
         _ => playback.read(&arg).await,
@@ -80,7 +118,7 @@ pub(super) async fn dispatch(
 impl Playback {
     async fn read(&self, id: &str) -> Result<Value, String> {
         let audio = {
-            let mut segments = self.0.lock();
+            let mut segments = self.segments.lock();
             let segment = segments.get_mut(id).ok_or("Unknown voice segment")?;
             segment.last_read = Instant::now();
             segment.audio.clone()
@@ -91,12 +129,76 @@ impl Playback {
         }
         // EOF is successful only after a clean upstream finish. Cancellation
         // or disconnect drops the task even when a read is still pending.
-        let segment = self.0.lock().remove(id).ok_or("Voice playback stopped")?;
+        let segment = self
+            .segments
+            .lock()
+            .remove(id)
+            .ok_or("Voice playback stopped")?;
         segment
             .task
             .await
             .map_err(|err| err.to_string())?
             .map_err(|err| err.to_string())?;
         Ok(Value::Null)
+    }
+}
+
+async fn recognition(
+    connection: &WsConnection,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let sessions = &connection.playback.utterances;
+    match method {
+        "voice/asr_open" => {
+            if params != json!([]) {
+                return Err("Unexpected ASR parameters".into());
+            }
+            let live = connection
+                .state
+                .voice_capabilities
+                .live_asr
+                .as_ref()
+                .filter(|_| {
+                    !connection
+                        .engine
+                        .tools(Some(&[super::TranscriptionManager::NAME.to_owned()]))
+                        .is_empty()
+                })
+                .ok_or("Live transcription unavailable")?;
+            let permit = connection.state.admission.enter().map_err(str::to_string)?;
+            let mut sessions = sessions.lock();
+            sessions.retain(|_, s| !s.finished());
+            if sessions.len() >= 2 {
+                return Err("Too many live utterances".into());
+            }
+            let id = Xid::new().to_string();
+            sessions.insert(id.clone(), live.start(Some(permit)));
+            Ok(json!(id))
+        }
+        "voice/asr_append" => {
+            let (id, data): (String, String) = params_from_value(params)?;
+            if data.len() > 42668 {
+                return Err("ASR chunk too large".into());
+            }
+            let bytes = STANDARD.decode(data).map_err(|_| "Invalid PCM encoding")?;
+            let mut sessions = sessions.lock();
+            let session = sessions.get_mut(&id).ok_or("Unknown utterance")?;
+            let text = session.append(bytes).map_err(|e| e.to_string())?;
+            Ok(json!(text))
+        }
+        _ => {
+            let (id,): (String,) = params_from_value(params)?;
+            let session = sessions.lock().remove(&id);
+            if method == "voice/asr_cancel" {
+                return Ok(json!(true));
+            }
+            let text = session
+                .ok_or("Unknown utterance")?
+                .commit()
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(json!(text))
+        }
     }
 }

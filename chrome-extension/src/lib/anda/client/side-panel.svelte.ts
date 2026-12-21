@@ -598,11 +598,11 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
 
       await this.refreshActiveTab()
       if (recording.signal?.aborted || epoch !== this.#connectionEpoch) return
-      const poller = await channel.sendPrompt(
-        prompt,
-        [],
-        recording.ttsEnabled && this.voice.isCurrent(turn)
-      )
+      const reply =
+        recording.ttsEnabled &&
+        (await this.voice.prepareReply(turn, recording.voiceProvider || 'chrome'))
+      if (recording.signal?.aborted || epoch !== this.#connectionEpoch) return
+      const poller = await channel.sendPrompt(prompt, [], reply)
       if (!poller) return
       if (!recording.ttsEnabled) return poller.close()
       // A turn owns its reply subscription. Release the composer as soon as
@@ -620,6 +620,7 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
     } catch (error) {
       this.updateStatus('voice failed', { kind: 'error', text: errorToMessage(error) })
     } finally {
+      this.voice.discardPrepared(turn)
       if (epoch !== this.#connectionEpoch) return
       this.sending = false
       if (this.status === 'transcribing') {

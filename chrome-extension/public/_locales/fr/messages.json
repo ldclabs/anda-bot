@@ -1571,6 +1571,9 @@
   "configFieldEnableITN": {
     "message": "Activer la normalisation inverse"
   },
+  "configFieldLiveAsrUrl": {
+    "message": "URL WebSocket de transcription en direct (facultatif)"
+  },
   "configFieldPCMCodec": {
     "message": "Codec PCM"
   },

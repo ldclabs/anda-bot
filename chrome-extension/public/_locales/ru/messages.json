@@ -1571,6 +1571,9 @@
   "configFieldEnableITN": {
     "message": "Обратная нормализация текста"
   },
+  "configFieldLiveAsrUrl": {
+    "message": "URL WebSocket для распознавания речи в реальном времени (необязательно)"
+  },
   "configFieldPCMCodec": {
     "message": "Кодек PCM"
   },

@@ -227,6 +227,7 @@ describe('prepareVoiceTtsText', () => {
 describe('normalTextForSpeech', () => {
   it('strips legacy thinking tags from spoken text', () => {
     expect(normalTextForSpeech('Before<thinking>draft</thinking> after')).toBe('Before after')
+    expect(normalTextForSpeech('Before<THINK>unfinished')).toBe('Before')
   })
 })
 

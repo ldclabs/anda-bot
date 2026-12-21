@@ -15,7 +15,9 @@ use crate::util::http_client::check_http_response;
 
 mod deepseek;
 mod google;
+mod live;
 mod local_whisper;
+pub(crate) use live::{LiveAsr, Utterance};
 mod stepfun;
 mod whisper;
 
@@ -266,6 +268,7 @@ async fn parse_text_response(resp: reqwest::Response, service: &str) -> Result<S
 
 /// Manages multiple STT providers and routes transcription requests.
 pub struct TranscriptionManager {
+    pub(crate) live: Option<LiveAsr>,
     providers: HashMap<String, Box<dyn TranscriptionProvider>>,
     /// Always a key of `providers`.
     default_provider: String,
@@ -333,7 +336,18 @@ impl TranscriptionManager {
             register(&mut providers, &default_provider, "local_whisper", provider)?;
         }
 
+        let live = if default_provider == "stepfun" {
+            config
+                .stepfun
+                .as_ref()
+                .map(LiveAsr::from_config)
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
         let manager = Self {
+            live,
             providers,
             default_provider,
             resource_store: None,
@@ -572,6 +586,7 @@ mod tests {
 
     fn echo_manager(expected_ptr: Option<usize>) -> TranscriptionManager {
         TranscriptionManager {
+            live: None,
             providers: HashMap::from([(
                 "echo".to_string(),
                 Box::new(EchoProvider(expected_ptr)) as Box<dyn TranscriptionProvider>,

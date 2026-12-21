@@ -46,6 +46,7 @@ mod idle;
 pub(crate) mod mcp;
 mod memory_api;
 mod memory_mcp;
+mod speech;
 pub(crate) use memory_mcp::MEMORY_MCP_PATH;
 #[cfg(feature = "code-mode")]
 pub(crate) mod code_mode;
@@ -738,6 +739,7 @@ impl Engines {
                 .with_resource_store(resource_store.clone())
         });
         let voice_capabilities = BrowserVoiceCapabilities {
+            live_asr: transcription_manager.as_ref().and_then(|m| m.live.clone()),
             transcription: transcription_manager
                 .as_ref()
                 .map(|manager| manager.supported_audio_formats())

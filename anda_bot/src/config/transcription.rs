@@ -125,6 +125,8 @@ pub struct StepFunSttConfig {
     pub api_key: String,
     /// StepFun HTTP+SSE ASR endpoint.
     pub api_url: String,
+    /// Optional WebSocket endpoint for hands-free 16 kHz PCM input.
+    pub stream_url: Option<String>,
     /// ASR model name (default: "stepaudio-2.5-asr").
     pub model: String,
     /// Recognition language (default: "zh").
@@ -151,6 +153,7 @@ impl Default for StepFunSttConfig {
         Self {
             api_key: String::new(),
             api_url: "https://api.stepfun.com/v1/audio/asr/sse".into(),
+            stream_url: None,
             model: "stepaudio-2.5-asr".into(),
             language: "zh".into(),
             hotwords: Vec::new(),

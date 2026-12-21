@@ -239,8 +239,6 @@ tts:
 transcription:
   enabled: false
   default_provider: groq
-  # Optional vocabulary prompt for Groq/OpenAI Whisper.
-  initial_prompt:
   # groq:
   #   api_key: ""
   #   api_url: https://api.groq.com/openai/v1/audio/transcriptions
@@ -248,6 +246,8 @@ transcription:
   # openai:
   #   api_key: ""
   #   model: whisper-1
+  # Optional vocabulary prompt for Groq/OpenAI Whisper.
+  initial_prompt:
   # google:
   #   api_key: ""
   #   language_code: en-US
@@ -258,6 +258,8 @@ transcription:
   # stepfun:
   #   api_key: ""
   #   api_url: https://api.stepfun.com/v1/audio/asr/sse
+  #   # Optional for continuous mode. Leave unset to send only completed WAV files.
+  #   # stream_url: wss://api.stepfun.com/v1/realtime/asr/stream
   #   model: stepaudio-2.5-asr
   #   language: zh
   #   hotwords: []

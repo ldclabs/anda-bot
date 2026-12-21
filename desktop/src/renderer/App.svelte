@@ -1646,6 +1646,7 @@
               voiceSpeaking={client.voice.speaking}
               voiceSource={client.activeSource || undefined}
               onVoiceInterrupt={() => client.voice.stopSpeaking()}
+              openSpeechInput={(signal, caption) => client.voice.openTranscription(signal, caption)}
               onVoiceSend={(recording) => client.sendVoiceTurn(recording)}
               approvalMode={client.preferences.approvalMode}
               approvalModeDisabled={!client.authorized || client.readOnly}

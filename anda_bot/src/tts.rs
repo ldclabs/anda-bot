@@ -47,6 +47,20 @@ pub trait TtsProvider: Send + Sync {
         None
     }
 
+    fn supports_live(&self) -> bool {
+        false
+    }
+
+    /// A None item commits the text. A closed channel cancels the preview.
+    async fn play_live(
+        &self,
+        _text: mpsc::Receiver<Option<String>>,
+        _audio: mpsc::Sender<Vec<u8>>,
+        _limit: usize,
+    ) -> Result<(), BoxError> {
+        Err("Live synthesis unavailable".into())
+    }
+
     async fn play(&self, text: &str, audio: mpsc::Sender<Vec<u8>>) -> Result<(), BoxError> {
         let bytes = self.synthesize(text).await?;
         if bytes.is_empty() {
@@ -192,6 +206,20 @@ impl TtsManager {
 
     pub fn pcm_rate(&self) -> Option<u32> {
         self.providers[&self.default_provider].pcm_rate()
+    }
+
+    pub fn supports_live(&self) -> bool {
+        self.providers[&self.default_provider].supports_live()
+    }
+
+    pub(crate) async fn play_live(
+        &self,
+        text: mpsc::Receiver<Option<String>>,
+        audio: mpsc::Sender<Vec<u8>>,
+    ) -> Result<(), BoxError> {
+        self.providers[&self.default_provider]
+            .play_live(text, audio, self.max_text_length)
+            .await
     }
 
     /// Ephemeral playback never creates a stored artifact. Dropping this

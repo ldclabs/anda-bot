@@ -1571,6 +1571,9 @@
   "configFieldEnableITN": {
     "message": "启用逆文本规范化"
   },
+  "configFieldLiveAsrUrl": {
+    "message": "流式语音识别 WebSocket 地址（可选）"
+  },
   "configFieldPCMCodec": {
     "message": "PCM 编码"
   },

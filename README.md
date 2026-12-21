@@ -266,7 +266,9 @@ Enable `transcription` for speech input and `tts` for spoken replies. These are 
 
 Choose `deepseek` for either or both [speech providers](docsite/docs/runtime/configuration.mdx#deepseek). The official endpoints can share `DEEPSEEK_API_KEY`. DeepSeek transcribes 16-bit PCM WAV or Ogg Opus and reads replies aloud in the `stella` or `tide` voice.
 
-For hands-free conversation, select **Anda** in the Desktop or Chrome extension voice panel and choose **Start hands-free conversation**. After a short pause, Anda sends the utterance for transcription. Speak again to interrupt playback without stopping the agent. **End hands-free conversation** releases the microphone. The microphone button still supports manual turns.
+For hands-free conversation, select **Anda** in the Desktop or Chrome extension voice panel and choose **Start hands-free conversation**. By default Anda uploads one recording after a short pause. Speak again to interrupt playback without stopping the agent. **End hands-free conversation** releases the microphone. The microphone button still supports manual turns.
+
+With a streaming chat model and DeepSeek TTS, Anda can start speaking before the reply is complete. For live captions, select StepFun transcription and set `transcription.stepfun.stream_url` as shown in the [speech settings](docsite/docs/runtime/configuration.mdx#speech-providers). Only the final transcript enters the conversation. DeepSeek ASR continues to accept complete recordings.
 
 On macOS and Windows, use the CLI for hands-free or timed input.
 

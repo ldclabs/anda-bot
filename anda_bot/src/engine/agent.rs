@@ -1414,6 +1414,7 @@ impl Agent<AgentCtx> for AndaBot {
         } = input;
         // Session lifecycle control is not user context for the model.
         extra.remove(keys::FINISH_WHEN_IDLE);
+        extra.remove(keys::VOICE_STREAM);
         let instructions =
             instructions.expect("system instructions are built before session creation");
 

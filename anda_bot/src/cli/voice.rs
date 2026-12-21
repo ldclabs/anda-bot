@@ -5,6 +5,8 @@
 //! during playback, without interrupting the agent task.
 
 mod continuous;
+mod echo;
+mod live;
 mod pcm;
 
 use anda_core::{AgentInput, BoxError, ByteBufB64, Message, RequestMeta, Resource, ToolInput};
@@ -65,14 +67,24 @@ pub async fn run_voice_loop(
     let mut changes = gateway::ChatSession::new(client.clone());
     changes.ensure_state_invalidation();
     let wake = changes.state_notify();
+    let mut session = VoiceSession {
+        client,
+        runtime: &runtime,
+        cursor: &mut cursor,
+        wake: &wake,
+    };
     let mut previous = None;
-
     eprintln!("Starting voice conversation. Press Ctrl-C to stop.");
     for turn in 1u64.. {
-        let audio = if cmd.continuous {
-            let Some(audio) = continuous::listen(
-                runtime.tts.as_ref(),
-                previous.take(),
+        let recording = if cmd.continuous {
+            let cancel = CancellationToken::new();
+            let (reference, filter) = echo::channel();
+            let playback = session.respond(previous.take(), turn - 1, &cancel, Some(reference));
+            let Some(recording) = continuous::listen(
+                playback,
+                &cancel,
+                filter,
+                runtime.transcription.live.as_ref(),
                 turn,
                 cmd.record_secs.min(120),
             )
@@ -80,111 +92,147 @@ pub async fn run_voice_loop(
             else {
                 break;
             };
-            audio
+            recording
         } else {
             eprintln!("Listening for {}s (turn {turn})...", cmd.record_secs);
             tokio::select! {
-                result = record_microphone_audio(Duration::from_secs(cmd.record_secs)) => result?,
+                result = record_microphone_audio(Duration::from_secs(cmd.record_secs)) => Recording::Wav(Box::new(result?)),
                 _ = tokio::signal::ctrl_c() => break,
             }
         };
-        match run_voice_turn(
-            client,
-            &runtime,
-            &cmd.name,
-            &base_meta,
-            &mut cursor,
-            audio,
-            &wake,
+        match wait_with_voice_status(
+            "Submitting voice turn",
+            session.submit(&cmd.name, &base_meta, recording),
         )
         .await
         {
             Ok(None) => break,
-            Ok(Some(reply)) if !reply.is_empty() => {
-                if let Some(tts) = &runtime.tts {
-                    if cmd.continuous {
-                        previous = Some(reply);
-                    } else {
-                        match play_voice_response(tts, &reply, turn).await {
-                            Ok(false) => break,
-                            Err(err) => eprintln!("Voice playback failed: {err}"),
-                            _ => {}
-                        }
+            Ok(Some(reply)) if cmd.continuous => previous = reply,
+            Ok(Some(reply)) => {
+                let cancel = CancellationToken::new();
+                let operation = session.respond(reply, turn, &cancel, None);
+                tokio::pin!(operation);
+                tokio::select! {
+                    result = &mut operation => if let Err(err) = result { eprintln!("Voice reply failed: {err}"); },
+                    _ = tokio::signal::ctrl_c() => {
+                        cancel.cancel();
+                        let _ = operation.await;
+                        break;
                     }
                 }
             }
-            Ok(_) => {}
             Err(err) => eprintln!("Voice turn failed: {err}"),
         }
     }
-
     eprintln!("Voice conversation stopped.");
     Ok(())
 }
 
-/// Transcribe and submit one recording. None means Ctrl-C stopped the session.
-async fn run_voice_turn(
-    client: &gateway::Client,
-    runtime: &VoiceRuntime,
-    name: &str,
-    base_meta: &RequestMeta,
-    cursor: &mut VoiceConversationCursor,
-    audio: Resource,
-    wake: &tokio::sync::Notify,
-) -> Result<Option<String>, BoxError> {
-    let Some(prompt) = wait_with_voice_status(
-        "Transcribing voice turn",
-        transcribe_voice_resource(&runtime.transcription, audio),
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
-    let prompt = prompt.trim();
-    if prompt.is_empty() {
-        eprintln!("No speech was transcribed for this turn.");
-        return Ok(Some(String::new()));
-    }
-    println!("You: {prompt}");
+enum Recording {
+    Wav(Box<Resource>),
+    Text(String),
+}
 
-    let mut request_meta = base_meta.clone();
-    request_meta.extra.insert(
-        keys::CONVERSATION.to_string(),
-        cursor.conversation_id.unwrap_or_default().into(),
-    );
-    let mut input = AgentInput::new(name.to_string(), prompt.to_string());
-    input.meta = Some(request_meta);
+struct Reply {
+    conversation: u64,
+    stream: Option<live::Stream>,
+}
 
-    let Some(output) = wait_with_voice_status(
-        "Sending voice turn",
-        client.agent_run_in_cli_workspace(&input),
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
-    if let Some(reason) = &output.failed_reason {
-        eprintln!("Agent failed: {reason}");
-    }
-    let conversation_id = output
-        .conversation
-        .ok_or("agent response did not include a conversation id")?;
-    let Some(response) = wait_with_voice_status(
-        "Waiting for assistant response",
-        poll_voice_response(client, cursor, conversation_id, wake),
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
-    let response = response.trim();
-    if response.is_empty() {
-        eprintln!("No assistant response was found for this turn.");
-        return Ok(Some(String::new()));
+struct VoiceSession<'a> {
+    client: &'a gateway::Client,
+    runtime: &'a VoiceRuntime,
+    cursor: &'a mut VoiceConversationCursor,
+    wake: &'a tokio::sync::Notify,
+}
+
+impl VoiceSession<'_> {
+    async fn submit(
+        &mut self,
+        name: &str,
+        base: &RequestMeta,
+        recording: Recording,
+    ) -> Result<Option<Reply>, BoxError> {
+        let prompt = match recording {
+            Recording::Text(text) => text,
+            Recording::Wav(audio) => {
+                transcribe_voice_resource(&self.runtime.transcription, *audio).await?
+            }
+        };
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            eprintln!("No speech was transcribed for this turn.");
+            return Ok(None);
+        }
+        println!("You: {prompt}");
+        let mut meta = base.clone();
+        meta.extra.insert(
+            keys::CONVERSATION.to_string(),
+            self.cursor.conversation_id.unwrap_or_default().into(),
+        );
+        let stream = if self
+            .runtime
+            .tts
+            .as_ref()
+            .is_some_and(tts::TtsManager::supports_live)
+        {
+            tokio::time::timeout(Duration::from_secs(2), live::Stream::open(self.client))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        if let Some(stream) = &stream {
+            meta.extra
+                .insert(keys::VOICE_STREAM.into(), stream.id.clone().into());
+        }
+        let mut input = AgentInput::new(name.to_owned(), prompt.to_owned());
+        input.meta = Some(meta);
+        let output = self.client.agent_run_in_cli_workspace(&input).await?;
+        if let Some(reason) = output.failed_reason {
+            return Err(format!("Agent failed: {reason}").into());
+        }
+        let conversation = output
+            .conversation
+            .ok_or("agent response did not include a conversation id")?;
+        reset_voice_cursor_if_needed(self.cursor, conversation);
+        Ok(Some(Reply {
+            conversation,
+            stream,
+        }))
     }
 
-    println!("Anda: {response}");
-    Ok(Some(response.to_string()))
+    async fn respond(
+        &mut self,
+        reply: Option<Reply>,
+        turn: u64,
+        cancel: &CancellationToken,
+        reference: Option<echo::Reference>,
+    ) -> Result<(), BoxError> {
+        let Some(reply) = reply else { return Ok(()) };
+        let live = async {
+            match reply.stream {
+                Some(stream) => stream.play(cancel, reference.clone()).await,
+                None => false,
+            }
+        };
+        let response = poll_voice_response(self.client, self.cursor, reply.conversation, self.wake);
+        let (response, heard) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            result = async { tokio::join!(response, live) } => result,
+        };
+        let response = response?;
+        if response.trim().is_empty() {
+            eprintln!("No assistant response was found for this turn.");
+            return Ok(());
+        }
+        println!("Anda: {response}");
+        if !heard && let Some(tts) = &self.runtime.tts {
+            play_voice_response_inner(tts, &response, turn, cancel, reference).await?;
+        }
+        Ok(())
+    }
 }
 
 fn build_voice_runtime(cfg: &config::Config, playback: bool) -> Result<VoiceRuntime, BoxError> {
@@ -211,30 +259,12 @@ fn build_voice_runtime(cfg: &config::Config, playback: bool) -> Result<VoiceRunt
     Ok(VoiceRuntime { transcription, tts })
 }
 
-/// Speaks `text`. `Ok(false)` means Ctrl-C stopped the conversation.
-async fn play_voice_response(
-    tts: &tts::TtsManager,
-    text: &str,
-    turn: u64,
-) -> Result<bool, BoxError> {
-    let cancel = CancellationToken::new();
-    let operation = play_voice_response_inner(tts, text, turn, &cancel);
-    tokio::pin!(operation);
-    tokio::select! {
-        result = &mut operation => result.map(|()| true),
-        _ = tokio::signal::ctrl_c() => {
-            cancel.cancel();
-            operation.await?;
-            Ok(false)
-        }
-    }
-}
-
 async fn play_voice_response_inner(
     tts: &tts::TtsManager,
     text: &str,
     turn: u64,
     cancel: &CancellationToken,
+    reference: Option<echo::Reference>,
 ) -> Result<(), BoxError> {
     let speech_text = prepare_voice_tts_text(text);
     let chunks = split_voice_tts_text(
@@ -246,7 +276,7 @@ async fn play_voice_response_inner(
     };
 
     if let Some(rate) = tts.pcm_rate() {
-        match pcm::Output::open(rate) {
+        match pcm::Output::open(rate, reference) {
             Ok(output) => return output.play(tts, &chunks, cancel).await,
             Err(err) if !audio_players().is_empty() => {
                 eprintln!("PCM output unavailable ({err}), using the file player.");
@@ -307,7 +337,26 @@ async fn synthesize_voice_artifact(
 }
 
 fn prepare_voice_tts_text(text: &str) -> String {
-    text.lines()
+    // Compatible models may embed reasoning directly in a text block.
+    // Never read an unterminated thought aloud on the file fallback path.
+    let lower = text.to_ascii_lowercase();
+    let mut visible = String::new();
+    let mut offset = 0;
+    while let Some(start) = lower[offset..].find("<think") {
+        visible.push_str(&text[offset..offset + start]);
+        offset += start;
+        let Some(end) = lower[offset..]
+            .find("</think")
+            .and_then(|end| lower[offset + end..].find('>').map(|n| end + n + 1))
+        else {
+            offset = text.len();
+            break;
+        };
+        offset += end;
+    }
+    visible.push_str(&text[offset..]);
+    visible
+        .lines()
         .filter_map(|line| {
             let line = strip_markdown_line_prefix(line);
             let mut normalized = String::with_capacity(line.len());
@@ -1129,6 +1178,10 @@ mod tests {
 
     #[test]
     fn prepare_voice_tts_text_removes_markdown_and_emoji() {
+        assert_eq!(
+            prepare_voice_tts_text("<THINK>private</think>Yes.<thinking>hidden"),
+            "Yes."
+        );
         let text = "## 回应 ✨\n- 确实，被中断了 😅\n1. 我们继续测试。";
 
         assert_eq!(

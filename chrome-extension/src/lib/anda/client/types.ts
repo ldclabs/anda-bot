@@ -571,7 +571,8 @@ export interface RpcOutput<Result> {
 export interface DaemonVoiceCapabilities {
   transcription?: boolean | string[]
   tts?: boolean | string[]
-  voice_playback?: { pcm_rate: number | null; max_text_length: number } | null
+  voice_asr?: boolean
+  voice_playback?: { pcm_rate: number | null; max_text_length: number; live?: boolean } | null
 }
 
 export interface TranscriptionToolOutput {

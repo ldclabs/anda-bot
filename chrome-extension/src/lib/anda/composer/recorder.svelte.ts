@@ -1,4 +1,5 @@
 import { listenContinuously } from './continuous-voice'
+import type { OpenSpeechInput, SpeechInput } from '../client/live-transcription'
 import { getMessage } from '$lib/i18n'
 import type {
   PageAudioResult,
@@ -73,6 +74,7 @@ export interface VoiceRecorderOptions {
   /** Delivers the finished turn; rejecting surfaces as `error`. */
   send(input: VoiceRecordingInput): Promise<void>
   interrupt?: () => void
+  openSpeechInput?: OpenSpeechInput
   page?: () => PageCaptureBridge
   platform?: VoicePlatform
 }
@@ -153,6 +155,32 @@ export class VoiceRecorder {
         error ? errorText(error) : getMessage('andaVoiceStartFailed')
       )
     }
+    let stream: SpeechInput | undefined
+    let attempted = false
+    const submit = async (encodeWav: () => string) => {
+      this.stage = 'processing'
+      const transcript = await stream?.commit().catch(() => undefined)
+      stream = undefined
+      attempted = false
+      if (listener.signal.aborted) return
+      this.transcript = ''
+      if (transcript === '') {
+        this.stage = 'recording'
+        return
+      }
+      await this.#deliver({
+        signal: listener.signal,
+        voiceProvider: 'anda',
+        ...(transcript
+          ? { transcript }
+          : {
+              audioBase64: encodeWav(),
+              fileName: this.#audioFileName('audio/wav'),
+              mimeType: 'audio/wav'
+            }),
+        ttsEnabled: this.#options.ttsEnabled()
+      })
+    }
     try {
       await listenContinuously(listener.signal, {
         ready: () => {
@@ -163,16 +191,16 @@ export class VoiceRecorder {
           this.level = level
         },
         busy: () => this.stage === 'processing',
-        utterance: (audioBase64) => {
-          void this.#deliver({
-            signal: listener.signal,
-            voiceProvider: 'anda',
-            audioBase64,
-            fileName: this.#audioFileName('audio/wav'),
-            mimeType: 'audio/wav',
-            ttsEnabled: this.#options.ttsEnabled()
-          })
+        append: (frames) => {
+          if (!attempted) {
+            attempted = true
+            stream = this.#options.openSpeechInput?.(listener.signal, (text) => {
+              if (!listener.signal.aborted) this.transcript = text
+            })
+          }
+          stream?.append(frames)
         },
+        utterance: (encodeWav) => void submit(encodeWav).catch(failed),
         failed
       })
     } catch (error) {
@@ -259,6 +287,7 @@ export class VoiceRecorder {
     this.#generation++
     this.#listener?.abort()
     this.#listener = undefined
+    if (this.continuous) this.transcript = ''
     this.continuous = false
     this.#options.interrupt?.()
     this.#starting = false

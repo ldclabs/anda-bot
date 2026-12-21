@@ -707,6 +707,34 @@ describe('Channel live approval mode', () => {
   })
 })
 
+it('uses the reply id for one spoken submission only', async () => {
+  const agentRun = vi.fn(async (_input: AgentInput) => ({
+    content: '',
+    usage: conversation().usage,
+    conversation: 5
+  }))
+  const backend = createBackend({
+    conversations: [conversation({ status: 'completed' })],
+    sourceState: { c: 5 },
+    agentRun
+  })
+  const channel = new Channel('browser:test', backend.api)
+  try {
+    await channel.init()
+    ;(await channel.sendPrompt('speak', [], 'reply-id'))?.close()
+    ;(await channel.sendPrompt('silent', []))?.close()
+    expect(agentRun.mock.calls[0][0].meta).toMatchObject({
+      source: 'browser:test',
+      voice_reply: true,
+      voice_stream: 'reply-id'
+    })
+    expect(agentRun.mock.calls[1][0].meta).not.toHaveProperty('voice_stream')
+    expect(agentRun.mock.calls[1][0].meta).not.toHaveProperty('voice_reply')
+  } finally {
+    channel.destroy()
+  }
+})
+
 describe('Channel memory mode', () => {
   it.each(
     (['off', 'no_store'] as const).flatMap((mode) =>

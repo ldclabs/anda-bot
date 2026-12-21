@@ -1571,6 +1571,9 @@
   "configFieldEnableITN": {
     "message": "Enable ITN"
   },
+  "configFieldLiveAsrUrl": {
+    "message": "Live ASR WebSocket URL (optional)"
+  },
   "configFieldPCMCodec": {
     "message": "PCM codec"
   },

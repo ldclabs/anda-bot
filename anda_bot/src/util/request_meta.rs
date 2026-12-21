@@ -36,6 +36,8 @@ pub mod keys {
     pub const FINISH_WHEN_IDLE: &str = "finish_when_idle";
     /// This turn's answer is intended for speech playback.
     pub const VOICE_REPLY: &str = "voice_reply";
+    /// One-use, caller-scoped playback id. Excluded from user context and history.
+    pub const VOICE_STREAM: &str = "voice_stream";
     /// Id of the cron job that fired this request. Marks the run as
     /// unattended. Transient: dropped on conversation recovery.
     pub const CRON_JOB_ID: &str = "cron_job_id";

@@ -75,6 +75,7 @@
   import PromptCommandPanel from '$lib/anda/composer/PromptCommandPanel.svelte'
   import Modal from '$lib/anda/Modal.svelte'
   import { isMacPlatform, speechRecognitionSupported } from '$lib/anda/composer/voice'
+  import type { OpenSpeechInput } from '$lib/anda/client/live-transcription'
   import { VoiceRecorder } from '$lib/anda/composer/recorder.svelte'
   import VoicePanel from '$lib/anda/composer/VoicePanel.svelte'
   import {
@@ -129,6 +130,7 @@
     onStop,
     onVoiceSend,
     onVoiceInterrupt,
+    openSpeechInput,
     voiceSpeaking = false,
     voiceSource,
     onBrowserSpeechStart,
@@ -180,6 +182,7 @@
     onClearQueue?: () => void
     onStop?: () => Promise<void> | void
     onVoiceInterrupt?: () => void
+    openSpeechInput?: OpenSpeechInput
     voiceSpeaking?: boolean
     voiceSource?: string
     onVoiceSend?: (payload: ComposerVoicePayload) => Promise<void> | void
@@ -236,6 +239,7 @@
     capabilities: () => voiceCapabilities,
     ttsEnabled: () => ttsEnabled,
     interrupt: () => onVoiceInterrupt?.(),
+    openSpeechInput: (signal, caption) => openSpeechInput?.(signal, caption),
     send: async (input) => {
       await onVoiceSend?.(input)
     },

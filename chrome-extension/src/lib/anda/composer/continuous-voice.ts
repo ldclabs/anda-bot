@@ -1,5 +1,6 @@
 import workletUrl from './voice-capture.worklet.ts?worker&url'
 import { audioBufferToWavBytes } from '../client/voice'
+import { voiceEcho } from '../client/voice-echo'
 import { bytesToBase64 } from '$lib/utils/base64'
 
 const rate = 16_000
@@ -14,7 +15,12 @@ export class VoiceDetector {
   private silent = 0
   private voiced = 0
 
-  constructor(private readonly start: () => void) {}
+  private sent = 0
+
+  constructor(
+    private readonly start: () => void,
+    private readonly append?: (chunks: Float32Array[]) => void
+  ) {}
 
   push(frame: Float32Array, level: number): Float32Array | null {
     const speech = level >= Math.max(0.012, this.noise * 3)
@@ -31,7 +37,18 @@ export class VoiceDetector {
       this.silent = 0
     } else this.silent++
 
-    if (this.silent < 25 && this.frames.length < 6000) return null
+    const end = this.silent >= 25 || this.frames.length >= 6000
+    // Wait for a valid utterance before releasing the pre-roll. Batch 100 ms
+    // at a time, including only the first 100 ms of trailing silence.
+    if (this.append && this.voiced >= 10) {
+      const until = this.frames.length - Math.max(0, this.silent - 5)
+      if (until > this.sent && (end || until - this.sent >= 5)) {
+        this.append(this.frames.slice(this.sent, until))
+        this.sent = until
+      }
+    }
+    if (!end) return null
+    this.sent = 0
     const frames = this.frames.slice(0, this.frames.length - Math.max(0, this.silent - 5))
     const valid = this.voiced >= 10
     this.frames = []
@@ -50,8 +67,9 @@ export async function listenContinuously(
   callbacks: {
     ready: () => void
     start: () => void
+    append?: (chunks: Float32Array[]) => void
     level: (value: number) => void
-    utterance: (audioBase64: string) => void
+    utterance: (encodeWav: () => string) => void
     failed: () => void
     busy: () => boolean
   }
@@ -79,7 +97,7 @@ export async function listenContinuously(
       }
     })
     signal.throwIfAborted()
-    const detector = new VoiceDetector(callbacks.start)
+    const detector = new VoiceDetector(callbacks.start, callbacks.append)
     node = new AudioWorkletNode(context, 'anda-voice-capture', {
       channelCount: 1,
       channelCountMode: 'explicit'
@@ -94,15 +112,19 @@ export async function listenContinuously(
         callbacks.ready()
       }
       if (callbacks.busy()) return
+      voiceEcho.clean(data, performance.now())
       let energy = 0
       for (const value of data) energy += value * value
       const level = Math.sqrt(energy / data.length)
       callbacks.level(Math.min(1, level * 8))
       const samples = detector.push(data, level)
       if (!samples) return
-      const audio = context.createBuffer(1, samples.length, rate)
-      audio.getChannelData(0).set(samples)
-      callbacks.utterance(bytesToBase64(audioBufferToWavBytes(audio)))
+      // Only encode a complete recording when the selected provider needs it.
+      callbacks.utterance(() => {
+        const audio = context.createBuffer(1, samples.length, rate)
+        audio.getChannelData(0).set(samples)
+        return bytesToBase64(audioBufferToWavBytes(audio))
+      })
     }
     node.onprocessorerror = callbacks.failed
     stream.getAudioTracks()[0].onended = callbacks.failed

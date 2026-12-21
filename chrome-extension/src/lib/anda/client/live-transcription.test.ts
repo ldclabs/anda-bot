@@ -1,0 +1,131 @@
+import { expect, it, vi } from 'vitest'
+import type { DaemonApi } from './daemon'
+import { LiveTranscription } from './live-transcription'
+import { VoiceEcho } from './voice-echo'
+import { VoiceDetector } from '../composer/continuous-voice'
+
+it('sends each pre-roll and speech frame exactly once while retaining the fallback WAV', () => {
+  const uploaded: Float32Array[] = []
+  const detector = new VoiceDetector(
+    () => {},
+    (frames) => uploaded.push(...frames)
+  )
+  const push = (level: number) => detector.push(new Float32Array(320).fill(level), level)
+  for (let i = 0; i < 30; i++) push(0)
+  for (let i = 0; i < 9; i++) push(0.2)
+  expect(uploaded).toHaveLength(0)
+  push(0.2)
+  expect(uploaded).toHaveLength(25)
+  for (let i = 0; i < 14; i++) push(0)
+  for (let i = 0; i < 7; i++) push(0.3)
+  for (let i = 0; i < 24; i++) push(0)
+  const wav = push(0)!
+  expect(uploaded.length * 320).toBe(wav.length)
+  expect(uploaded.every((f, i) => f[0] === wav[i * 320])).toBe(true)
+})
+
+it('orders PCM uploads, replaces captions and returns only the final transcript', async () => {
+  const rpc = vi
+    .fn()
+    .mockResolvedValueOnce('id')
+    .mockResolvedValueOnce('你')
+    .mockResolvedValueOnce('您好')
+    .mockResolvedValueOnce('您好！')
+  const caption = vi.fn()
+  const stream = new LiveTranscription(
+    { rpc } as unknown as DaemonApi,
+    new AbortController().signal,
+    caption
+  )
+  stream.append([new Float32Array([-1, 0.5])])
+  stream.append([new Float32Array([0])])
+  expect(await stream.commit()).toBe('您好！')
+  expect(caption.mock.calls).toEqual([['你'], ['您好']])
+  expect(rpc.mock.calls).toEqual([
+    ['voice/asr_open', []],
+    ['voice/asr_append', ['id', 'AIAAQA==']],
+    ['voice/asr_append', ['id', 'AAA=']],
+    ['voice/asr_commit', ['id']]
+  ])
+})
+
+it('retires late opens and uses the recording if no final arrives', async () => {
+  const controller = new AbortController()
+  const rpc = vi.fn().mockResolvedValueOnce('late').mockResolvedValue(true)
+  const daemon = { rpc } as unknown as DaemonApi
+  const stream = new LiveTranscription(daemon, controller.signal, vi.fn())
+  stream.append([new Float32Array(32)])
+  controller.abort()
+  expect(await stream.commit()).toBeUndefined()
+  expect(rpc.mock.calls).toEqual([
+    ['voice/asr_open', []],
+    ['voice/asr_cancel', ['late']]
+  ])
+  rpc
+    .mockResolvedValueOnce('id')
+    .mockResolvedValueOnce('partial')
+    .mockRejectedValueOnce(new Error('offline'))
+  const retry = new LiveTranscription(daemon, new AbortController().signal, vi.fn())
+  retry.append([new Float32Array(32)])
+  expect(await retry.commit()).toBeUndefined()
+  expect(rpc).toHaveBeenLastCalledWith('voice/asr_cancel', ['id'])
+})
+
+it('removes a delayed speaker copy while keeping overlapping local speech', () => {
+  const echo = new VoiceEcho()
+  const data = Float32Array.from({ length: 960 }, (_, i) => Math.sin(i * i * 0.17) * 0.5)
+  echo.schedule(data, 16000, 100)
+  const original = data.slice(107, 427).map((x) => x * 0.4)
+  const frame = original.slice()
+  echo.clean(frame, 230)
+  expect(frame.every((x) => Math.abs(x) < 0.001)).toBe(true)
+  const local = original.map((x) => x + 0.04)
+  echo.clean(local, 235)
+  expect(local.reduce((a, b) => a + b, 0) / local.length).toBeGreaterThan(0.03)
+  echo.clear()
+  const after = original.slice()
+  echo.clean(after, 240)
+  expect(after).toEqual(original)
+})
+
+it('ignores a completed transcript arriving after the user ended the session', async () => {
+  const controller = new AbortController()
+  const final = Promise.withResolvers<string>()
+  const rpc = vi
+    .fn()
+    .mockResolvedValueOnce('live')
+    .mockResolvedValueOnce('draft')
+    .mockReturnValueOnce(final.promise)
+    .mockResolvedValue(true)
+  const stream = new LiveTranscription({ rpc } as unknown as DaemonApi, controller.signal, vi.fn())
+  stream.append([new Float32Array(320)])
+  const result = stream.commit()
+  await vi.waitFor(() => expect(rpc).toHaveBeenCalledWith('voice/asr_commit', ['live']))
+  controller.abort()
+  final.resolve('late')
+  expect(await result).toBeUndefined()
+  expect(rpc).toHaveBeenCalledWith('voice/asr_cancel', ['live'])
+})
+
+it('bounds a stalled upload and cancels it before using the WAV fallback', async () => {
+  vi.useFakeTimers()
+  try {
+    const rpc = vi
+      .fn()
+      .mockResolvedValueOnce('live')
+      .mockReturnValueOnce(new Promise(() => {}))
+      .mockResolvedValue(true)
+    const stream = new LiveTranscription(
+      { rpc } as unknown as DaemonApi,
+      new AbortController().signal,
+      vi.fn()
+    )
+    stream.append([new Float32Array(320)])
+    const result = stream.commit()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(await result).toBeUndefined()
+    expect(rpc).toHaveBeenLastCalledWith('voice/asr_cancel', ['live'])
+  } finally {
+    vi.useRealTimers()
+  }
+})

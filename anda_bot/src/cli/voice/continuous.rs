@@ -6,20 +6,18 @@ const RATE: u32 = 16_000;
 const FRAME: usize = 320; // 20 ms
 
 pub(super) async fn listen(
-    tts: Option<&tts::TtsManager>,
-    previous: Option<String>,
+    playback: impl Future<Output = Result<(), BoxError>>,
+    cancel: &CancellationToken,
+    mut filter: echo::Filter,
+    live: Option<&transcription::LiveAsr>,
     turn: u64,
     limit_secs: u64,
-) -> Result<Option<Resource>, BoxError> {
+) -> Result<Option<Recording>, BoxError> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let input = open_default_input_stream(tx)?;
-    let cancel = CancellationToken::new();
-    let playback = async {
-        if let (Some(tts), Some(reply)) = (tts, previous) {
-            play_voice_response_inner(tts, &reply, turn - 1, &cancel).await?;
-        }
-        Ok::<_, BoxError>(())
-    };
+    let mut upload = None;
+    let mut sent = 0;
+    let mut caption = String::new();
     tokio::pin!(playback);
     let mut playing = true;
     let mut detector = Detector::new(limit_secs);
@@ -31,7 +29,7 @@ pub(super) async fn listen(
     eprintln!("Listening (turn {turn}). Speak to interrupt playback.");
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
-    let result = 'listen: loop {
+    let result: Result<_, BoxError> = 'listen: loop {
         let event = tokio::select! {
             _ = &mut ctrl_c => break Ok(None),
             result = &mut playback, if playing => {
@@ -61,13 +59,43 @@ pub(super) async fn listen(
                 phase -= input.sample_rate;
                 frame.push(accumulator / count as f32);
                 if frame.len() == FRAME {
-                    if let Some(speech) = detector.push(&frame, &cancel) {
-                        let wav = encode_wav_from_f32(&speech, RATE, 1);
-                        break 'listen Ok(Some(audio_resource_from_bytes(
-                            wav,
-                            format!("anda_voice_{}.wav", Xid::new()),
-                            None,
-                        )));
+                    filter.clean(&mut frame);
+                    let speech = detector.push(&frame, cancel);
+                    if let Some(live) = live
+                        && (detector.voiced >= 10 || speech.is_some())
+                    {
+                        let data = match &speech {
+                            Some(samples) => samples.as_slice(),
+                            None => {
+                                let end = detector.samples.len()
+                                    - detector.silent.saturating_sub(5) * FRAME;
+                                &detector.samples.make_contiguous()[..end]
+                            }
+                        };
+                        if sent == 0 {
+                            upload = Some(live.start(None));
+                        }
+                        if let Some(stream) = upload.as_mut()
+                            && data.len() > sent
+                            && (speech.is_some() || data.len() - sent >= 5 * FRAME)
+                        {
+                            let bytes = data[sent..]
+                                .iter()
+                                .flat_map(|v| ((*v * 32768.) as i16).to_le_bytes())
+                                .collect();
+                            sent = data.len();
+                            match stream.append(bytes) {
+                                Ok(text) if text != caption => {
+                                    caption = text.chars().filter(|c| !c.is_control()).collect();
+                                    eprint!("\r\x1b[2K{caption}");
+                                }
+                                Err(_) => upload = None,
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(speech) = speech {
+                        break 'listen Ok(Some(speech));
                     }
                     frame.clear();
                 }
@@ -81,7 +109,25 @@ pub(super) async fn listen(
         cancel.cancel();
         let _ = playback.await;
     }
-    result
+    if !caption.is_empty() {
+        eprint!("\r\x1b[2K");
+    }
+    let Some(speech) = result? else {
+        return Ok(None);
+    };
+    if let Some(upload) = upload {
+        tokio::select! {
+            _ = &mut ctrl_c => return Ok(None),
+            result = upload.commit() => if let Ok(text) = result {
+                return Ok(Some(Recording::Text(text)));
+            }
+        }
+    }
+    Ok(Some(Recording::Wav(Box::new(audio_resource_from_bytes(
+        encode_wav_from_f32(&speech, RATE, 1),
+        format!("anda_voice_{}.wav", Xid::new()),
+        None,
+    )))))
 }
 
 struct Detector {

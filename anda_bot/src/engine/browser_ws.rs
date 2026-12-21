@@ -75,6 +75,7 @@ struct SetApprovalMode {
 #[derive(Clone, Default)]
 pub struct BrowserVoiceCapabilities {
     pub transcription: Vec<String>,
+    pub(crate) live_asr: Option<crate::transcription::LiveAsr>,
     pub tts: Option<Arc<TtsManager>>,
 }
 
@@ -534,7 +535,8 @@ async fn dispatch_browser_ws_request(
             boxed(run_agent(connection, input)).await
         }
         "tool_call" => boxed(handle_tool_call(params, connection)).await,
-        "voice/open" | "voice/read" | "voice/cancel" => {
+        "voice/open" | "voice/reply" | "voice/read" | "voice/cancel" | "voice/asr_open"
+        | "voice/asr_append" | "voice/asr_commit" | "voice/asr_cancel" => {
             boxed(voice::dispatch(connection, method, params)).await
         }
         "set_approval_mode" => {
@@ -746,9 +748,11 @@ fn capabilities(connection: &WsConnection) -> Value {
             "runtime_version": env!("CARGO_PKG_VERSION"),
         },
         "transcription": transcription,
+        "voice_asr": !transcription.is_empty() && voice.live_asr.is_some(),
         "tts": tts.map(|tts| tts.supported_audio_formats()).unwrap_or_default(),
         "voice_playback": tts.map(|tts| json!({
             "pcm_rate": tts.pcm_rate(),
+            "live": tts.supports_live(),
             "max_text_length": tts.max_text_length(),
         })),
     })
@@ -1139,6 +1143,124 @@ mod tests {
             playback: Default::default(),
         };
         (Arc::new(connection), frames, commands)
+    }
+
+    #[tokio::test]
+    async fn voice_reply_plays_before_model_eof_and_preserves_completed_output() {
+        use crate::config::{DeepSeekTtsConfig, TtsConfig};
+        use anda_engine::{engine::EngineBuilder, model::openai};
+        use axum::{Router, body::Body, routing::post};
+        use tokio_tungstenite::{
+            accept_hdr_async,
+            tungstenite::{
+                Message,
+                handshake::server::{Request, Response},
+            },
+        };
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        let app = Router::new().route("/chat/completions", post(move || {
+            let gate = gate.clone();
+            async move {
+                let first = futures::stream::once(async {
+                    Ok::<_, std::io::Error>("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"secret\",\"content\":\"你好。\"}}]}\n\n")
+                });
+                let tail = futures::stream::once(async move {
+                    gate.notified().await;
+                    Ok("data: {\"choices\":[{\"delta\":{\"content\":\"再见。\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+                });
+                ([("content-type","text/event-stream")],Body::from_stream(first.chain(tail)))
+            }
+        }));
+        let base = crate::test_support::spawn_http_mock(app).await;
+        let http = crate::util::http_client::new_reqwest_client();
+        let model = openai::Client::new_with_client("mock", Some(base), http.clone())
+            .completion_model("test")
+            .with_stream(true);
+        let ctx = EngineBuilder::new()
+            .with_model(Model::with_completer(Arc::new(model)))
+            .mock_ctx();
+        let mut runner = ctx
+            .completion_iter(
+                anda_core::CompletionRequest {
+                    prompt: "test".into(),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .unbound();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = TtsConfig {
+            enabled: true,
+            default_provider: "deepseek".into(),
+            deepseek: Some(DeepSeekTtsConfig {
+                api_url: format!("http://{}/tts", listener.local_addr().unwrap()),
+                api_key: "mock".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let tts = TtsManager::new(&cfg, http).unwrap().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, key) =
+            build_ws_state_with_voice(dir.path().into(), Some(Arc::new(tts))).await;
+        let (ws, _, _) = connect(&state, key.id());
+        let id = voice::dispatch(&ws, "voice/reply", json!([]))
+            .await
+            .unwrap();
+        let meta = json!({"voice_reply":true,"voice_stream":id});
+        let reply = state
+            .events
+            .speech
+            .claim(&key.id(), meta.as_object().unwrap())
+            .unwrap();
+        runner.set_text_observer(Some(reply.observer()));
+        let provider = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            #[allow(clippy::result_large_err)]
+            let mut socket = accept_hdr_async(stream, |req: &Request, res: Response| {
+                assert_eq!(req.headers()["authorization"], "Bearer mock");
+                assert!(req.uri().query().unwrap().contains("format=pcm"));
+                Ok(res)
+            })
+            .await
+            .unwrap();
+            for expected in ["你好。", "再见。"] {
+                let event: Value =
+                    serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(event, json!({"event":"text","text":expected}));
+                socket.send(Message::binary(vec![1])).await.unwrap();
+                socket.send(Message::binary(vec![2])).await.unwrap();
+            }
+            let finish = socket.next().await.unwrap().unwrap();
+            assert_eq!(finish.to_text().unwrap(), r#"{"event":"finish_text"}"#);
+            socket
+                .send(Message::text(r#"{"event":"finish","code":"success"}"#))
+                .await
+                .unwrap();
+        });
+        let run = async {
+            let output = runner.next().await.unwrap().unwrap();
+            assert!(runner.is_idle());
+            assert!(output.content.contains("你好。再见。"));
+            reply.finish();
+        };
+        let listen = async {
+            let read = async || {
+                voice::dispatch(&ws, "voice/read", json!([id]))
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(read().await, "AQI=");
+            release.notify_one();
+            assert_eq!(read().await, "AQI=");
+            assert_eq!(read().await, Value::Null);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, listen) })
+            .await
+            .unwrap();
+        provider.await.unwrap();
     }
 
     #[tokio::test]

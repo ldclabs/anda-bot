@@ -2,6 +2,7 @@ import { getMessage } from '$lib/i18n'
 import type { DaemonApi } from './daemon'
 import type { PollConversation } from './poll-conversation'
 import { playVoiceStream } from './voice-playback'
+import { LiveTranscription } from './live-transcription'
 import type {
   DaemonVoiceCapabilities,
   PageAudioResult,
@@ -56,6 +57,8 @@ export class VoiceSession {
   #playback?: DaemonVoiceCapabilities['voice_playback']
   #replies?: PollConversation
   #turn = 0
+  #liveAsr = false
+  #reply?: string
   speaking = $state(false)
 
   capabilities = $state<VoiceCapabilities>({
@@ -73,9 +76,13 @@ export class VoiceSession {
   async refreshCapabilities(): Promise<VoiceCapabilities> {
     const chromeTts = await this.#chromeTtsAvailable().catch(() => false)
     let next: VoiceCapabilities = { transcription: [], daemonTts: [], chromeTts }
-    if (this.#daemon.authorized) {
+    if (!this.#daemon.authorized) {
+      this.#liveAsr = false
+      this.#playback = undefined
+    } else {
       const daemon = await this.#daemon.rpc<DaemonVoiceCapabilities>('capabilities', [])
       this.#playback = daemon.voice_playback
+      this.#liveAsr = !!daemon.voice_asr
       next = {
         transcription: normalizeCapabilityFormats(daemon.transcription, ['wav']),
         daemonTts: normalizeCapabilityFormats(daemon.tts, ['mp3']),
@@ -118,6 +125,54 @@ export class VoiceSession {
     return turn === this.#turn
   }
 
+  openTranscription(signal: AbortSignal, caption: (text: string) => void) {
+    if (this.#liveAsr) return new LiveTranscription(this.#daemon, signal, caption)
+  }
+
+  async prepareReply(turn: number, provider: VoiceProvider): Promise<boolean | string> {
+    if (!this.isCurrent(turn)) return false
+    if (provider !== 'anda' || !this.#playback?.live || !this.#playback.pcm_rate) return true
+    const id = await this.#daemon.rpc<string>('voice/reply', []).catch(() => undefined)
+    if (!this.isCurrent(turn)) {
+      if (id) void this.#daemon.rpc('voice/cancel', [id]).catch(() => {})
+      return false
+    }
+    this.#reply = id
+    return id || true
+  }
+
+  discardPrepared(turn: number): void {
+    if (this.isCurrent(turn) && this.#reply) {
+      void this.#daemon.rpc('voice/cancel', [this.#reply]).catch(() => {})
+      this.#reply = undefined
+    }
+  }
+
+  async #playReply(id: string, onError: () => void): Promise<boolean> {
+    this.#reply = undefined
+    const speech = new AbortController()
+    this.#speech = speech
+    let heard = false
+    try {
+      await playVoiceStream(this.#daemon, [], this.#playback!.pcm_rate, speech.signal, {
+        id,
+        started: () => {
+          heard = true
+          this.speaking = true
+        }
+      })
+    } catch {
+      if (!speech.signal.aborted && heard) onError()
+      if (!heard) void this.#daemon.rpc('voice/cancel', [id]).catch(() => {})
+    } finally {
+      if (this.#speech === speech) {
+        this.#speech = undefined
+        this.speaking = false
+      }
+    }
+    return heard || speech.signal.aborted
+  }
+
   async followReplies(
     poll: PollConversation,
     turn: number,
@@ -127,6 +182,9 @@ export class VoiceSession {
     if (!this.isCurrent(turn)) return poll.close()
     this.#replies = poll
     try {
+      // Keep the durable reply queued until the first audio arrives. A failed
+      // preview can fall back to it, but must never replay a spoken prefix.
+      if (this.#reply && (await this.#playReply(this.#reply, onError))) return
       for await (const message of poll) {
         if (!this.isCurrent(turn)) break
         if (
@@ -180,6 +238,7 @@ export class VoiceSession {
   }
 
   stopSpeaking(): void {
+    this.discardPrepared(this.#turn)
     this.#turn++
     this.#replies?.close()
     this.#replies = undefined

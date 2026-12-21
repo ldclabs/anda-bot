@@ -1571,6 +1571,9 @@
   "configFieldEnableITN": {
     "message": "تفعيل التطبيع العكسي للنص"
   },
+  "configFieldLiveAsrUrl": {
+    "message": "عنوان WebSocket للتعرّف الفوري على الكلام (اختياري)"
+  },
   "configFieldPCMCodec": {
     "message": "ترميز PCM"
   },

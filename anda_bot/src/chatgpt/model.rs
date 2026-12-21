@@ -458,6 +458,7 @@ async fn read_stream(
             .into()
         });
     }
+    anda_engine::model::observe_completion_text(anda_engine::model::CompletionText::Start);
     let mut stream = response.bytes_stream();
     let mut decoder = SseDecoder {
         request_id,
@@ -486,6 +487,23 @@ fn terminal_event(
     output_items: &mut BTreeMap<u64, Value>,
 ) -> Result<Option<wire::CompletionResponse>, BoxError> {
     match event.get("type").and_then(Value::as_str) {
+        Some("response.output_text.delta") => {
+            if let Some(delta) = event["delta"].as_str() {
+                anda_engine::model::observe_completion_text(
+                    anda_engine::model::CompletionText::Delta(delta),
+                );
+            }
+            Ok(None)
+        }
+        Some("response.output_item.added")
+            if event["item"]["type"] == "function_call"
+                || event["item"]["phase"] == "commentary" =>
+        {
+            anda_engine::model::observe_completion_text(
+                anda_engine::model::CompletionText::Suppress,
+            );
+            Ok(None)
+        }
         Some("response.output_item.done") => {
             let index = event
                 .get("output_index")

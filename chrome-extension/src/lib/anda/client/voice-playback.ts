@@ -1,17 +1,18 @@
 import { base64ToBytes } from '$lib/utils/base64'
 import type { DaemonApi } from './daemon'
 import { playVoiceTtsPipeline } from './voice'
+import { voiceEcho } from './voice-echo'
 
 /** Pull only as playback advances. The server keeps four frames in flight.
  * An abort during open must also retire the id that arrives afterwards. */
 async function readSegment(
   daemon: DaemonApi,
-  text: string,
+  text: string | { id: string },
   signal: AbortSignal,
   consume: (bytes: Uint8Array<ArrayBuffer>) => Promise<void>
 ): Promise<void> {
   signal.throwIfAborted()
-  const id = await daemon.rpc<string>('voice/open', [text])
+  const id = typeof text === 'string' ? await daemon.rpc<string>('voice/open', [text]) : text.id
   let closed = false
   const cancel = () => {
     if (closed) return
@@ -55,7 +56,8 @@ export async function playVoiceStream(
   daemon: DaemonApi,
   chunks: string[],
   pcmRate: number | null,
-  signal: AbortSignal
+  signal: AbortSignal,
+  reply?: { id: string; started(): void }
 ): Promise<void> {
   signal.throwIfAborted()
   const context = new AudioContext({ latencyHint: 'interactive' })
@@ -63,6 +65,7 @@ export async function playVoiceStream(
   let end = 0
   let drained = Promise.resolve()
   const stop = () => {
+    voiceEcho.clear()
     for (const [node, finish] of pending) {
       node.stop()
       finish()
@@ -87,6 +90,13 @@ export async function playVoiceStream(
       source.onended = finish
     })
     source.start(start)
+    if (pcmRate && buffer.sampleRate) {
+      voiceEcho.schedule(
+        buffer.getChannelData(0),
+        buffer.sampleRate,
+        performance.now() + (start - context.currentTime) * 1000
+      )
+    }
   }
   // Prevent speculative work and audio queues from growing with reply length.
   async function throttle() {
@@ -98,9 +108,10 @@ export async function playVoiceStream(
   try {
     await context.resume()
     if (pcmRate) {
-      for (const text of chunks) {
+      for (const text of reply ? [reply] : chunks) {
         await readSegment(daemon, text, signal, async (frame) => {
           schedule(decodePcm(context, frame, pcmRate))
+          reply?.started()
           await throttle()
         })
       }

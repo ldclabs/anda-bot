@@ -130,3 +130,35 @@ it('stops scheduled audio and cancels a blocked upstream read on interruption', 
   expect(rpc).not.toHaveBeenCalledWith('voice/open', ['later'])
   expect(audio.starts).toHaveLength(1)
 })
+
+it('reads a live id before the durable reply and does not replay after a partial error', async () => {
+  const audio = speaker()
+  const { VoiceSession } = await import('./voice-session.svelte')
+  const { PollConversation } = await import('./poll-conversation')
+  const caps = {
+    tts: ['wav'],
+    voice_playback: { live: true, pcm_rate: 24000, max_text_length: 4096 }
+  }
+  for (const partial of [true, false]) {
+    const rpc = vi.fn().mockResolvedValueOnce(caps).mockResolvedValueOnce('live')
+    if (partial) rpc.mockResolvedValueOnce('AAA=')
+    rpc.mockRejectedValueOnce(new Error('lost')).mockResolvedValue(true)
+    const session = new VoiceSession({ authorized: true, rpc } as unknown as DaemonApi, {
+      send: vi.fn().mockResolvedValue({})
+    })
+    await session.refreshCapabilities()
+    const turn = session.beginTurn()
+    expect(await session.prepareReply(turn, 'anda')).toBe('live')
+    const speak = vi.spyOn(session, 'speak').mockResolvedValue('anda')
+    const poll = new PollConversation()
+    poll.push({ id: '1', conversation: 1, role: 'assistant', text: 'fallback' })
+    poll.finish()
+    const error = vi.fn()
+    await session.followReplies(poll, turn, 'anda', error)
+    expect(rpc).toHaveBeenCalledWith('voice/read', ['live'])
+    expect(speak).toHaveBeenCalledTimes(partial ? 0 : 1)
+    expect(error).toHaveBeenCalledTimes(partial ? 1 : 0)
+    expect(session.speaking).toBe(false)
+  }
+  expect(audio.starts).toHaveLength(1)
+})

@@ -10,7 +10,7 @@ pub(super) struct Output {
 }
 
 impl Output {
-    pub(super) fn open(rate: u32) -> Result<Self, BoxError> {
+    pub(super) fn open(rate: u32, reference: Option<echo::Reference>) -> Result<Self, BoxError> {
         let device = cpal::default_host()
             .default_output_device()
             .ok_or("No default audio output")?;
@@ -18,10 +18,10 @@ impl Output {
         let format = config.sample_format();
         let config = config.into();
         match format {
-            cpal::SampleFormat::F32 => Self::build::<f32>(device, config, rate),
-            cpal::SampleFormat::I16 => Self::build::<i16>(device, config, rate),
-            cpal::SampleFormat::U16 => Self::build::<u16>(device, config, rate),
-            cpal::SampleFormat::I32 => Self::build::<i32>(device, config, rate),
+            cpal::SampleFormat::F32 => Self::build::<f32>(device, config, rate, reference),
+            cpal::SampleFormat::I16 => Self::build::<i16>(device, config, rate, reference),
+            cpal::SampleFormat::U16 => Self::build::<u16>(device, config, rate, reference),
+            cpal::SampleFormat::I32 => Self::build::<i32>(device, config, rate, reference),
             _ => Err(format!("Unsupported PCM output format: {format:?}").into()),
         }
     }
@@ -30,6 +30,7 @@ impl Output {
         device: cpal::Device,
         config: cpal::StreamConfig,
         rate: u32,
+        mut reference: Option<echo::Reference>,
     ) -> Result<Self, BoxError> {
         let channels = usize::from(config.channels);
         let device_rate = config.sample_rate;
@@ -42,7 +43,11 @@ impl Output {
             config,
             move |output: &mut [T], info: &cpal::OutputCallbackInfo| {
                 for frame in output.chunks_exact_mut(channels) {
-                    frame.fill(T::from_sample(samples.next()));
+                    let value = samples.next();
+                    if let Some(reference) = &mut reference {
+                        reference.push(value, device_rate);
+                    }
+                    frame.fill(T::from_sample(value));
                 }
                 if !finished && samples.ended {
                     finished = true;
@@ -68,17 +73,31 @@ impl Output {
         chunks: &[String],
         cancel: &CancellationToken,
     ) -> Result<(), BoxError> {
-        let Self {
-            stream: _stream,
-            tx,
-            mut events,
-        } = self;
+        let tx = self.sender();
         let produce = async move {
             for text in chunks {
                 tts.play(text, tx.clone()).await?;
             }
             Ok::<_, BoxError>(())
         };
+        self.play_stream(produce, cancel).await
+    }
+
+    pub(super) fn sender(&self) -> mpsc::Sender<Vec<u8>> {
+        self.tx.clone()
+    }
+
+    pub(super) async fn play_stream(
+        self,
+        produce: impl Future<Output = Result<(), BoxError>>,
+        cancel: &CancellationToken,
+    ) -> Result<(), BoxError> {
+        let Self {
+            stream: _stream,
+            tx,
+            mut events,
+        } = self;
+        drop(tx);
         let drain = async {
             let latency = events.recv().await.ok_or("Voice output closed")??;
             tokio::time::sleep(latency).await;

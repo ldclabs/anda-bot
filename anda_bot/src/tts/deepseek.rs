@@ -1,8 +1,11 @@
 use anda_core::BoxError;
+use futures::{SinkExt, StreamExt};
 use icu_properties::{CodePointSetData, props::UnifiedIdeograph};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde::Serialize;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
 
 use super::{TTS_TIMEOUT, TtsProvider};
 use crate::{
@@ -99,6 +102,89 @@ impl TtsProvider for DeepSeekTtsProvider {
 
     fn pcm_rate(&self) -> Option<u32> {
         Some(24_000)
+    }
+
+    fn supports_live(&self) -> bool {
+        true
+    }
+
+    async fn play_live(
+        &self,
+        mut text: mpsc::Receiver<Option<String>>,
+        audio: mpsc::Sender<Vec<u8>>,
+        limit: usize,
+    ) -> Result<(), BoxError> {
+        // Don't open a provider socket while waiting for a model or tool.
+        let first = text.recv().await.flatten().ok_or("No incremental reply")?;
+        let mut url = self.api_url.clone();
+        url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
+            .map_err(|_| "Invalid speech endpoint")?;
+        url.query_pairs_mut()
+            .append_pair("voice_id", &self.voice_id)
+            .append_pair("format", "pcm")
+            .append_pair(
+                "filter_markdown",
+                if self.filter_markdown {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
+        let mut socket = crate::util::voice_socket::connect(&url, &self.api_key).await?;
+        let mut first = Some(first);
+        let mut finished = false;
+        let (mut chars, mut billed) = (0, 0);
+        let mut received = false;
+        let mut odd_byte = None;
+        let han = CodePointSetData::new::<UnifiedIdeograph>();
+        loop {
+            tokio::select! {
+                next = async { match first.take() {
+                    Some(s) => Some(Some(s)),
+                    None => text.recv().await,
+                } }, if !finished => {
+                    let event = if let Some(s) = next.ok_or("Live reply cancelled")? {
+                        for c in s.chars() {
+                            chars += 1;
+                            billed += 1 + usize::from(han.contains(c));
+                        }
+                        if chars > limit || billed > MAX_BILLED_CHARS {
+                            return Err("Live reply exceeds speech limit".into());
+                        }
+                        json!({"event":"text","text":s})
+                    } else {
+                        finished = true;
+                        json!({"event":"finish_text"})
+                    };
+                    socket.send(Message::text(event.to_string())).await?;
+                }
+                incoming = tokio::time::timeout(std::time::Duration::from_secs(15), socket.next()) => match incoming
+                    .map_err(|_| "DeepSeek speech stream stalled")?
+                    .ok_or("Incomplete DeepSeek speech stream")?? {
+                    Message::Binary(bytes) => {
+                        let mut data = Vec::with_capacity(bytes.len()+1);
+                        data.extend(odd_byte.take());
+                        data.extend_from_slice(&bytes);
+                        if data.len() % 2 == 1 {
+                            odd_byte = data.pop();
+                        }
+                        for frame in data.chunks(5760) {
+                            audio.send(frame.to_vec()).await.map_err(|_| "Playback stopped")?;
+                            received = true;
+                        }
+                    }
+                    Message::Text(msg) => {
+                        let event: Value = serde_json::from_str(&msg)?;
+                        if event["event"] == "finish" && event["code"] == "success" && finished && received && odd_byte.is_none() {
+                            return Ok(());
+                        }
+                        return Err("Invalid or failed DeepSeek speech stream".into());
+                    }
+                    Message::Close(_) => return Err("Incomplete DeepSeek speech stream".into()),
+                    _ => {}
+                }
+            }
+        }
     }
 
     async fn play(&self, text: &str, audio: mpsc::Sender<Vec<u8>>) -> Result<(), BoxError> {

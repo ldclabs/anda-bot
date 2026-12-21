@@ -572,7 +572,8 @@ export class DesktopClient extends EventTarget implements DaemonApi {
     prompt: string,
     attachments: ChatAttachment[],
     speak: boolean,
-    voiceTurn?: number
+    voiceTurn?: number,
+    signal?: AbortSignal
   ): Promise<void> {
     if (!channel || !this.authorized) throw new Error('Connect to the local daemon before sending')
     if (!this.preferences.chats.some((c) => c.source === channel.source)) {
@@ -593,13 +594,11 @@ export class DesktopClient extends EventTarget implements DaemonApi {
     const ownsSending =
       channel === this.activeChannel && !this.sending && parsePromptCommand(prompt)?.kind !== 'side'
     if (ownsSending) this.sending = true
+    const turn = voiceTurn ?? (speak ? this.voice.beginTurn() : undefined)
     try {
-      const turn = voiceTurn ?? (speak ? this.voice.beginTurn() : undefined)
-      const poll = await channel.sendPrompt(
-        prompt,
-        attachments,
-        speak && turn !== undefined && this.voice.isCurrent(turn)
-      )
+      const reply = speak && turn !== undefined && (await this.voice.prepareReply(turn, 'anda'))
+      if (signal?.aborted) return
+      const poll = await channel.sendPrompt(prompt, attachments, reply)
       if (speak && poll && turn !== undefined) {
         void this.voice.followReplies(poll, turn, 'anda', () =>
           this.fail('Speech playback is unavailable. Configure a daemon TTS provider in Settings.')
@@ -619,6 +618,7 @@ export class DesktopClient extends EventTarget implements DaemonApi {
       }
       throw error
     } finally {
+      if (turn !== undefined) this.voice.discardPrepared(turn)
       if (ownsSending) this.sending = false
     }
   }
@@ -661,7 +661,15 @@ export class DesktopClient extends EventTarget implements DaemonApi {
     const text =
       recording.transcript?.trim() || (await this.voice.transcribe(recording)).text.trim()
     if (text && !recording.signal?.aborted)
-      await this.sendToChannel(channel, workspace, text, [], recording.ttsEnabled, turn)
+      await this.sendToChannel(
+        channel,
+        workspace,
+        text,
+        [],
+        recording.ttsEnabled,
+        turn,
+        recording.signal
+      )
   }
   toolCall<Result>(
     name: string,

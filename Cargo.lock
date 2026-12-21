@@ -319,8 +319,6 @@ dependencies = [
 [[package]]
 name = "anda_core"
 version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0160cecb64fb9dcb42b9f42f2060549f2ca0c61f89d3fc553e15f58eaa06e229"
 dependencies = [
  "anda_db_schema",
  "bytes",
@@ -467,8 +465,6 @@ dependencies = [
 [[package]]
 name = "anda_engine"
 version = "0.21.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3f179d29cf50018d6c1dfcc8fd06edea878c13bd2f8543008daba582563b4b9"
 dependencies = [
  "anda_cloud_cdk",
  "anda_cognitive_nexus",

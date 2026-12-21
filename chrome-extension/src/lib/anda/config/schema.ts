@@ -340,6 +340,13 @@ export const transcriptionProviderSchemas: Record<string, FieldSchema[]> = {
   stepfun: [
     { key: 'api_key', label: getMessage('configFieldAPIKey') || 'API key', kind: 'secret' },
     { key: 'api_url', label: getMessage('configFieldAPIURL') || 'API URL', kind: 'text' },
+    {
+      key: 'stream_url',
+      label: getMessage('configFieldLiveAsrUrl') || 'Live ASR WebSocket URL (optional)',
+      kind: 'text',
+      nullable: true,
+      placeholder: 'wss://api.stepfun.com/v1/realtime/asr/stream'
+    },
     { key: 'model', label: getMessage('configFieldModel') || 'Model', kind: 'text' },
     { key: 'language', label: getMessage('configFieldLanguage') || 'Language', kind: 'text' },
     {
@@ -747,6 +754,7 @@ export function createTranscriptionProvider(provider: string): JsonObject {
       return {
         api_key: '',
         api_url: 'https://api.stepfun.com/v1/audio/asr/sse',
+        stream_url: null,
         model: 'stepaudio-2.5-asr',
         language: 'zh',
         hotwords: [],

@@ -366,7 +366,10 @@ export function prepareVoiceTtsText(text: string): string {
 }
 
 export function normalTextForSpeech(text: string | undefined): string {
-  return text ? splitLegacyThoughtText(text).text.trim() : ''
+  if (!text) return ''
+  return splitLegacyThoughtText(text)
+    .text.replace(/<think(?:ing)?\b[\s\S]*$/i, '')
+    .trim()
 }
 
 function normalizeVoiceTtsCharacter(character: string): string | null {

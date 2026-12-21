@@ -10,6 +10,7 @@ pub mod request_meta;
 pub mod text;
 pub mod time;
 pub mod tool_response;
+pub(crate) mod voice_socket;
 pub mod wav;
 pub mod windows_process;
 #[cfg(windows)]

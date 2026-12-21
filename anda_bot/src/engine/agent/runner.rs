@@ -23,6 +23,7 @@ use super::{
 };
 #[cfg(test)]
 use crate::engine::SkillLibrary;
+use crate::engine::speech::SpokenReply;
 use crate::engine::{
     ActionEvent, CompletionHook, action_id_from_message_value, apply_action_resolution_to_message,
     conversation::{ContextUsage, SourceState},
@@ -132,6 +133,10 @@ impl AndaBot {
 
             let mut tools_usage_snapshot: HashMap<String, Usage> = HashMap::new();
             let mut sess_runner = SessionRunner {
+                speech: assistant
+                    .events()
+                    .speech
+                    .claim(ctx.caller(), &ctx.meta().extra),
                 cron_receipts,
                 ctx,
                 assistant: assistant.clone(),
@@ -228,6 +233,7 @@ impl AndaBot {
 }
 
 struct SessionRunner {
+    speech: Option<SpokenReply>,
     cron_receipts: crate::cron::AgentReceipts,
     ctx: AgentCtx,
     assistant: AndaBot,
@@ -633,6 +639,7 @@ impl SessionRunner {
                 let mut extra = self.session.request_meta.get().extra;
                 extra.remove(keys::CONVERSATION);
                 extra.remove(keys::VOICE_REPLY);
+                extra.remove(keys::VOICE_STREAM);
                 self.session.memory_policy.persist(&mut extra);
                 extra.insert(
                     "memory_source_parents".into(),
@@ -955,6 +962,7 @@ impl SessionRunner {
             for input in &inputs[..=index] {
                 self.runner.accumulate(&input.usage);
             }
+            self.speech = None;
             let (reason, cancelled) = match &inputs[index].command {
                 PromptCommand::Stop { reason } => (reason.clone(), false),
                 PromptCommand::Cancel { reason } => (cancel_reason(reason), true),
@@ -1044,6 +1052,14 @@ impl SessionRunner {
                 new_request,
             } = input;
             self.cron_receipts.push(cron_receipt);
+            if new_request {
+                self.speech = self
+                    .assistant
+                    .events()
+                    .speech
+                    .claim(self.ctx.caller(), &extra);
+            }
+            extra.remove(keys::VOICE_STREAM);
             // Session lifecycle control is not user context for the model.
             extra.remove(keys::FINISH_WHEN_IDLE);
             extra.remove(super::memory_policy::MODE_KEY);
@@ -1233,7 +1249,20 @@ impl SessionRunner {
             self.runner.steer_content(steer_batch);
         }
 
+        self.runner
+            .set_text_observer(self.speech.as_ref().map(SpokenReply::observer));
         let next_result = self.next_with_action_events().await?;
+        self.runner.set_text_observer(None);
+        match &next_result {
+            Some(Ok(Some(out))) if out.failed_reason.is_none() => {
+                if self.runner.is_idle()
+                    && let Some(speech) = self.speech.take()
+                {
+                    speech.finish();
+                }
+            }
+            _ => self.speech = None,
+        }
         let mut history_changed = false;
         while let Ok(event) = self.action_rx.try_recv() {
             history_changed |= self.apply_action_event(event);
@@ -2206,6 +2235,7 @@ mod tests {
         let req = CompletionRequest::default();
         let runner = ctx.clone().completion_iter(req.clone(), vec![]).unbound();
         let mut sess_runner = SessionRunner {
+            speech: None,
             cron_receipts: Default::default(),
             ctx,
             assistant: bot.clone(),
@@ -5340,6 +5370,7 @@ mod tests {
             .completion_iter(CompletionRequest::default(), vec![])
             .unbound();
         let mut r = SessionRunner {
+            speech: None,
             cron_receipts: Default::default(),
             ctx: ctx.clone(),
             assistant: bot.clone(),
@@ -5521,6 +5552,7 @@ mod tests {
             .completion_iter(CompletionRequest::default(), vec![])
             .unbound();
         let mut r = SessionRunner {
+            speech: None,
             cron_receipts: Default::default(),
             ctx: ctx.clone(),
             assistant: bot.clone(),

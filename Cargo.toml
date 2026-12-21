@@ -145,8 +145,9 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 # lines patch the shared stack from sibling checkouts for development; keep one
 # DB/KIP/Core type identity (verify with `cargo metadata`).
 # anda_brain = { path = "../anda-brain/anda_brain" }
-# anda_core = { path = "../anda/anda_core" }
-# anda_engine = { path = "../anda/anda_engine" }
+# Temporary for live voice testing until the Engine text observer is published.
+anda_core = { path = "../anda/anda_core" }
+anda_engine = { path = "../anda/anda_engine" }
 # anda_engine_server = { path = "../anda/anda_engine_server" }
 # anda_web3_client = { path = "../anda/anda_web3_client" }
 # anda_cognitive_nexus = { path = "../anda-db/rs/anda_cognitive_nexus" }
