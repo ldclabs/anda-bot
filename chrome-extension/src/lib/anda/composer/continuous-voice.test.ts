@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { endpointSilenceFrames, listenContinuously, VoiceDetector } from './continuous-voice'
+import { VoiceRecorder } from './recorder.svelte'
 
 afterEach(() => vi.unstubAllGlobals())
 
-it('reports readiness on actual input and releases the device on exit', async () => {
-  const controller = new AbortController()
+function stubMicrophone() {
   const stop = vi.fn()
   const close = vi.fn(async () => {})
   const track = { stop, onended: undefined as ((event: Event) => void) | undefined }
@@ -37,6 +37,12 @@ it('reports readiness on actual input and releases the device on exit', async ()
       getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] })
     }
   })
+  return { stop, close, track, port, worklet }
+}
+
+it('reports readiness on actual input and releases the device on exit', async () => {
+  const controller = new AbortController()
+  const { stop, close, track, port, worklet } = stubMicrophone()
   const ready = vi.fn()
   const level = vi.fn()
   const failed = vi.fn()
@@ -63,6 +69,30 @@ it('reports readiness on actual input and releases the device on exit', async ()
   expect(stop).toHaveBeenCalledOnce()
   expect(close).toHaveBeenCalledOnce()
   expect(port.close).toHaveBeenCalledOnce()
+})
+
+it('stops manual capture at 120 seconds and waits for the user to send', async () => {
+  const { stop, port } = stubMicrophone()
+  const send = vi.fn()
+  const commit = vi.fn(async () => 'recorded')
+  const recorder = new VoiceRecorder({
+    capabilities: () => ({ transcription: ['wav'], daemonTts: [], chromeTts: false }),
+    ttsEnabled: () => false,
+    send,
+    openSpeechInput: () => ({ append: vi.fn(), commit })
+  })
+  await recorder.start()
+  const frame = { data: new Float32Array(320) }
+  for (let i = 0; i < 5999; i++) port.onmessage(frame)
+  expect(recorder.stage).toBe('recording')
+  port.onmessage(frame)
+  expect(stop).toHaveBeenCalledOnce()
+  expect(recorder.stage).toBe('recorded')
+  expect(commit).not.toHaveBeenCalled()
+  expect(send).not.toHaveBeenCalled()
+  await recorder.toggle()
+  expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ transcript: 'recorded' }))
+  expect(recorder.stage).toBe('idle')
 })
 
 describe('hands-free endpointing', () => {
@@ -145,5 +175,19 @@ describe('hands-free endpointing', () => {
     // Complete sentence with terminal punctuation commits in 15 frames (300 ms).
     for (let n = 0; n < 14; n++) expect(detector.push(quietFrame, 0.001, 0.05)).toBeNull()
     expect(detector.push(quietFrame, 0.001, 0.05)).not.toBeNull()
+  })
+
+  it('ignores captions arriving during the previous utterance commit', () => {
+    const detector = new VoiceDetector(vi.fn())
+    const frame = new Float32Array(320)
+    const framesToEnd = () => {
+      for (let i = 0; i < 10; i++) detector.push(frame, 0.1)
+      for (let i = 1; i <= 45; i++) {
+        if (detector.push(frame, 0)) return i
+      }
+    }
+    expect(framesToEnd()).toBe(25)
+    detector.setCaption('上一句。')
+    expect(framesToEnd()).toBe(25)
   })
 })

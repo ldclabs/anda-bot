@@ -11,15 +11,18 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_tungstenite::tungstenite::Message;
 use util::voice_socket::{Socket, connect};
 
+// A daemon restart can change the rate or switch from PCM to encoded audio.
+// The negotiated rate belongs only to the socket on which it was advertised.
+type SocketPool = Arc<AsyncMutex<Option<(Socket, u32)>>>;
+
 #[derive(Default)]
 pub(super) struct LiveClient {
-    pool: Arc<AsyncMutex<Option<Socket>>>,
-    pcm_rate: Option<u32>,
+    pool: SocketPool,
 }
 
 pub(super) struct Stream {
     socket: Socket,
-    pool: Arc<AsyncMutex<Option<Socket>>>,
+    pool: SocketPool,
     rate: u32,
     pub id: String,
 }
@@ -27,7 +30,7 @@ pub(super) struct Stream {
 impl LiveClient {
     pub async fn open(&mut self, client: &gateway::Client) -> Result<Stream, BoxError> {
         // Fast path: reuse the healthy socket from the previous completed turn.
-        if let (Some(mut socket), Some(rate)) = (self.pool.lock().await.take(), self.pcm_rate)
+        if let Some((mut socket, rate)) = self.pool.lock().await.take()
             && let Ok(id) = open_reply_id(&mut socket).await
         {
             return Ok(Stream {
@@ -40,23 +43,16 @@ impl LiveClient {
 
         let url = reqwest::Url::parse(&client.ws_url("/ws/engine/default"))?;
         let mut socket = connect(&url, client.auth_token()).await?;
-        let rate = match self.pcm_rate {
-            Some(rate) => rate,
-            None => {
-                let capabilities = request(&mut socket, "capabilities", json!([])).await?;
-                let voice = &capabilities["voice_playback"];
-                let rate = voice["pcm_rate"]
-                    .as_u64()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .filter(|&v| v > 0);
-                if voice["live"] != true {
-                    return Err("Incremental speech unavailable".into());
-                }
-                let rate = rate.ok_or("Incremental PCM playback unavailable")?;
-                self.pcm_rate = Some(rate);
-                rate
-            }
-        };
+        let capabilities = request(&mut socket, "capabilities", json!([])).await?;
+        let voice = &capabilities["voice_playback"];
+        if voice["live"] != true {
+            return Err("Incremental speech unavailable".into());
+        }
+        let rate = voice["pcm_rate"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .ok_or("Incremental PCM playback unavailable")?;
         let id = open_reply_id(&mut socket).await?;
         Ok(Stream {
             socket,
@@ -152,7 +148,7 @@ impl Stream {
         }
         .await;
         if clean_eof && result.is_ok() {
-            *self.pool.lock().await = Some(self.socket);
+            *self.pool.lock().await = Some((self.socket, self.rate));
         }
         if let Err(err) = result
             && heard
@@ -205,5 +201,47 @@ async fn request(socket: &mut Socket, method: &str, params: Value) -> Result<Val
         if id == 1 {
             return result.map_err(Into::into);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reconnect_uses_the_new_daemons_playback_format() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = gateway::Client::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "mock".into(),
+        );
+        let server = tokio::spawn(async move {
+            for rate in [24000, 16000] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                loop {
+                    let msg = socket.next().await.unwrap().unwrap();
+                    let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                    let result = match req["method"].as_str().unwrap() {
+                        "capabilities" => json!({"voice_playback": {"live":true, "pcm_rate":rate}}),
+                        "voice/reply" => json!("reply"),
+                        method => panic!("unexpected method {method}"),
+                    };
+                    let response = json!({"id":req["id"], "result":result});
+                    socket
+                        .send(Message::text(response.to_string()))
+                        .await
+                        .unwrap();
+                    if req["method"] == "voice/reply" {
+                        break;
+                    }
+                }
+            }
+        });
+        let mut live = LiveClient::default();
+        // Interrupting playback drops its socket instead of pooling it.
+        assert_eq!(live.open(&client).await.unwrap().rate, 24000);
+        assert_eq!(live.open(&client).await.unwrap().rate, 16000);
+        server.await.unwrap();
     }
 }

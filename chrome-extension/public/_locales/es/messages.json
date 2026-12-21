@@ -488,6 +488,9 @@
   "voiceSpeaking": {
     "message": "Hablando"
   },
+  "voiceRecordingLimit": {
+    "message": "Límite de 120 s alcanzado"
+  },
   "voiceStopPlayback": {
     "message": "Detener reproducción"
   },

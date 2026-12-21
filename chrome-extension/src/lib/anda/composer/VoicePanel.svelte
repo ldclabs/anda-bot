@@ -2,9 +2,8 @@
   import { getMessage } from '$lib/i18n'
   import type { VoiceProvider } from '$lib/anda/client/types'
   import { badgeClass, buttonClass, cardClass } from '$lib/anda/ui'
-  import { LoaderCircle, Mic, Square } from '@lucide/svelte'
-
-  type VoiceStage = 'idle' | 'recording' | 'processing'
+  import { ArrowUp, LoaderCircle, Mic, Square } from '@lucide/svelte'
+  import type { VoiceStage } from './recorder.svelte'
 
   let {
     voiceStage,
@@ -41,6 +40,11 @@
   } = $props()
 
   const active = $derived(voiceStage === 'recording' || voiceStage === 'processing' || sending)
+  const toggleLabel = $derived.by(() => {
+    if (continuous) return getMessage('voiceEndContinuous')
+    if (voiceStage === 'recorded') return getMessage('send')
+    return voiceStage === 'recording' ? getMessage('stopRecording') : getMessage('startRecording')
+  })
 </script>
 
 <div
@@ -62,16 +66,8 @@
     )}
     style={voiceOrbStyle}
     disabled={!continuous && !canRecordVoice}
-    aria-label={continuous
-      ? getMessage('voiceEndContinuous')
-      : voiceStage === 'recording'
-        ? getMessage('stopRecording')
-        : getMessage('startRecording')}
-    title={continuous
-      ? getMessage('voiceEndContinuous')
-      : voiceStage === 'recording'
-        ? getMessage('stopRecording')
-        : getMessage('startRecording')}
+    aria-label={toggleLabel}
+    title={toggleLabel}
     onclick={onToggleRecording}
   >
     <span class="voice-orb-core"></span>
@@ -80,6 +76,8 @@
         <LoaderCircle class="size-5 animate-spin" />
       {:else if voiceStage === 'recording'}
         <Square class="size-4 fill-current" />
+      {:else if voiceStage === 'recorded'}
+        <ArrowUp class="size-5" />
       {:else}
         <Mic class="size-5" />
       {/if}

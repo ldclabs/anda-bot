@@ -102,9 +102,11 @@ transcription:
   #   api_key: "YOUR_OPENAI_API_KEY"
   #   model: whisper-1
   #   stream_url: wss://api.openai.com/v1/realtime?intent=transcription
-  #   stream_model: gpt-4o-mini-transcribe
+  #   stream_model: gpt-live-transcribe
   #   language: fr
 ```
+
+Avec la transcription en direct, l’enregistrement manuel sur ordinateur et dans Chrome s’arrête au bout de 120 secondes. Sélectionnez **Envoyer** pour le transmettre ou passez au clavier pour l’abandonner.
 
 Avec un modèle de discussion configuré avec `stream: true`, Anda diffuse les phrases nettoyées au fil de la génération sur l’ensemble des fournisseurs TTS : DeepSeek pré-établit la connexion WebSocket et segmente proprement autour des appels d’outils ; OpenAI et StepFun diffusent des trames PCM avec préchargement ordonné ; Edge et Google enchaînent les segments dans le bureau et Chrome. Avant le premier son, Anda peut se rabattre sur la réponse enregistrée. La lecture ne reprend jamais automatiquement depuis le début. Le microphone reste actif pendant l’attente et la lecture, avec un filtre adaptatif multi-prises réduisant l’écho résiduel.
 

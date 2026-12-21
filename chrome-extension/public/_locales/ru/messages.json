@@ -488,6 +488,9 @@
   "voiceSpeaking": {
     "message": "Озвучивание"
   },
+  "voiceRecordingLimit": {
+    "message": "Достигнут лимит в 120 с"
+  },
   "voiceStopPlayback": {
     "message": "Остановить воспроизведение"
   },

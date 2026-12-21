@@ -102,7 +102,9 @@ export class VoiceDetector {
 
   /** Feeds the latest interim live ASR transcript for dynamic semantic endpointing. */
   setCaption(text: string): void {
-    this.caption = text
+    // A final delta can arrive after the pause, while commit is in flight.
+    // Only an active utterance can have sent audio for a new caption.
+    if (this.voiced) this.caption = text
   }
 
   /** Retains rolling 300 ms pre-roll while a prior utterance is finishing
@@ -216,6 +218,7 @@ export async function captureLivePcm(
   callbacks: {
     append: (chunks: Float32Array[]) => void
     level: (value: number) => void
+    limitReached: () => void
     failed: () => void
   }
 ): Promise<LivePcmCapture> {
@@ -256,13 +259,14 @@ export async function captureLivePcm(
       callbacks.level(Math.min(1, Math.sqrt(energy / data.length) * 8))
       recorded.push(data)
       batch.push(data)
-      // Cap total push-to-talk capture at 120 s (6000 x 20 ms frames).
       if (batch.length >= 5) {
         callbacks.append(batch)
         batch = []
       }
+      // Stop the device at 120 s. Manual turns still need an explicit send.
       if (recorded.length >= 6000) {
         cleanup()
+        callbacks.limitReached()
       }
     }
     const onFailure = () => {
@@ -278,7 +282,7 @@ export async function captureLivePcm(
           callbacks.append(batch)
           batch = []
         }
-        cleanup()
+        if (!stopped) cleanup()
         signal.removeEventListener('abort', cleanup)
         return recorded
       },

@@ -250,7 +250,7 @@ transcription:
   #   model: whisper-1
   #   # Optional OpenAI Realtime Transcription WebSocket for hands-free live captions.
   #   # stream_url: wss://api.openai.com/v1/realtime?intent=transcription
-  #   # stream_model: gpt-4o-mini-transcribe
+  #   # stream_model: gpt-live-transcribe
   #   # language: en
   # Optional vocabulary prompt for Groq/OpenAI Whisper.
   initial_prompt:

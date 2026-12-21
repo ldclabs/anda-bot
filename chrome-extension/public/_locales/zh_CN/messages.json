@@ -488,6 +488,9 @@
   "voiceSpeaking": {
     "message": "正在朗读"
   },
+  "voiceRecordingLimit": {
+    "message": "录音已达 120 秒上限"
+  },
   "voiceStopPlayback": {
     "message": "停止朗读"
   },

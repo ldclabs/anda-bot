@@ -102,9 +102,11 @@ transcription:
   #   api_key: "YOUR_OPENAI_API_KEY"
   #   model: whisper-1
   #   stream_url: wss://api.openai.com/v1/realtime?intent=transcription
-  #   stream_model: gpt-4o-mini-transcribe
+  #   stream_model: gpt-live-transcribe
   #   language: ar
 ```
+
+عند تفعيل النسخ المباشر، يتوقف التسجيل اليدوي في تطبيق سطح المكتب وإضافة Chrome بعد 120 ثانية. اختر **إرسال** لإرسال التسجيل أو انتقل إلى لوحة المفاتيح لتجاهله.
 
 مع نموذج محادثة يفعّل `stream: true` يبث Anda العبارات المنقّاة أثناء توليد الرد عبر جميع موفري TTS المفعّلين: يفتح DeepSeek اتصال WebSocket مسبقًا ويغلق كل مرحلة بسلاسة عند استدعاء الأدوات، ويبث OpenAI وStepFun مقاطع PCM مع تجهيز مسبق مرتّب، ويشغّل Edge وGoogle المقاطع بالتوازي في سطح المكتب وChrome. قبل وصول الصوت يمكن الرجوع إلى قراءة الرد المحفوظ. لا يبدأ التشغيل من جديد تلقائيًا. يظل الميكروفون نشطًا أثناء الانتظار والتشغيل ويستخدم Anda مرشحًا تكيفيًا متعدد الفروع لتقليل الصدى المتبقي.
 

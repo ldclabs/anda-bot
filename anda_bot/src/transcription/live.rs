@@ -38,7 +38,7 @@ type WarmSlot = Arc<SyncMutex<Option<(JoinHandle<Option<WarmSocket>>, Instant)>>
 enum LiveAsrProtocol {
     /// StepFun `stepaudio-2.5-asr-stream` (16 kHz PCM, `session.update`, cumulative `text`+`stash`).
     StepFun,
-    /// OpenAI Realtime Transcription WS (24 kHz PCM, `transcription_session.update`, incremental `delta`).
+    /// OpenAI Realtime Transcription WS (24 kHz PCM, incremental `delta`).
     OpenAiRealtime,
 }
 
@@ -105,7 +105,11 @@ impl LiveAsr {
             "model": model,
         });
         if let Some(language) = config::normalize_optional(&cfg.language) {
-            settings["language"] = language.into();
+            if matches!(model, "gpt-live-transcribe" | "gpt-transcribe") {
+                settings["languages"] = json!([language]);
+            } else {
+                settings["language"] = language.into();
+            }
         }
         if let Some(prompt) = initial_prompt.map(str::trim).filter(|p| !p.is_empty()) {
             settings["prompt"] = prompt.into();
@@ -149,20 +153,6 @@ impl LiveAsr {
         ));
     }
 
-    async fn open_socket(&self) -> Result<voice_socket::Socket, BoxError> {
-        match self.protocol {
-            LiveAsrProtocol::StepFun => voice_socket::connect(&self.url, &self.key).await,
-            LiveAsrProtocol::OpenAiRealtime => {
-                voice_socket::connect_with_headers(
-                    &self.url,
-                    &self.key,
-                    &[("OpenAI-Beta", "realtime=v1")],
-                )
-                .await
-            }
-        }
-    }
-
     fn session_update_payload(&self) -> Value {
         let id = Xid::new().to_string();
         match self.protocol {
@@ -186,30 +176,23 @@ impl LiveAsr {
             }),
             LiveAsrProtocol::OpenAiRealtime => json!({
                 "event_id": id,
-                "type": "transcription_session.update",
+                "type": "session.update",
                 "session": {
-                    "input_audio_format": "pcm16",
-                    "input_audio_transcription": self.settings,
-                    "turn_detection": Value::Null,
+                    "type": "transcription",
+                    "audio": {
+                        "input": {
+                            "format": {"type": "audio/pcm", "rate": 24000},
+                            "transcription": self.settings,
+                            "turn_detection": Value::Null,
+                        }
+                    }
                 }
             }),
         }
     }
 
-    fn is_session_ready_event(&self, event_type: Option<&str>) -> bool {
-        match self.protocol {
-            LiveAsrProtocol::StepFun => event_type == Some("session.updated"),
-            LiveAsrProtocol::OpenAiRealtime => {
-                matches!(
-                    event_type,
-                    Some("transcription_session.updated" | "session.updated")
-                )
-            }
-        }
-    }
-
     async fn connect_ready(&self) -> Result<voice_socket::Socket, BoxError> {
-        let mut socket = self.open_socket().await?;
+        let mut socket = voice_socket::connect(&self.url, &self.key).await?;
         let update = self.session_update_payload();
         socket.send(Message::text(update.to_string())).await?;
         loop {
@@ -221,7 +204,7 @@ impl LiveAsr {
                 Message::Text(body) => {
                     let event: Value = serde_json::from_str(&body)?;
                     let kind = event["type"].as_str();
-                    if self.is_session_ready_event(kind) {
+                    if kind == Some("session.updated") {
                         return Ok(socket);
                     }
                     if kind == Some("error") {
@@ -273,18 +256,13 @@ impl LiveAsr {
         mut audio: mpsc::Receiver<Vec<u8>>,
         partial: watch::Sender<String>,
     ) -> Result<String, BoxError> {
-        let (mut socket, mut ready) = match self.take_warm().await {
-            Some(socket) => (socket, true),
-            None => {
-                let mut socket = self.open_socket().await?;
-                let update = self.session_update_payload();
-                socket.send(Message::text(update.to_string())).await?;
-                (socket, false)
-            }
+        let mut socket = match self.take_warm().await {
+            Some(socket) => socket,
+            None => self.connect_ready().await?,
         };
         let mut committed = false;
         let mut delta_buffer = String::new();
-        let mut last_sample: Option<i16> = None;
+        let mut resampler = Upsample24k::default();
         loop {
             let event = tokio::select! {
                 biased;
@@ -293,15 +271,14 @@ impl LiveAsr {
                     Message::Close(_) => return Err("ASR closed without a final transcript".into()),
                     _ => continue,
                 },
-                bytes = audio.recv(), if ready && !committed => {
+                bytes = audio.recv(), if !committed => {
                     let id = Xid::new().to_string();
                     let message = match bytes {
                         Some(bytes) => {
                             let encoded = match self.protocol {
                                 LiveAsrProtocol::StepFun => STANDARD.encode(&bytes),
                                 LiveAsrProtocol::OpenAiRealtime => {
-                                    let pcm24 = upsample_16k_to_24k_s16le(&bytes, &mut last_sample);
-                                    STANDARD.encode(&pcm24)
+                                    STANDARD.encode(resampler.push(&bytes))
                                 }
                             };
                             json!({"event_id": id, "type": "input_audio_buffer.append", "audio": encoded})
@@ -316,10 +293,6 @@ impl LiveAsr {
                 }
             };
             let kind = event["type"].as_str();
-            if self.is_session_ready_event(kind) {
-                ready = true;
-                continue;
-            }
             match kind {
                 Some("conversation.item.input_audio_transcription.delta") => match self.protocol {
                     LiveAsrProtocol::StepFun => {
@@ -352,51 +325,35 @@ impl LiveAsr {
     }
 }
 
-/// Linearly resamples mono 16 kHz signed-16-bit little-endian PCM to 24 kHz
-/// (exact 2:3 sample ratio) while preserving boundary continuity across chunks.
-fn upsample_16k_to_24k_s16le(input: &[u8], prev_tail: &mut Option<i16>) -> Vec<u8> {
-    let n = input.len() / 2;
-    if n == 0 {
-        return Vec::new();
-    }
-    let samples: Vec<i16> = input
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&b| i16::from_le_bytes(b))
-        .collect();
-    let out_len = (n * 3).div_ceil(2);
-    let mut out = Vec::with_capacity(out_len * 2);
-    let first_prev = prev_tail.unwrap_or(samples[0]);
-    for out_idx in 0..out_len {
-        // Position in 16 kHz input = out_idx * 2 / 3.
-        let num = out_idx * 2;
-        let idx = num / 3;
-        let rem = num % 3;
-        let s = match rem {
-            0 => samples[idx.min(n - 1)],
-            1 => {
-                // 1/3 between idx and idx+1 (or idx-1 if first sample? No: idx + 1/3).
-                let a = samples[idx.min(n - 1)] as i32;
-                let b = samples[(idx + 1).min(n - 1)] as i32;
-                ((a * 2 + b + 1) / 3).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+/// Carry both the previous sample and the 2:3 phase across 16 kHz PCM chunks.
+#[derive(Default)]
+struct Upsample24k {
+    previous: Option<i16>,
+    second: bool,
+}
+
+impl Upsample24k {
+    fn push(&mut self, input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity((input.len() / 2 * 3).div_ceil(2) * 2);
+        for &bytes in input.as_chunks::<2>().0 {
+            let sample = i16::from_le_bytes(bytes);
+            let a = i32::from(self.previous.replace(sample).unwrap_or(sample));
+            let b = i32::from(sample);
+            // A one-third-sample delay lets us interpolate without looking
+            // ahead into the next chunk. Each pair ends on an exact sample.
+            let interpolated = if self.second {
+                (2 * a + b) / 3
+            } else {
+                (a + 2 * b) / 3
+            };
+            out.extend_from_slice(&(interpolated as i16).to_le_bytes());
+            if self.second {
+                out.extend_from_slice(&bytes);
             }
-            _ => {
-                // 2/3 between idx and idx+1.
-                let a = if idx == 0 && num < 3 {
-                    let _ = first_prev;
-                    samples[0] as i32
-                } else {
-                    samples[idx.min(n - 1)] as i32
-                };
-                let b = samples[(idx + 1).min(n - 1)] as i32;
-                ((a + b * 2 + 1) / 3).clamp(i16::MIN as i32, i16::MAX as i32) as i16
-            }
-        };
-        out.extend_from_slice(&s.to_le_bytes());
+            self.second = !self.second;
+        }
+        out
     }
-    *prev_tail = samples.last().copied();
-    out
 }
 
 impl Utterance {
@@ -501,6 +458,8 @@ mod tests {
 
     #[tokio::test]
     async fn openai_realtime_live_asr_upsamples_accumulates_deltas_and_commits() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = config::OpenAiSttConfig {
             api_key: "sk-mock".into(),
@@ -518,9 +477,17 @@ mod tests {
         let mut session = live.start(None);
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            #[allow(clippy::result_large_err)]
+            let mut socket =
+                tokio_tungstenite::accept_hdr_async(stream, |req: &Request, res: Response| {
+                    assert_eq!(req.headers()["authorization"], "Bearer sk-mock");
+                    assert!(!req.headers().contains_key("openai-beta"));
+                    Ok(res)
+                })
+                .await
+                .unwrap();
             for expected in [
-                "transcription_session.update",
+                "session.update",
                 "input_audio_buffer.append",
                 "input_audio_buffer.append",
                 "input_audio_buffer.commit",
@@ -529,17 +496,16 @@ mod tests {
                 let event: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
                 assert_eq!(event["type"], expected);
                 let response = match expected {
-                    "transcription_session.update" => {
+                    "session.update" => {
                         let s = &event["session"];
-                        assert_eq!(s["input_audio_format"], "pcm16");
-                        assert_eq!(
-                            s["input_audio_transcription"]["model"],
-                            "gpt-4o-mini-transcribe"
-                        );
-                        assert_eq!(s["input_audio_transcription"]["language"], "en");
-                        assert_eq!(s["input_audio_transcription"]["prompt"], "Anda Bot");
-                        assert!(s["turn_detection"].is_null());
-                        json!({"type": "transcription_session.updated"})
+                        assert_eq!(s["type"], "transcription");
+                        let input = &s["audio"]["input"];
+                        assert_eq!(input["format"], json!({"type":"audio/pcm","rate":24000}));
+                        assert_eq!(input["transcription"]["model"], "gpt-4o-mini-transcribe");
+                        assert_eq!(input["transcription"]["language"], "en");
+                        assert_eq!(input["transcription"]["prompt"], "Anda Bot");
+                        assert_eq!(input.get("turn_detection"), Some(&Value::Null));
+                        json!({"type": "session.updated"})
                     }
                     "input_audio_buffer.append" => {
                         let decoded = STANDARD.decode(event["audio"].as_str().unwrap()).unwrap();
@@ -571,6 +537,48 @@ mod tests {
         assert_eq!(*session.partial.borrow_and_update(), "Hello Hello ");
         assert_eq!(session.commit().await.unwrap(), "Hello world.");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn openai_transcribe_models_use_a_language_list() {
+        for model in ["gpt-live-transcribe", "gpt-transcribe"] {
+            let cfg = config::OpenAiSttConfig {
+                stream_url: Some("wss://api.openai.com/v1/realtime?intent=transcription".into()),
+                stream_model: model.into(),
+                language: Some("zh".into()),
+                ..Default::default()
+            };
+            let live = LiveAsr::from_openai_config(&cfg, None).unwrap().unwrap();
+            let update = live.session_update_payload();
+            let transcription = &update["session"]["audio"]["input"]["transcription"];
+            assert_eq!(transcription["languages"], json!(["zh"]));
+            assert!(transcription.get("language").is_none());
+        }
+    }
+
+    #[test]
+    fn openai_resampling_is_independent_of_chunk_boundaries() {
+        let bytes: Vec<u8> = [0i16, 300, 600, 900, 1200, 1500]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let whole = Upsample24k::default().push(&bytes);
+        let samples: Vec<_> = whole
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(i16::from_le_bytes)
+            .collect();
+        assert_eq!(samples, [0, 100, 300, 500, 700, 900, 1100, 1300, 1500]);
+        for size in [2, 4, 6] {
+            let mut resampler = Upsample24k::default();
+            let split: Vec<u8> = bytes
+                .chunks(size)
+                .flat_map(|chunk| resampler.push(chunk))
+                .collect();
+            assert_eq!(split, whole);
+        }
     }
 
     #[tokio::test]

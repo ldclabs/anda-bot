@@ -377,15 +377,12 @@
   const voiceProviderTitle = $derived(
     recorder.provider === 'chrome' ? getMessage('useBrowserVoice') : getMessage('useAndaVoice')
   )
-  const voiceStatus = $derived(
-    voiceSpeaking
-      ? getMessage('voiceSpeaking')
-      : recorder.stage === 'recording'
-        ? getMessage('listening')
-        : recorder.stage === 'processing' || sending
-          ? getMessage('working')
-          : getMessage('ready')
-  )
+  const voiceStatus = $derived.by(() => {
+    if (voiceSpeaking) return getMessage('voiceSpeaking')
+    if (recorder.stage === 'recorded') return getMessage('voiceRecordingLimit')
+    if (recorder.stage === 'recording') return getMessage('listening')
+    return recorder.stage === 'processing' || sending ? getMessage('working') : getMessage('ready')
+  })
   const voiceOrbStyle = $derived(`--voice-level: ${recorder.level.toFixed(3)}`)
   const promptCommandContext = $derived(readPromptCommandContext(text, caretIndex))
   const promptCommandSuggestions = $derived(

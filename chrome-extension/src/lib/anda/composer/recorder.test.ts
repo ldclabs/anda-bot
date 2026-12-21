@@ -443,6 +443,7 @@ describe('VoiceRecorder live push-to-talk streaming', () => {
   it('streams PCM during push-to-talk, shows live captions, and commits without WAV upload', async () => {
     const append = vi.fn()
     const commit = vi.fn(async () => '实时转写完成')
+    const startAudio = vi.fn(async () => undefined)
     let onCaption: ((text: string) => void) | undefined
     let pushFrames: ((chunks: Float32Array[]) => void) | undefined
     const sent: VoiceRecordingInput[] = []
@@ -456,6 +457,8 @@ describe('VoiceRecorder live push-to-talk streaming', () => {
         onCaption = caption
         return { append, commit }
       },
+      // The extension wires a page recorder even when live ASR is enabled.
+      page: () => ({ startAudio, stopAudio: async () => ({}) }),
       platform: createPlatform({
         startLivePcm: async (_signal, callbacks) => {
           pushFrames = callbacks.append
@@ -469,6 +472,7 @@ describe('VoiceRecorder live push-to-talk streaming', () => {
 
     await recorder.start()
     expect(recorder.stage).toBe('recording')
+    expect(startAudio).not.toHaveBeenCalled()
     pushFrames?.([new Float32Array(320).fill(0.1)])
     expect(append).toHaveBeenCalledOnce()
     onCaption?.('实时转写')
@@ -484,6 +488,54 @@ describe('VoiceRecorder live push-to-talk streaming', () => {
       }
     ])
     expect(recorder.stage).toBe('idle')
+  })
+
+  it('aborts live ASR while waiting for microphone access', async () => {
+    const opening = Promise.withResolvers<{ stop(): Float32Array[]; dispose(): void }>()
+    const dispose = vi.fn()
+    const cancelled = vi.fn()
+    const recorder = new VoiceRecorder({
+      capabilities: () => ({ transcription: ['wav'], daemonTts: [], chromeTts: false }),
+      ttsEnabled: () => false,
+      send: vi.fn(),
+      openSpeechInput: (signal) => {
+        signal.addEventListener('abort', cancelled)
+        return { append: vi.fn(), commit: vi.fn() }
+      },
+      platform: createPlatform({ startLivePcm: () => opening.promise })
+    })
+    const starting = recorder.start()
+    await recorder.cancel()
+    expect(cancelled).toHaveBeenCalledOnce()
+    opening.resolve({ stop: () => [], dispose })
+    await starting
+    expect(dispose).toHaveBeenCalledOnce()
+    expect(recorder.stage).toBe('idle')
+  })
+
+  it('falls back to the page when a live worklet cannot load', async () => {
+    const startAudio = vi.fn(async () => undefined)
+    const cancelled = vi.fn()
+    const recorder = new VoiceRecorder({
+      capabilities: () => ({ transcription: ['wav'], daemonTts: [], chromeTts: false }),
+      ttsEnabled: () => false,
+      send: vi.fn(),
+      openSpeechInput: (signal) => {
+        signal.addEventListener('abort', cancelled)
+        return { append: vi.fn(), commit: vi.fn() }
+      },
+      page: () => ({ startAudio, stopAudio: async () => ({}) }),
+      platform: createPlatform({
+        startLivePcm: async () => {
+          throw new Error('worklet not supported')
+        }
+      })
+    })
+    await recorder.start()
+    expect(cancelled).toHaveBeenCalledOnce()
+    expect(startAudio).toHaveBeenCalledOnce()
+    expect(recorder.stage).toBe('recording')
+    await recorder.cancel()
   })
 
   it('falls back to local 16 kHz mono WAV when live push-to-talk commit returns undefined', async () => {

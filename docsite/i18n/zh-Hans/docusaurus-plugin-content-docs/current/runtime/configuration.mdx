@@ -116,9 +116,11 @@ transcription:
   #   api_key: "YOUR_OPENAI_API_KEY"
   #   model: whisper-1
   #   stream_url: wss://api.openai.com/v1/realtime?intent=transcription
-  #   stream_model: gpt-4o-mini-transcribe
+  #   stream_model: gpt-live-transcribe
   #   language: zh
 ```
+
+开启实时转写后，桌面端和 Chrome 扩展的手动录音会在 120 秒时停止。点击「发送」提交录音，或切换到键盘输入以放弃录音。
 
 聊天模型配置了 `stream: true` 时，所有已配置的 TTS 服务均支持边生成边朗读：DeepSeek 会在首字生成阶段预建 WebSocket 并在工具调用边界安全分段刷新；OpenAI 和 StepFun 按句并发预取并流式返回 PCM；Edge 和 Google 在桌面端与 Chrome 扩展中按句流水线播报。首段音频到达前若流式播放失败，Anda 会回退为朗读已保存的完整回复。已开始播放的内容不会自动从头重播。连续对话在等待回复和播放期间都能收音，并利用延迟对齐的多抽头自适应滤波器抑制残留回声。回声较强时建议佩戴耳机。
 

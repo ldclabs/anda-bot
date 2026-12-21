@@ -116,9 +116,11 @@ transcription:
   #   api_key: "YOUR_OPENAI_API_KEY"
   #   model: whisper-1
   #   stream_url: wss://api.openai.com/v1/realtime?intent=transcription
-  #   stream_model: gpt-4o-mini-transcribe
+  #   stream_model: gpt-live-transcribe
   #   language: en
 ```
+
+With live transcription enabled, manual recording on Desktop and Chrome stops at 120 seconds. Select **Send** to submit the recording or switch to the keyboard to discard it.
 
 With a chat model configured with `stream: true`, Anda streams sanitized spoken clauses as the model generates them across configured TTS providers: DeepSeek pre-connects over WebSocket and flushes cleanly across tool-calling steps; OpenAI and StepFun stream PCM chunks with ordered phrase prefetching; Edge and Google pipeline encoded audio segments in Desktop and Chrome. If no audio arrives, Anda falls back to reading the saved reply. Once playback starts, it never automatically replays the beginning. The microphone stays active while waiting for the reply and during playback, and Anda uses a lag-aligned multi-tap adaptive filter against scheduled playback audio to reduce residual echo. Headphones help in reflective rooms.
 

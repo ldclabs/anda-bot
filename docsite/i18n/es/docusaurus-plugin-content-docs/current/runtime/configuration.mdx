@@ -102,9 +102,11 @@ transcription:
   #   api_key: "YOUR_OPENAI_API_KEY"
   #   model: whisper-1
   #   stream_url: wss://api.openai.com/v1/realtime?intent=transcription
-  #   stream_model: gpt-4o-mini-transcribe
+  #   stream_model: gpt-live-transcribe
   #   language: es
 ```
+
+Con la transcripción en directo activada, la grabación manual en la aplicación de escritorio y en Chrome se detiene a los 120 segundos. Seleccione **Enviar** para enviarla o cambie al teclado para descartarla.
 
 Con un modelo de chat con `stream: true`, Anda transmite frases limpias a medida que se generan en cualquier proveedor TTS configurado: DeepSeek preconecta el WebSocket y cierra cada tramo en los pasos de herramientas; OpenAI y StepFun transmiten PCM con precarga ordenada; Edge y Google encadenan segmentos en escritorio y Chrome. Si aún no ha recibido audio, puede leer la respuesta guardada. La lectura nunca se reinicia automáticamente. El micrófono permanece activo mientras espera y escucha la respuesta, usando un filtro adaptativo multitoma para reducir el eco residual.
 

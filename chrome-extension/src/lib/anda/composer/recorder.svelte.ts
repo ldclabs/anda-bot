@@ -29,7 +29,7 @@ import {
   type BrowserSpeechRecognitionEvent
 } from './voice'
 
-export type VoiceStage = 'idle' | 'recording' | 'processing'
+export type VoiceStage = 'idle' | 'recording' | 'recorded' | 'processing'
 
 /**
  * The side panel's page-context capture, when the composer is wired to it.
@@ -72,6 +72,7 @@ export interface VoicePlatform {
     callbacks: {
       append: (chunks: Float32Array[]) => void
       level: (value: number) => void
+      limitReached: () => void
       failed: () => void
     }
   ): Promise<LivePcmCapture> | null
@@ -269,7 +270,7 @@ export class VoiceRecorder {
   /** Starts recording, or stops an in-progress recording and sends it. */
   async toggle(): Promise<void> {
     if (this.continuous) return this.cancel()
-    if (this.stage === 'recording') {
+    if (this.stage === 'recording' || this.stage === 'recorded') {
       await this.stop()
       return
     }
@@ -465,6 +466,69 @@ export class VoiceRecorder {
   }
 
   async #startAndaCapture(): Promise<void> {
+    // The page bridge only returns a complete file. Prefer live PCM when
+    // configured, keeping page and local file capture as fallbacks.
+    if (!this.#options.openSpeechInput || !this.#platform.startLivePcm) {
+      return this.#startFileCapture()
+    }
+    const generation = this.#generation
+    const abort = new AbortController()
+    const stream = this.#options.openSpeechInput(abort.signal, (text) => {
+      if (generation === this.#generation && !abort.signal.aborted) this.transcript = text
+    })
+    if (!stream) return this.#startFileCapture()
+
+    this.error = ''
+    this.#discardRecording = false
+
+    // cancel() must be able to close ASR while the permission prompt is open.
+    this.#livePcmAbort = abort
+    try {
+      const capture = await this.#platform.startLivePcm(abort.signal, {
+        append: (frames) => stream.append(frames),
+        level: (level) => {
+          if (generation === this.#generation) this.level = level
+        },
+        limitReached: () => {
+          this.level = 0
+          this.stage = 'recorded'
+        },
+        failed: () => {
+          if (generation !== this.#generation || abort.signal.aborted) return
+          this.#cleanup()
+          this.stage = 'idle'
+          this.level = 0
+          this.error = audioCaptureErrorMessage(getMessage('andaVoiceStartFailed'))
+        }
+      })
+      if (abort.signal.aborted) {
+        capture?.dispose()
+        return
+      }
+      if (capture) {
+        this.#livePcm = capture
+        this.#livePcmStream = stream
+        this.#audioMode = 'local'
+        this.#stopMeter?.()
+        this.#stopMeter = null
+        this.stage = 'recording'
+        return
+      }
+    } catch (error) {
+      if (abort.signal.aborted) return
+      if (isPermissionError(errorText(error))) {
+        this.#cleanup()
+        this.stage = 'idle'
+        this.error = audioCaptureErrorMessage(errorText(error))
+        return
+      }
+    }
+    abort.abort()
+    this.#livePcmAbort = null
+    await this.#startFileCapture()
+  }
+
+  async #startFileCapture(): Promise<void> {
     const generation = this.#generation
     const page = this.#options.page?.()
     if (page?.startAudio && page.stopAudio) {
@@ -510,63 +574,6 @@ export class VoiceRecorder {
     this.error = ''
     this.#discardRecording = false
     this.#audioMode = 'local'
-
-    // Prefer streaming 16 kHz PCM into live ASR during push-to-talk when
-    // available so recognition overlaps speech instead of starting on Stop.
-    if (this.#options.openSpeechInput && this.#platform.startLivePcm) {
-      const abort = new AbortController()
-      const stream = this.#options.openSpeechInput(abort.signal, (text) => {
-        if (generation === this.#generation && !abort.signal.aborted) {
-          this.transcript = text
-        }
-      })
-      if (stream) {
-        const pendingLive = this.#platform.startLivePcm(abort.signal, {
-          append: (frames) => stream.append(frames),
-          level: (level) => {
-            if (generation === this.#generation) this.level = level
-          },
-          failed: () => {
-            if (generation !== this.#generation) return
-            this.#cleanup()
-            this.stage = 'idle'
-            this.level = 0
-            this.error = audioCaptureErrorMessage(getMessage('andaVoiceStartFailed'))
-          }
-        })
-        if (pendingLive) {
-          try {
-            const capture = await pendingLive
-            if (generation !== this.#generation) {
-              abort.abort()
-              capture.dispose()
-              return
-            }
-            this.#livePcm = capture
-            this.#livePcmAbort = abort
-            this.#livePcmStream = stream
-            this.#stopMeter?.()
-            this.#stopMeter = null
-            this.stage = 'recording'
-            return
-          } catch (error) {
-            abort.abort()
-            if (generation !== this.#generation) return
-            if (isPermissionError(errorText(error))) {
-              this.#cleanup()
-              this.stage = 'idle'
-              this.error = audioCaptureErrorMessage(errorText(error))
-              return
-            }
-            // Fall through to standard MediaRecorder capture if AudioWorklet is unavailable.
-          }
-        } else {
-          abort.abort()
-        }
-      } else {
-        abort.abort()
-      }
-    }
 
     const pending = this.#platform.startRecording(this.#options.capabilities().transcription)
     if (!pending) {

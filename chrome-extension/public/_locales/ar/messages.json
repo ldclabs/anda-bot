@@ -488,6 +488,9 @@
   "voiceSpeaking": {
     "message": "جارٍ التحدث"
   },
+  "voiceRecordingLimit": {
+    "message": "بلغ التسجيل حد 120 ثانية"
+  },
   "voiceStopPlayback": {
     "message": "إيقاف التشغيل"
   },
