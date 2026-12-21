@@ -23,6 +23,12 @@ const browserSessionStorageKey = 'browserSessionId'
  */
 export const daemonStateChangedMessageType = 'anda_daemon_state_changed'
 
+/**
+ * Sent by the worker to extension pages when the daemon pushes an interim
+ * streaming ASR caption update (`voice/asr_delta`).
+ */
+export const daemonVoiceAsrDeltaMessageType = 'anda_daemon_voice_asr_delta'
+
 export const settingsKeys = [
   'baseUrl',
   'token',

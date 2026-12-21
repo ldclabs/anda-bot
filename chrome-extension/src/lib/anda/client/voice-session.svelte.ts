@@ -55,10 +55,12 @@ export class VoiceSession {
   #messenger: ExtensionMessenger
   #speech?: AbortController
   #playback?: DaemonVoiceCapabilities['voice_playback']
+  #audioContext?: AudioContext
   #replies?: PollConversation
   #turn = 0
   #liveAsr = false
   #reply?: string
+  #replyRun?: Promise<boolean>
   speaking = $state(false)
 
   capabilities = $state<VoiceCapabilities>({
@@ -129,9 +131,26 @@ export class VoiceSession {
     if (this.#liveAsr) return new LiveTranscription(this.#daemon, signal, caption)
   }
 
+  /** Pre-warms one upstream live ASR socket on the daemon when hands-free
+   * streaming transcription is available. Fire-and-forget. */
+  warmTranscription(): void {
+    if (this.#liveAsr && this.#daemon.authorized) {
+      void this.#daemon.rpc('voice/asr_warm', []).catch(() => {})
+    }
+  }
+
+  #sharedAudioContext(): AudioContext | undefined {
+    if (typeof AudioContext === 'undefined') return undefined
+    if (!this.#audioContext || this.#audioContext.state === 'closed') {
+      this.#audioContext = new AudioContext({ latencyHint: 'interactive' })
+    }
+    return this.#audioContext
+  }
+
   async prepareReply(turn: number, provider: VoiceProvider): Promise<boolean | string> {
     if (!this.isCurrent(turn)) return false
-    if (provider !== 'anda' || !this.#playback?.live || !this.#playback.pcm_rate) return true
+    if (provider !== 'anda' || !this.#playback?.live || typeof AudioContext === 'undefined')
+      return true
     const id = await this.#daemon.rpc<string>('voice/reply', []).catch(() => undefined)
     if (!this.isCurrent(turn)) {
       if (id) void this.#daemon.rpc('voice/cancel', [id]).catch(() => {})
@@ -141,10 +160,25 @@ export class VoiceSession {
     return id || true
   }
 
+  /** Begins reading a prepared live reply immediately (in parallel with
+   * `agent_run` and conversation hydration) so the first audio frame plays as
+   * soon as the model speaks. */
+  startPreparedReply(turn: number, onError: () => void): void {
+    if (!this.isCurrent(turn) || !this.#reply || this.#replyRun) return
+    const id = this.#reply
+    this.#reply = undefined
+    this.#replyRun = this.#playReply(id, onError)
+  }
+
   discardPrepared(turn: number): void {
-    if (this.isCurrent(turn) && this.#reply) {
+    if (!this.isCurrent(turn)) return
+    if (this.#reply) {
       void this.#daemon.rpc('voice/cancel', [this.#reply]).catch(() => {})
       this.#reply = undefined
+    }
+    if (this.#replyRun) {
+      this.#replyRun = undefined
+      this.#stopAudio()
     }
   }
 
@@ -154,13 +188,20 @@ export class VoiceSession {
     this.#speech = speech
     let heard = false
     try {
-      await playVoiceStream(this.#daemon, [], this.#playback!.pcm_rate, speech.signal, {
-        id,
-        started: () => {
-          heard = true
-          this.speaking = true
-        }
-      })
+      await playVoiceStream(
+        this.#daemon,
+        [],
+        this.#playback?.pcm_rate ?? null,
+        speech.signal,
+        {
+          id,
+          started: () => {
+            heard = true
+            this.speaking = true
+          }
+        },
+        this.#sharedAudioContext()
+      )
     } catch {
       if (!speech.signal.aborted && heard) onError()
       if (!heard) void this.#daemon.rpc('voice/cancel', [id]).catch(() => {})
@@ -184,7 +225,10 @@ export class VoiceSession {
     try {
       // Keep the durable reply queued until the first audio arrives. A failed
       // preview can fall back to it, but must never replay a spoken prefix.
-      if (this.#reply && (await this.#playReply(this.#reply, onError))) return
+      const liveRun =
+        this.#replyRun ?? (this.#reply ? this.#playReply(this.#reply, onError) : undefined)
+      this.#replyRun = undefined
+      if (liveRun && (await liveRun)) return
       for await (const message of poll) {
         if (!this.isCurrent(turn)) break
         if (
@@ -243,6 +287,14 @@ export class VoiceSession {
     this.#replies?.close()
     this.#replies = undefined
     this.#stopAudio()
+  }
+
+  dispose(): void {
+    this.stopSpeaking()
+    if (this.#audioContext) {
+      void this.#audioContext.close().catch(() => {})
+      this.#audioContext = undefined
+    }
   }
 
   #stopAudio(): void {
@@ -332,7 +384,14 @@ export class VoiceSession {
     }
     try {
       if (this.#playback && typeof AudioContext !== 'undefined') {
-        await playVoiceStream(this.#daemon, chunks, this.#playback.pcm_rate, signal)
+        await playVoiceStream(
+          this.#daemon,
+          chunks,
+          this.#playback.pcm_rate,
+          signal,
+          undefined,
+          this.#sharedAudioContext()
+        )
         return true
       }
       // Synthesis runs one chunk ahead of playback so speech stays continuous.

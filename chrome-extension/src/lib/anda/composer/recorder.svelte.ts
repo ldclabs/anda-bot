@@ -1,5 +1,7 @@
-import { listenContinuously } from './continuous-voice'
+import { captureLivePcm, listenContinuously, type LivePcmCapture } from './continuous-voice'
 import type { OpenSpeechInput, SpeechInput } from '../client/live-transcription'
+import { pcmFramesToWavBytes } from '../client/voice'
+import { bytesToBase64 } from '$lib/utils/base64'
 import { getMessage } from '$lib/i18n'
 import type {
   PageAudioResult,
@@ -59,6 +61,15 @@ export interface VoicePlatform {
   createSpeechRecognition(): BrowserSpeechRecognition | null
   /** null when the browser cannot record; rejects when the mic is refused. */
   startRecording(acceptedFormats: string[]): Promise<LocalRecording> | null
+  /** Optional 16 kHz mono PCM worklet capture for live streaming push-to-talk. */
+  startLivePcm?(
+    signal: AbortSignal,
+    callbacks: {
+      append: (chunks: Float32Array[]) => void
+      level: (value: number) => void
+      failed: () => void
+    }
+  ): Promise<LivePcmCapture> | null
   /** Drives `onLevel` until the returned handle is disposed. */
   meter(recording: LocalRecording | null, onLevel: (level: number) => void): () => void
   /** Encodes recorded audio for the daemon. */
@@ -75,6 +86,7 @@ export interface VoiceRecorderOptions {
   send(input: VoiceRecordingInput): Promise<void>
   interrupt?: () => void
   openSpeechInput?: OpenSpeechInput
+  warmSpeechInput?: () => void
   page?: () => PageCaptureBridge
   platform?: VoicePlatform
 }
@@ -119,6 +131,9 @@ export class VoiceRecorder {
   #discardRecognition = false
 
   #recording: LocalRecording | null = null
+  #livePcm: LivePcmCapture | null = null
+  #livePcmAbort: AbortController | null = null
+  #livePcmStream: SpeechInput | null = null
   #audioMode: 'local' | 'page' | null = null
   #discardRecording = false
   #stopMeter: (() => void) | null = null
@@ -156,16 +171,36 @@ export class VoiceRecorder {
       )
     }
     let stream: SpeechInput | undefined
+    let streamAbort: AbortController | undefined
     let attempted = false
+    const openUtteranceStream = () => {
+      if (attempted || listener.signal.aborted) return
+      attempted = true
+      streamAbort = new AbortController()
+      const abortOnEnd = () => streamAbort?.abort()
+      listener.signal.addEventListener('abort', abortOnEnd, { once: true })
+      stream = this.#options.openSpeechInput?.(streamAbort.signal, (text) => {
+        if (!listener.signal.aborted && !streamAbort?.signal.aborted) this.transcript = text
+      })
+    }
+    const discardUtteranceStream = () => {
+      streamAbort?.abort()
+      streamAbort = undefined
+      stream = undefined
+      attempted = false
+      if (!listener.signal.aborted) this.transcript = ''
+    }
     const submit = async (encodeWav: () => string) => {
       this.stage = 'processing'
       const transcript = await stream?.commit().catch(() => undefined)
+      streamAbort = undefined
       stream = undefined
       attempted = false
       if (listener.signal.aborted) return
       this.transcript = ''
       if (transcript === '') {
         this.stage = 'recording'
+        this.#options.warmSpeechInput?.()
         return
       }
       await this.#deliver({
@@ -180,24 +215,23 @@ export class VoiceRecorder {
             }),
         ttsEnabled: this.#options.ttsEnabled()
       })
+      if (!listener.signal.aborted) this.#options.warmSpeechInput?.()
     }
     try {
       await listenContinuously(listener.signal, {
         ready: () => {
           this.stage = 'recording'
+          this.#options.warmSpeechInput?.()
         },
         start: () => this.#options.interrupt?.(),
+        prepare: openUtteranceStream,
+        discard: discardUtteranceStream,
         level: (level) => {
           this.level = level
         },
         busy: () => this.stage === 'processing',
         append: (frames) => {
-          if (!attempted) {
-            attempted = true
-            stream = this.#options.openSpeechInput?.(listener.signal, (text) => {
-              if (!listener.signal.aborted) this.transcript = text
-            })
-          }
+          openUtteranceStream()
           stream?.append(frames)
         },
         utterance: (encodeWav) => void submit(encodeWav).catch(failed),
@@ -272,6 +306,17 @@ export class VoiceRecorder {
       this.#stopRequested = true
       this.stage = 'processing'
       this.#speechRecognition.stop()
+      return
+    }
+    if (this.#livePcm) {
+      this.stage = 'processing'
+      const capture = this.#livePcm
+      const stream = this.#livePcmStream
+      const abort = this.#livePcmAbort
+      this.#livePcm = null
+      this.#livePcmStream = null
+      this.#livePcmAbort = null
+      await this.#finishLivePcm(capture, stream, abort)
       return
     }
     if (this.#recording) {
@@ -439,15 +484,73 @@ export class VoiceRecorder {
 
   async #startLocalAudio(): Promise<void> {
     const generation = this.#generation
+    this.error = ''
+    this.#discardRecording = false
+    this.#audioMode = 'local'
+
+    // Prefer streaming 16 kHz PCM into live ASR during push-to-talk when
+    // available so recognition overlaps speech instead of starting on Stop.
+    if (this.#options.openSpeechInput && this.#platform.startLivePcm) {
+      const abort = new AbortController()
+      const stream = this.#options.openSpeechInput(abort.signal, (text) => {
+        if (generation === this.#generation && !abort.signal.aborted) {
+          this.transcript = text
+        }
+      })
+      if (stream) {
+        const pendingLive = this.#platform.startLivePcm(abort.signal, {
+          append: (frames) => stream.append(frames),
+          level: (level) => {
+            if (generation === this.#generation) this.level = level
+          },
+          failed: () => {
+            if (generation !== this.#generation) return
+            this.#cleanup()
+            this.stage = 'idle'
+            this.level = 0
+            this.error = audioCaptureErrorMessage(getMessage('andaVoiceStartFailed'))
+          }
+        })
+        if (pendingLive) {
+          try {
+            const capture = await pendingLive
+            if (generation !== this.#generation) {
+              abort.abort()
+              capture.dispose()
+              return
+            }
+            this.#livePcm = capture
+            this.#livePcmAbort = abort
+            this.#livePcmStream = stream
+            this.#stopMeter?.()
+            this.#stopMeter = null
+            this.stage = 'recording'
+            return
+          } catch (error) {
+            abort.abort()
+            if (generation !== this.#generation) return
+            if (isPermissionError(errorText(error))) {
+              this.#cleanup()
+              this.stage = 'idle'
+              this.error = audioCaptureErrorMessage(errorText(error))
+              return
+            }
+            // Fall through to standard MediaRecorder capture if AudioWorklet is unavailable.
+          }
+        } else {
+          abort.abort()
+        }
+      } else {
+        abort.abort()
+      }
+    }
+
     const pending = this.#platform.startRecording(this.#options.capabilities().transcription)
     if (!pending) {
       this.error =
         getMessage('voiceInputUnavailable') || 'Voice input is unavailable in this browser.'
       return
     }
-    this.error = ''
-    this.#discardRecording = false
-    this.#audioMode = 'local'
     try {
       const recording = await pending
       if (generation !== this.#generation) {
@@ -617,6 +720,63 @@ export class VoiceRecorder {
     })
   }
 
+  async #finishLivePcm(
+    capture: LivePcmCapture,
+    stream: SpeechInput | null,
+    abort: AbortController | null
+  ): Promise<void> {
+    const generation = this.#generation
+    let frames: Float32Array[] = []
+    try {
+      frames = capture.stop()
+    } finally {
+      if (generation === this.#generation) {
+        this.#cleanup()
+        this.level = 0
+      }
+    }
+    if (generation !== this.#generation) {
+      abort?.abort()
+      return
+    }
+    if (this.#discardRecording) {
+      this.#discardRecording = false
+      abort?.abort()
+      this.stage = 'idle'
+      return
+    }
+    const transcript = await stream?.commit().catch(() => undefined)
+    if (generation !== this.#generation) return
+    if (transcript === '') {
+      this.error = getMessage('voiceNoSpeech') || 'No speech was recognized.'
+      this.stage = 'idle'
+      return
+    }
+    if (transcript) {
+      this.transcript = transcript
+      await this.#deliver({
+        voiceProvider: 'anda',
+        transcript,
+        ttsEnabled: this.#options.ttsEnabled()
+      })
+      return
+    }
+    if (!frames.length) {
+      this.error = getMessage('noVoiceCaptured')
+      this.stage = 'idle'
+      return
+    }
+    const wavBytes = pcmFramesToWavBytes(frames, 16_000)
+    await this.#deliver({
+      voiceProvider: 'anda',
+      audioBase64: bytesToBase64(wavBytes),
+      fileName: this.#audioFileName('audio/wav'),
+      mimeType: 'audio/wav',
+      size: wavBytes.byteLength,
+      ttsEnabled: this.#options.ttsEnabled()
+    })
+  }
+
   async #finishLocalRecording(recording: LocalRecording): Promise<void> {
     const generation = this.#generation
     let blob: Blob | null = null
@@ -698,6 +858,11 @@ export class VoiceRecorder {
   #cleanup(): void {
     this.#stopMeter?.()
     this.#stopMeter = null
+    this.#livePcmAbort?.abort()
+    this.#livePcmAbort = null
+    this.#livePcm?.dispose()
+    this.#livePcm = null
+    this.#livePcmStream = null
     this.#recording?.dispose()
     this.#recording = null
     this.#audioMode = null
@@ -763,6 +928,17 @@ export function browserVoicePlatform(): VoicePlatform {
           throw error
         }
       })()
+    },
+
+    startLivePcm(signal, callbacks) {
+      if (
+        !navigator.mediaDevices?.getUserMedia ||
+        typeof AudioContext === 'undefined' ||
+        typeof AudioWorkletNode === 'undefined'
+      ) {
+        return null
+      }
+      return captureLivePcm(signal, callbacks)
     },
 
     toBase64: (blob) => blobToBase64(blob),

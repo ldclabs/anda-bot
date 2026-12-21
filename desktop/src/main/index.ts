@@ -762,6 +762,7 @@ async function setup(): Promise<void> {
   void persistUiLanguage(store.state.preferences.language).catch(() => {})
   nativeTheme.themeSource = store.state.preferences.theme
   daemon.on('state', (value) => emit({ type: 'state', value }))
+  daemon.on('voice-asr-delta', (value) => emit({ type: 'voice-asr-delta', value }))
   daemon.on('submissions', (value) => emit({ type: 'submissions', value }))
   const workbenchWorkspace = (path: string) => authorizeWorkspace(path, store.state.preferences)
   git = new GitService(join(app.getPath('userData'), 'workbench'), workbenchWorkspace)

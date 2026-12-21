@@ -438,3 +438,84 @@ describe('VoiceRecorder.selectProvider', () => {
     expect(recorder.error).toBe('')
   })
 })
+
+describe('VoiceRecorder live push-to-talk streaming', () => {
+  it('streams PCM during push-to-talk, shows live captions, and commits without WAV upload', async () => {
+    const append = vi.fn()
+    const commit = vi.fn(async () => '实时转写完成')
+    let onCaption: ((text: string) => void) | undefined
+    let pushFrames: ((chunks: Float32Array[]) => void) | undefined
+    const sent: VoiceRecordingInput[] = []
+    const recorder = new VoiceRecorder({
+      capabilities: () => ({ transcription: ['wav'], daemonTts: [], chromeTts: false }),
+      ttsEnabled: () => true,
+      send: async (input) => {
+        sent.push(input)
+      },
+      openSpeechInput: (_signal, caption) => {
+        onCaption = caption
+        return { append, commit }
+      },
+      platform: createPlatform({
+        startLivePcm: async (_signal, callbacks) => {
+          pushFrames = callbacks.append
+          return {
+            stop: () => [new Float32Array(320).fill(0.2)],
+            dispose: vi.fn()
+          }
+        }
+      })
+    })
+
+    await recorder.start()
+    expect(recorder.stage).toBe('recording')
+    pushFrames?.([new Float32Array(320).fill(0.1)])
+    expect(append).toHaveBeenCalledOnce()
+    onCaption?.('实时转写')
+    expect(recorder.transcript).toBe('实时转写')
+
+    await recorder.stop()
+    expect(commit).toHaveBeenCalledOnce()
+    expect(sent).toEqual([
+      {
+        voiceProvider: 'anda',
+        transcript: '实时转写完成',
+        ttsEnabled: true
+      }
+    ])
+    expect(recorder.stage).toBe('idle')
+  })
+
+  it('falls back to local 16 kHz mono WAV when live push-to-talk commit returns undefined', async () => {
+    const sent: VoiceRecordingInput[] = []
+    const recorder = new VoiceRecorder({
+      capabilities: () => ({ transcription: ['wav'], daemonTts: [], chromeTts: false }),
+      ttsEnabled: () => false,
+      send: async (input) => {
+        sent.push(input)
+      },
+      openSpeechInput: () => ({
+        append: vi.fn(),
+        commit: vi.fn(async () => undefined)
+      }),
+      platform: createPlatform({
+        startLivePcm: async () => ({
+          stop: () => [new Float32Array(320).fill(0.25)],
+          dispose: vi.fn()
+        })
+      })
+    })
+
+    await recorder.start()
+    await recorder.stop()
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toMatchObject({
+      voiceProvider: 'anda',
+      mimeType: 'audio/wav',
+      fileName: 'chrome_voice_1700000000000.wav',
+      size: 44 + 320 * 2,
+      ttsEnabled: false
+    })
+    expect(sent[0].audioBase64?.length).toBeGreaterThan(0)
+  })
+})

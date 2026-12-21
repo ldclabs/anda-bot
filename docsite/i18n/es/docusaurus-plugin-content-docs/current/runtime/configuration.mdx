@@ -100,7 +100,7 @@ transcription:
     stream_url: wss://api.stepfun.com/v1/realtime/asr/stream
 ```
 
-Con DeepSeek TTS y un modelo de chat con `stream: true`, Anda envía el texto visible por WebSocket durante la generación. Si aún no ha recibido audio, puede leer la respuesta por HTTP. La lectura nunca se reinicia automáticamente. El micrófono permanece activo mientras espera y escucha la respuesta. Anda utiliza la salida PCM para reducir el eco.
+Con un modelo de chat con `stream: true`, Anda transmite frases limpias a medida que se generan en cualquier proveedor TTS configurado: DeepSeek preconecta el WebSocket y cierra cada tramo en los pasos de herramientas; OpenAI y StepFun transmiten PCM con precarga ordenada; Edge y Google encadenan segmentos en escritorio y Chrome. Si aún no ha recibido audio, puede leer la respuesta guardada. La lectura nunca se reinicia automáticamente. El micrófono permanece activo mientras espera y escucha la respuesta, y el audio reproducido reduce el eco residual.
 
 ### DeepSeek
 

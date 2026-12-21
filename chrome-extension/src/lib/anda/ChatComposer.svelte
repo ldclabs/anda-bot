@@ -131,6 +131,7 @@
     onVoiceSend,
     onVoiceInterrupt,
     openSpeechInput,
+    warmSpeechInput,
     voiceSpeaking = false,
     voiceSource,
     onBrowserSpeechStart,
@@ -183,6 +184,7 @@
     onStop?: () => Promise<void> | void
     onVoiceInterrupt?: () => void
     openSpeechInput?: OpenSpeechInput
+    warmSpeechInput?: () => void
     voiceSpeaking?: boolean
     voiceSource?: string
     onVoiceSend?: (payload: ComposerVoicePayload) => Promise<void> | void
@@ -240,6 +242,7 @@
     ttsEnabled: () => ttsEnabled,
     interrupt: () => onVoiceInterrupt?.(),
     openSpeechInput: (signal, caption) => openSpeechInput?.(signal, caption),
+    warmSpeechInput: () => warmSpeechInput?.(),
     send: async (input) => {
       await onVoiceSend?.(input)
     },

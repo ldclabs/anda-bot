@@ -150,3 +150,65 @@ it('splits PCM batches above the 32 KB RPC limit into ordered chunks', async () 
   expect(appends[0][1][1].length).toBeLessThanOrEqual(42668)
   expect(appends[1][1][1].length).toBeLessThanOrEqual(42668)
 })
+
+it('pipelines up to 3 appends and applies asynchronous voice/asr_delta captions', async () => {
+  let pushDelta: ((id: string, text: string) => void) | undefined
+  const pendingAppends: Array<() => void> = []
+  const rpc = vi.fn((method: string) => {
+    if (method === 'voice/asr_open') return Promise.resolve('live-1')
+    if (method === 'voice/asr_append') {
+      return new Promise<string>((resolve) => {
+        pendingAppends.push(() => resolve('stale-rpc-caption'))
+      })
+    }
+    if (method === 'voice/asr_commit') return Promise.resolve('最终文本')
+    return Promise.resolve(true)
+  })
+  const caption = vi.fn()
+  const stream = new LiveTranscription(
+    {
+      rpc,
+      onVoiceAsrDelta: (listener: (id: string, text: string) => void) => {
+        pushDelta = listener
+        return () => {
+          pushDelta = undefined
+        }
+      }
+    } as unknown as DaemonApi,
+    new AbortController().signal,
+    caption
+  )
+
+  for (let i = 0; i < 4; i++) stream.append([new Float32Array([0.1, 0.2])])
+  await vi.waitFor(() => expect(pendingAppends).toHaveLength(3))
+  // 4th chunk stays queued while 3 are in flight.
+  expect(rpc.mock.calls.filter(([m]) => m === 'voice/asr_append')).toHaveLength(3)
+
+  pushDelta?.('other', 'ignored')
+  pushDelta?.('live-1', '实时推送')
+  expect(caption).toHaveBeenCalledExactlyOnceWith('实时推送')
+
+  // Resolving older appends must not overwrite the newer pushed caption, and
+  // releases the 4th chunk immediately.
+  pendingAppends.shift()?.()
+  await vi.waitFor(() => expect(rpc.mock.calls.filter(([m]) => m === 'voice/asr_append')).toHaveLength(4))
+  while (pendingAppends.length) pendingAppends.shift()?.()
+
+  expect(await stream.commit()).toBe('最终文本')
+  expect(caption).toHaveBeenCalledTimes(1)
+  expect(pushDelta).toBeUndefined()
+})
+
+it('pre-opens live ASR at 40 ms and discards speculative opens on brief noises', () => {
+  const prepare = vi.fn()
+  const discard = vi.fn()
+  const detector = new VoiceDetector(() => {}, undefined, prepare, discard)
+  const push = (level: number) => detector.push(new Float32Array(320).fill(level), level)
+  push(0.2)
+  expect(prepare).not.toHaveBeenCalled()
+  push(0.2)
+  expect(prepare).toHaveBeenCalledOnce()
+  // Drops back to silence before confirming speech: cancel speculative open.
+  push(0)
+  expect(discard).toHaveBeenCalledOnce()
+})

@@ -845,6 +845,7 @@
         voiceSource={andaClient.activeSource || undefined}
         onVoiceInterrupt={() => andaClient.voice.stopSpeaking()}
         openSpeechInput={(signal, caption) => andaClient.voice.openTranscription(signal, caption)}
+        warmSpeechInput={() => andaClient.voice.warmTranscription()}
         approvalMode={andaClient.settings.approvalMode || 'on_risk'}
         onApprovalModeChange={(mode) => andaClient.saveApprovalMode(mode)}
         memoryMode={andaClient.activeChannel?.memoryMode}

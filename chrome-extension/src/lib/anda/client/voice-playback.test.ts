@@ -162,3 +162,44 @@ it('reads a live id before the durable reply and does not replay after a partial
   }
   expect(audio.starts).toHaveLength(1)
 })
+
+it('streams live encoded segments when pcm_rate is null and starts reading in parallel with submission', async () => {
+  const audio = speaker()
+  const { VoiceSession } = await import('./voice-session.svelte')
+  const { PollConversation } = await import('./poll-conversation')
+  const caps = {
+    tts: ['mp3'],
+    voice_playback: { live: true, pcm_rate: null, max_text_length: 4096 }
+  }
+  const firstFrame = Promise.withResolvers<string | null>()
+  const rpc = vi
+    .fn()
+    .mockResolvedValueOnce(caps)
+    .mockResolvedValueOnce('live-mp3')
+    .mockReturnValueOnce(firstFrame.promise)
+    .mockResolvedValueOnce('AAA=')
+    .mockResolvedValueOnce(null)
+  const session = new VoiceSession({ authorized: true, rpc } as unknown as DaemonApi, {
+    send: vi.fn().mockResolvedValue({})
+  })
+  await session.refreshCapabilities()
+  const turn = session.beginTurn()
+  expect(await session.prepareReply(turn, 'anda')).toBe('live-mp3')
+  const error = vi.fn()
+  // Start reading immediately before followReplies / conversation hydration.
+  session.startPreparedReply(turn, error)
+  await vi.waitFor(() => expect(rpc).toHaveBeenCalledWith('voice/read', ['live-mp3']))
+
+  const poll = new PollConversation()
+  poll.finish()
+  const follow = session.followReplies(poll, turn, 'anda', error)
+  firstFrame.resolve('AAA=')
+  await vi.waitFor(() => expect(audio.starts).toHaveLength(2))
+  audio.nodes.forEach((node) => node.onended?.())
+  await follow
+  expect(error).not.toHaveBeenCalled()
+  // Shared AudioContext stays open across turns until dispose().
+  expect(audio.close).not.toHaveBeenCalled()
+  session.dispose()
+  expect(audio.close).toHaveBeenCalledOnce()
+})

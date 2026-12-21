@@ -17,7 +17,12 @@ use tokio_util::task::AbortOnDropHandle;
 #[derive(Default)]
 pub(super) struct Playback {
     segments: Mutex<HashMap<String, Segment>>,
-    utterances: Mutex<HashMap<String, crate::transcription::Utterance>>,
+    utterances: Mutex<HashMap<String, LiveUtterance>>,
+}
+
+struct LiveUtterance {
+    utterance: crate::transcription::Utterance,
+    _caption_task: AbortOnDropHandle<()>,
 }
 
 struct Segment {
@@ -70,7 +75,7 @@ pub(super) async fn dispatch(
             if segments.len() >= 4 {
                 return Err("Too many simultaneous voice segments".into());
             }
-            let (tx, rx) = mpsc::channel(4);
+            let (tx, rx) = mpsc::channel(8);
             let id = Xid::new().to_string();
             let reply = if live {
                 if !tts.supports_live() {
@@ -153,31 +158,70 @@ async fn recognition(
     params: Value,
 ) -> Result<Value, String> {
     let sessions = &connection.playback.utterances;
+    let live_asr = || {
+        connection
+            .state
+            .voice_capabilities
+            .live_asr
+            .as_ref()
+            .filter(|_| {
+                !connection
+                    .engine
+                    .tools(Some(&[super::TranscriptionManager::NAME.to_owned()]))
+                    .is_empty()
+            })
+            .ok_or_else(|| "Live transcription unavailable".to_string())
+    };
     match method {
+        "voice/asr_warm" => {
+            if params != json!([]) {
+                return Err("Unexpected ASR parameters".into());
+            }
+            let live = live_asr()?;
+            live.warm();
+            Ok(json!(true))
+        }
         "voice/asr_open" => {
             if params != json!([]) {
                 return Err("Unexpected ASR parameters".into());
             }
-            let live = connection
-                .state
-                .voice_capabilities
-                .live_asr
-                .as_ref()
-                .filter(|_| {
-                    !connection
-                        .engine
-                        .tools(Some(&[super::TranscriptionManager::NAME.to_owned()]))
-                        .is_empty()
-                })
-                .ok_or("Live transcription unavailable")?;
+            let live = live_asr()?;
             let permit = connection.state.admission.enter().map_err(str::to_string)?;
             let mut sessions = sessions.lock();
-            sessions.retain(|_, s| !s.finished());
+            sessions.retain(|_, s| !s.utterance.finished());
             if sessions.len() >= 2 {
                 return Err("Too many live utterances".into());
             }
             let id = Xid::new().to_string();
-            sessions.insert(id.clone(), live.start(Some(permit)));
+            let utterance = live.start(Some(permit));
+            let mut partial = utterance.subscribe_partial();
+            let writer = connection.writer.clone();
+            let push_id = id.clone();
+            let caption_task = AbortOnDropHandle::new(tokio::spawn(async move {
+                while partial.changed().await.is_ok() {
+                    let text = partial.borrow_and_update().clone();
+                    let payload = json!({
+                        "jsonrpc": "2.0",
+                        "method": "voice/asr_delta",
+                        "params": { "id": push_id, "text": text },
+                    })
+                    .to_string();
+                    if writer.try_send(payload).is_err() {
+                        // Drop only if the channel closed; a full buffer skips
+                        // one interim caption and delivers the next revision.
+                        if writer.is_closed() {
+                            break;
+                        }
+                    }
+                }
+            }));
+            sessions.insert(
+                id.clone(),
+                LiveUtterance {
+                    utterance,
+                    _caption_task: caption_task,
+                },
+            );
             Ok(json!(id))
         }
         "voice/asr_append" => {
@@ -188,7 +232,7 @@ async fn recognition(
             let bytes = STANDARD.decode(data).map_err(|_| "Invalid PCM encoding")?;
             let mut sessions = sessions.lock();
             let session = sessions.get_mut(&id).ok_or("Unknown utterance")?;
-            let text = session.append(bytes).map_err(|e| e.to_string())?;
+            let text = session.utterance.append(bytes).map_err(|e| e.to_string())?;
             Ok(json!(text))
         }
         _ => {
@@ -199,6 +243,7 @@ async fn recognition(
             }
             let text = session
                 .ok_or("Unknown utterance")?
+                .utterance
                 .commit()
                 .await
                 .map_err(|e| e.to_string())?;

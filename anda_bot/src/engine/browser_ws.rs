@@ -535,8 +535,8 @@ async fn dispatch_browser_ws_request(
             boxed(run_agent(connection, input)).await
         }
         "tool_call" => boxed(handle_tool_call(params, connection)).await,
-        "voice/open" | "voice/reply" | "voice/read" | "voice/cancel" | "voice/asr_open"
-        | "voice/asr_append" | "voice/asr_commit" | "voice/asr_cancel" => {
+        "voice/open" | "voice/reply" | "voice/read" | "voice/cancel" | "voice/asr_warm"
+        | "voice/asr_open" | "voice/asr_append" | "voice/asr_commit" | "voice/asr_cancel" => {
             boxed(voice::dispatch(connection, method, params)).await
         }
         "set_approval_mode" => {
@@ -1334,11 +1334,17 @@ mod tests {
             .unwrap()
             .unwrap();
         let samples = STANDARD.decode(frame.as_str().unwrap()).unwrap();
-        assert_eq!(samples.len(), 5760);
+        // First HTTP PCM frame emits at 60 ms (2880 bytes at 24 kHz) for faster TTFA.
+        assert_eq!(samples.len(), 2880);
         assert_eq!(samples[0], 1);
-        assert_eq!(samples[5759], 2);
+        assert_eq!(samples[2879], 2);
         release.notify_one();
-        assert_eq!(read(&id).await.unwrap(), json!(STANDARD.encode([3, 3])));
+        let tail = STANDARD
+            .decode(read(&id).await.unwrap().as_str().unwrap())
+            .unwrap();
+        assert_eq!(tail.len(), 2882);
+        assert_eq!(&tail[..2880], &[2; 2880][..]);
+        assert_eq!(&tail[2880..], &[3, 3]);
         assert_eq!(read(&id).await.unwrap(), Value::Null);
         assert!(read(&id).await.is_err());
         let id = open("interrupt me").await;
@@ -1357,6 +1363,132 @@ mod tests {
         );
         let invalid = open(&"x".repeat(21)).await;
         assert!(read(&invalid).await.unwrap_err().contains("too long"));
+    }
+
+    #[tokio::test]
+    async fn voice_asr_pushes_async_delta_notifications_and_supports_warm() {
+        use crate::config::{StepFunSttConfig, TranscriptionConfig};
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = TranscriptionConfig {
+            enabled: true,
+            default_provider: "stepfun".into(),
+            stepfun: Some(StepFunSttConfig {
+                api_key: "mock".into(),
+                stream_url: Some(format!("ws://{}/asr", listener.local_addr().unwrap())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let transcription = Arc::new(
+            TranscriptionManager::new(&cfg, crate::util::http_client::new_reqwest_client())
+                .unwrap()
+                .unwrap(),
+        );
+        let live_asr = transcription.live.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, _, key) = build_ws_state_with_voice(dir.path().into(), None).await;
+        // Register the transcription tool on the engine and expose live_asr.
+        let engine_builder = Engine::builder()
+            .with_info(AgentInfo {
+                handle: "e".to_string(),
+                name: "E".to_string(),
+                description: "test".to_string(),
+                endpoint: "https://example.com/engine".to_string(),
+                ..Default::default()
+            })
+            .with_management(Arc::new(BaseManagement {
+                controller: Principal::management_canister(),
+                managers: BTreeSet::new(),
+                visibility: Visibility::Public,
+            }))
+            .with_model(Model::mock_implemented())
+            .register_tool(transcription.clone())
+            .unwrap()
+            .register_agent(Arc::new(EchoAgent), None)
+            .unwrap();
+        let engine = Arc::new(
+            engine_builder
+                .build("echo_agent".to_string())
+                .await
+                .unwrap(),
+        );
+        let id = engine.id();
+        state.app = AppState {
+            engines: Arc::new(BTreeMap::from([(id, engine)])),
+            default_engine: id,
+            start_time_ms: 0,
+            extra_info: Arc::new(BTreeMap::new()),
+            ed25519_pubkeys: Arc::new(vec![key.pubkey().into()]),
+        };
+        state.voice_capabilities.transcription = transcription.supported_audio_formats();
+        state.voice_capabilities.live_asr = live_asr;
+
+        let (ws, mut frames, _) = connect(&state, key.id());
+        assert_eq!(capabilities(&ws)["voice_asr"], json!(true));
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let msg: Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(msg["type"], "session.update");
+            socket
+                .send(Message::text(r#"{"type":"session.updated"}"#))
+                .await
+                .unwrap();
+            let msg: Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(msg["type"], "input_audio_buffer.append");
+            socket
+                .send(Message::text(
+                    r#"{"type":"conversation.item.input_audio_transcription.delta","text":"你","stash":"好"}"#,
+                ))
+                .await
+                .unwrap();
+            let msg: Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(msg["type"], "input_audio_buffer.commit");
+            socket
+                .send(Message::text(
+                    r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"你好！"}"#,
+                ))
+                .await
+                .unwrap();
+        });
+
+        assert_eq!(
+            voice::dispatch(&ws, "voice/asr_warm", json!([]))
+                .await
+                .unwrap(),
+            json!(true)
+        );
+        let asr_id = voice::dispatch(&ws, "voice/asr_open", json!([]))
+            .await
+            .unwrap();
+        voice::dispatch(&ws, "voice/asr_append", json!([asr_id, "AQI="]))
+            .await
+            .unwrap();
+        let pushed = tokio::time::timeout(Duration::from_secs(3), frames.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let pushed: Value = serde_json::from_str(&pushed).unwrap();
+        assert_eq!(pushed["method"], "voice/asr_delta");
+        assert_eq!(pushed["params"]["id"], asr_id);
+        assert_eq!(pushed["params"]["text"], "你好");
+        assert_eq!(
+            voice::dispatch(&ws, "voice/asr_commit", json!([asr_id]))
+                .await
+                .unwrap(),
+            json!("你好！")
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]

@@ -3,16 +3,21 @@ import type { DaemonApi } from './daemon'
 import { playVoiceTtsPipeline } from './voice'
 import { voiceEcho } from './voice-echo'
 
-/** Pull only as playback advances. The server keeps four frames in flight.
- * An abort during open must also retire the id that arrives afterwards. */
+/** Pull only as playback advances. An abort during open must also retire the id
+ * that arrives afterwards. */
 async function readSegment(
   daemon: DaemonApi,
-  text: string | { id: string },
+  text: string | { id: string } | Promise<string>,
   signal: AbortSignal,
   consume: (bytes: Uint8Array<ArrayBuffer>) => Promise<void>
 ): Promise<void> {
   signal.throwIfAborted()
-  const id = typeof text === 'string' ? await daemon.rpc<string>('voice/open', [text]) : text.id
+  const id =
+    typeof text === 'string'
+      ? await daemon.rpc<string>('voice/open', [text])
+      : text instanceof Promise
+        ? await text
+        : text.id
   let closed = false
   const cancel = () => {
     if (closed) return
@@ -37,6 +42,46 @@ async function readSegment(
   }
 }
 
+function openPrefetchedSegment(
+  daemon: DaemonApi,
+  text: string,
+  signal: AbortSignal
+): { id: Promise<string>; abandon: () => void } {
+  let claimed = false
+  let resolvedId: string | undefined
+  const cancel = () => {
+    if (claimed || !resolvedId) return
+    const id = resolvedId
+    resolvedId = undefined
+    void daemon.rpc('voice/cancel', [id]).catch(() => {})
+  }
+  signal.addEventListener('abort', cancel, { once: true })
+  const id = daemon.rpc<string>('voice/open', [text]).then((opened) => {
+    if (signal.aborted || claimed) {
+      if (signal.aborted) void daemon.rpc('voice/cancel', [opened]).catch(() => {})
+      return opened
+    }
+    resolvedId = opened
+    return opened
+  })
+  id.catch(() => undefined)
+  return {
+    id: id.then((opened) => {
+      claimed = true
+      resolvedId = undefined
+      signal.removeEventListener('abort', cancel)
+      return opened
+    }),
+    abandon: () => {
+      signal.removeEventListener('abort', cancel)
+      cancel()
+      void id.then((opened) => {
+        if (!claimed) void daemon.rpc('voice/cancel', [opened]).catch(() => {})
+      }).catch(() => {})
+    }
+  }
+}
+
 function decodePcm(
   context: AudioContext,
   bytes: Uint8Array<ArrayBuffer>,
@@ -57,10 +102,12 @@ export async function playVoiceStream(
   chunks: string[],
   pcmRate: number | null,
   signal: AbortSignal,
-  reply?: { id: string; started(): void }
+  reply?: { id: string; started(): void },
+  sharedContext?: AudioContext
 ): Promise<void> {
   signal.throwIfAborted()
-  const context = new AudioContext({ latencyHint: 'interactive' })
+  const ownsContext = !sharedContext
+  const context = sharedContext ?? new AudioContext({ latencyHint: 'interactive' })
   const pending = new Map<AudioBufferSourceNode, () => void>()
   let end = 0
   let drained = Promise.resolve()
@@ -70,7 +117,7 @@ export async function playVoiceStream(
       node.stop()
       finish()
     }
-    void context.close().catch(() => {})
+    if (ownsContext) void context.close().catch(() => {})
   }
   signal.addEventListener('abort', stop, { once: true })
   const schedule = (buffer: AudioBuffer) => {
@@ -90,7 +137,7 @@ export async function playVoiceStream(
       source.onended = finish
     })
     source.start(start)
-    if (pcmRate && buffer.sampleRate) {
+    if (buffer.sampleRate && typeof buffer.getChannelData === 'function') {
       voiceEcho.schedule(
         buffer.getChannelData(0),
         buffer.sampleRate,
@@ -107,13 +154,39 @@ export async function playVoiceStream(
   }
   try {
     await context.resume()
-    if (pcmRate) {
-      for (const text of reply ? [reply] : chunks) {
-        await readSegment(daemon, text, signal, async (frame) => {
-          schedule(decodePcm(context, frame, pcmRate))
-          reply?.started()
-          await throttle()
-        })
+    if (reply) {
+      await readSegment(daemon, reply, signal, async (bytes) => {
+        const buffer = pcmRate
+          ? decodePcm(context, bytes, pcmRate)
+          : await context.decodeAudioData(
+              bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+                ? bytes.buffer
+                : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+            )
+        schedule(buffer)
+        reply.started()
+        await throttle()
+      })
+    } else if (pcmRate) {
+      let prefetched: { id: Promise<string>; abandon: () => void } | undefined
+      try {
+        for (let index = 0; index < chunks.length; index++) {
+          const source = prefetched ? prefetched.id : chunks[index]
+          prefetched = undefined
+          const nextChunk = chunks[index + 1]
+          await readSegment(daemon, source, signal, async (frame) => {
+            schedule(decodePcm(context, frame, pcmRate))
+            // Once enough audio is buffered (>= 350 ms), start opening the next
+            // chunk so its synthesis overlaps playback without premature work
+            // on an interrupted first frame.
+            if (nextChunk && !prefetched && end - context.currentTime >= 0.35) {
+              prefetched = openPrefetchedSegment(daemon, nextChunk, signal)
+            }
+            await throttle()
+          })
+        }
+      } finally {
+        prefetched?.abandon()
       }
     } else {
       await playVoiceTtsPipeline(

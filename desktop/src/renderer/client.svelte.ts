@@ -115,6 +115,7 @@ export class DesktopClient extends EventTarget implements DaemonApi {
   private eventRevision = 0
   private eventRefresh?: ReturnType<typeof setTimeout>
   private unsubscribe?: () => void
+  private asrDeltaListeners = new Set<(id: string, text: string) => void>()
   private prefWrites: Promise<unknown> = Promise.resolve()
   private seenStatuses = new Map<string, string>()
   private receiptRecovery: Promise<void> = Promise.resolve()
@@ -288,6 +289,11 @@ export class DesktopClient extends EventTarget implements DaemonApi {
             .then(() => this.activeChannel?.syncChangedState())
             .catch((error) => this.fail(error))
         }, 80)
+      } else if (event.type === 'voice-asr-delta') {
+        const delta = event.value as { id?: unknown; text?: unknown } | undefined
+        if (typeof delta?.id === 'string' && typeof delta?.text === 'string') {
+          for (const listener of this.asrDeltaListeners) listener(delta.id, delta.text)
+        }
       } else if (event.type === 'submissions') {
         this.pending = event.value as PendingSubmission[]
         if (this.ready) void this.restoreReceipts()
@@ -576,33 +582,39 @@ export class DesktopClient extends EventTarget implements DaemonApi {
     signal?: AbortSignal
   ): Promise<void> {
     if (!channel || !this.authorized) throw new Error('Connect to the local daemon before sending')
-    if (!this.preferences.chats.some((c) => c.source === channel.source)) {
-      await this.savePreferences({
-        chats: [
-          ...this.preferences.chats,
-          {
-            source: channel.source,
-            title: prompt.replace(/^\/new\s+/, '').slice(0, 70) || 'New chat',
-            workspace,
-            updatedAt: Date.now(),
-            readAt: Date.now()
-          }
-        ],
-        ...(channel === this.activeChannel ? { activeSource: channel.source } : {})
-      })
-    }
     const ownsSending =
       channel === this.activeChannel && !this.sending && parsePromptCommand(prompt)?.kind !== 'side'
     if (ownsSending) this.sending = true
     const turn = voiceTurn ?? (speak ? this.voice.beginTurn() : undefined)
+    const onPlaybackError = () =>
+      this.fail('Speech playback is unavailable. Configure a daemon TTS provider in Settings.')
     try {
-      const reply = speak && turn !== undefined && (await this.voice.prepareReply(turn, 'anda'))
+      const saveChat = !this.preferences.chats.some((c) => c.source === channel.source)
+        ? this.savePreferences({
+            chats: [
+              ...this.preferences.chats,
+              {
+                source: channel.source,
+                title: prompt.replace(/^\/new\s+/, '').slice(0, 70) || 'New chat',
+                workspace,
+                updatedAt: Date.now(),
+                readAt: Date.now()
+              }
+            ],
+            ...(channel === this.activeChannel ? { activeSource: channel.source } : {})
+          })
+        : Promise.resolve()
+      const [, reply] = await Promise.all([
+        saveChat,
+        speak && turn !== undefined ? this.voice.prepareReply(turn, 'anda') : Promise.resolve(false)
+      ])
       if (signal?.aborted) return
+      if (typeof reply === 'string' && turn !== undefined) {
+        this.voice.startPreparedReply(turn, onPlaybackError)
+      }
       const poll = await channel.sendPrompt(prompt, attachments, reply)
       if (speak && poll && turn !== undefined) {
-        void this.voice.followReplies(poll, turn, 'anda', () =>
-          this.fail('Speech playback is unavailable. Configure a daemon TTS provider in Settings.')
-        )
+        void this.voice.followReplies(poll, turn, 'anda', onPlaybackError)
       } else poll?.close()
       const now = Date.now()
       await this.updateChat(channel.source, {
@@ -679,6 +691,12 @@ export class DesktopClient extends EventTarget implements DaemonApi {
   ): Promise<ToolOutput<Result>> {
     return daemonToolCall<Result>((m, p) => this.rpc(m, p), name, args, resources, meta)
   }
+  onVoiceAsrDelta(listener: (id: string, text: string) => void): () => void {
+    this.asrDeltaListeners.add(listener)
+    return () => {
+      this.asrDeltaListeners.delete(listener)
+    }
+  }
   rpc<Result>(method: string, params: unknown[]): Promise<Result> {
     return window.anda.rpc<Result>(method, $state.snapshot(params))
   }
@@ -716,7 +734,8 @@ export class DesktopClient extends EventTarget implements DaemonApi {
     await window.anda.storageSet({ andaBookmarkJumpRequest: null, andaPromptDraftRequest: null })
   }
   dispose(): void {
-    this.voice.stopSpeaking()
+    this.voice.dispose()
+    this.asrDeltaListeners.clear()
     clearTimeout(this.eventRefresh)
     clearTimeout(this.draftTimer)
     clearInterval(this.refreshTimer)

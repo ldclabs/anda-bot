@@ -34,6 +34,9 @@ export interface DaemonApi {
     resources?: Resource[],
     meta?: Record<string, unknown>
   ): Promise<ToolOutput<Result>>
+
+  /** Optional subscription to asynchronous streaming ASR caption pushes. */
+  onVoiceAsrDelta?(listener: (id: string, text: string) => void): () => void
 }
 
 /**

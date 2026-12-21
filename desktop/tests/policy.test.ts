@@ -82,7 +82,7 @@ describe('desktop host boundaries', () => {
       expect(() => validateRpc(method, [{}])).toThrow()
       expect(() => validateRpc(method, ['a', 'b'])).toThrow()
     }
-    for (const method of ['voice/reply', 'voice/asr_open']) {
+    for (const method of ['voice/reply', 'voice/asr_open', 'voice/asr_warm']) {
       expect(() => validateRpc(method, [])).not.toThrow()
       expect(() => validateRpc(method, ['id'])).toThrow()
     }

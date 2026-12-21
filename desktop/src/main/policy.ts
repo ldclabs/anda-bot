@@ -84,6 +84,7 @@ const rpcMethods = new Set([
   'tool_call',
   'voice/open',
   'voice/reply',
+  'voice/asr_warm',
   'voice/asr_open',
   'voice/asr_append',
   'voice/asr_commit',
@@ -180,7 +181,7 @@ export function validateRpc(method: unknown, params: unknown): asserts params is
     throw new Error('Request exceeds 32 MiB')
   if (method.startsWith('voice/')) {
     const count =
-      method === 'voice/reply' || method === 'voice/asr_open'
+      method === 'voice/reply' || method === 'voice/asr_open' || method === 'voice/asr_warm'
         ? 0
         : method === 'voice/asr_append'
           ? 2

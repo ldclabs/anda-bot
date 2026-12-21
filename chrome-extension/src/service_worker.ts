@@ -11,6 +11,7 @@ import {
   browserSession,
   connectionKey,
   daemonStateChangedMessageType,
+  daemonVoiceAsrDeltaMessageType,
   defaultSettings,
   errorToCode,
   errorToMessage,
@@ -802,6 +803,18 @@ async function handleSocketMessage(data: unknown, origin: WebSocket): Promise<vo
   }
   if (message.method === 'state/changed') {
     broadcastDaemonStateChanged()
+    return
+  }
+  if (message.method === 'voice/asr_delta') {
+    const delta = message.params as { id?: string; text?: string } | undefined
+    if (typeof delta?.id === 'string' && typeof delta?.text === 'string') {
+      chromeApi.runtime
+        .sendMessage({
+          type: daemonVoiceAsrDeltaMessageType,
+          delta: { id: delta.id, text: delta.text }
+        })
+        .catch(() => undefined)
+    }
     return
   }
 

@@ -2,6 +2,7 @@ import {
   browserSession,
   connectionKey,
   daemonStateChangedMessageType,
+  daemonVoiceAsrDeltaMessageType,
   loadSettings,
   settingsKeys,
   defaultSettings,
@@ -232,7 +233,8 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
   }
 
   destroy(): void {
-    this.voice.stopSpeaking()
+    this.voice.dispose()
+    this.#asrDeltaListeners.clear()
     this.#destroyed = true
     this.#connectionEpoch++
     this.#resources.clear()
@@ -596,18 +598,8 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
         return
       }
 
-      await this.refreshActiveTab()
-      if (recording.signal?.aborted || epoch !== this.#connectionEpoch) return
-      const reply =
-        recording.ttsEnabled &&
-        (await this.voice.prepareReply(turn, recording.voiceProvider || 'chrome'))
-      if (recording.signal?.aborted || epoch !== this.#connectionEpoch) return
-      const poller = await channel.sendPrompt(prompt, [], reply)
-      if (!poller) return
-      if (!recording.ttsEnabled) return poller.close()
-      // A turn owns its reply subscription. Release the composer as soon as
-      // submission succeeds, including while the speaker is still playing.
-      void this.voice.followReplies(poller, turn, recording.voiceProvider || 'chrome', () => {
+      const provider = recording.voiceProvider || 'chrome'
+      const onPlaybackError = () => {
         const service =
           recording.voiceProvider === 'anda'
             ? getMessage('andaVoiceService')
@@ -616,7 +608,21 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
           kind: 'error',
           text: getMessage('playbackUnavailable') + `: ${service}`
         })
-      })
+      }
+      const [, reply] = await Promise.all([
+        this.refreshActiveTab(),
+        recording.ttsEnabled ? this.voice.prepareReply(turn, provider) : Promise.resolve(false)
+      ])
+      if (recording.signal?.aborted || epoch !== this.#connectionEpoch) return
+      if (typeof reply === 'string') {
+        this.voice.startPreparedReply(turn, onPlaybackError)
+      }
+      const poller = await channel.sendPrompt(prompt, [], reply)
+      if (!poller) return
+      if (!recording.ttsEnabled) return poller.close()
+      // A turn owns its reply subscription. Release the composer as soon as
+      // submission succeeds, including while the speaker is still playing.
+      void this.voice.followReplies(poller, turn, provider, onPlaybackError)
     } catch (error) {
       this.updateStatus('voice failed', { kind: 'error', text: errorToMessage(error) })
     } finally {
@@ -698,9 +704,15 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
     // show the status from the channel list, so read it again. Content
     // scripts (senders with a tab) cannot trigger the read.
     this.#runtimeMessageListener = (message, sender) => {
-      if (message.type === daemonStateChangedMessageType && !sender.tab) {
+      if (sender.tab) return false
+      if (message.type === daemonStateChangedMessageType) {
         this.activeChannel?.wakePolling()
         this.scheduleChannelRefresh()
+      } else if (message.type === daemonVoiceAsrDeltaMessageType) {
+        const delta = message.delta
+        if (typeof delta?.id === 'string' && typeof delta?.text === 'string') {
+          for (const listener of this.#asrDeltaListeners) listener(delta.id, delta.text)
+        }
       }
       return false
     }
@@ -911,6 +923,15 @@ export class AndaSidePanelClient extends EventTarget implements DaemonApi {
     }
     extra.conversation = bookmark.conversation
     return extra
+  }
+
+  #asrDeltaListeners = new Set<(id: string, text: string) => void>()
+
+  onVoiceAsrDelta(listener: (id: string, text: string) => void): () => void {
+    this.#asrDeltaListeners.add(listener)
+    return () => {
+      this.#asrDeltaListeners.delete(listener)
+    }
   }
 
   async rpc<Result>(method: string, tupleArgs: unknown[]): Promise<Result> {

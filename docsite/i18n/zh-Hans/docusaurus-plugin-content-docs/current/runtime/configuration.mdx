@@ -101,7 +101,7 @@ GLM_API_KEY
 
 ### 实时字幕与边生成边朗读
 
-桌面端、Chrome 扩展和 `anda voice --continuous` 可选用 [StepFun 流式识别](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream)。修改 `~/.anda/config.yaml` 后执行 `anda restart`。开启后，说话时就会向 StepFun 发送 16 kHz 单声道 PCM。`stepaudio-2.5-asr-stream` 模型会实时修订字幕。停顿后，只有最终转写结果会提交给智能体。如果流式识别失败，Anda 会把本段录音交给同一服务重试。省略 `stream_url` 可保持整段转写。
+桌面端、Chrome 扩展（连续对话和手动录音）以及 `anda voice --continuous` 可选用 [StepFun 流式识别](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream)。修改 `~/.anda/config.yaml` 后执行 `anda restart`。开启后，说话时就会向 StepFun 发送 16 kHz 单声道 PCM，并实时推送 `stepaudio-2.5-asr-stream` 的字幕修订结果。停顿或停止录音后，只有最终转写结果会提交给智能体。如果流式识别失败，Anda 会把本段录音交给同一服务重试。省略 `stream_url` 可保持整段转写。
 
 ```yaml
 transcription:
@@ -113,7 +113,7 @@ transcription:
     stream_url: wss://api.stepfun.com/v1/realtime/asr/stream
 ```
 
-使用 DeepSeek TTS 且聊天模型配置了 `stream: true` 时，Anda 会通过 WebSocket 逐段发送模型正在生成的可见回复。首段音频到达前若连接失败，Anda 会通过 HTTP 朗读保存的回复。已开始播放的内容不会自动从头重播。连续对话在等待回复和播放期间都能收音，并利用实际播放的 PCM 抑制回声。回声较强时建议佩戴耳机。
+聊天模型配置了 `stream: true` 时，所有已配置的 TTS 服务均支持边生成边朗读：DeepSeek 会在首字生成阶段预建 WebSocket 并在工具调用边界安全分段刷新；OpenAI 和 StepFun 按句并发预取并流式返回 PCM；Edge 和 Google 在桌面端与 Chrome 扩展中按句流水线播报。首段音频到达前若流式播放失败，Anda 会回退为朗读已保存的完整回复。已开始播放的内容不会自动从头重播。连续对话在等待回复和播放期间都能收音，并利用实际播放的音频参考抑制回声。回声较强时建议佩戴耳机。
 
 ### DeepSeek
 

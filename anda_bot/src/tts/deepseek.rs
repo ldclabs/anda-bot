@@ -4,10 +4,11 @@ use icu_properties::{CodePointSetData, props::UnifiedIdeograph};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{TTS_TIMEOUT, TtsProvider};
+use super::{SpeechEvent, TTS_TIMEOUT, TtsProvider, pcm_frame_bytes, stream_pcm_response};
 use crate::{
     config,
     util::{http_client::check_http_response, wav},
@@ -92,6 +93,23 @@ impl DeepSeekTtsProvider {
 
         check_http_response(resp, "DeepSeek TTS").await
     }
+    fn ws_url(&self) -> Result<reqwest::Url, BoxError> {
+        let mut url = self.api_url.clone();
+        url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
+            .map_err(|_| "Invalid speech endpoint")?;
+        url.query_pairs_mut()
+            .append_pair("voice_id", &self.voice_id)
+            .append_pair("format", "pcm")
+            .append_pair(
+                "filter_markdown",
+                if self.filter_markdown {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
+        Ok(url)
+    }
 }
 
 #[async_trait::async_trait]
@@ -110,90 +128,196 @@ impl TtsProvider for DeepSeekTtsProvider {
 
     async fn play_live(
         &self,
-        mut text: mpsc::Receiver<Option<String>>,
+        mut text: mpsc::Receiver<SpeechEvent>,
         audio: mpsc::Sender<Vec<u8>>,
         limit: usize,
     ) -> Result<(), BoxError> {
-        // Don't open a provider socket while waiting for a model or tool.
-        let first = text.recv().await.flatten().ok_or("No incremental reply")?;
-        let mut url = self.api_url.clone();
-        url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
-            .map_err(|_| "Invalid speech endpoint")?;
-        url.query_pairs_mut()
-            .append_pair("voice_id", &self.voice_id)
-            .append_pair("format", "pcm")
-            .append_pair(
-                "filter_markdown",
-                if self.filter_markdown {
-                    "true"
-                } else {
-                    "false"
-                },
-            );
-        let mut socket = crate::util::voice_socket::connect(&url, &self.api_key).await?;
-        let mut first = Some(first);
-        let mut finished = false;
-        let (mut chars, mut billed) = (0, 0);
-        let mut received = false;
-        let mut odd_byte = None;
+        let url = self.ws_url()?;
         let han = CodePointSetData::new::<UnifiedIdeograph>();
-        loop {
-            let read_timeout = if finished {
-                std::time::Duration::from_secs(15)
-            } else {
-                std::time::Duration::from_secs(60)
-            };
-            tokio::select! {
-                next = async { match first.take() {
-                    Some(s) => Some(Some(s)),
-                    None => text.recv().await,
-                } }, if !finished => {
-                    let event = if let Some(s) = next.ok_or("Live reply cancelled")? {
-                        for c in s.chars() {
-                            chars += 1;
-                            billed += 1 + usize::from(han.contains(c));
-                        }
-                        if chars > limit || billed > MAX_BILLED_CHARS {
-                            return Err("Live reply exceeds speech limit".into());
-                        }
-                        json!({"event":"text","text":s})
+        let (mut chars, mut billed) = (0usize, 0usize);
+        let mut ever_received = false;
+        let first_bytes = pcm_frame_bytes(24_000, true);
+        let steady_bytes = pcm_frame_bytes(24_000, false);
+
+        'steps: loop {
+            let mut pending: VecDeque<String> = VecDeque::new();
+            let mut step_ended = false;
+            let mut turn_finished = false;
+
+            // Wait for a step to start (`Start` pre-connects the socket in
+            // parallel with the LLM's first tokens; `Text` connects directly).
+            match text.recv().await {
+                Some(SpeechEvent::Start) => {}
+                Some(SpeechEvent::Text(s)) => pending.push_back(s),
+                Some(SpeechEvent::StepEnd) => continue 'steps,
+                Some(SpeechEvent::Finish) => {
+                    return if ever_received {
+                        Ok(())
                     } else {
-                        finished = true;
-                        json!({"event":"finish_text"})
+                        Err("No incremental reply".into())
                     };
-                    socket.send(Message::text(event.to_string())).await?;
                 }
-                incoming = tokio::time::timeout(read_timeout, socket.next()) => match incoming
-                    .map_err(|_| "DeepSeek speech stream stalled")?
-                    .ok_or("Incomplete DeepSeek speech stream")?? {
-                    Message::Binary(bytes) => {
-                        let mut data = Vec::with_capacity(bytes.len()+1);
-                        data.extend(odd_byte.take());
-                        data.extend_from_slice(&bytes);
-                        if data.len() % 2 == 1 {
-                            odd_byte = data.pop();
+                None => {
+                    return if ever_received {
+                        Err("Live reply cancelled".into())
+                    } else {
+                        Err("No incremental reply".into())
+                    };
+                }
+            }
+
+            // Phase A: Connect upstream WS while buffering any arriving text.
+            let connect = crate::util::voice_socket::connect(&url, &self.api_key);
+            tokio::pin!(connect);
+            let mut socket = loop {
+                tokio::select! {
+                    res = &mut connect => break res?,
+                    ev = text.recv(), if !step_ended => match ev {
+                        Some(SpeechEvent::Text(s)) => pending.push_back(s),
+                        Some(SpeechEvent::StepEnd) => {
+                            if pending.is_empty() {
+                                continue 'steps;
+                            }
+                            step_ended = true;
                         }
-                        for frame in data.chunks(5760) {
-                            audio.send(frame.to_vec()).await.map_err(|_| "Playback stopped")?;
-                            received = true;
+                        Some(SpeechEvent::Finish) => {
+                            if pending.is_empty() {
+                                return if ever_received {
+                                    Ok(())
+                                } else {
+                                    Err("No incremental reply".into())
+                                };
+                            }
+                            step_ended = true;
+                            turn_finished = true;
+                        }
+                        Some(SpeechEvent::Start) => {}
+                        None => return Err("Live reply cancelled".into()),
+                    }
+                }
+            };
+
+            // Phase B: Stream this step's text and PCM audio. Closing the
+            // socket cleanly on `StepEnd` ensures long tool executions do not
+            // idle-drop the upstream connection before the next step speaks.
+            let mut sent_any = false;
+            let mut finish_text_sent = false;
+            let mut step_received = false;
+            let mut odd_byte = None;
+
+            loop {
+                while let Some(s) = pending.pop_front() {
+                    for c in s.chars() {
+                        chars += 1;
+                        billed += 1 + usize::from(han.contains(c));
+                    }
+                    if chars > limit || billed > MAX_BILLED_CHARS {
+                        return Err("Live reply exceeds speech limit".into());
+                    }
+                    let event = json!({"event":"text","text":s});
+                    socket.send(Message::text(event.to_string())).await?;
+                    sent_any = true;
+                }
+                if step_ended && !finish_text_sent {
+                    if !sent_any {
+                        if turn_finished {
+                            return if ever_received {
+                                Ok(())
+                            } else {
+                                Err("No incremental reply".into())
+                            };
+                        }
+                        continue 'steps;
+                    }
+                    finish_text_sent = true;
+                    socket
+                        .send(Message::text(r#"{"event":"finish_text"}"#))
+                        .await?;
+                }
+
+                let read_timeout = if finish_text_sent {
+                    std::time::Duration::from_secs(15)
+                } else if !sent_any {
+                    // Guard against slow thinking models: if the pre-connected
+                    // socket idles before any text is sent, drop it quietly and
+                    // wait for the first `Text` event to reconnect.
+                    std::time::Duration::from_secs(25)
+                } else {
+                    std::time::Duration::from_secs(60)
+                };
+
+                tokio::select! {
+                    ev = text.recv(), if !step_ended => match ev {
+                        Some(SpeechEvent::Text(s)) => pending.push_back(s),
+                        Some(SpeechEvent::StepEnd) => step_ended = true,
+                        Some(SpeechEvent::Finish) => {
+                            step_ended = true;
+                            turn_finished = true;
+                        }
+                        Some(SpeechEvent::Start) => {}
+                        None => return Err("Live reply cancelled".into()),
+                    },
+                    incoming = tokio::time::timeout(read_timeout, socket.next()) => {
+                        match incoming {
+                            Err(_) if !sent_any => continue 'steps,
+                            Err(_) => return Err("DeepSeek speech stream stalled".into()),
+                            Ok(None) if !sent_any => continue 'steps,
+                            Ok(None) => return Err("Incomplete DeepSeek speech stream".into()),
+                            Ok(Some(Err(_))) if !sent_any => continue 'steps,
+                            Ok(Some(Err(err))) => return Err(err.into()),
+                            Ok(Some(Ok(Message::Binary(bytes)))) => {
+                                let mut data = Vec::with_capacity(bytes.len() + 1);
+                                data.extend(odd_byte.take());
+                                data.extend_from_slice(&bytes);
+                                if data.len() % 2 == 1 {
+                                    odd_byte = data.pop();
+                                }
+                                let mut slice = data.as_slice();
+                                while !slice.is_empty() {
+                                    let chunk_len = if !ever_received {
+                                        first_bytes
+                                    } else {
+                                        steady_bytes
+                                    };
+                                    let n = slice.len().min(chunk_len);
+                                    audio
+                                        .send(slice[..n].to_vec())
+                                        .await
+                                        .map_err(|_| "Playback stopped")?;
+                                    slice = &slice[n..];
+                                    step_received = true;
+                                    ever_received = true;
+                                }
+                            }
+                            Ok(Some(Ok(Message::Text(msg)))) => {
+                                let event: Value = serde_json::from_str(&msg)?;
+                                if event["event"] == "finish"
+                                    && event["code"] == "success"
+                                    && finish_text_sent
+                                    && step_received
+                                    && odd_byte.is_none()
+                                {
+                                    if turn_finished {
+                                        return Ok(());
+                                    }
+                                    continue 'steps;
+                                }
+                                return Err("Invalid or failed DeepSeek speech stream".into());
+                            }
+                            Ok(Some(Ok(Message::Close(_)))) if !sent_any => continue 'steps,
+                            Ok(Some(Ok(Message::Close(_)))) => {
+                                return Err("Incomplete DeepSeek speech stream".into());
+                            }
+                            Ok(Some(Ok(_))) => {}
                         }
                     }
-                    Message::Text(msg) => {
-                        let event: Value = serde_json::from_str(&msg)?;
-                        if event["event"] == "finish" && event["code"] == "success" && finished && received && odd_byte.is_none() {
-                            return Ok(());
-                        }
-                        return Err("Invalid or failed DeepSeek speech stream".into());
-                    }
-                    Message::Close(_) => return Err("Incomplete DeepSeek speech stream".into()),
-                    _ => {}
                 }
             }
         }
     }
 
     async fn play(&self, text: &str, audio: mpsc::Sender<Vec<u8>>) -> Result<(), BoxError> {
-        let mut response = self.request(text, "pcm").await?;
+        let response = self.request(text, "pcm").await?;
         let mime = response
             .headers()
             .get(CONTENT_TYPE)
@@ -204,36 +328,7 @@ impl TtsProvider for DeepSeekTtsProvider {
         if !mime.eq_ignore_ascii_case("audio/pcm") {
             return Err("DeepSeek TTS expected audio/pcm".into());
         }
-
-        // HTTP chunks can split a sample. Reblock into 120 ms frames, so
-        // the first frame can play while the rest is still being synthesized.
-        const FRAME_BYTES: usize = 24_000 * 2 * 120 / 1000;
-        let mut frame = Vec::with_capacity(FRAME_BYTES);
-        let mut sent = false;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| format!("Failed to read DeepSeek PCM stream: {:?}", e.without_url()))?
-        {
-            let mut data = chunk.as_ref();
-            while !data.is_empty() {
-                let n = data.len().min(FRAME_BYTES - frame.len());
-                frame.extend_from_slice(&data[..n]);
-                data = &data[n..];
-                if frame.len() == FRAME_BYTES {
-                    audio.send(frame).await.map_err(|_| "Playback stopped")?;
-                    sent = true;
-                    frame = Vec::with_capacity(FRAME_BYTES);
-                }
-            }
-        }
-        if (!sent && frame.is_empty()) || !frame.len().is_multiple_of(2) {
-            return Err("DeepSeek TTS returned empty or truncated PCM audio".into());
-        }
-        if !frame.is_empty() {
-            audio.send(frame).await.map_err(|_| "Playback stopped")?;
-        }
-        Ok(())
+        stream_pcm_response(response, 24_000, audio, "DeepSeek TTS").await
     }
 
     async fn synthesize(&self, text: &str) -> Result<Vec<u8>, BoxError> {
@@ -408,5 +503,66 @@ mod tests {
             let err = provider.synthesize("hello").await.unwrap_err().to_string();
             assert!(err.contains(expected), "{err}");
         }
+    }
+
+    #[tokio::test]
+    async fn deepseek_play_live_preconnects_and_reconnects_cleanly_across_step_end() {
+        use tokio_tungstenite::accept_async;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let provider = DeepSeekTtsProvider::new(
+            &config::DeepSeekTtsConfig {
+                api_key: "sk-test".into(),
+                api_url: format!("http://{addr}/tts"),
+                ..Default::default()
+            },
+            new_reqwest_client(),
+        )
+        .unwrap();
+
+        let server = tokio::spawn(async move {
+            // Two separate WebSocket sessions: one per speaking step across a tool boundary.
+            for (expected_text, sample) in
+                [("我帮你查一下。", vec![1, 2]), ("查到了。", vec![3, 4])]
+            {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(stream).await.unwrap();
+                let msg = ws.next().await.unwrap().unwrap();
+                let ev: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                assert_eq!(ev, json!({"event": "text", "text": expected_text}));
+                ws.send(Message::binary(sample)).await.unwrap();
+                let fin = ws.next().await.unwrap().unwrap();
+                assert_eq!(fin.to_text().unwrap(), r#"{"event":"finish_text"}"#);
+                ws.send(Message::text(r#"{"event":"finish","code":"success"}"#))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let (text_tx, text_rx) = mpsc::channel(16);
+        let (audio_tx, mut audio_rx) = mpsc::channel(8);
+        let run = tokio::spawn(async move { provider.play_live(text_rx, audio_tx, 1000).await });
+
+        text_tx.send(SpeechEvent::Start).await.unwrap();
+        text_tx
+            .send(SpeechEvent::Text("我帮你查一下。".into()))
+            .await
+            .unwrap();
+        text_tx.send(SpeechEvent::StepEnd).await.unwrap();
+        assert_eq!(audio_rx.recv().await.unwrap(), vec![1, 2]);
+
+        // Step 2 opens a fresh socket after the tool finishes.
+        text_tx.send(SpeechEvent::Start).await.unwrap();
+        text_tx
+            .send(SpeechEvent::Text("查到了。".into()))
+            .await
+            .unwrap();
+        text_tx.send(SpeechEvent::Finish).await.unwrap();
+        assert_eq!(audio_rx.recv().await.unwrap(), vec![3, 4]);
+        assert!(audio_rx.recv().await.is_none());
+
+        run.await.unwrap().unwrap();
+        server.await.unwrap();
     }
 }

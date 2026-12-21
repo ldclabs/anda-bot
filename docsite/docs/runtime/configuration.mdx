@@ -101,7 +101,7 @@ In Desktop or the Chrome extension, select **Anda** and **Start hands-free conve
 
 ### Live captions and spoken replies
 
-In hands-free mode on Desktop, Chrome or `anda voice --continuous`, you can opt into [StepFun streaming ASR](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream). Set these fields in `~/.anda/config.yaml` and run `anda restart`. This sends 16 kHz mono PCM to StepFun while you speak. The `stepaudio-2.5-asr-stream` model can revise captions. Only the final transcript is submitted after a pause. If the stream fails, Anda retries the recording with the same provider. Omit `stream_url` for file input only.
+In hands-free and manual recording on Desktop, Chrome, and `anda voice --continuous`, you can opt into [StepFun streaming ASR](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream). Set these fields in `~/.anda/config.yaml` and run `anda restart`. This sends 16 kHz mono PCM to StepFun while you speak and pushes interim captions as `stepaudio-2.5-asr-stream` revises them. Only the final transcript is submitted after you pause or stop. If the stream fails, Anda retries the recording with the same provider. Omit `stream_url` for file input only.
 
 ```yaml
 transcription:
@@ -113,7 +113,7 @@ transcription:
     stream_url: wss://api.stepfun.com/v1/realtime/asr/stream
 ```
 
-With DeepSeek TTS and a chat model configured with `stream: true`, Anda sends visible reply text over WebSocket as the model generates it. If no audio arrives, Anda can read the saved reply over HTTP. Once playback starts, it never automatically replays the beginning. The microphone stays active while waiting for the reply and during playback. Anda uses the PCM output to reduce echo. Headphones help in reflective rooms.
+With a chat model configured with `stream: true`, Anda streams sanitized spoken clauses as the model generates them across configured TTS providers: DeepSeek pre-connects over WebSocket and flushes cleanly across tool-calling steps; OpenAI and StepFun stream PCM chunks with ordered phrase prefetching; Edge and Google pipeline encoded audio segments in Desktop and Chrome. If no audio arrives, Anda falls back to reading the saved reply. Once playback starts, it never automatically replays the beginning. The microphone stays active while waiting for the reply and during playback, and Anda uses scheduled playback audio to reduce residual echo. Headphones help in reflective rooms.
 
 ### DeepSeek
 

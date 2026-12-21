@@ -120,6 +120,7 @@ export interface NativeEvent {
     | 'update-offer'
     | 'submissions'
     | 'state'
+    | 'voice-asr-delta'
     | 'terminal'
     | 'browser'
     | 'browser-reveal'

@@ -131,6 +131,7 @@ export type ExtensionMessage = {
   settings?: SettingsState
   method?: string
   params?: unknown[]
+  delta?: { id?: string; text?: string }
   text?: string
   language?: string
   mimeType?: string

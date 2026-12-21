@@ -74,11 +74,77 @@ impl Output {
         cancel: &CancellationToken,
     ) -> Result<(), BoxError> {
         let tx = self.sender();
+        // Run chunk `i+1` concurrently while chunk `i` streams to the device so
+        // short opening phrases transition seamlessly without an HTTP gap.
         let produce = async move {
-            for text in chunks {
-                tts.play(text, tx.clone()).await?;
+            type PlayFuture<'a> =
+                std::pin::Pin<Box<dyn Future<Output = Result<(), BoxError>> + Send + 'a>>;
+            struct PrefetchedChunk<'a> {
+                fut: PlayFuture<'a>,
+                rx: mpsc::Receiver<Vec<u8>>,
+                done: bool,
+                err: Option<BoxError>,
             }
-            Ok::<_, BoxError>(())
+
+            let mut iter = chunks.iter();
+            let Some(first) = iter.next() else {
+                return Ok::<_, BoxError>(());
+            };
+            let (first_tx, first_rx) = mpsc::channel(8);
+            let mut active_fut: PlayFuture<'_> = Box::pin(tts.play(first, first_tx));
+            let mut active_rx = first_rx;
+            let mut active_done = false;
+            let mut next: Option<PrefetchedChunk<'_>> = None;
+
+            loop {
+                if next.is_none()
+                    && let Some(chunk) = iter.next()
+                {
+                    let (ntx, nrx) = mpsc::channel(16);
+                    next = Some(PrefetchedChunk {
+                        fut: Box::pin(tts.play(chunk, ntx)),
+                        rx: nrx,
+                        done: false,
+                        err: None,
+                    });
+                }
+
+                let next_pollable = next.as_ref().is_some_and(|slot| !slot.done);
+                tokio::select! {
+                    res = &mut active_fut, if !active_done => {
+                        active_done = true;
+                        res?;
+                    }
+                    frame = active_rx.recv() => match frame {
+                        Some(bytes) => {
+                            tx.send(bytes).await.map_err(|_| "Playback stopped")?;
+                        }
+                        None => {
+                            if !active_done {
+                                active_fut.await?;
+                            }
+                            match next.take() {
+                                Some(slot) => {
+                                    if let Some(err) = slot.err {
+                                        return Err(err);
+                                    }
+                                    active_fut = slot.fut;
+                                    active_rx = slot.rx;
+                                    active_done = slot.done;
+                                }
+                                None => return Ok(()),
+                            }
+                        }
+                    },
+                    res = async { next.as_mut().unwrap().fut.as_mut().await }, if next_pollable => {
+                        let slot = next.as_mut().unwrap();
+                        slot.done = true;
+                        if let Err(err) = res {
+                            slot.err = Some(err);
+                        }
+                    }
+                }
+            }
         };
         self.play_stream(produce, cancel).await
     }

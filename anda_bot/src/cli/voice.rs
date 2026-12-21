@@ -72,15 +72,22 @@ pub async fn run_voice_loop(
         runtime: &runtime,
         cursor: &mut cursor,
         wake: &wake,
+        live: live::LiveClient::default(),
+    };
+    let mut mic = if cmd.continuous {
+        Some(continuous::PersistentMic::open()?)
+    } else {
+        None
     };
     let mut previous = None;
     eprintln!("Starting voice conversation. Press Ctrl-C to stop.");
     for turn in 1u64.. {
-        let recording = if cmd.continuous {
+        let recording = if let Some(mic) = mic.as_mut() {
             let cancel = CancellationToken::new();
             let (reference, filter) = echo::channel();
             let playback = session.respond(previous.take(), turn - 1, &cancel, Some(reference));
             let Some(recording) = continuous::listen(
+                mic,
                 playback,
                 &cancel,
                 filter,
@@ -143,6 +150,7 @@ struct VoiceSession<'a> {
     runtime: &'a VoiceRuntime,
     cursor: &'a mut VoiceConversationCursor,
     wake: &'a tokio::sync::Notify,
+    live: live::LiveClient,
 }
 
 impl VoiceSession<'_> {
@@ -164,25 +172,27 @@ impl VoiceSession<'_> {
             return Ok(None);
         }
         println!("You: {prompt}");
-        sync_voice_cursor(self.client, self.cursor).await?;
+        let want_live = self
+            .runtime
+            .tts
+            .as_ref()
+            .is_some_and(|tts| tts.supports_live() && tts.pcm_rate().is_some());
+        let (sync_res, stream) = tokio::join!(sync_voice_cursor(self.client, self.cursor), async {
+            if want_live {
+                tokio::time::timeout(Duration::from_secs(2), self.live.open(self.client))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                None
+            }
+        });
+        sync_res?;
         let mut meta = base.clone();
         meta.extra.insert(
             keys::CONVERSATION.to_string(),
             self.cursor.conversation_id.unwrap_or_default().into(),
         );
-        let stream = if self
-            .runtime
-            .tts
-            .as_ref()
-            .is_some_and(tts::TtsManager::supports_live)
-        {
-            tokio::time::timeout(Duration::from_secs(2), live::Stream::open(self.client))
-                .await
-                .ok()
-                .and_then(Result::ok)
-        } else {
-            None
-        };
         if let Some(stream) = &stream {
             meta.extra
                 .insert(keys::VOICE_STREAM.into(), stream.id.clone().into());

@@ -427,6 +427,10 @@ export class DaemonClient extends EventEmitter {
       this.emit('state', message.params)
       return
     }
+    if (message.method === 'voice/asr_delta') {
+      this.emit('voice-asr-delta', message.params)
+      return
+    }
     if (message.method === 'browser_action') {
       this.emit('browser-action', { ...message, connectionId })
       return

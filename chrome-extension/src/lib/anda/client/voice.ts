@@ -176,12 +176,12 @@ async function audioBlobToWavBytes(blob: Blob): Promise<Uint8Array> {
   if (!AudioContextCtor) {
     throw new Error(getMessage('audioConversionFailed'))
   }
-  // decodeAudioData resamples to the context rate. At 16 kHz even 120 s
-  // of stereo PCM16 fits DeepSeek's 8 MiB upload limit.
+  // decodeAudioData resamples to the context rate. Downmixing to 16 kHz mono
+  // halves upload size for stereo microphones and fits DeepSeek's 8 MiB limit.
   const context = new AudioContextCtor({ sampleRate: 16_000 })
   try {
     const audioBuffer = await context.decodeAudioData(await blob.arrayBuffer())
-    return audioBufferToWavBytes(audioBuffer)
+    return audioBufferToWavBytes(audioBuffer, { mono: true })
   } catch (error) {
     throw new Error(
       getMessage('wavConversionFailed', [error instanceof Error ? error.message : String(error)])
@@ -191,8 +191,12 @@ async function audioBlobToWavBytes(blob: Blob): Promise<Uint8Array> {
   }
 }
 
-export function audioBufferToWavBytes(audioBuffer: AudioBuffer): Uint8Array<ArrayBuffer> {
-  const channelCount = Math.min(audioBuffer.numberOfChannels || 1, 2)
+export function audioBufferToWavBytes(
+  audioBuffer: AudioBuffer,
+  options?: { mono?: boolean }
+): Uint8Array<ArrayBuffer> {
+  const sourceChannels = Math.min(audioBuffer.numberOfChannels || 1, 2)
+  const channelCount = options?.mono ? 1 : sourceChannels
   const sampleRate = audioBuffer.sampleRate
   const bytesPerSample = 2
   const blockAlign = channelCount * bytesPerSample
@@ -231,17 +235,75 @@ export function audioBufferToWavBytes(audioBuffer: AudioBuffer): Uint8Array<Arra
   view.setUint32(offset, dataSize, true)
   offset += 4
 
-  const channels = Array.from({ length: channelCount }, (_unused, index) =>
+  const channels = Array.from({ length: sourceChannels }, (_unused, index) =>
     audioBuffer.getChannelData(index)
   )
-  for (let sampleIndex = 0; sampleIndex < audioBuffer.length; sampleIndex += 1) {
-    for (let channelIndex = 0; channelIndex < channelCount; channelIndex += 1) {
-      const sample = Math.max(-1, Math.min(1, channels[channelIndex][sampleIndex] || 0))
+  if (options?.mono && sourceChannels > 1) {
+    for (let sampleIndex = 0; sampleIndex < audioBuffer.length; sampleIndex += 1) {
+      let sum = 0
+      for (let channelIndex = 0; channelIndex < sourceChannels; channelIndex += 1) {
+        sum += channels[channelIndex][sampleIndex] || 0
+      }
+      const sample = Math.max(-1, Math.min(1, sum / sourceChannels))
       view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true)
       offset += bytesPerSample
     }
+  } else {
+    for (let sampleIndex = 0; sampleIndex < audioBuffer.length; sampleIndex += 1) {
+      for (let channelIndex = 0; channelIndex < channelCount; channelIndex += 1) {
+        const sample = Math.max(-1, Math.min(1, channels[channelIndex][sampleIndex] || 0))
+        view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true)
+        offset += bytesPerSample
+      }
+    }
   }
 
+  return bytes
+}
+
+/** Encodes mono Float32 PCM frames directly into a 16-bit WAV without creating
+ * a temporary AudioContext or AudioBuffer. */
+export function pcmFramesToWavBytes(
+  frames: Float32Array[],
+  sampleRate: number
+): Uint8Array<ArrayBuffer> {
+  const totalSamples = frames.reduce((sum, frame) => sum + frame.length, 0)
+  const dataSize = totalSamples * 2
+  const bytes = new Uint8Array(44 + dataSize)
+  const view = new DataView(bytes.buffer)
+  let offset = 0
+  const writeString = (value: string) => {
+    for (let i = 0; i < value.length; i += 1) view.setUint8(offset++, value.charCodeAt(i))
+  }
+  writeString('RIFF')
+  view.setUint32(offset, 36 + dataSize, true)
+  offset += 4
+  writeString('WAVE')
+  writeString('fmt ')
+  view.setUint32(offset, 16, true)
+  offset += 4
+  view.setUint16(offset, 1, true)
+  offset += 2
+  view.setUint16(offset, 1, true)
+  offset += 2
+  view.setUint32(offset, sampleRate, true)
+  offset += 4
+  view.setUint32(offset, sampleRate * 2, true)
+  offset += 4
+  view.setUint16(offset, 2, true)
+  offset += 2
+  view.setUint16(offset, 16, true)
+  offset += 2
+  writeString('data')
+  view.setUint32(offset, dataSize, true)
+  offset += 4
+  for (const frame of frames) {
+    for (const raw of frame) {
+      const sample = Math.max(-1, Math.min(1, raw))
+      view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true)
+      offset += 2
+    }
+  }
   return bytes
 }
 

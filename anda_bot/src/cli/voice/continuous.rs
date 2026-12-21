@@ -1,11 +1,39 @@
-//! Hands-free turns. The microphone is open only while listening or playing.
+//! Hands-free turns. Keeps one microphone stream open across turns to avoid
+//! per-turn CoreAudio/WASAPI device open latency and audio profile glitches.
 use super::*;
 use std::collections::VecDeque;
 
 const RATE: u32 = 16_000;
 const FRAME: usize = 320; // 20 ms
 
+pub(super) struct PersistentMic {
+    _input: AudioInput,
+    rx: mpsc::UnboundedReceiver<AudioInputEvent>,
+    sample_rate: u32,
+    channels: usize,
+}
+
+impl PersistentMic {
+    pub(super) fn open() -> Result<Self, BoxError> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let input = open_default_input_stream(tx)?;
+        let sample_rate = input.sample_rate;
+        let channels = usize::from(input.channels);
+        Ok(Self {
+            _input: input,
+            rx,
+            sample_rate,
+            channels,
+        })
+    }
+
+    fn drain_stale(&mut self) {
+        while self.rx.try_recv().is_ok() {}
+    }
+}
+
 pub(super) async fn listen(
+    mic: &mut PersistentMic,
     playback: impl Future<Output = Result<(), BoxError>>,
     cancel: &CancellationToken,
     mut filter: echo::Filter,
@@ -13,15 +41,18 @@ pub(super) async fn listen(
     turn: u64,
     limit_secs: u64,
 ) -> Result<Option<Recording>, BoxError> {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let input = open_default_input_stream(tx)?;
-    let mut upload = None;
+    mic.drain_stale();
+    if let Some(live) = live {
+        live.warm();
+    }
+    let mut upload: Option<transcription::Utterance> = None;
     let mut sent = 0;
     let mut caption = String::new();
     tokio::pin!(playback);
     let mut playing = true;
     let mut detector = Detector::new(limit_secs);
-    let channels = usize::from(input.channels);
+    let channels = mic.channels;
+    let sample_rate = mic.sample_rate;
     let mut accumulator = 0.0;
     let mut count = 0;
     let mut phase = 0;
@@ -39,7 +70,7 @@ pub(super) async fn listen(
                 }
                 continue;
             }
-            event = rx.recv() => event,
+            event = mic.rx.recv() => event,
         };
         let samples = match event {
             Some(AudioInputEvent::Samples(samples)) => samples,
@@ -52,51 +83,67 @@ pub(super) async fn listen(
             accumulator += source.iter().sum::<f32>() / channels as f32;
             count += 1;
             phase += RATE;
-            if phase < input.sample_rate {
+            if phase < sample_rate {
                 continue;
             }
-            while phase >= input.sample_rate {
-                phase -= input.sample_rate;
+            while phase >= sample_rate {
+                phase -= sample_rate;
                 frame.push(accumulator / count as f32);
                 if frame.len() == FRAME {
                     filter.clean(&mut frame);
                     let speech = detector.push(&frame, cancel);
-                    if let Some(live) = live
-                        && (detector.voiced >= 10 || speech.is_some())
-                    {
-                        let data = match &speech {
-                            Some(samples) => samples.as_slice(),
-                            None => {
-                                let end = detector.samples.len()
-                                    - detector.silent.saturating_sub(5) * FRAME;
-                                &detector.samples.make_contiguous()[..end]
-                            }
-                        };
-                        if sent == 0 {
-                            upload = Some(live.start(None));
-                        }
-                        if let Some(stream) = upload.as_mut()
-                            && data.len() > sent
-                            && (speech.is_some() || data.len() - sent >= 5 * FRAME)
+                    if let Some(live) = live {
+                        // Start the ASR socket early at 40 ms (`loud >= 2`) so
+                        // any handshake overlaps speech confirmation; drop it
+                        // cleanly if the sound was only a brief noise.
+                        if upload.is_none()
+                            && sent == 0
+                            && (detector.loud >= 2 || detector.voiced >= 10)
                         {
-                            let slice = &data[sent..];
-                            sent = data.len();
-                            for chunk in slice.chunks(RATE as usize) {
-                                let bytes = chunk
-                                    .iter()
-                                    .flat_map(|v| ((*v * 32768.) as i16).to_le_bytes())
-                                    .collect();
-                                match stream.append(bytes) {
-                                    Ok(text) if text != caption => {
-                                        caption =
-                                            text.chars().filter(|c| !c.is_control()).collect();
-                                        eprint!("\r\x1b[2K{caption}");
+                            upload = Some(live.start(None));
+                        } else if upload.is_some()
+                            && sent == 0
+                            && speech.is_none()
+                            && detector.voiced == 0
+                            && detector.loud == 0
+                        {
+                            upload = None;
+                        }
+                        if detector.voiced >= 10 || speech.is_some() {
+                            let data = match &speech {
+                                Some(samples) => samples.as_slice(),
+                                None => {
+                                    let end = detector.samples.len()
+                                        - detector.silent.saturating_sub(5) * FRAME;
+                                    &detector.samples.make_contiguous()[..end]
+                                }
+                            };
+                            if sent == 0 && upload.is_none() {
+                                upload = Some(live.start(None));
+                            }
+                            if let Some(stream) = upload.as_mut()
+                                && data.len() > sent
+                                && (speech.is_some() || data.len() - sent >= 5 * FRAME)
+                            {
+                                let slice = &data[sent..];
+                                sent = data.len();
+                                for chunk in slice.chunks(RATE as usize) {
+                                    let bytes = chunk
+                                        .iter()
+                                        .flat_map(|v| ((*v * 32768.) as i16).to_le_bytes())
+                                        .collect();
+                                    match stream.append(bytes) {
+                                        Ok(text) if text != caption => {
+                                            caption =
+                                                text.chars().filter(|c| !c.is_control()).collect();
+                                            eprint!("\r\x1b[2K{caption}");
+                                        }
+                                        Err(_) => {
+                                            upload = None;
+                                            break;
+                                        }
+                                        _ => {}
                                     }
-                                    Err(_) => {
-                                        upload = None;
-                                        break;
-                                    }
-                                    _ => {}
                                 }
                             }
                         }
@@ -111,7 +158,6 @@ pub(super) async fn listen(
             count = 0;
         }
     };
-    drop(input);
     if playing {
         cancel.cancel();
         let _ = playback.await;

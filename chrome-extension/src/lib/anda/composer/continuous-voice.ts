@@ -1,5 +1,5 @@
 import workletUrl from './voice-capture.worklet.ts?worker&url'
-import { audioBufferToWavBytes } from '../client/voice'
+import { pcmFramesToWavBytes } from '../client/voice'
 import { voiceEcho } from '../client/voice-echo'
 import { bytesToBase64 } from '$lib/utils/base64'
 
@@ -16,10 +16,13 @@ export class VoiceDetector {
   private voiced = 0
 
   private sent = 0
+  private prepared = false
 
   constructor(
     private readonly start: () => void,
-    private readonly append?: (chunks: Float32Array[]) => void
+    private readonly append?: (chunks: Float32Array[]) => void,
+    private readonly prepare?: () => void,
+    private readonly discard?: () => void
   ) {}
 
   push(frame: Float32Array, level: number): Float32Array | null {
@@ -28,7 +31,18 @@ export class VoiceDetector {
     if (!this.voiced) {
       if (this.frames.length > 19) this.frames.shift()
       this.loud = speech ? this.loud + 1 : 0
-      if (!speech) this.noise += (level - this.noise) * 0.04
+      if (!speech) {
+        this.noise += (level - this.noise) * 0.04
+        if (this.prepared) {
+          this.prepared = false
+          this.discard?.()
+        }
+      } else if (this.loud === 2 && !this.prepared) {
+        // Pre-open live ASR at 40 ms so any WebSocket setup overlaps the
+        // remaining speech confirmation window.
+        this.prepared = true
+        this.prepare?.()
+      }
       if (this.loud < 4) return null
       this.voiced = this.loud
       this.start()
@@ -53,10 +67,108 @@ export class VoiceDetector {
     const valid = this.voiced >= 10
     this.frames = []
     this.voiced = this.loud = this.silent = 0
-    if (!valid) return null
+    if (!valid) {
+      if (this.prepared) {
+        this.prepared = false
+        this.discard?.()
+      }
+      return null
+    }
+    this.prepared = false
     const samples = new Float32Array(frames.length * frameSamples)
     frames.forEach((chunk, i) => samples.set(chunk, i * frameSamples))
     return samples
+  }
+}
+
+/** Captures 16 kHz mono PCM frames through AudioWorklet for push-to-talk live
+ * streaming ASR, returning a handle whose `stop()` returns all captured frames
+ * for local WAV fallback if needed. */
+export interface LivePcmCapture {
+  stop(): Float32Array[]
+  dispose(): void
+}
+
+export async function captureLivePcm(
+  signal: AbortSignal,
+  callbacks: {
+    append: (chunks: Float32Array[]) => void
+    level: (value: number) => void
+    failed: () => void
+  }
+): Promise<LivePcmCapture> {
+  const context = new AudioContext({ sampleRate: rate })
+  let stream: MediaStream | undefined
+  let node: AudioWorkletNode | undefined
+  const recorded: Float32Array[] = []
+  let batch: Float32Array[] = []
+  let stopped = false
+  const cleanup = () => {
+    stopped = true
+    node?.port.close()
+    node?.disconnect()
+    stream?.getTracks().forEach((track) => track.stop())
+    if (context.state !== 'closed') void context.close().catch(() => {})
+  }
+  signal.addEventListener('abort', cleanup, { once: true })
+  try {
+    await Promise.all([context.resume(), context.audioWorklet.addModule(workletUrl)])
+    signal.throwIfAborted()
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true
+      }
+    })
+    signal.throwIfAborted()
+    node = new AudioWorkletNode(context, 'anda-voice-capture', {
+      channelCount: 1,
+      channelCountMode: 'explicit'
+    })
+    node.port.onmessage = ({ data }: MessageEvent<Float32Array>) => {
+      if (stopped || signal.aborted) return
+      let energy = 0
+      for (const value of data) energy += value * value
+      callbacks.level(Math.min(1, Math.sqrt(energy / data.length) * 8))
+      recorded.push(data)
+      batch.push(data)
+      // Cap total push-to-talk capture at 120 s (6000 x 20 ms frames).
+      if (batch.length >= 5) {
+        callbacks.append(batch)
+        batch = []
+      }
+      if (recorded.length >= 6000) {
+        cleanup()
+      }
+    }
+    const onFailure = () => {
+      if (!stopped && !signal.aborted) callbacks.failed()
+    }
+    node.onprocessorerror = onFailure
+    stream.getAudioTracks()[0].onended = onFailure
+    context.createMediaStreamSource(stream).connect(node)
+    node.connect(context.destination)
+    return {
+      stop: () => {
+        if (batch.length && !signal.aborted) {
+          callbacks.append(batch)
+          batch = []
+        }
+        cleanup()
+        signal.removeEventListener('abort', cleanup)
+        return recorded
+      },
+      dispose: () => {
+        signal.removeEventListener('abort', cleanup)
+        cleanup()
+      }
+    }
+  } catch (error) {
+    signal.removeEventListener('abort', cleanup)
+    cleanup()
+    throw error
   }
 }
 
@@ -67,6 +179,8 @@ export async function listenContinuously(
   callbacks: {
     ready: () => void
     start: () => void
+    prepare?: () => void
+    discard?: () => void
     append?: (chunks: Float32Array[]) => void
     level: (value: number) => void
     utterance: (encodeWav: () => string) => void
@@ -97,7 +211,12 @@ export async function listenContinuously(
       }
     })
     signal.throwIfAborted()
-    const detector = new VoiceDetector(callbacks.start, callbacks.append)
+    const detector = new VoiceDetector(
+      callbacks.start,
+      callbacks.append,
+      callbacks.prepare,
+      callbacks.discard
+    )
     node = new AudioWorkletNode(context, 'anda-voice-capture', {
       channelCount: 1,
       channelCountMode: 'explicit'
@@ -120,11 +239,7 @@ export async function listenContinuously(
       const samples = detector.push(data, level)
       if (!samples) return
       // Only encode a complete recording when the selected provider needs it.
-      callbacks.utterance(() => {
-        const audio = context.createBuffer(1, samples.length, rate)
-        audio.getChannelData(0).set(samples)
-        return bytesToBase64(audioBufferToWavBytes(audio))
-      })
+      callbacks.utterance(() => bytesToBase64(pcmFramesToWavBytes([samples], rate)))
     }
     const onFailure = () => {
       if (!signal.aborted) callbacks.failed()

@@ -1,8 +1,9 @@
 use anda_core::BoxError;
-use reqwest::header::ACCEPT;
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde::Serialize;
+use tokio::sync::mpsc;
 
-use super::{TTS_TIMEOUT, TtsProvider};
+use super::{TTS_TIMEOUT, TtsProvider, stream_pcm_response};
 use crate::{config, util::http_client::check_http_response};
 
 /// StepFun rejects TTS input longer than 1000 characters.
@@ -107,12 +108,21 @@ impl StepFunTtsProvider {
         })
     }
 
+    #[cfg(test)]
     fn request<'a>(&'a self, text: &'a str) -> SpeechRequest<'a> {
+        self.request_with_format(text, self.response_format)
+    }
+
+    fn request_with_format<'a>(
+        &'a self,
+        text: &'a str,
+        response_format: &'a str,
+    ) -> SpeechRequest<'a> {
         SpeechRequest {
             model: &self.model,
             input: text,
             voice: &self.voice,
-            response_format: self.response_format,
+            response_format,
             speed: self.speed,
             volume: self.volume,
             sample_rate: self.sample_rate,
@@ -122,6 +132,40 @@ impl StepFunTtsProvider {
             }),
             markdown_filter: self.markdown_filter,
         }
+    }
+
+    async fn send_request(
+        &self,
+        text: &str,
+        response_format: &str,
+        accept: &str,
+    ) -> Result<reqwest::Response, BoxError> {
+        let char_count = text.chars().count();
+        if char_count > STEPFUN_MAX_INPUT_LENGTH {
+            return Err(format!(
+                "StepFun TTS text too long ({} chars, max {})",
+                char_count, STEPFUN_MAX_INPUT_LENGTH
+            )
+            .into());
+        }
+
+        let resp = self
+            .http
+            .post(&self.api_url)
+            .bearer_auth(&self.api_key)
+            .header(ACCEPT, accept)
+            .json(&self.request_with_format(text, response_format))
+            .timeout(TTS_TIMEOUT)
+            .send()
+            .await
+            .map_err(|err| {
+                format!(
+                    "Failed to send StepFun TTS request: {:?}",
+                    err.without_url()
+                )
+            })?;
+
+        check_http_response(resp, "StepFun TTS").await
     }
 }
 
@@ -153,33 +197,30 @@ impl TtsProvider for StepFunTtsProvider {
         self.response_format
     }
 
-    async fn synthesize(&self, text: &str) -> Result<Vec<u8>, BoxError> {
-        let char_count = text.chars().count();
-        if char_count > STEPFUN_MAX_INPUT_LENGTH {
-            return Err(format!(
-                "StepFun TTS text too long ({} chars, max {})",
-                char_count, STEPFUN_MAX_INPUT_LENGTH
-            )
-            .into());
+    fn pcm_rate(&self) -> Option<u32> {
+        Some(self.sample_rate)
+    }
+
+    async fn play(&self, text: &str, audio: mpsc::Sender<Vec<u8>>) -> Result<(), BoxError> {
+        let resp = self.send_request(text, "pcm", "audio/pcm, audio/*").await?;
+        let mime = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if mime.starts_with("text/") || mime == "application/json" {
+            return Err(format!("StepFun TTS returned unexpected content-type '{mime}'").into());
         }
+        stream_pcm_response(resp, self.sample_rate, audio, "StepFun TTS").await
+    }
 
+    async fn synthesize(&self, text: &str) -> Result<Vec<u8>, BoxError> {
         let resp = self
-            .http
-            .post(&self.api_url)
-            .bearer_auth(&self.api_key)
-            .header(ACCEPT, "audio/*")
-            .json(&self.request(text))
-            .timeout(TTS_TIMEOUT)
-            .send()
-            .await
-            .map_err(|err| {
-                format!(
-                    "Failed to send StepFun TTS request: {:?}",
-                    err.without_url()
-                )
-            })?;
-
-        let resp = check_http_response(resp, "StepFun TTS").await?;
+            .send_request(text, self.response_format, "audio/*")
+            .await?;
 
         let bytes = resp.bytes().await.map_err(|err| {
             format!(
@@ -352,5 +393,43 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("StepFun TTS API error (429"), "got: {msg}");
         assert!(msg.contains("rate limited"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn play_streams_pcm_at_configured_sample_rate() {
+        use axum::{Json, body::Body};
+
+        let app = Router::new().route(
+            "/tts",
+            routing::post(|Json(body): Json<serde_json::Value>| async move {
+                assert_eq!(body["response_format"], "pcm");
+                assert_eq!(body["sample_rate"], 16000);
+                let chunks = [Ok::<_, std::io::Error>(vec![5u8; 1920]), Ok(vec![6u8; 4])];
+                (
+                    [("content-type", "audio/pcm")],
+                    Body::from_stream(futures::stream::iter(chunks)),
+                )
+            }),
+        );
+        let base = crate::test_support::spawn_http_mock(app).await;
+        let provider = StepFunTtsProvider::new(
+            &config::StepFunTtsConfig {
+                api_key: "sk-test".into(),
+                api_url: format!("{base}/tts"),
+                sample_rate: 16000,
+                ..Default::default()
+            },
+            "mp3",
+            new_reqwest_client(),
+        )
+        .unwrap();
+        assert_eq!(provider.pcm_rate(), Some(16000));
+        assert!(provider.supports_live());
+        let (tx, mut rx) = mpsc::channel(4);
+        provider.play("你好", tx).await.unwrap();
+        // 60 ms at 16 kHz * 2 bytes = 1920 bytes first frame.
+        assert_eq!(rx.recv().await.unwrap().len(), 1920);
+        assert_eq!(rx.recv().await.unwrap(), vec![6u8; 4]);
+        assert!(rx.recv().await.is_none());
     }
 }

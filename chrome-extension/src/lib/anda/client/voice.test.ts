@@ -116,10 +116,11 @@ describe('normalizeVoiceRecordingAudio', () => {
         }
         async decodeAudioData() {
           return {
-            numberOfChannels: 1,
+            numberOfChannels: 2,
             sampleRate: this.sampleRate,
             length: 2,
-            getChannelData: () => new Float32Array([0.5, -0.5])
+            getChannelData: (ch: number) =>
+              ch === 0 ? new Float32Array([0.5, -0.5]) : new Float32Array([0.5, -0.5])
           }
         }
       }
@@ -139,6 +140,7 @@ describe('normalizeVoiceRecordingAudio', () => {
     expect(new TextDecoder().decode(bytes.subarray(8, 12))).toBe('WAVE')
     const header = new DataView(bytes.buffer)
     expect(header.getUint16(20, true)).toBe(1)
+    expect(header.getUint16(22, true)).toBe(1)
     expect(header.getUint32(24, true)).toBe(16000)
     expect(header.getUint16(34, true)).toBe(16)
     expect(bytes.length).toBe(48)
