@@ -188,6 +188,7 @@ dependencies = [
  "hyper-util",
  "ic-ed25519",
  "ic_auth_types",
+ "icu_properties",
  "infer2",
  "jiff 1.1.1",
  "jiff-cron",

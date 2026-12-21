@@ -9,11 +9,13 @@ use std::collections::HashMap;
 
 use crate::config;
 
+mod deepseek;
 mod edge;
 mod google;
 mod openai;
 mod stepfun;
 
+use deepseek::DeepSeekTtsProvider;
 use edge::EdgeTtsProvider;
 use google::GoogleTtsProvider;
 use openai::OpenAiTtsProvider;
@@ -96,6 +98,10 @@ impl TtsManager {
         if let Some(cfg) = &config.edge {
             let provider = EdgeTtsProvider::new(cfg);
             register(&mut providers, &default_provider, "edge", provider)?;
+        }
+        if let Some(cfg) = &config.deepseek {
+            let provider = DeepSeekTtsProvider::new(cfg, http.clone());
+            register(&mut providers, &default_provider, "deepseek", provider)?;
         }
         if let Some(cfg) = &config.stepfun {
             let provider = StepFunTtsProvider::new(cfg, default_format, http);

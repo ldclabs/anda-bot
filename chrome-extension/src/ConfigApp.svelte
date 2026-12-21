@@ -12,7 +12,6 @@
   import type { FieldSchema, JsonObject } from './lib/anda/config/schema'
   import {
     asObject,
-    booleanValue,
     channelSchemas,
     createChannel,
     createModelProvider,
@@ -295,6 +294,7 @@
     <span class={fieldLabelClass('text-xs font-bold text-muted-foreground')}>{field.label}</span>
 
     {#if field.kind === 'boolean'}
+      {@const checked = (target[field.key] ?? field.defaultValue) === true}
       <label
         class="flex h-9 items-center gap-2 rounded-md border bg-background px-2.5 text-sm shadow-xs"
       >
@@ -302,19 +302,17 @@
           type="checkbox"
           class="size-4 accent-foreground"
           aria-label={field.label}
-          checked={booleanValue(target, field.key)}
+          {checked}
           onchange={(event) => updateBoolean(editableTarget(), field, event)}
         />
-        <span class="text-muted-foreground"
-          >{booleanValue(target, field.key)
-            ? getMessage('configEnabled')
-            : getMessage('configDisabled')}</span
-        >
+        <span class="text-muted-foreground">
+          {checked ? getMessage('configEnabled') : getMessage('configDisabled')}
+        </span>
       </label>
     {:else if field.kind === 'select'}
       <DropdownMenu
         items={(field.options || []).map((option) => ({ value: option, label: option }))}
-        value={stringValue(target, field.key)}
+        value={String(target[field.key] ?? field.defaultValue ?? '')}
         onSelect={(value) => updateString(editableTarget(), field, value)}
         ariaLabel={field.label}
       />
@@ -408,9 +406,9 @@
         <p role="alert" class="max-w-md text-sm break-words text-muted-foreground">
           {errorMessage}
         </p>
-        <button type="button" class={buttonClass('outline', 'sm')} onclick={loadConfig}
-          >{getMessage('retryAction')}</button
-        >
+        <button type="button" class={buttonClass('outline', 'sm')} onclick={loadConfig}>
+          {getMessage('retryAction')}
+        </button>
       {/if}
     </div>
   {:else}
@@ -526,9 +524,9 @@
                     <label class="flex items-center justify-between gap-3">
                       <span class="grid gap-0.5">
                         <span class="text-sm font-bold">{provider}</span>
-                        <span class="text-xs text-muted-foreground"
-                          >{getMessage('configProviderBlock')}</span
-                        >
+                        <span class="text-xs text-muted-foreground">
+                          {getMessage('configProviderBlock')}
+                        </span>
                       </span>
                       <input
                         type="checkbox"
@@ -563,9 +561,9 @@
                     <label class="flex items-center justify-between gap-3">
                       <span class="grid gap-0.5">
                         <span class="text-sm font-bold">{provider}</span>
-                        <span class="text-xs text-muted-foreground"
-                          >{getMessage('configProviderBlock')}</span
-                        >
+                        <span class="text-xs text-muted-foreground">
+                          {getMessage('configProviderBlock')}
+                        </span>
                       </span>
                       <input
                         type="checkbox"
@@ -728,8 +726,10 @@
           type="button"
           class={buttonClass('ghost', 'sm')}
           disabled={loading || saving}
-          onclick={loadConfig}>{getMessage('configDiscard')}</button
-        >{/if}
+          onclick={loadConfig}
+        >
+          {getMessage('configDiscard')}
+        </button>{/if}
       <button
         type="button"
         class={buttonClass('default', 'sm')}

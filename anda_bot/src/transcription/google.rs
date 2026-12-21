@@ -118,26 +118,10 @@ fn build_request_body(audio: &[u8], file_name: &str, language: &str) -> Result<V
 /// Unknown or incomplete headers are left for the API to validate.
 fn audio_duration_secs(audio: &[u8], extension: &str) -> Option<f64> {
     match extension {
-        "wav" if audio.get(..4)? == b"RIFF" && audio.get(8..12)? == b"WAVE" => {
-            let mut chunks = audio.get(12..)?;
-            let mut byte_rate = None;
-            let mut data_size = None;
-            while chunks.len() >= 8 {
-                let len = u32::from_le_bytes(chunks[4..8].try_into().ok()?) as usize;
-                let data = chunks.get(8..8 + len)?;
-                match &chunks[..4] {
-                    b"fmt " => {
-                        byte_rate = Some(u32::from_le_bytes(data.get(8..12)?.try_into().ok()?))
-                    }
-                    b"data" => data_size = Some(len),
-                    _ => {}
-                }
-                if let (Some(rate), Some(size)) = (byte_rate, data_size) {
-                    return (rate > 0).then(|| size as f64 / f64::from(rate));
-                }
-                chunks = chunks.get(8 + len + len % 2..)?;
-            }
-            None
+        "wav" => {
+            let (format, samples) = crate::util::wav::chunks(audio)?;
+            let rate = u32::from_le_bytes(format.get(8..12)?.try_into().ok()?);
+            (rate > 0).then(|| samples.len() as f64 / f64::from(rate))
         }
         "flac" if audio.get(..4)? == b"fLaC" => {
             // STREAMINFO is the first metadata block and has a 34-byte body.
@@ -194,7 +178,7 @@ async fn parse_response(resp: reqwest::Response) -> Result<String, BoxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::http_client::new_reqwest_client;
+    use crate::util::{http_client::new_reqwest_client, wav::test_wav as wav};
     use base64::{Engine, engine::general_purpose::STANDARD};
     use serde_json::json;
 
@@ -243,25 +227,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("does not support '.m4a'"));
-    }
-
-    fn wav(seconds: u32) -> Vec<u8> {
-        let data_len = seconds * 32_000;
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"RIFF");
-        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
-        bytes.extend_from_slice(b"WAVEfmt ");
-        bytes.extend_from_slice(&16u32.to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&16_000u32.to_le_bytes());
-        bytes.extend_from_slice(&32_000u32.to_le_bytes());
-        bytes.extend_from_slice(&2u16.to_le_bytes());
-        bytes.extend_from_slice(&16u16.to_le_bytes());
-        bytes.extend_from_slice(b"data");
-        bytes.extend_from_slice(&data_len.to_le_bytes());
-        bytes.resize(bytes.len() + data_len as usize, 0);
-        bytes
     }
 
     fn flac_header(seconds: u64) -> Vec<u8> {

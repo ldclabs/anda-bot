@@ -264,6 +264,8 @@ channels:
 
 通过 `transcription` 启用语音输入，通过 `tts` 启用语音回复，两者独立于主聊天模型。客户端也支持附件，并按模型的能力标签路由处理。
 
+两项[语音服务](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx#deepseek)都可以单独选择 `deepseek`，官方接口可共用 `DEEPSEEK_API_KEY`。DeepSeek 支持转写 16 位 PCM WAV 或 Ogg Opus，朗读回复时可选择 `stella` 或 `tide` 音色。
+
 在 macOS 和 Windows 上，可以通过 CLI 使用麦克风输入：
 
 ```bash

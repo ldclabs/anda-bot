@@ -179,7 +179,9 @@ async function audioBlobToWavBytes(blob: Blob): Promise<Uint8Array> {
   if (!AudioContextCtor) {
     throw new Error(getMessage('audioConversionFailed'))
   }
-  const context = new AudioContextCtor()
+  // decodeAudioData resamples to the context rate. At 16 kHz even 120 s
+  // of stereo PCM16 fits DeepSeek's 8 MiB upload limit.
+  const context = new AudioContextCtor({ sampleRate: 16_000 })
   try {
     const audioBuffer = await context.decodeAudioData(await blob.arrayBuffer())
     return audioBufferToWavBytes(audioBuffer)

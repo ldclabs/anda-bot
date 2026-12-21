@@ -101,16 +101,23 @@ describe('normalizeVoiceRecordingAudio', () => {
     })
   })
 
-  it('converts WebM to WAV when Google advertises WAV and FLAC', async () => {
+  it.each([
+    { provider: 'Google', formats: ['wav', 'flac'] },
+    { provider: 'DeepSeek', formats: ['wav', 'ogg'] }
+  ])('converts WebM to 16-bit PCM WAV for $provider', async ({ formats }) => {
     const close = vi.fn(async () => undefined)
     vi.stubGlobal(
       'AudioContext',
       class {
         close = close
+        readonly sampleRate: number
+        constructor(options?: AudioContextOptions) {
+          this.sampleRate = options?.sampleRate ?? 48_000
+        }
         async decodeAudioData() {
           return {
             numberOfChannels: 1,
-            sampleRate: 16000,
+            sampleRate: this.sampleRate,
             length: 2,
             getChannelData: () => new Float32Array([0.5, -0.5])
           }
@@ -124,13 +131,16 @@ describe('normalizeVoiceRecordingAudio', () => {
         mimeType: 'audio/webm;codecs=opus',
         ttsEnabled: false
       },
-      ['wav', 'flac']
+      formats
     )
     expect(recording.fileName).toBe('speech.wav')
     const bytes = Uint8Array.from(atob(recording.audioBase64), (char) => char.charCodeAt(0))
     expect(new TextDecoder().decode(bytes.subarray(0, 4))).toBe('RIFF')
     expect(new TextDecoder().decode(bytes.subarray(8, 12))).toBe('WAVE')
-    expect(new DataView(bytes.buffer).getUint32(24, true)).toBe(16000)
+    const header = new DataView(bytes.buffer)
+    expect(header.getUint16(20, true)).toBe(1)
+    expect(header.getUint32(24, true)).toBe(16000)
+    expect(header.getUint16(34, true)).toBe(16)
     expect(bytes.length).toBe(48)
     expect(close).toHaveBeenCalledOnce()
   })

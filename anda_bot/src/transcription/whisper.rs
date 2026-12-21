@@ -4,7 +4,7 @@ use reqwest::multipart::Form;
 
 use super::{
     MAX_AUDIO_BYTES, TRANSCRIPTION_TIMEOUT, TranscriptionProvider, check_audio_size, http_url,
-    parse_whisper_response, required, whisper_file_part,
+    parse_text_response, required, whisper_file_part,
 };
 use crate::config;
 
@@ -88,7 +88,7 @@ impl TranscriptionProvider for WhisperApiProvider {
                 )
             })?;
 
-        parse_whisper_response(resp).await
+        parse_text_response(resp, "Transcription").await
     }
 }
 

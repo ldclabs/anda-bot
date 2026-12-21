@@ -1,13 +1,19 @@
 import { setNativeMessages } from '$lib/i18n'
 import { describe, expect, it } from 'vitest'
 import {
+  createTranscriptionProvider,
+  createTtsProvider,
   ensureObject,
   getObject,
   objectArray,
   modelProviderFields,
   normalizeConfigDraft,
   parseConfigDraft,
-  renderConfigYaml
+  renderConfigYaml,
+  transcriptionFields,
+  transcriptionProviderSchemas,
+  ttsFields,
+  ttsProviderSchemas
 } from './schema'
 
 const baseDraft = {
@@ -29,6 +35,35 @@ const baseDraft = {
   },
   channels: { telegram: [], wechat: [], discord: [], lark: [] }
 }
+
+it('offers DeepSeek speech providers and preserves their independent settings', () => {
+  for (const fields of [ttsFields, transcriptionFields]) {
+    expect(fields.find((field) => field.key === 'default_provider')?.options).toContain('deepseek')
+  }
+  for (const schemas of [ttsProviderSchemas, transcriptionProviderSchemas]) {
+    expect(schemas.deepseek.find((field) => field.key === 'api_key')?.kind).toBe('secret')
+  }
+  const tts = createTtsProvider('deepseek')
+  expect(tts).toEqual({
+    api_key: '',
+    api_url: 'https://api.deepseek.com/v1/tools/tts',
+    voice_id: 'stella',
+    filter_markdown: true
+  })
+  const asr = createTranscriptionProvider('deepseek')
+  expect(asr).toEqual({ api_key: '', api_url: 'https://api.deepseek.com/v1/tools/asr' })
+  tts.voice_id = 'tide'
+  tts.filter_markdown = false
+  const yaml = renderConfigYaml({
+    tts: { enabled: true, default_provider: 'deepseek', deepseek: tts },
+    transcription: { enabled: true, default_provider: 'deepseek', deepseek: asr }
+  })
+  expect(parseConfigDraft(yaml)).toMatchObject({
+    tts: { deepseek: { voice_id: 'tide', filter_markdown: false } },
+    transcription: { deepseek: asr }
+  })
+  expect(createTtsProvider('deepseek').voice_id).toBe('stella')
+})
 
 describe('config yaml renderer', () => {
   it('preserves comment lines while formatting from the structured draft', () => {

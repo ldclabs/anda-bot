@@ -82,6 +82,29 @@ GLM_API_KEY
 | `tts` | مزود خدمة توليد الصوت (TTS) للمخرجات الصوتية. |
 | `channels` | تكوينات Telegram و WeChat و Discord و Lark/Feishu والقنوات الأخرى. |
 
+## خدمات الصوت من DeepSeek
+
+اضبط `DEEPSEEK_API_KEY` في البيئة التي تشغّل Anda، وعدّل الأقسام المعنية في `~/.anda/config.yaml`، ثم نفّذ `anda restart`. يمكنك تفعيل كل خدمة على حدة.
+
+```yaml
+tts:
+  enabled: true
+  default_provider: deepseek
+  deepseek:
+    voice_id: stella
+    filter_markdown: true
+
+transcription:
+  enabled: true
+  default_provider: deepseek
+  deepseek: {}
+```
+
+تكون الأولوية للمفتاح `api_key` المحدد في كل قسم `deepseek`. يستخدم Anda متغير البيئة مع `https://api.deepseek.com` فقط. لاستخدام خادم آخر، حدّد عنوان `api_url` الكامل ومفتاح `api_key` الخاص به.
+
+- ترسل خدمة [تحويل النص إلى كلام](https://api-docs.deepseek.com/guides/tts/) كل مقطع نصي إلى `POST /v1/tools/tts` وتستقبل تدفق WAV كاملًا قبل تشغيله. اختر `stella` (صوت أنثوي افتراضي) أو `tide` (صوت ذكوري). اضبط `filter_markdown: false` لتعطيل فلتر Markdown لدى DeepSeek. الحد الأقصى لكل طلب 10,000 حرف للفوترة، ويُحسب كل حرف صيني بحرفين. ينطبق أيضًا حد `tts.max_text_length`.
+- ترسل خدمة [التعرف على الكلام](https://api-docs.deepseek.com/guides/asr/) الملف كاملًا إلى `POST /v1/tools/asr` وتكتشف اللغة تلقائيًا. استخدم WAV بترميز PCM بعمق 16 بت أو Ogg Opus بحجم أقصاه 8 MiB ومدة أقصاها 120 ثانية. معدلات أخذ العينات المدعومة لملفات WAV هي 8 و16 و22.05 و24 و32 و44.1 و48 كيلوهرتز. في التسجيلات المجسمة يجري تحويل القناة اليسرى فقط إلى نص. يحوّل تطبيق سطح المكتب وإضافة Chrome تسجيلات الميكروفون من WebM إلى WAV بتردد 16 كيلوهرتز.
+
 ## خوادم MCP
 
 يمكن لـ Anda Bot الاتصال بخوادم MCP عبر عمليات stdio الفرعية أو نقاط نهاية HTTP. ضع تكوين MCP المحمول في `~/.anda/mcp.json` ، ثم شغّل `anda mcp reload` (أو أعد تشغيل daemon). يقبل الملف كلاً من المفاتيح الجذرية `mcpServers` و `servers` لمساعدتك في لصق التكوينات من الأدوات المتوافقة الأخرى مع MCP مع الحد الأدنى من التعديلات.

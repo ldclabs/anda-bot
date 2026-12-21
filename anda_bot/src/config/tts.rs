@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 pub struct TtsConfig {
     /// Enable TTS synthesis.
     pub enabled: bool,
-    /// Default TTS provider (`"openai"`, `"google"`, `"edge"`, `"stepfun"`).
+    /// Default TTS provider (`"openai"`, `"google"`, `"edge"`, `"deepseek"`, `"stepfun"`).
     pub default_provider: String,
     /// StepFun audio output format (`"mp3"`, `"opus"`, `"wav"`, `"flac"`).
-    /// Edge, OpenAI, and Google always return MP3.
+    /// DeepSeek returns WAV. Edge, OpenAI, and Google return MP3.
     pub default_format: String,
     /// Maximum input text length in characters (default 4096).
     pub max_text_length: usize,
@@ -19,6 +19,8 @@ pub struct TtsConfig {
     pub google: Option<GoogleTtsConfig>,
     /// Edge TTS provider configuration.
     pub edge: Option<EdgeTtsConfig>,
+    /// DeepSeek speech synthesis.
+    pub deepseek: Option<DeepSeekTtsConfig>,
     /// StepFun TTS provider configuration.
     pub stepfun: Option<StepFunTtsConfig>,
 }
@@ -33,7 +35,29 @@ impl Default for TtsConfig {
             openai: None,
             google: None,
             edge: None,
+            deepseek: None,
             stepfun: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DeepSeekTtsConfig {
+    pub api_key: String,
+    pub api_url: String,
+    /// DeepSeek voice (`stella` or `tide`).
+    pub voice_id: String,
+    pub filter_markdown: bool,
+}
+
+impl Default for DeepSeekTtsConfig {
+    fn default() -> Self {
+        Self {
+            api_key: String::new(),
+            api_url: "https://api.deepseek.com/v1/tools/tts".into(),
+            voice_id: "stella".into(),
+            filter_markdown: true,
         }
     }
 }
@@ -168,6 +192,7 @@ mod tests {
         assert!(config.openai.is_none());
         assert!(config.google.is_none());
         assert!(config.edge.is_none());
+        assert!(config.deepseek.is_none());
         assert!(config.stepfun.is_none());
     }
 

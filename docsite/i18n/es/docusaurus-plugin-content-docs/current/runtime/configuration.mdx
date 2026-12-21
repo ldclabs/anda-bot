@@ -82,6 +82,29 @@ GLM_API_KEY
 | `tts` | Proveedor para la reproducción de voz. |
 | `channels` | Configuración de Telegram, WeChat, Discord, Lark/Feishu y otros canales. |
 
+## Voz con DeepSeek
+
+Defina `DEEPSEEK_API_KEY` en el entorno que inicia Anda, actualice las secciones correspondientes de `~/.anda/config.yaml` y ejecute `anda restart`. Puede activar cada servicio por separado.
+
+```yaml
+tts:
+  enabled: true
+  default_provider: deepseek
+  deepseek:
+    voice_id: stella
+    filter_markdown: true
+
+transcription:
+  enabled: true
+  default_provider: deepseek
+  deepseek: {}
+```
+
+En cada bloque `deepseek`, la clave `api_key` explícita tiene prioridad. Anda solo usa la variable de entorno con `https://api.deepseek.com`. Para otro servidor, indique la `api_url` completa y su clave.
+
+- La [síntesis](https://api-docs.deepseek.com/guides/tts/) envía cada segmento a `POST /v1/tools/tts` y reúne el audio WAV antes de reproducirlo. Elija `stella` (voz femenina predeterminada) o `tide` (voz masculina). Use `filter_markdown: false` para desactivar el filtro Markdown de DeepSeek. Cada solicitud admite hasta 10 000 caracteres facturables. Cada ideograma chino cuenta como dos caracteres. También se aplica `tts.max_text_length`.
+- El [reconocimiento](https://api-docs.deepseek.com/guides/asr/) envía un archivo completo a `POST /v1/tools/asr` y detecta el idioma automáticamente. Admite WAV PCM de 16 bits u Ogg Opus de hasta 8 MiB y 120 segundos. Las frecuencias WAV admitidas son 8, 16, 22,05, 24, 32, 44,1 y 48 kHz. En estéreo solo se transcribe el canal izquierdo. La aplicación de escritorio y la extensión de Chrome convierten las grabaciones WebM del micrófono a WAV de 16 kHz.
+
 ## Servidores MCP
 
 Anda Bot puede conectarse a servidores MCP a través de procesos secundarios stdio o puntos de conexión (endpoints) HTTP. Coloque una configuración MCP portable en `~/.anda/mcp.json`, luego ejecute `anda mcp reload` (o reinicie el daemon). El archivo acepta tanto `mcpServers` como `servers` como clave raíz para que pueda pegar configuraciones de otras herramientas compatibles con MCP con cambios mínimos.

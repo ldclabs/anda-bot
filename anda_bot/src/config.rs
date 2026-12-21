@@ -446,6 +446,32 @@ pub fn normalize_optional(raw: &Option<String>) -> Option<String> {
     raw.as_deref().and_then(normalize_string)
 }
 
+/// Resolve credentials only when a DeepSeek speech provider is enabled.
+/// A custom server must have its own explicit key.
+pub(crate) fn deepseek_speech_endpoint(
+    section: &str,
+    api_url: &str,
+    api_key: &str,
+) -> Result<(reqwest::Url, String), BoxError> {
+    let url = reqwest::Url::parse(api_url.trim())
+        .map_err(|err| format!("invalid `{section}.deepseek.api_url`: {err}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("`{section}.deepseek.api_url` must use http or https").into());
+    }
+    let key = normalize_string(api_key).or_else(|| {
+        if url.scheme() == "https"
+            && url.host_str() == Some("api.deepseek.com")
+            && url.port().is_none()
+        {
+            crate::provider_env::env_api_key("", "", url.as_str())
+        } else {
+            None
+        }
+    });
+    let key = key.ok_or_else(|| format!("`{section}.deepseek.api_key` must not be empty"))?;
+    Ok((url, key))
+}
+
 pub fn normalize_list(values: &[String]) -> Vec<String> {
     values
         .iter()
@@ -461,6 +487,35 @@ pub fn normalize_identity(value: &str) -> String {
 mod tests {
     use super::*;
     use crate::util::http_client::new_reqwest_client;
+
+    #[test]
+    fn deepseek_speech_defaults_and_key_resolution() {
+        let _env = model::guard_model_api_key_env();
+        let config =
+            Config::from_contents("tts:\n  deepseek: {}\ntranscription:\n  deepseek: {}").unwrap();
+        let tts = config.tts.deepseek.unwrap();
+        let asr = config.transcription.deepseek.unwrap();
+        assert_eq!(tts.voice_id, "stella");
+        assert!(tts.filter_markdown);
+        assert_eq!(tts.api_url, "https://api.deepseek.com/v1/tools/tts");
+        assert_eq!(asr.api_url, "https://api.deepseek.com/v1/tools/asr");
+        assert!(deepseek_speech_endpoint("tts", &tts.api_url, &tts.api_key).is_err());
+        unsafe { std::env::set_var("DEEPSEEK_API_KEY", "from-env") };
+        let (_, key) =
+            deepseek_speech_endpoint("transcription", &asr.api_url, &asr.api_key).unwrap();
+        assert_eq!(key, "from-env");
+        let (_, key) = deepseek_speech_endpoint("tts", &tts.api_url, " explicit ").unwrap();
+        assert_eq!(key, "explicit");
+        for url in [
+            "https://other.example.org",
+            "http://api.deepseek.com",
+            "https://api.deepseek.com:8443",
+        ] {
+            assert!(deepseek_speech_endpoint("tts", url, " ").is_err());
+        }
+        assert!(deepseek_speech_endpoint("tts", "file:///tmp/tts", "test").is_err());
+        assert!(deepseek_speech_endpoint("tts", " ", "test").is_err());
+    }
 
     #[test]
     fn code_mode_distinguishes_automatic_and_explicit_settings() {

@@ -63,6 +63,7 @@ sha3 = "0.12"
 sha2 = "0.11"
 ic_auth_types = "0.11"
 ic-ed25519 = "0.7"
+icu_properties = "2"
 infer2 = { version = "0.21" }
 object_store = { version = "0.14" }
 # Default features already provide rustls (via default-tls) and http2.

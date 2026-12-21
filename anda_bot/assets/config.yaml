@@ -202,7 +202,7 @@ model:
 tts:
   enabled: false
   default_provider: edge
-  # StepFun output format; Edge, OpenAI, and Google always return MP3.
+  # StepFun output format. DeepSeek returns WAV. Edge, OpenAI, and Google return MP3.
   default_format: mp3
   max_text_length: 4096
   # edge:
@@ -217,6 +217,11 @@ tts:
   #   api_key: ""
   #   language_code: en-US
   #   voice: en-US-Standard-A
+  # deepseek:
+  #   api_key: ""  # Defaults to DEEPSEEK_API_KEY on the official endpoint.
+  #   api_url: https://api.deepseek.com/v1/tools/tts
+  #   voice_id: stella  # stella or tide
+  #   filter_markdown: true
   # stepfun:
   #   api_key: ""
   #   api_url: https://api.stepfun.com/v1/audio/speech
@@ -246,6 +251,10 @@ transcription:
   # google:
   #   api_key: ""
   #   language_code: en-US
+  # deepseek:
+  #   api_key: ""  # Defaults to DEEPSEEK_API_KEY on the official endpoint.
+  #   api_url: https://api.deepseek.com/v1/tools/asr
+  #   # 16-bit PCM WAV or Ogg Opus, up to 8 MiB and 120 seconds.
   # stepfun:
   #   api_key: ""
   #   api_url: https://api.stepfun.com/v1/audio/asr/sse

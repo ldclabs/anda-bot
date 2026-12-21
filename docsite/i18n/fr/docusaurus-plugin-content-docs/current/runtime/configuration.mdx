@@ -82,6 +82,29 @@ GLM_API_KEY
 | `tts` | Fournisseur pour la synthèse vocale. |
 | `channels` | Configuration de Telegram, WeChat, Discord, Lark/Feishu et autres canaux. |
 
+## Services vocaux DeepSeek
+
+Définissez `DEEPSEEK_API_KEY` dans l’environnement qui lance Anda, modifiez les sections correspondantes de `~/.anda/config.yaml`, puis exécutez `anda restart`. Vous pouvez activer chaque service séparément.
+
+```yaml
+tts:
+  enabled: true
+  default_provider: deepseek
+  deepseek:
+    voice_id: stella
+    filter_markdown: true
+
+transcription:
+  enabled: true
+  default_provider: deepseek
+  deepseek: {}
+```
+
+La clé `api_key` de chaque bloc `deepseek` est prioritaire. Anda utilise la variable d’environnement uniquement pour `https://api.deepseek.com`. Pour un autre serveur, indiquez l’URL complète dans `api_url` et sa clé dans `api_key`.
+
+- La [synthèse vocale](https://api-docs.deepseek.com/guides/tts/) envoie chaque segment à `POST /v1/tools/tts` et reçoit le flux WAV complet avant la lecture. Choisissez `stella` (voix féminine par défaut) ou `tide` (voix masculine). Définissez `filter_markdown: false` pour désactiver le filtre Markdown de DeepSeek. Chaque requête accepte jusqu’à 10 000 caractères facturables. Chaque caractère chinois compte double. La limite `tts.max_text_length` s’applique également.
+- La [reconnaissance vocale](https://api-docs.deepseek.com/guides/asr/) envoie le fichier entier à `POST /v1/tools/asr` et détecte automatiquement la langue. Utilisez un fichier WAV PCM 16 bits ou Ogg Opus de 8 Mio et 120 secondes au maximum. Les fréquences WAV acceptées sont 8, 16, 22,05, 24, 32, 44,1 et 48 kHz. En stéréo, seul le canal gauche est transcrit. L’application de bureau et l’extension Chrome convertissent les enregistrements WebM du microphone en WAV à 16 kHz.
+
 ## Serveurs MCP
 
 Anda Bot peut se connecter à des serveurs MCP via des processus enfants stdio ou des points de terminaison HTTP. Placez une configuration MCP portable dans `~/.anda/mcp.json`, puis exécutez `anda mcp reload` (ou redémarrez le démon). Le fichier accepte à la fois `mcpServers` et `servers` comme clé racine, afin de vous permettre de coller des configurations provenant d'autres outils compatibles avec MCP avec un minimum de modifications.

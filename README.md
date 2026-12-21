@@ -264,6 +264,8 @@ Run `anda channel list` to inspect configured entries, then `anda restart` after
 
 Enable `transcription` for speech input and `tts` for spoken replies. These are separate from the main chat model. The clients also support attachments routed to models with the relevant capability labels.
 
+Choose `deepseek` for either or both [speech providers](docsite/docs/runtime/configuration.mdx#deepseek). The official endpoints can share `DEEPSEEK_API_KEY`. DeepSeek transcribes 16-bit PCM WAV or Ogg Opus and reads replies aloud in the `stella` or `tide` voice.
+
 On macOS and Windows, you can use microphone input from the CLI:
 
 ```bash

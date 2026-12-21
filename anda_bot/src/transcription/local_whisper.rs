@@ -4,7 +4,7 @@ use reqwest::multipart::Form;
 use std::time::Duration;
 
 use super::{
-    TranscriptionProvider, check_audio_size, http_url, parse_whisper_response, whisper_file_part,
+    TranscriptionProvider, check_audio_size, http_url, parse_text_response, whisper_file_part,
 };
 use crate::config;
 
@@ -73,7 +73,7 @@ impl TranscriptionProvider for LocalWhisperProvider {
                 )
             })?;
 
-        parse_whisper_response(resp).await
+        parse_text_response(resp, "Transcription").await
     }
 }
 

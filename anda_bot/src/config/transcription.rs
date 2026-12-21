@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub struct TranscriptionConfig {
     /// Enable speech-to-text for voice input and audio attachments.
     pub enabled: bool,
-    /// Default STT provider: "groq", "openai", "google", "stepfun", "local_whisper".
+    /// Default STT provider: "groq", "openai", "google", "deepseek", "stepfun", "local_whisper".
     pub default_provider: String,
     /// Optional initial prompt to bias transcription toward expected vocabulary
     /// (proper nouns, technical terms, etc.). Sent as the `prompt` field in the
@@ -18,6 +18,8 @@ pub struct TranscriptionConfig {
     pub openai: Option<OpenAiSttConfig>,
     /// Google Cloud Speech-to-Text provider configuration.
     pub google: Option<GoogleSttConfig>,
+    /// DeepSeek speech recognition.
+    pub deepseek: Option<DeepSeekSttConfig>,
     /// StepFun Stepaudio ASR provider configuration.
     pub stepfun: Option<StepFunSttConfig>,
     /// Local/self-hosted Whisper-compatible STT provider.
@@ -33,6 +35,7 @@ impl Default for TranscriptionConfig {
             groq: None,
             openai: None,
             google: None,
+            deepseek: None,
             stepfun: None,
             local_whisper: None,
         }
@@ -94,6 +97,22 @@ impl Default for GoogleSttConfig {
         Self {
             api_key: String::new(),
             language_code: "en-US".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeepSeekSttConfig {
+    pub api_key: String,
+    pub api_url: String,
+}
+
+impl Default for DeepSeekSttConfig {
+    fn default() -> Self {
+        Self {
+            api_key: String::new(),
+            api_url: "https://api.deepseek.com/v1/tools/asr".into(),
         }
     }
 }
@@ -202,6 +221,7 @@ mod tests {
         assert!(config.groq.is_none());
         assert!(config.openai.is_none());
         assert!(config.google.is_none());
+        assert!(config.deepseek.is_none());
         assert!(config.stepfun.is_none());
         assert!(config.local_whisper.is_none());
     }

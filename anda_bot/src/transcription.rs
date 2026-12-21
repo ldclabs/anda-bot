@@ -13,11 +13,13 @@ use crate::config::{self, TranscriptionConfig};
 use crate::engine::ResourceStore;
 use crate::util::http_client::check_http_response;
 
+mod deepseek;
 mod google;
 mod local_whisper;
 mod stepfun;
 mod whisper;
 
+use deepseek::DeepSeekSttProvider;
 use google::GoogleSttProvider;
 use local_whisper::LocalWhisperProvider;
 use stepfun::StepFunProvider;
@@ -228,7 +230,7 @@ pub trait TranscriptionProvider: Send + Sync {
     async fn transcribe(&self, audio: Vec<u8>, file_name: &str) -> Result<String, BoxError>;
 }
 
-// ── Shared Whisper requests and responses ───────────────────────
+// ── Shared multipart requests and responses ─────────────────────
 
 /// The multipart `file` part; the audio moves into the request body.
 fn whisper_file_part(audio: Vec<u8>, file_name: &str) -> Result<Part, BoxError> {
@@ -236,24 +238,24 @@ fn whisper_file_part(audio: Vec<u8>, file_name: &str) -> Result<Part, BoxError> 
     Ok(Part::bytes(audio).file_name(name).mime_str(mime)?)
 }
 
-/// Parse a Whisper-compatible JSON response (`{ "text": "..." }`).
+/// Parse a JSON response containing a transcript (`{ "text": "..." }`).
 ///
 /// Checks HTTP status before attempting JSON parsing so that non-JSON error
 /// bodies (plain text, HTML, empty 5xx) produce a readable status error
 /// rather than a confusing "Failed to parse transcription response".
-async fn parse_whisper_response(resp: reqwest::Response) -> Result<String, BoxError> {
+async fn parse_text_response(resp: reqwest::Response, service: &str) -> Result<String, BoxError> {
     #[derive(Deserialize)]
-    struct WhisperResponse {
+    struct Transcript {
         text: String,
     }
 
-    let body: WhisperResponse = check_http_response(resp, "Transcription")
+    let body: Transcript = check_http_response(resp, service)
         .await?
         .json()
         .await
         .map_err(|err| {
             format!(
-                "Failed to parse transcription response: {:?}",
+                "Failed to parse {service} response: {:?}",
                 err.without_url()
             )
         })?;
@@ -317,6 +319,10 @@ impl TranscriptionManager {
         if let Some(cfg) = &config.google {
             let provider = GoogleSttProvider::new(cfg, http.clone());
             register(&mut providers, &default_provider, "google", provider)?;
+        }
+        if let Some(cfg) = &config.deepseek {
+            let provider = DeepSeekSttProvider::new(cfg, http.clone());
+            register(&mut providers, &default_provider, "deepseek", provider)?;
         }
         if let Some(cfg) = &config.stepfun {
             let provider = StepFunProvider::new(cfg, http.clone());

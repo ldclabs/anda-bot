@@ -14,6 +14,7 @@ export interface FieldSchema {
   kind: FieldKind
   options?: string[]
   placeholder?: string
+  defaultValue?: string | boolean
   nullable?: boolean
   fields?: FieldSchema[]
   initialValue?: JsonObject
@@ -161,13 +162,43 @@ export const modelProviderFields: FieldSchema[] = [
   }
 ]
 
+const deepseekTts = {
+  api_key: '',
+  api_url: 'https://api.deepseek.com/v1/tools/tts',
+  voice_id: 'stella',
+  filter_markdown: true
+}
+
+const deepseekAsr = { api_key: '', api_url: 'https://api.deepseek.com/v1/tools/asr' }
+
+function deepseekSpeechFields(apiUrl: string): FieldSchema[] {
+  return [
+    {
+      key: 'api_key',
+      get label() {
+        return getMessage('configFieldAPIKey') || 'API key'
+      },
+      kind: 'secret',
+      placeholder: 'DEEPSEEK_API_KEY'
+    },
+    {
+      key: 'api_url',
+      get label() {
+        return getMessage('configFieldAPIURL') || 'API URL'
+      },
+      kind: 'text',
+      placeholder: apiUrl
+    }
+  ]
+}
+
 export const ttsFields: FieldSchema[] = [
   { key: 'enabled', label: getMessage('configFieldEnabled') || 'Enabled', kind: 'boolean' },
   {
     key: 'default_provider',
     label: getMessage('configFieldDefaultProvider') || 'Default provider',
     kind: 'select',
-    options: ['edge', 'openai', 'google', 'stepfun']
+    options: ['edge', 'openai', 'google', 'deepseek', 'stepfun']
   },
   {
     key: 'default_format',
@@ -205,6 +236,26 @@ export const ttsProviderSchemas: Record<string, FieldSchema[]> = {
       kind: 'text'
     },
     { key: 'voice', label: getMessage('configFieldVoice') || 'Voice', kind: 'text' }
+  ],
+  deepseek: [
+    ...deepseekSpeechFields(deepseekTts.api_url),
+    {
+      key: 'voice_id',
+      get label() {
+        return getMessage('configFieldVoice') || 'Voice'
+      },
+      kind: 'select',
+      options: ['stella', 'tide'],
+      defaultValue: deepseekTts.voice_id
+    },
+    {
+      key: 'filter_markdown',
+      get label() {
+        return getMessage('configFieldMarkdownFilter') || 'Markdown filter'
+      },
+      kind: 'boolean',
+      defaultValue: deepseekTts.filter_markdown
+    }
   ],
   stepfun: [
     { key: 'api_key', label: getMessage('configFieldAPIKey') || 'API key', kind: 'secret' },
@@ -251,7 +302,7 @@ export const transcriptionFields: FieldSchema[] = [
     key: 'default_provider',
     label: getMessage('configFieldDefaultProvider') || 'Default provider',
     kind: 'select',
-    options: ['groq', 'openai', 'google', 'stepfun', 'local_whisper']
+    options: ['groq', 'openai', 'google', 'deepseek', 'stepfun', 'local_whisper']
   },
   {
     key: 'initial_prompt',
@@ -262,6 +313,7 @@ export const transcriptionFields: FieldSchema[] = [
 ]
 
 export const transcriptionProviderSchemas: Record<string, FieldSchema[]> = {
+  deepseek: deepseekSpeechFields(deepseekAsr.api_url),
   groq: [
     { key: 'api_key', label: getMessage('configFieldAPIKey') || 'API key', kind: 'secret' },
     { key: 'api_url', label: getMessage('configFieldAPIURL') || 'API URL', kind: 'text' },
@@ -591,10 +643,6 @@ export function numberValue(target: JsonObject, key: string): string {
   return typeof value === 'number' && Number.isFinite(value) ? String(value) : ''
 }
 
-export function booleanValue(target: JsonObject, key: string): boolean {
-  return target[key] === true
-}
-
 export function stringListValue(target: JsonObject, key: string): string {
   const value = target[key]
   return Array.isArray(value) ? value.map((item) => String(item ?? '')).join('\n') : ''
@@ -653,6 +701,8 @@ export function createUser(): JsonObject {
 
 export function createTtsProvider(provider: string): JsonObject {
   switch (provider) {
+    case 'deepseek':
+      return { ...deepseekTts }
     case 'edge':
       return { binary_path: 'edge-tts', voice: 'en-US-AriaNeural' }
     case 'openai':
@@ -679,6 +729,8 @@ export function createTtsProvider(provider: string): JsonObject {
 
 export function createTranscriptionProvider(provider: string): JsonObject {
   switch (provider) {
+    case 'deepseek':
+      return { ...deepseekAsr }
     case 'groq':
       return {
         api_key: '',
