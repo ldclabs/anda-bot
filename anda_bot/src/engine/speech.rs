@@ -46,6 +46,14 @@ impl SpokenReply {
         Arc::new(move |event| preview.lock().update(event))
     }
 
+    pub fn next_step(&self) {
+        let mut preview = self.0.lock();
+        preview.pending.clear();
+        preview.needs_break |= preview.ever_sent;
+        preview.step_sent = false;
+        preview.suppressed = false;
+    }
+
     pub fn finish(self) {
         let mut preview = self.0.lock();
         if !preview.suppressed {
@@ -61,8 +69,42 @@ impl SpokenReply {
 struct Preview {
     tx: Option<mpsc::Sender<Option<String>>>,
     pending: String,
-    sent: bool,
+    step_sent: bool,
+    ever_sent: bool,
+    needs_break: bool,
     suppressed: bool,
+}
+
+enum ThinkTag {
+    None,
+    Maybe,
+    Detected,
+}
+
+/// Detect `<think` (case-insensitive) even when split across deltas, without
+/// suppressing ordinary `<` text such as `< 5` or `<https://...>`.
+fn think_tag_state(pending: &str) -> ThinkTag {
+    const TAG: &[u8] = b"<think";
+    let mut maybe = false;
+    let bytes = pending.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'<' {
+            continue;
+        }
+        let tail = &bytes[i..];
+        if tail.len() >= TAG.len() {
+            if tail[..TAG.len()].eq_ignore_ascii_case(TAG) {
+                return ThinkTag::Detected;
+            }
+        } else if TAG[..tail.len()].eq_ignore_ascii_case(tail) {
+            maybe = true;
+        }
+    }
+    if maybe {
+        ThinkTag::Maybe
+    } else {
+        ThinkTag::None
+    }
 }
 
 impl Preview {
@@ -71,24 +113,34 @@ impl Preview {
             return;
         }
         match event {
-            CompletionText::Start | CompletionText::Suppress => {
+            CompletionText::Start => {
                 self.pending.clear();
-                self.suppressed = event == CompletionText::Suppress;
-                // Audio already heard cannot be retracted or replayed on retry.
-                if self.sent {
+                self.suppressed = false;
+                // Audio already heard in this attempt cannot be retracted or replayed on retry.
+                if self.step_sent {
                     self.tx = None;
                 }
             }
+            CompletionText::Suppress => {
+                self.pending.clear();
+                self.suppressed = true;
+            }
             CompletionText::Delta(s) if !self.suppressed => {
-                // Some compatible models put <think> in ordinary text. Stop
-                // before the opening delimiter, even if the tag spans deltas.
-                if s.contains('<') || self.pending.len() + s.len() > 65536 {
+                if self.pending.len() + s.len() > 65536 {
                     self.update(CompletionText::Suppress);
                     return;
                 }
                 self.pending.push_str(s);
+                match think_tag_state(&self.pending) {
+                    ThinkTag::Detected => {
+                        self.update(CompletionText::Suppress);
+                        return;
+                    }
+                    ThinkTag::Maybe => return,
+                    ThinkTag::None => {}
+                }
                 if s.contains(['。', '！', '？', '，', '!', '?', '.', ',', '\n'])
-                    || self.pending.chars().count() >= if self.sent { 48 } else { 12 }
+                    || self.pending.chars().count() >= if self.ever_sent { 48 } else { 12 }
                 {
                     self.flush();
                 }
@@ -102,8 +154,14 @@ impl Preview {
             return;
         }
         if let Some(tx) = &self.tx {
-            if tx.try_send(Some(std::mem::take(&mut self.pending))).is_ok() {
-                self.sent = true;
+            let mut text = std::mem::take(&mut self.pending);
+            if self.needs_break {
+                text.insert(0, '\n');
+                self.needs_break = false;
+            }
+            if tx.try_send(Some(text)).is_ok() {
+                self.step_sent = true;
+                self.ever_sent = true;
             } else {
                 self.tx = None;
             }
@@ -171,5 +229,32 @@ mod tests {
         }
         assert_eq!(rx.try_recv().unwrap().as_deref(), Some("once."));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn continues_live_speech_across_tool_steps_and_allows_ordinary_angle_brackets() {
+        let replies = Replies::default();
+        let caller = Principal::anonymous();
+        let rx = replies.register(caller, "id".into());
+        let meta = json!({"voice_reply":true, "voice_stream":"id"});
+        let reply = replies.claim(&caller, meta.as_object().unwrap()).unwrap();
+        let mut rx = rx.await.unwrap();
+        let observe = reply.observer();
+
+        // Step 1 speaks a progress note before invoking a tool.
+        for event in [Start, Delta("我帮你查一下。"), Suppress, Delta("ignored")] {
+            observe(event);
+        }
+        assert_eq!(rx.try_recv().unwrap().as_deref(), Some("我帮你查一下。"));
+        reply.next_step();
+
+        // Step 2 speaks the final answer, including an ordinary `<` comparison split across deltas.
+        for event in [Start, Delta("温度 "), Delta("<"), Delta(" 5 度。")] {
+            observe(event);
+        }
+        reply.finish();
+        assert_eq!(rx.recv().await.unwrap().as_deref(), Some("\n温度 < 5 度。"));
+        assert_eq!(rx.recv().await, Some(None));
+        assert_eq!(rx.recv().await, None);
     }
 }

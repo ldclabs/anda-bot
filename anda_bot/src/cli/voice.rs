@@ -164,6 +164,7 @@ impl VoiceSession<'_> {
             return Ok(None);
         }
         println!("You: {prompt}");
+        sync_voice_cursor(self.client, self.cursor).await?;
         let mut meta = base.clone();
         meta.extra.insert(
             keys::CONVERSATION.to_string(),
@@ -699,6 +700,35 @@ fn reset_voice_cursor_if_needed(cursor: &mut VoiceConversationCursor, conversati
         cursor.conversation_id = Some(conversation_id);
         cursor.seen_messages = 0;
         cursor.seen_artifacts = 0;
+    }
+}
+
+/// Advance offsets to the current conversation tip before submitting a new
+/// turn so an interrupted turn's reply cannot be replayed on the next poll.
+async fn sync_voice_cursor(
+    client: &gateway::Client,
+    cursor: &mut VoiceConversationCursor,
+) -> Result<(), BoxError> {
+    let Some(mut conversation_id) = cursor.conversation_id else {
+        return Ok(());
+    };
+    let mut visited = Vec::new();
+    loop {
+        if visited.contains(&conversation_id) || visited.len() >= gateway::MAX_CONVERSATION_CHAIN {
+            return Err("voice conversation child chain contains a cycle or is too long".into());
+        }
+        visited.push(conversation_id);
+        let delta = client
+            .get_conversation_delta(conversation_id, cursor.seen_messages, cursor.seen_artifacts)
+            .await?;
+        cursor.seen_messages += delta.messages.len();
+        cursor.seen_artifacts += delta.artifacts.len();
+        if let Some(child_id) = delta.child {
+            conversation_id = child_id;
+            reset_voice_cursor_if_needed(cursor, conversation_id);
+            continue;
+        }
+        return Ok(());
     }
 }
 
@@ -1555,6 +1585,25 @@ mod tests {
         );
         let meta = serde_json::from_value(serde_json::json!({"source":"cli:voice:test"})).unwrap();
         let cursor = initialize_voice_cursor(&client, &meta).await.unwrap();
+        assert_eq!(cursor.conversation_id, Some(2));
+        assert_eq!(cursor.seen_messages, 1);
+    }
+
+    #[tokio::test]
+    async fn sync_voice_cursor_skips_interrupted_reply_and_follows_child() {
+        let mut parent = working_delta(1, Some(2));
+        parent.status = ConversationStatus::Completed;
+        parent.messages = vec![assistant_message("Interrupted answer")];
+        let mut child = working_delta(2, None);
+        child.status = ConversationStatus::Idle;
+        child.messages = vec![assistant_message("Child old answer")];
+        let client = spawn_voice_gateway(HashMap::from([(1, parent), (2, child)])).await;
+        let mut cursor = VoiceConversationCursor {
+            conversation_id: Some(1),
+            seen_messages: 0,
+            seen_artifacts: 0,
+        };
+        sync_voice_cursor(&client, &mut cursor).await.unwrap();
         assert_eq!(cursor.conversation_id, Some(2));
         assert_eq!(cursor.seen_messages, 1);
     }

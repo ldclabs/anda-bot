@@ -45,7 +45,6 @@ export class LiveTranscription implements SpeechInput {
 
   append(frames: Float32Array[]): void {
     if (this.#closed) return
-    if (this.#pending >= 24) return this.#cancel()
     const bytes = new Uint8Array(frames.reduce((n, frame) => n + frame.length * 2, 0))
     const data = new DataView(bytes.buffer)
     let offset = 0
@@ -55,18 +54,23 @@ export class LiveTranscription implements SpeechInput {
         offset += 2
       }
     }
-    this.#pending++
-    this.#queue = this.#queue
-      .then(async () => {
-        if (!this.#id || this.#closed) return
-        const text = await this.daemon.rpc<string>('voice/asr_append', [
-          this.#id,
-          bytesToBase64(bytes)
-        ])
-        this.#pending--
-        if (!this.#closed) this.caption(text)
-      })
-      .catch(this.#cancel)
+    const maxChunkBytes = 32_000
+    for (let pos = 0; pos < bytes.length; pos += maxChunkBytes) {
+      if (this.#pending >= 24) return this.#cancel()
+      const chunk = bytes.subarray(pos, Math.min(bytes.length, pos + maxChunkBytes))
+      this.#pending++
+      this.#queue = this.#queue
+        .then(async () => {
+          if (!this.#id || this.#closed) return
+          const text = await this.daemon.rpc<string>('voice/asr_append', [
+            this.#id,
+            bytesToBase64(chunk)
+          ])
+          this.#pending--
+          if (!this.#closed) this.caption(text)
+        })
+        .catch(this.#cancel)
+    }
   }
 
   async commit(): Promise<string | undefined> {

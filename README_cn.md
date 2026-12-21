@@ -268,7 +268,7 @@ channels:
 
 在桌面端或 Chrome 扩展的语音面板选择 **Anda**，点击「开启连续对话」。默认情况下，说完稍作停顿，Anda 会自动提交整段录音进行转写。朗读时可以插话，打断播放不会终止智能体任务。点击「结束连续对话」会释放麦克风。仍可用麦克风按钮手动录音。
 
-使用流式聊天模型和 DeepSeek TTS 时，Anda 可以边生成回复边朗读。需要实时字幕时，可选择 StepFun 转写并按[语音配置](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx#deepseek)设置 `transcription.stepfun.stream_url`。只有最终转写结果会进入对话。DeepSeek ASR 继续使用整段录音。
+使用流式聊天模型和 DeepSeek TTS 时，Anda 可以边生成回复边朗读。需要实时字幕时，可选择 StepFun 转写并按[语音配置](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx#语音服务)设置 `transcription.stepfun.stream_url`。只有最终转写结果会进入对话。DeepSeek ASR 继续使用整段录音。
 
 macOS 和 Windows 的 CLI 支持连续对话和定时录音。
 

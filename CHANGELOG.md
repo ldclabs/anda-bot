@@ -4,6 +4,24 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+## [0.16.7] — 2026-12-21
+
+### Added
+
+- Added DeepSeek speech synthesis (`tts.deepseek`, `stella`/`tide` voices, optional Markdown filtering, WAV attachments, and 24 kHz PCM streaming) and speech recognition (`transcription.deepseek`, 16-bit PCM WAV or Ogg Opus up to 8 MiB / 120 seconds), defaulting to `DEEPSEEK_API_KEY` on `https://api.deepseek.com`.
+- Added interruptible hands-free voice conversations in Anda Desktop, the Chrome side panel, and `anda voice --continuous`, with local speech/pause detection (300 ms pre-roll and 120 s turn cap), barge-in playback interruption without stopping the agent task, residual echo suppression against rendered PCM playback, and direct PCM playback on authenticated client sessions and CLI audio output.
+- Added incremental live spoken replies over WebSocket for streaming chat models paired with DeepSeek TTS, and optional StepFun streaming ASR (`transcription.stepfun.stream_url`) for live hands-free captions with automatic complete-WAV fallback.
+
+### Changed
+
+- Updated `anda_engine` to `0.21.1` (adding provisional completion text observation), re-aligned `pymath` on RustPython's `malachite-bigint` `0.12.0` in `Cargo.lock`, and bumped `anda_bot`, Anda Desktop, and the Chrome extension to `0.16.7`.
+- Tuned TTS chunking to start with a shorter opening phrase for faster time-to-first-audio, resampled browser WAV conversions to 16 kHz, and added DeepSeek speech and StepFun live ASR fields to the shared configuration UI and docs.
+
+### Fixed
+
+- Aligned Anda Desktop sidebar chat titles flush left when no leading state icon is shown, preserving screen-reader state labels on the row button.
+- Fixed live voice and hands-free edge cases: kept live spoken replies continuous across multi-step tool turns and ordinary `<` text (suppressing only `<think` tags), matched DeepSeek TTS pre-finish socket timeouts to server idle limits, synced the CLI voice cursor before submission so barge-in never replays an interrupted reply, chunked live ASR uploads to stay within the 32 KB RPC limit, avoided evicting actively awaited `voice/reply` segments on shared WebSockets, and prevented DOM events from displaying `[object Event]` when microphone capture ends unexpectedly.
+
 ## [0.16.6] — 2026-12-20
 
 ### Added

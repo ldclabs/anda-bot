@@ -129,3 +129,24 @@ it('bounds a stalled upload and cancels it before using the WAV fallback', async
     vi.useRealTimers()
   }
 })
+
+it('splits PCM batches above the 32 KB RPC limit into ordered chunks', async () => {
+  const rpc = vi
+    .fn()
+    .mockResolvedValueOnce('live')
+    .mockResolvedValueOnce('part1')
+    .mockResolvedValueOnce('part2')
+    .mockResolvedValueOnce('done')
+  const stream = new LiveTranscription(
+    { rpc } as unknown as DaemonApi,
+    new AbortController().signal,
+    vi.fn()
+  )
+  // 60 frames x 320 samples x 2 bytes = 38,400 bytes -> 32,000 + 6,400
+  stream.append(Array.from({ length: 60 }, () => new Float32Array(320)))
+  expect(await stream.commit()).toBe('done')
+  const appends = rpc.mock.calls.filter(([method]) => method === 'voice/asr_append')
+  expect(appends).toHaveLength(2)
+  expect(appends[0][1][1].length).toBeLessThanOrEqual(42668)
+  expect(appends[1][1][1].length).toBeLessThanOrEqual(42668)
+})

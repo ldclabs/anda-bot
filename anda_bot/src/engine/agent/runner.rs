@@ -1255,10 +1255,12 @@ impl SessionRunner {
         self.runner.set_text_observer(None);
         match &next_result {
             Some(Ok(Some(out))) if out.failed_reason.is_none() => {
-                if self.runner.is_idle()
-                    && let Some(speech) = self.speech.take()
-                {
-                    speech.finish();
+                if self.runner.is_idle() {
+                    if let Some(speech) = self.speech.take() {
+                        speech.finish();
+                    }
+                } else if let Some(speech) = &self.speech {
+                    speech.next_step();
                 }
             }
             _ => self.speech = None,

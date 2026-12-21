@@ -61,8 +61,12 @@ pub(super) async fn dispatch(
                 .ok_or("Speech playback unavailable")?;
             let permit = connection.state.admission.enter().map_err(str::to_string)?;
             let mut segments = playback.segments.lock();
-            // A renderer can go away without closing its shared host socket.
-            segments.retain(|_, segment| segment.last_read.elapsed() < Duration::from_secs(65));
+            // A renderer can go away without closing its shared host socket;
+            // keep segments whose read RPC is currently waiting on audio.
+            segments.retain(|_, segment| {
+                segment.audio.try_lock().is_err()
+                    || segment.last_read.elapsed() < Duration::from_secs(65)
+            });
             if segments.len() >= 4 {
                 return Err("Too many simultaneous voice segments".into());
             }

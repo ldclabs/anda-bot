@@ -79,18 +79,25 @@ pub(super) async fn listen(
                             && data.len() > sent
                             && (speech.is_some() || data.len() - sent >= 5 * FRAME)
                         {
-                            let bytes = data[sent..]
-                                .iter()
-                                .flat_map(|v| ((*v * 32768.) as i16).to_le_bytes())
-                                .collect();
+                            let slice = &data[sent..];
                             sent = data.len();
-                            match stream.append(bytes) {
-                                Ok(text) if text != caption => {
-                                    caption = text.chars().filter(|c| !c.is_control()).collect();
-                                    eprint!("\r\x1b[2K{caption}");
+                            for chunk in slice.chunks(RATE as usize) {
+                                let bytes = chunk
+                                    .iter()
+                                    .flat_map(|v| ((*v * 32768.) as i16).to_le_bytes())
+                                    .collect();
+                                match stream.append(bytes) {
+                                    Ok(text) if text != caption => {
+                                        caption =
+                                            text.chars().filter(|c| !c.is_control()).collect();
+                                        eprint!("\r\x1b[2K{caption}");
+                                    }
+                                    Err(_) => {
+                                        upload = None;
+                                        break;
+                                    }
+                                    _ => {}
                                 }
-                                Err(_) => upload = None,
-                                _ => {}
                             }
                         }
                     }

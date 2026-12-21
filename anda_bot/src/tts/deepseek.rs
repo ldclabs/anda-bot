@@ -138,6 +138,11 @@ impl TtsProvider for DeepSeekTtsProvider {
         let mut odd_byte = None;
         let han = CodePointSetData::new::<UnifiedIdeograph>();
         loop {
+            let read_timeout = if finished {
+                std::time::Duration::from_secs(15)
+            } else {
+                std::time::Duration::from_secs(60)
+            };
             tokio::select! {
                 next = async { match first.take() {
                     Some(s) => Some(Some(s)),
@@ -158,7 +163,7 @@ impl TtsProvider for DeepSeekTtsProvider {
                     };
                     socket.send(Message::text(event.to_string())).await?;
                 }
-                incoming = tokio::time::timeout(std::time::Duration::from_secs(15), socket.next()) => match incoming
+                incoming = tokio::time::timeout(read_timeout, socket.next()) => match incoming
                     .map_err(|_| "DeepSeek speech stream stalled")?
                     .ok_or("Incomplete DeepSeek speech stream")?? {
                     Message::Binary(bytes) => {

@@ -126,8 +126,11 @@ export async function listenContinuously(
         return bytesToBase64(audioBufferToWavBytes(audio))
       })
     }
-    node.onprocessorerror = callbacks.failed
-    stream.getAudioTracks()[0].onended = callbacks.failed
+    const onFailure = () => {
+      if (!signal.aborted) callbacks.failed()
+    }
+    node.onprocessorerror = onFailure
+    stream.getAudioTracks()[0].onended = onFailure
     context.createMediaStreamSource(stream).connect(node)
     // The processor never copies microphone input to its output.
     node.connect(context.destination)
