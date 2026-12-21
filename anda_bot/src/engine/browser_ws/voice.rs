@@ -14,7 +14,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio_util::task::AbortOnDropHandle;
 
 #[derive(Default)]
@@ -26,6 +26,7 @@ pub(super) struct Playback {
 struct LiveUtterance {
     utterance: crate::transcription::Utterance,
     _caption_task: AbortOnDropHandle<()>,
+    gate: oneshot::Receiver<()>,
 }
 
 /// Maximum pipelined `voice/read` RPCs allowed in flight per segment.
@@ -39,6 +40,44 @@ struct Segment {
     last_read: Instant,
     pending_reads: Arc<AtomicUsize>,
     finished_cleanly: Arc<AtomicBool>,
+    read_gate: oneshot::Receiver<()>,
+}
+
+struct TurnGate {
+    prev: oneshot::Receiver<()>,
+    _next: oneshot::Sender<()>,
+}
+
+struct ReadReservation {
+    audio: Arc<AsyncMutex<mpsc::Receiver<Vec<u8>>>>,
+    _pending: PendingReadGuard,
+    finished_cleanly: Arc<AtomicBool>,
+    gate: TurnGate,
+}
+
+/// Per-segment/per-utterance FIFO ticket reserved synchronously in the
+/// WebSocket read loop before spawning each request task, so concurrent
+/// pipelined `voice/read` and `voice/asr_append` RPCs execute in arrival order.
+pub(super) struct OrderTicket(OrderKind);
+
+enum OrderKind {
+    Read(Result<ReadReservation, &'static str>),
+    Utterance(TurnGate),
+}
+
+fn ready_gate() -> oneshot::Receiver<()> {
+    let (tx, rx) = oneshot::channel();
+    let _ = tx.send(());
+    rx
+}
+
+fn take_turn(tail: &mut oneshot::Receiver<()>) -> TurnGate {
+    let (next_tx, next_rx) = oneshot::channel();
+    let prev = std::mem::replace(tail, next_rx);
+    TurnGate {
+        prev,
+        _next: next_tx,
+    }
 }
 
 struct PendingReadGuard(Arc<AtomicUsize>);
@@ -49,13 +88,27 @@ impl Drop for PendingReadGuard {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn dispatch(
     connection: &WsConnection,
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
+    dispatch_ordered(connection, method, params, None).await
+}
+
+pub(super) async fn dispatch_ordered(
+    connection: &WsConnection,
+    method: &str,
+    params: Value,
+    order: Option<OrderTicket>,
+) -> Result<Value, String> {
     if method.starts_with("voice/asr_") {
-        return recognition(connection, method, params).await;
+        let gate = match order {
+            Some(OrderTicket(OrderKind::Utterance(gate))) => Some(gate),
+            _ => None,
+        };
+        return recognition(connection, method, params, gate).await;
     }
     let live = method == "voice/reply";
     let arg = if live {
@@ -133,6 +186,7 @@ pub(super) async fn dispatch(
                     last_read: Instant::now(),
                     pending_reads: Arc::new(AtomicUsize::new(0)),
                     finished_cleanly: Arc::new(AtomicBool::new(false)),
+                    read_gate: ready_gate(),
                 },
             );
             Ok(json!(id))
@@ -141,30 +195,91 @@ pub(super) async fn dispatch(
             playback.segments.lock().remove(&arg);
             Ok(json!(true))
         }
-        _ => playback.read(&arg).await,
+        _ => {
+            let reserved = match order {
+                Some(OrderTicket(OrderKind::Read(res))) => Some(res),
+                _ => None,
+            };
+            playback.read(&arg, reserved).await
+        }
     }
 }
 
 impl Playback {
-    async fn read(&self, id: &str) -> Result<Value, String> {
-        let (audio, pending_reads, finished_cleanly) = {
-            let mut segments = self.segments.lock();
-            let segment = segments.get_mut(id).ok_or("Unknown voice segment")?;
-            let current = segment.pending_reads.load(Ordering::Acquire);
-            if current >= MAX_CONCURRENT_READS {
-                return Err("Too many concurrent voice reads".into());
+    /// Synchronously reserves FIFO execution order for pipelined voice stream
+    /// requests on the WebSocket read loop before spawning their request tasks.
+    pub(super) fn reserve_order(
+        &self,
+        method: Option<&str>,
+        params: &Value,
+    ) -> Option<OrderTicket> {
+        let arr = params.as_array()?;
+        match method? {
+            "voice/read" if arr.len() == 1 => {
+                let id = arr[0].as_str()?;
+                match self.reserve_read(id) {
+                    Ok(reservation) => Some(OrderTicket(OrderKind::Read(Ok(reservation)))),
+                    Err("Unknown voice segment") => None,
+                    Err(err) => Some(OrderTicket(OrderKind::Read(Err(err)))),
+                }
             }
-            segment.pending_reads.fetch_add(1, Ordering::AcqRel);
-            segment.last_read = Instant::now();
-            (
-                segment.audio.clone(),
-                segment.pending_reads.clone(),
-                segment.finished_cleanly.clone(),
-            )
+            "voice/asr_append" if arr.len() == 2 => {
+                let id = arr[0].as_str()?;
+                let mut sessions = self.utterances.lock();
+                let session = sessions.get_mut(id)?;
+                Some(OrderTicket(OrderKind::Utterance(take_turn(
+                    &mut session.gate,
+                ))))
+            }
+            "voice/asr_commit" if arr.len() == 1 => {
+                let id = arr[0].as_str()?;
+                let mut sessions = self.utterances.lock();
+                let session = sessions.get_mut(id)?;
+                Some(OrderTicket(OrderKind::Utterance(take_turn(
+                    &mut session.gate,
+                ))))
+            }
+            _ => None,
+        }
+    }
+
+    fn reserve_read(&self, id: &str) -> Result<ReadReservation, &'static str> {
+        let mut segments = self.segments.lock();
+        let segment = segments.get_mut(id).ok_or("Unknown voice segment")?;
+        let current = segment.pending_reads.load(Ordering::Acquire);
+        if current >= MAX_CONCURRENT_READS {
+            return Err("Too many concurrent voice reads");
+        }
+        segment.pending_reads.fetch_add(1, Ordering::AcqRel);
+        segment.last_read = Instant::now();
+        Ok(ReadReservation {
+            audio: segment.audio.clone(),
+            _pending: PendingReadGuard(segment.pending_reads.clone()),
+            finished_cleanly: segment.finished_cleanly.clone(),
+            gate: take_turn(&mut segment.read_gate),
+        })
+    }
+
+    async fn read(
+        &self,
+        id: &str,
+        reserved: Option<Result<ReadReservation, &'static str>>,
+    ) -> Result<Value, String> {
+        let ReadReservation {
+            audio,
+            _pending,
+            finished_cleanly,
+            gate,
+        } = match reserved {
+            Some(res) => res?,
+            None => self.reserve_read(id)?,
         };
-        let _guard = PendingReadGuard(pending_reads);
+        let TurnGate { prev, _next } = gate;
+        let _ = prev.await;
         let mut rx = audio.lock().await;
         if let Some(frame) = rx.recv().await {
+            drop(rx);
+            drop(_next);
             return Ok(json!(STANDARD.encode(frame)));
         }
         // A preceding pipelined read already observed clean EOF and retired the segment.
@@ -192,6 +307,7 @@ async fn recognition(
     connection: &WsConnection,
     method: &str,
     params: Value,
+    gate: Option<TurnGate>,
 ) -> Result<Value, String> {
     let sessions = &connection.playback.utterances;
     let live_asr = || {
@@ -256,6 +372,7 @@ async fn recognition(
                 LiveUtterance {
                     utterance,
                     _caption_task: caption_task,
+                    gate: ready_gate(),
                 },
             );
             Ok(json!(id))
@@ -266,6 +383,12 @@ async fn recognition(
                 return Err("ASR chunk too large".into());
             }
             let bytes = STANDARD.decode(data).map_err(|_| "Invalid PCM encoding")?;
+            let _turn = if let Some(gate) = gate {
+                let _ = gate.prev.await;
+                Some(gate._next)
+            } else {
+                None
+            };
             let mut sessions = sessions.lock();
             let session = sessions.get_mut(&id).ok_or("Unknown utterance")?;
             let text = session.utterance.append(bytes).map_err(|e| e.to_string())?;
@@ -273,10 +396,18 @@ async fn recognition(
         }
         _ => {
             let (id,): (String,) = params_from_value(params)?;
-            let session = sessions.lock().remove(&id);
             if method == "voice/asr_cancel" {
+                sessions.lock().remove(&id);
                 return Ok(json!(true));
             }
+            let _turn = if let Some(gate) = gate {
+                let _ = gate.prev.await;
+                Some(gate._next)
+            } else {
+                None
+            };
+            let session = sessions.lock().remove(&id);
+            drop(_turn);
             let text = session
                 .ok_or("Unknown utterance")?
                 .utterance

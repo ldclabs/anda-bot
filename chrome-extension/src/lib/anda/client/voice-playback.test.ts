@@ -278,3 +278,45 @@ it('routes audio through a GainNode for smooth two-stage ducking and unducking',
   await stream
   expect(ctrl).toBeNull()
 })
+
+it('cancels a resolved prefetched PCM segment when the active chunk is interrupted or fails', async () => {
+  const frame400ms = btoa(String.fromCharCode(...new Uint8Array(24_000 * 0.4 * 2)))
+  for (const mode of ['abort', 'error'] as const) {
+    speaker()
+    const controller = new AbortController()
+    const blockedRead = Promise.withResolvers<string | null>()
+    const rpc = vi.fn(async (method: string, params: unknown[]) => {
+      if (method === 'voice/open') {
+        return params[0] === 'first' ? 'seg-1' : 'prefetched-2'
+      }
+      if (method === 'voice/read') {
+        const readCount = rpc.mock.calls.filter(([m]) => m === 'voice/read').length
+        return readCount === 1 ? frame400ms : blockedRead.promise
+      }
+      if (method === 'voice/cancel' && params[0] === 'seg-1') {
+        blockedRead.resolve(null)
+      }
+      return true
+    })
+
+    const run = playVoiceStream(
+      { rpc } as unknown as DaemonApi,
+      ['first', 'second'],
+      24_000,
+      controller.signal
+    )
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledWith('voice/open', ['second']))
+    // Let the prefetched voice/open promise resolve while chunk 1 is still active.
+    await Promise.resolve()
+    await Promise.resolve()
+
+    if (mode === 'abort') {
+      controller.abort()
+      await expect(run).rejects.toMatchObject({ name: 'AbortError' })
+    } else {
+      blockedRead.reject(new Error('stream dropped'))
+      await expect(run).rejects.toThrow('stream dropped')
+    }
+    expect(rpc).toHaveBeenCalledWith('voice/cancel', ['prefetched-2'])
+  }
+})

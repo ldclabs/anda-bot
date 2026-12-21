@@ -311,7 +311,12 @@
       </label>
     {:else if field.kind === 'select'}
       <DropdownMenu
-        items={(field.options || []).map((option) => ({ value: option, label: option }))}
+        items={[
+          ...(field.nullable
+            ? [{ value: '', label: getMessage('configOptionalPlaceholder') || 'optional' }]
+            : []),
+          ...(field.options || []).map((option) => ({ value: option, label: option }))
+        ]}
         value={String(target[field.key] ?? field.defaultValue ?? '')}
         onSelect={(value) => updateString(editableTarget(), field, value)}
         ariaLabel={field.label}

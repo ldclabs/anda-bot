@@ -518,4 +518,40 @@ describe('VoiceRecorder live push-to-talk streaming', () => {
     })
     expect(sent[0].audioBase64?.length).toBeGreaterThan(0)
   })
+
+  it('aborts an in-flight live push-to-talk commit when cancelled after stop()', async () => {
+    let streamSignal: AbortSignal | undefined
+    const pendingCommit = Promise.withResolvers<string | undefined>()
+    const send = vi.fn(async () => undefined)
+    const recorder = new VoiceRecorder({
+      capabilities: () => ({ transcription: ['wav'], daemonTts: [], chromeTts: false }),
+      ttsEnabled: () => true,
+      send,
+      openSpeechInput: (signal) => {
+        streamSignal = signal
+        signal.addEventListener('abort', () => pendingCommit.resolve(undefined), { once: true })
+        return {
+          append: vi.fn(),
+          commit: () => pendingCommit.promise
+        }
+      },
+      platform: createPlatform({
+        startLivePcm: async () => ({
+          stop: () => [new Float32Array(320).fill(0.2)],
+          dispose: vi.fn()
+        })
+      })
+    })
+
+    await recorder.start()
+    const stopping = recorder.stop()
+    await Promise.resolve()
+    expect(streamSignal?.aborted).toBe(false)
+
+    await recorder.cancel()
+    expect(streamSignal?.aborted).toBe(true)
+    await stopping
+    expect(send).not.toHaveBeenCalled()
+    expect(recorder.stage).toBe('idle')
+  })
 })

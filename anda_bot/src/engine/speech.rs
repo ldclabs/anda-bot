@@ -183,11 +183,15 @@ impl Preview {
     }
 
     fn finish(&mut self) {
-        if !self.suppressed {
-            let tail = self.cleaner.finish();
-            self.pending.push_str(&tail);
-            self.flush();
+        if self.suppressed {
+            self.pending.clear();
+            self.cleaner.reset();
+            self.tx = None;
+            return;
         }
+        let tail = self.cleaner.finish();
+        self.pending.push_str(&tail);
+        self.flush();
         if let Some(tx) = self.tx.take() {
             let _ = tx.try_send(SpeechEvent::Finish);
         }
@@ -731,6 +735,38 @@ mod tests {
             Some(SpeechEvent::Text("\n温度 < 5 度。".into()))
         );
         assert_eq!(rx.recv().await, Some(SpeechEvent::Finish));
+        assert_eq!(rx.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn suppressed_final_step_drops_channel_without_finish() {
+        let replies = Replies::default();
+        let caller = Principal::anonymous();
+        let rx = replies.register(caller, "id".into());
+        let meta = json!({"voice_reply":true, "voice_stream":"id"});
+        let reply = replies.claim(&caller, meta.as_object().unwrap()).unwrap();
+        let mut rx = rx.await.unwrap();
+        let observe = reply.observer();
+
+        for event in [Start, Delta("我帮你查一下。"), Suppress] {
+            observe(event);
+        }
+        reply.next_step();
+        for event in [Start, Suppress, Delta("commentary")] {
+            observe(event);
+        }
+        reply.finish();
+
+        assert_eq!(rx.recv().await, Some(SpeechEvent::Start));
+        assert_eq!(
+            rx.recv().await,
+            Some(SpeechEvent::Text("我帮你查一下。".into()))
+        );
+        assert_eq!(rx.recv().await, Some(SpeechEvent::StepEnd));
+        assert_eq!(rx.recv().await, Some(SpeechEvent::Start));
+        assert_eq!(rx.recv().await, Some(SpeechEvent::StepEnd));
+        // Final suppressed step must close the channel without SpeechEvent::Finish
+        // so downstream TTS does not treat the partial multi-step reply as complete.
         assert_eq!(rx.recv().await, None);
     }
 }

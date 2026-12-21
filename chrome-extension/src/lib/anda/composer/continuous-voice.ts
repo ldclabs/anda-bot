@@ -100,14 +100,9 @@ export class VoiceDetector {
     private readonly unduck?: () => void
   ) {}
 
-  /** Feeds the latest interim live ASR transcript for dynamic endpointing and
-   * immediate confirmation of two-stage barge-in. */
+  /** Feeds the latest interim live ASR transcript for dynamic semantic endpointing. */
   setCaption(text: string): void {
     this.caption = text
-    if (text.trim() && this.voiced >= 4 && !this.cancelled) {
-      this.cancelled = true
-      this.start()
-    }
   }
 
   /** Retains rolling 300 ms pre-roll while a prior utterance is finishing
@@ -164,12 +159,8 @@ export class VoiceDetector {
     } else this.silent++
 
     // Stage 2 barge-in: hard-cancel playback once sustained speech (160 ms)
-    // or a live ASR word confirms real user speech.
-    if (
-      twoStage &&
-      !this.cancelled &&
-      (this.voiced >= hardCancelFrames || (this.voiced >= 4 && this.caption.trim().length > 0))
-    ) {
+    // confirms real user speech.
+    if (twoStage && !this.cancelled && this.voiced >= hardCancelFrames) {
       this.cancelled = true
       this.start()
     }

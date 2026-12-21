@@ -64,8 +64,9 @@ function openPrefetchedSegment(
   daemon: DaemonApi,
   text: string,
   signal: AbortSignal
-): { id: Promise<string>; abandon: () => void } {
+): { claim: () => Promise<string>; abandon: () => void } {
   let claimed = false
+  let abandoned = false
   let resolvedId: string | undefined
   const cancel = () => {
     if (claimed || !resolvedId) return
@@ -73,31 +74,31 @@ function openPrefetchedSegment(
     resolvedId = undefined
     void daemon.rpc('voice/cancel', [id]).catch(() => {})
   }
-  signal.addEventListener('abort', cancel, { once: true })
+  const onAbort = () => {
+    abandoned = true
+    cancel()
+  }
+  signal.addEventListener('abort', onAbort, { once: true })
   const id = daemon.rpc<string>('voice/open', [text]).then((opened) => {
-    if (signal.aborted || claimed) {
-      if (signal.aborted) void daemon.rpc('voice/cancel', [opened]).catch(() => {})
+    if (abandoned || signal.aborted) {
+      if (!claimed) void daemon.rpc('voice/cancel', [opened]).catch(() => {})
       return opened
     }
-    resolvedId = opened
+    if (!claimed) resolvedId = opened
     return opened
   })
   id.catch(() => undefined)
   return {
-    id: id.then((opened) => {
+    claim: () => {
       claimed = true
       resolvedId = undefined
-      signal.removeEventListener('abort', cancel)
-      return opened
-    }),
+      signal.removeEventListener('abort', onAbort)
+      return id
+    },
     abandon: () => {
-      signal.removeEventListener('abort', cancel)
+      abandoned = true
+      signal.removeEventListener('abort', onAbort)
       cancel()
-      void id
-        .then((opened) => {
-          if (!claimed) void daemon.rpc('voice/cancel', [opened]).catch(() => {})
-        })
-        .catch(() => {})
     }
   }
 }
@@ -222,10 +223,10 @@ export async function playVoiceStream(
         await throttle()
       })
     } else if (pcmRate) {
-      let prefetched: { id: Promise<string>; abandon: () => void } | undefined
+      let prefetched: { claim: () => Promise<string>; abandon: () => void } | undefined
       try {
         for (let index = 0; index < chunks.length; index++) {
-          const source = prefetched ? prefetched.id : chunks[index]
+          const source = prefetched ? prefetched.claim() : chunks[index]
           prefetched = undefined
           const nextChunk = chunks[index + 1]
           await readSegment(daemon, source, signal, async (frame, prefetchNext) => {

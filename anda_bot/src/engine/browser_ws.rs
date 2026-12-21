@@ -432,17 +432,29 @@ fn handle_browser_ws_text(
             // go to a dead sender anyway, and a reconnecting client retries.
             let connection = connection.clone();
             let cancel = request_tasks.child_token();
+            let order = connection
+                .playback
+                .reserve_order(incoming.method.as_deref(), &incoming.params);
             tokio::spawn(async move {
                 tokio::select! {
                     _ = cancel.cancelled() => {}
-                    _ = crate::util::boxed(handle_browser_ws_request(incoming, &connection)) => {}
+                    _ = crate::util::boxed(handle_browser_ws_request_ordered(incoming, &connection, order)) => {}
                 }
             });
         }
     }
 }
 
+#[cfg(test)]
 async fn handle_browser_ws_request(incoming: BrowserWsIncoming, connection: &Arc<WsConnection>) {
+    handle_browser_ws_request_ordered(incoming, connection, None).await;
+}
+
+async fn handle_browser_ws_request_ordered(
+    incoming: BrowserWsIncoming,
+    connection: &Arc<WsConnection>,
+    order: Option<voice::OrderTicket>,
+) {
     let BrowserWsIncoming {
         jsonrpc,
         id,
@@ -455,6 +467,7 @@ async fn handle_browser_ws_request(incoming: BrowserWsIncoming, connection: &Arc
         jsonrpc.as_deref(),
         method.as_deref().unwrap_or_default(),
         params,
+        order,
     )
     .await;
     if let Some(id) = id {
@@ -467,6 +480,7 @@ async fn dispatch_browser_ws_request(
     jsonrpc: Option<&str>,
     method: &str,
     params: Value,
+    order: Option<voice::OrderTicket>,
 ) -> Result<Value, String> {
     let state = &connection.state;
     // Requests run in separate tasks and may start after the frame was read.
@@ -537,7 +551,7 @@ async fn dispatch_browser_ws_request(
         "tool_call" => boxed(handle_tool_call(params, connection)).await,
         "voice/open" | "voice/reply" | "voice/read" | "voice/cancel" | "voice/asr_warm"
         | "voice/asr_open" | "voice/asr_append" | "voice/asr_commit" | "voice/asr_cancel" => {
-            boxed(voice::dispatch(connection, method, params)).await
+            boxed(voice::dispatch_ordered(connection, method, params, order)).await
         }
         "set_approval_mode" => {
             let (args,): (SetApprovalMode,) = params_from_value(params)?;
@@ -1316,7 +1330,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (state, _, key) =
             build_ws_state_with_voice(dir.path().into(), Some(Arc::new(manager))).await;
-        let (ws, _, _) = connect(&state, key.id());
+        let (ws, mut frames, _) = connect(&state, key.id());
         let (other, _, _) = connect(&state, key.id());
         assert_eq!(capabilities(&ws)["voice_playback"]["pcm_rate"], 24000);
         assert_eq!(capabilities(&ws)["tts"], json!(["wav"]));
@@ -1364,19 +1378,168 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
-        // Pipelined concurrent reads deliver frames in FIFO order and return
+        // Pipelined concurrent reads through handle_browser_ws_text (independent
+        // spawned tasks) still deliver frames in wire arrival order and return
         // clean Null EOF to speculative trailing reads.
         let piped = open("pipelined").await;
-        let (f1, f2, f3) = tokio::join!(read(&piped), read(&piped), read(&piped));
-        let b1 = STANDARD.decode(f1.unwrap().as_str().unwrap()).unwrap();
-        let b2 = STANDARD.decode(f2.unwrap().as_str().unwrap()).unwrap();
+        let ws_tasks = CancellationToken::new();
+        for req_id in [101u64, 102, 103] {
+            let msg =
+                json!({ "id": req_id, "method": "voice/read", "params": [piped] }).to_string();
+            handle_browser_ws_text(&ws, &msg, &ws_tasks);
+        }
+        let mut replies = BTreeMap::new();
+        for _ in 0..3 {
+            let raw = tokio::time::timeout(Duration::from_secs(3), frames.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            replies.insert(parsed["id"].as_u64().unwrap(), parsed);
+        }
+        let b1 = STANDARD
+            .decode(replies[&101]["result"].as_str().unwrap())
+            .unwrap();
+        let b2 = STANDARD
+            .decode(replies[&102]["result"].as_str().unwrap())
+            .unwrap();
         assert_eq!(b1.len(), 2880);
         assert_eq!(b1[0], 1);
         assert_eq!(b2.len(), 2882);
         assert_eq!(&b2[2880..], &[3, 3]);
-        assert_eq!(f3.unwrap(), Value::Null);
+        assert!(replies[&103]["error"].is_null());
+        assert!(replies[&103]["result"].is_null());
         let invalid = open(&"x".repeat(21)).await;
         assert!(read(&invalid).await.unwrap_err().contains("too long"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn voice_asr_preserves_arrival_order_across_pipelined_ws_tasks() {
+        use crate::config::{StepFunSttConfig, TranscriptionConfig};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = TranscriptionConfig {
+            enabled: true,
+            default_provider: "stepfun".into(),
+            stepfun: Some(StepFunSttConfig {
+                api_key: "mock".into(),
+                stream_url: Some(format!("ws://{}/asr", listener.local_addr().unwrap())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let transcription = Arc::new(
+            TranscriptionManager::new(&cfg, crate::util::http_client::new_reqwest_client())
+                .unwrap()
+                .unwrap(),
+        );
+        let live_asr = transcription.live.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, _, key) = build_ws_state_with_voice(dir.path().into(), None).await;
+        let engine = Arc::new(
+            Engine::builder()
+                .with_info(AgentInfo {
+                    handle: "e".to_string(),
+                    name: "E".to_string(),
+                    description: "test".to_string(),
+                    endpoint: "https://example.com/engine".to_string(),
+                    ..Default::default()
+                })
+                .with_management(Arc::new(BaseManagement {
+                    controller: Principal::management_canister(),
+                    managers: BTreeSet::new(),
+                    visibility: Visibility::Public,
+                }))
+                .with_model(Model::mock_implemented())
+                .register_tool(transcription.clone())
+                .unwrap()
+                .register_agent(Arc::new(EchoAgent), None)
+                .unwrap()
+                .build("echo_agent".to_string())
+                .await
+                .unwrap(),
+        );
+        let id = engine.id();
+        state.app = AppState {
+            engines: Arc::new(BTreeMap::from([(id, engine)])),
+            default_engine: id,
+            start_time_ms: 0,
+            extra_info: Arc::new(BTreeMap::new()),
+            ed25519_pubkeys: Arc::new(vec![key.pubkey().into()]),
+        };
+        state.voice_capabilities.transcription = transcription.supported_audio_formats();
+        state.voice_capabilities.live_asr = live_asr;
+
+        let (ws, mut frames, _) = connect(&state, key.id());
+        let first_chunk = vec![1u8; 32_000];
+        let second_chunk = vec![2u8; 4];
+        let first_b64 = STANDARD.encode(&first_chunk);
+        let second_b64 = STANDARD.encode(&second_chunk);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let msg: Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(msg["type"], "session.update");
+            socket
+                .send(Message::text(r#"{"type":"session.updated"}"#))
+                .await
+                .unwrap();
+            let mut appended = Vec::new();
+            for _ in 0..2 {
+                let msg: Value =
+                    serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(msg["type"], "input_audio_buffer.append");
+                appended.push(STANDARD.decode(msg["audio"].as_str().unwrap()).unwrap());
+            }
+            assert_eq!(appended[0].len(), 32_000);
+            assert!(appended[0].iter().all(|&b| b == 1));
+            assert_eq!(appended[1], vec![2u8; 4]);
+            let commit: Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(commit["type"], "input_audio_buffer.commit");
+            socket
+                .send(Message::text(
+                    r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"顺序正确"}"#,
+                ))
+                .await
+                .unwrap();
+        });
+
+        let asr_id = voice::dispatch(&ws, "voice/asr_open", json!([]))
+            .await
+            .unwrap();
+        let ws_tasks = CancellationToken::new();
+        for (req_id, method, params) in [
+            (201u64, "voice/asr_append", json!([asr_id, first_b64])),
+            (202u64, "voice/asr_append", json!([asr_id, second_b64])),
+            (203u64, "voice/asr_commit", json!([asr_id])),
+        ] {
+            let msg = json!({ "id": req_id, "method": method, "params": params }).to_string();
+            handle_browser_ws_text(&ws, &msg, &ws_tasks);
+        }
+        let mut replies = BTreeMap::new();
+        while replies.len() < 3 {
+            let raw = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            if let Some(id) = parsed["id"].as_u64() {
+                replies.insert(id, parsed);
+            }
+        }
+        assert!(replies[&201]["error"].is_null());
+        assert!(replies[&202]["error"].is_null());
+        assert_eq!(replies[&203]["result"], json!("顺序正确"));
+        server.await.unwrap();
     }
 
     #[tokio::test]

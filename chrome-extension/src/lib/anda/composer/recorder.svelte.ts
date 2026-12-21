@@ -180,26 +180,34 @@ export class VoiceRecorder {
     }
     let stream: SpeechInput | undefined
     let streamAbort: AbortController | undefined
+    let detachStreamAbort: (() => void) | undefined
     let attempted = false
     let continuousHandle: ContinuousVoiceHandle | undefined
+    const clearUtteranceStream = (abort: boolean) => {
+      detachStreamAbort?.()
+      detachStreamAbort = undefined
+      if (abort) streamAbort?.abort()
+      streamAbort = undefined
+      stream = undefined
+      attempted = false
+    }
     const openUtteranceStream = () => {
       if (attempted || listener.signal.aborted) return
       attempted = true
-      streamAbort = new AbortController()
-      const abortOnEnd = () => streamAbort?.abort()
+      const currentAbort = new AbortController()
+      streamAbort = currentAbort
+      const abortOnEnd = () => currentAbort.abort()
       listener.signal.addEventListener('abort', abortOnEnd, { once: true })
-      stream = this.#options.openSpeechInput?.(streamAbort.signal, (text) => {
-        if (!listener.signal.aborted && !streamAbort?.signal.aborted) {
+      detachStreamAbort = () => listener.signal.removeEventListener('abort', abortOnEnd)
+      stream = this.#options.openSpeechInput?.(currentAbort.signal, (text) => {
+        if (!listener.signal.aborted && !currentAbort.signal.aborted) {
           this.transcript = text
           continuousHandle?.setCaption(text)
         }
       })
     }
     const discardUtteranceStream = () => {
-      streamAbort?.abort()
-      streamAbort = undefined
-      stream = undefined
-      attempted = false
+      clearUtteranceStream(true)
       if (!listener.signal.aborted) {
         this.transcript = ''
         continuousHandle?.setCaption('')
@@ -209,9 +217,7 @@ export class VoiceRecorder {
       this.stage = 'processing'
       this.#options.commitCue?.()
       const transcript = await stream?.commit().catch(() => undefined)
-      streamAbort = undefined
-      stream = undefined
-      attempted = false
+      clearUtteranceStream(false)
       if (listener.signal.aborted) return
       this.transcript = ''
       if (transcript === '') {
@@ -333,7 +339,6 @@ export class VoiceRecorder {
       const abort = this.#livePcmAbort
       this.#livePcm = null
       this.#livePcmStream = null
-      this.#livePcmAbort = null
       await this.#finishLivePcm(capture, stream, abort)
       return
     }
@@ -745,25 +750,42 @@ export class VoiceRecorder {
   ): Promise<void> {
     const generation = this.#generation
     let frames: Float32Array[] = []
+    const releaseAbort = (shouldAbort: boolean) => {
+      if (shouldAbort) abort?.abort()
+      if (this.#livePcmAbort === abort) this.#livePcmAbort = null
+    }
     try {
       frames = capture.stop()
-    } finally {
+    } catch (error) {
+      releaseAbort(true)
       if (generation === this.#generation) {
         this.#cleanup()
         this.level = 0
       }
+      throw error
+    }
+    if (generation === this.#generation) {
+      this.#stopMeter?.()
+      this.#stopMeter = null
+      this.#audioMode = null
+      this.level = 0
     }
     if (generation !== this.#generation) {
-      abort?.abort()
+      releaseAbort(true)
       return
     }
     if (this.#discardRecording) {
       this.#discardRecording = false
-      abort?.abort()
+      releaseAbort(true)
       this.stage = 'idle'
       return
     }
-    const transcript = await stream?.commit().catch(() => undefined)
+    let transcript: string | undefined
+    try {
+      transcript = await stream?.commit().catch(() => undefined)
+    } finally {
+      releaseAbort(generation !== this.#generation)
+    }
     if (generation !== this.#generation) return
     if (transcript === '') {
       this.error = getMessage('voiceNoSpeech') || 'No speech was recognized.'

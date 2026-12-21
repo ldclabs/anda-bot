@@ -124,7 +124,7 @@ describe('hands-free endpointing', () => {
     }
   })
 
-  it('adapts trailing silence dynamically to live ASR captions and escalates barge-in on words', () => {
+  it('adapts trailing silence dynamically to live ASR captions', () => {
     expect(endpointSilenceFrames('')).toBe(25)
     expect(endpointSilenceFrames('好的。')).toBe(15)
     expect(endpointSilenceFrames('Done!')).toBe(15)
@@ -139,13 +139,9 @@ describe('hands-free endpointing', () => {
     const speechFrame = new Float32Array(320).fill(0.05)
     const quietFrame = new Float32Array(320)
 
-    // 4 frames (80 ms) plus a live ASR word triggers immediate hard cancel before 160 ms.
-    for (let n = 0; n < 4; n++) detector.push(speechFrame, 0.05, 0.9)
-    expect(start).not.toHaveBeenCalled()
-    detector.setCaption('好的。')
+    for (let n = 0; n < 10; n++) detector.push(speechFrame, 0.05, 0.9)
     expect(start).toHaveBeenCalledOnce()
-
-    for (let n = 4; n < 10; n++) detector.push(speechFrame, 0.05, 0.9)
+    detector.setCaption('好的。')
     // Complete sentence with terminal punctuation commits in 15 frames (300 ms).
     for (let n = 0; n < 14; n++) expect(detector.push(quietFrame, 0.001, 0.05)).toBeNull()
     expect(detector.push(quietFrame, 0.001, 0.05)).not.toBeNull()

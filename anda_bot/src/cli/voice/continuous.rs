@@ -115,10 +115,6 @@ pub(super) async fn listen(
                     if text != caption {
                         caption = text.chars().filter(|c| !c.is_control()).collect();
                         eprint!("\r\x1b[2K{caption}");
-                        // Confirmed ASR words escalate ducked playback to hard cancel immediately.
-                        if !caption.trim().is_empty() && detector.voiced >= 4 && !cancel.is_cancelled() {
-                            cancel.cancel();
-                        }
                     }
                 } else {
                     partial_rx = None;
@@ -393,10 +389,8 @@ impl Detector {
         }
 
         // Stage 2 barge-in: hard-cancel playback once sustained speech (160 ms)
-        // or a non-empty interim ASR caption confirms genuine user speech.
-        if (self.voiced >= HARD_CANCEL_FRAMES || (self.voiced >= 4 && !caption.trim().is_empty()))
-            && !playback.is_cancelled()
-        {
+        // confirms genuine user speech.
+        if self.voiced >= HARD_CANCEL_FRAMES && !playback.is_cancelled() {
             playback.cancel();
         }
 
