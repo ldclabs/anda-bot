@@ -150,10 +150,14 @@ it('refreshes activeModel after daemon restart and instance changes', async () =
     instanceId: 'daemon-1'
   }
   let serverModel = 'gemini-4-neon'
+  let serverVoiceCaps = { transcription: [] as string[], tts: [] as string[] }
   let listener: ((event: NativeEvent) => void) | undefined
   const rpc = vi.fn(async (method: string): Promise<unknown> => {
     if (method === 'model_names') {
       return { active_model: serverModel, model_names: ['gpt-6.2-astra', 'gemini-4-neon'] }
+    }
+    if (method === 'capabilities') {
+      return serverVoiceCaps
     }
     if (method === 'tool_call') return { output: { result: {} } }
     throw new Error(`Unexpected RPC: ${method}`)
@@ -204,9 +208,15 @@ it('refreshes activeModel after daemon restart and instance changes', async () =
 
   // Tray restart emits disconnected then connected with the daemon's default model.
   serverModel = 'gpt-6.2-astra'
+  serverVoiceCaps = { transcription: ['wav', 'ogg'], tts: ['wav'] }
   listener?.({ type: 'connection', value: { ...baseDaemon, connected: false, liveEvents: false, instanceId: undefined } })
   listener?.({ type: 'connection', value: { ...baseDaemon, instanceId: 'daemon-2' } })
   await vi.waitFor(() => expect(client.modelState.activeModel).toBe('gpt-6.2-astra'))
+  expect(client.voice.capabilities).toEqual({
+    transcription: ['wav', 'ogg'],
+    daemonTts: ['wav'],
+    chromeTts: false
+  })
   expect(modelCalls()).toBe(2)
 
   // Direct reconnect to a newer daemon instance also refreshes even without a false frame.

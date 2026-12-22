@@ -148,11 +148,23 @@ export function isMacPlatform(): boolean {
   return /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent)
 }
 
+export function isElectronRuntime(): boolean {
+  if (typeof navigator === 'undefined') {
+    return false
+  }
+  return /\bElectron\//i.test(navigator.userAgent || '')
+}
+
 export function speechRecognitionSupported(): boolean {
   return Boolean(speechRecognitionConstructor())
 }
 
 export function speechRecognitionConstructor(): BrowserSpeechRecognitionConstructor | null {
+  // Electron builds Chromium without Google's proprietary Speech API keys, so
+  // webkitSpeechRecognition exists on window but always fails with "network".
+  if (isElectronRuntime()) {
+    return null
+  }
   const scope = globalThis as typeof globalThis & {
     SpeechRecognition?: BrowserSpeechRecognitionConstructor
     webkitSpeechRecognition?: BrowserSpeechRecognitionConstructor

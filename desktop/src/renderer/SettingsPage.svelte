@@ -1,5 +1,12 @@
 <script lang="ts" module>
   export type SettingsCategory = 'general' | 'appearance' | 'config' | 'audio' | 'runtime'
+  export type ConfigSectionId =
+    | 'runtime'
+    | 'models'
+    | 'tts'
+    | 'transcription'
+    | 'channels'
+    | 'users'
 </script>
 
 <script lang="ts">
@@ -22,6 +29,7 @@
     t,
     category = $bindable('general'),
     configDirty = $bindable(false),
+    configSectionRequest = null,
     visible,
     runtime
   }: {
@@ -29,6 +37,7 @@
     t: (key: Label) => string
     visible: boolean
     configDirty?: boolean
+    configSectionRequest?: { id: number; section: ConfigSectionId } | null
     category?: SettingsCategory
     runtime: RuntimeActions
   } = $props()
@@ -101,10 +110,17 @@
       {:then module}
         <module.default
           bind:dirty={configDirty}
+          sectionRequest={configSectionRequest}
           onModelsChanged={async () => {
             await window.anda.connect()
-            if (client.authorized) await client.refreshModelState()
+            if (client.authorized) {
+              await Promise.allSettled([
+                client.refreshModelState(),
+                client.voice.refreshCapabilities()
+              ])
+            }
           }}
+          onRestartDaemon={client.authorized ? runtime.restart : undefined}
         />
       {:catch error}<p role="alert" class="workbench-error">{String(error)}</p>{/await}
     </div>{/if}

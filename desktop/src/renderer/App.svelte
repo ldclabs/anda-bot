@@ -122,7 +122,7 @@
     zoneBox,
     type Divider
   } from './panel-layout'
-  import SettingsPage, { type SettingsCategory } from './SettingsPage.svelte'
+  import SettingsPage, { type ConfigSectionId, type SettingsCategory } from './SettingsPage.svelte'
   import EditedFiles from './EditedFiles.svelte'
   import TurnIndex from './TurnIndex.svelte'
   import WelcomeField from './WelcomeField.svelte'
@@ -192,6 +192,7 @@
   let renameTitle = $state('')
   let renameWhere = $state<'sidebar' | 'header'>('sidebar')
   let settingsCategory = $state<SettingsCategory>('general')
+  let configSectionRequest = $state<{ id: number; section: ConfigSectionId } | null>(null)
   let configDirty = $state(false)
   let reloadingModels = $state(false)
   let confirmStopOpen = $state(false)
@@ -887,7 +888,8 @@
       client.fail(error)
     }
   }
-  function openAgentConfig() {
+  function openAgentConfig(section?: ConfigSectionId) {
+    if (section) configSectionRequest = { id: ++requestId, section }
     client.view = 'settings'
     settingsCategory = 'config'
   }
@@ -1640,6 +1642,7 @@
               onClearQueue={() => messageQueue.clear(client.activeSource)}
               onStop={stopActiveTask}
               voiceEnabled={pageVisible && client.authorized}
+              browserSpeechEnabled={false}
               voiceAvailable={client.authorized &&
                 client.voice.capabilities.transcription.length > 0}
               voiceCapabilities={client.voice.capabilities}
@@ -1649,6 +1652,9 @@
               onVoiceDuck={() => client.voice.duckSpeaking()}
               onVoiceUnduck={() => client.voice.unduckSpeaking()}
               onVoiceCommitCue={() => client.voice.playCommitCue()}
+              onConfigureVoice={() => openAgentConfig('transcription')}
+              onRefreshVoiceCapabilities={() =>
+                client.voice.refreshCapabilities().catch(() => {})}
               openSpeechInput={(signal, caption) => client.voice.openTranscription(signal, caption)}
               warmSpeechInput={() => client.voice.warmTranscription()}
               onVoiceSend={(recording) => client.sendVoiceTurn(recording)}
@@ -1777,6 +1783,7 @@
     {#if client.ready && (client.view === 'settings' || configDirty)}<SettingsPage
         visible={client.view === 'settings'}
         bind:configDirty
+        {configSectionRequest}
         {client}
         {t}
         bind:category={settingsCategory}

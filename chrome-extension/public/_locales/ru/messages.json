@@ -3001,5 +3001,29 @@
   },
   "clearQueuedMessages": {
     "message": "Очистить очередь"
+  },
+  "voiceNotConfigured": {
+    "message": "Не включено"
+  },
+  "voiceAndaSetupHint": {
+    "message": "Включите транскрибацию (и TTS для голосовых ответов) в Настройках → Настройки агента, сохраните и перезапустите Anda."
+  },
+  "voiceTtsSetupHint": {
+    "message": "Включите TTS (tts.enabled) в Настройках → Настройки агента, сохраните и перезапустите Anda."
+  },
+  "openVoiceConfig": {
+    "message": "Открыть настройки голоса"
+  },
+  "configTtsDisabledWarning": {
+    "message": "Провайдер TTS настроен, но синтез речи всё ещё отключён (tts.enabled: false). Включите его, сохраните и перезапустите Anda, чтобы заработало воспроизведение речи."
+  },
+  "configTranscriptionDisabledWarning": {
+    "message": "Провайдер транскрибации настроен, но транскрибация всё ещё отключена (transcription.enabled: false). Включите её, сохраните и перезапустите Anda, чтобы заработал голосовой ввод Anda."
+  },
+  "configEnableNow": {
+    "message": "Включить сейчас"
+  },
+  "configRestartDaemon": {
+    "message": "Перезапустить Anda"
   }
 }

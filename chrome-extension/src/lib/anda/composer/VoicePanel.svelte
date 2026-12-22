@@ -1,8 +1,7 @@
 <script lang="ts">
   import { getMessage } from '$lib/i18n'
   import type { VoiceProvider } from '$lib/anda/client/types'
-  import { badgeClass, buttonClass, cardClass } from '$lib/anda/ui'
-  import { ArrowUp, LoaderCircle, Mic, Square } from '@lucide/svelte'
+  import { ArrowUp, AudioLines, LoaderCircle, Mic, Square, VolumeX } from '@lucide/svelte'
   import type { VoiceStage } from './recorder.svelte'
 
   let {
@@ -20,7 +19,8 @@
     canUseAndaVoice,
     voiceTranscript,
     onToggleRecording,
-    onSelectVoiceProvider
+    onSelectVoiceProvider,
+    onConfigureVoice
   }: {
     voiceStage: VoiceStage
     sending: boolean
@@ -37,350 +37,530 @@
     voiceTranscript: string
     onToggleRecording: () => void | Promise<void>
     onSelectVoiceProvider: (provider: VoiceProvider) => void
+    onConfigureVoice?: () => void
   } = $props()
 
-  const active = $derived(voiceStage === 'recording' || voiceStage === 'processing' || sending)
+  const unavailable = $derived(!canUseBrowserSpeech && !canUseAndaVoice)
+  const processing = $derived(voiceStage === 'processing' || sending)
+  const recording = $derived(voiceStage === 'recording')
+  const active = $derived(recording || continuous || speaking || processing)
   const toggleLabel = $derived.by(() => {
     if (continuous) return getMessage('voiceEndContinuous')
     if (voiceStage === 'recorded') return getMessage('send')
-    return voiceStage === 'recording' ? getMessage('stopRecording') : getMessage('startRecording')
+    return recording ? getMessage('stopRecording') : getMessage('startRecording')
   })
+  const serviceLabel = $derived(
+    voiceProvider === 'chrome' && canUseBrowserSpeech
+      ? getMessage('browserVoiceService')
+      : getMessage('andaVoiceService')
+  )
+  const continuousLabel = $derived(
+    continuous ? getMessage('voiceEndContinuous') : getMessage('voiceStartContinuous')
+  )
+  const barWeights = [0.46, 0.82, 1, 0.76, 0.42]
 </script>
 
-<div
-  class={cardClass(
-    `voice-panel relative grid gap-2 min-h-32 place-items-center rounded-md border-emerald-900/10 bg-[#06120f] px-3 py-4 text-white ${
-      active ? 'active' : ''
-    }`
-  )}
->
-  <div class="voice-field"></div>
-  <button
-    type="button"
-    class={buttonClass(
-      'ghost',
-      'default',
-      `voice-orb relative grid place-items-center p-0 hover:bg-[#06120f] ${
-        voiceStage === 'recording' ? 'recording' : ''
-      } ${voiceStage === 'processing' || sending ? 'processing' : ''}`
-    )}
-    style={voiceOrbStyle}
-    disabled={!continuous && !canRecordVoice}
-    aria-label={toggleLabel}
-    title={toggleLabel}
-    onclick={onToggleRecording}
-  >
-    <span class="voice-orb-core"></span>
-    <span class="voice-orb-icon">
-      {#if voiceStage === 'processing' || sending}
-        <LoaderCircle class="size-5 animate-spin" />
-      {:else if voiceStage === 'recording'}
-        <Square class="size-4 fill-current" />
-      {:else if voiceStage === 'recorded'}
-        <ArrowUp class="size-5" />
-      {:else}
-        <Mic class="size-5" />
-      {/if}
-    </span>
-  </button>
-
+<div class="voice-bar-wrap" style={voiceOrbStyle}>
   <div
-    class={badgeClass(
-      'secondary',
-      'relative z-10 gap-2 rounded-full bg-white/10 text-xs font-semibold text-white hover:bg-white/10'
-    )}
+    class="voice-bar"
+    class:active
+    class:recording
+    class:continuous
+    class:speaking
+    class:processing
+    class:unavailable
+    role="region"
+    aria-label={serviceLabel}
   >
-    <span class="voice-status-dot" class:recording={voiceStage === 'recording'}></span>
-    <span>{voiceStatus}</span>
-  </div>
-  <div class="voice-service relative z-10 flex items-center gap-1 text-xs">
-    <div class="voice-service-switch" aria-label="Voice service">
-      <button
-        type="button"
-        class={buttonClass(
-          'ghost',
-          'xs',
-          `min-w-12 rounded-md py-1 text-xs font-bold text-emerald-50/70 hover:bg-emerald-50/10 hover:text-emerald-50 ${
-            voiceProvider === 'chrome'
-              ? 'bg-emerald-50/90 text-emerald-950 hover:bg-emerald-50/90 hover:text-emerald-950'
-              : ''
-          }`
-        )}
-        disabled={!canUseBrowserSpeech || voiceStage !== 'idle'}
-        title={getMessage('useBrowserVoice')}
-        onclick={() => onSelectVoiceProvider('chrome')}
-      >
-        {getMessage('browserVoiceProviderLabel')}
-      </button>
-      <button
-        type="button"
-        class={buttonClass(
-          'ghost',
-          'xs',
-          `min-w-12 rounded-md py-1 text-xs font-bold text-emerald-50/70 hover:bg-emerald-50/10 hover:text-emerald-50 ${
-            voiceProvider === 'anda'
-              ? 'bg-emerald-50/90 text-emerald-950 hover:bg-emerald-50/90 hover:text-emerald-950'
-              : ''
-          }`
-        )}
-        disabled={!canUseAndaVoice || voiceStage !== 'idle'}
-        title={getMessage('useAndaVoice')}
-        onclick={() => onSelectVoiceProvider('anda')}
-      >
-        Anda
-      </button>
-    </div>
-    <span class="voice-service-label"
-      >{voiceProvider === 'chrome'
-        ? getMessage('browserVoiceService')
-        : getMessage('andaVoiceService')}
-    </span>
-  </div>
-  {#if (voiceProvider === 'anda' && canUseAndaVoice) || speaking}
-    <div class="relative z-10 flex flex-wrap justify-center gap-2 text-xs">
-      {#if voiceProvider === 'anda' && canUseAndaVoice}
-        <button
-          type="button"
-          class="rounded-full border border-emerald-300/40 px-3 py-1.5 text-emerald-50 hover:bg-emerald-50/10 disabled:opacity-50"
-          disabled={!continuous && (!canRecordVoice || voiceStage !== 'idle')}
-          aria-pressed={continuous}
-          onclick={onContinuous}
-        >
-          {continuous ? getMessage('voiceEndContinuous') : getMessage('voiceStartContinuous')}
-        </button>
+    <button
+      type="button"
+      class="voice-trigger"
+      class:recording={recording || continuous}
+      class:processing
+      class:recorded={voiceStage === 'recorded'}
+      disabled={!continuous && !canRecordVoice}
+      aria-label={toggleLabel}
+      title={toggleLabel}
+      onclick={onToggleRecording}
+    >
+      {#if processing}
+        <LoaderCircle class="size-4 animate-spin" />
+      {:else if recording || continuous}
+        <Square class="size-3.5 fill-current" />
+      {:else if voiceStage === 'recorded'}
+        <ArrowUp class="size-4" />
+      {:else}
+        <Mic class="size-4" />
       {/if}
+    </button>
+
+    <div class="voice-main">
+      {#if !unavailable}
+        <div
+          class="voice-eq"
+          class:listening={recording && !speaking}
+          class:speaking
+          class:processing={processing && !speaking}
+          aria-hidden="true"
+        >
+          {#each barWeights as weight, index (index)}
+            <span
+              class="voice-eq-bar"
+              style:--bar-weight={weight}
+              style:--bar-delay="{index * 90}ms"
+            ></span>
+          {/each}
+        </div>
+      {/if}
+
+      <div class="voice-copy" aria-live="polite">
+        {#if unavailable}
+          <span class="voice-status unavailable">{voiceStatus}</span>
+          <span class="voice-hint">{getMessage('voiceAndaSetupHint')}</span>
+        {:else if voiceTranscript}
+          <p class="voice-transcript" title={voiceTranscript}>{voiceTranscript}</p>
+        {:else}
+          <span class="voice-status" class:active>{voiceStatus}</span>
+        {/if}
+      </div>
+    </div>
+
+    <div class="voice-controls">
+      {#if canUseBrowserSpeech}
+        <div class="voice-service-switch" role="group" aria-label={serviceLabel}>
+          <button
+            type="button"
+            class="voice-switch-item"
+            class:selected={voiceProvider === 'chrome'}
+            disabled={!canUseBrowserSpeech || voiceStage !== 'idle'}
+            title={getMessage('useBrowserVoice')}
+            onclick={() => onSelectVoiceProvider('chrome')}
+          >
+            {getMessage('browserVoiceProviderLabel')}
+          </button>
+          <button
+            type="button"
+            class="voice-switch-item"
+            class:selected={voiceProvider === 'anda'}
+            disabled={!canUseAndaVoice || voiceStage !== 'idle'}
+            title={canUseAndaVoice ? getMessage('useAndaVoice') : getMessage('voiceAndaSetupHint')}
+            onclick={() => onSelectVoiceProvider('anda')}
+          >
+            Anda
+          </button>
+        </div>
+      {/if}
+
       {#if speaking}
         <button
           type="button"
-          class="rounded-full border border-white/30 px-3 py-1.5 hover:bg-white/10"
+          class="voice-pill icon-compact"
+          aria-label={getMessage('voiceStopPlayback')}
+          title={getMessage('voiceStopPlayback')}
           onclick={onInterrupt}
         >
-          {getMessage('voiceStopPlayback')}
+          <VolumeX class="size-3.5 shrink-0" />
+          <span class="voice-pill-label">{getMessage('voiceStopPlayback')}</span>
+        </button>
+      {/if}
+
+      {#if voiceProvider === 'anda' && canUseAndaVoice}
+        <button
+          type="button"
+          class="voice-pill icon-compact"
+          class:voice-pill-active={continuous}
+          disabled={!continuous && (!canRecordVoice || voiceStage !== 'idle')}
+          aria-label={continuousLabel}
+          title={continuousLabel}
+          onclick={onContinuous}
+        >
+          <AudioLines class="size-3.5 shrink-0" />
+          <span class="voice-pill-label">{continuousLabel}</span>
+        </button>
+      {/if}
+
+      {#if unavailable && onConfigureVoice}
+        <button
+          type="button"
+          class="voice-pill voice-pill-accent"
+          onclick={onConfigureVoice}
+        >
+          <span>{getMessage('openVoiceConfig')}</span>
         </button>
       {/if}
     </div>
-  {/if}
-  {#if voiceTranscript}
-    <div
-      class="voice-transcript relative z-10 max-w-full truncate px-3 text-center text-xs text-emerald-50/90"
-    >
-      {voiceTranscript}
-    </div>
-  {/if}
+  </div>
 </div>
 
 <style>
-  :global(.voice-panel) {
-    isolation: isolate;
+  .voice-bar-wrap {
+    container-type: inline-size;
+    min-width: 0;
   }
 
-  :global(.voice-panel)::before {
-    position: absolute;
-    inset: -50% -50%;
-    content: '';
-    background: conic-gradient(
-      from 0deg,
-      transparent,
-      rgba(16, 185, 129, 0.3),
-      rgba(59, 130, 246, 0.3),
-      rgba(245, 158, 11, 0.3),
-      transparent
-    );
-    filter: blur(40px);
-    opacity: 0;
-    transition: opacity 500ms ease-in-out;
-    z-index: -2;
+  .voice-bar {
+    --voice-accent: var(--chat-accent, #10b981);
+    --voice-accent-fg: #ffffff;
+    --voice-accent-bg: #047857;
+    --voice-accent-tint: color-mix(in srgb, var(--voice-accent) 10%, var(--message-surface, #f7f7f7));
+    --voice-accent-text: #065f46;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-height: 2.75rem;
+    padding: 0.3125rem 0.4375rem 0.3125rem 0.375rem;
+    border: 1px solid color-mix(in srgb, var(--message-border, #e6e6e6) 85%, transparent);
+    border-radius: 0.875rem;
+    background: color-mix(in srgb, var(--message-surface, #f7f7f7) 78%, var(--message-bg, #ffffff));
+    color: var(--message-text, #171717);
+    transition:
+      background-color 180ms ease-out,
+      border-color 180ms ease-out;
   }
 
-  :global(.voice-panel.active)::before {
-    opacity: 1;
-    animation: voice-panel-rotate 10s linear infinite;
+  :global(.dark) .voice-bar {
+    --voice-accent-bg: #10b981;
+    --voice-accent-fg: #052e16;
+    --voice-accent-tint: color-mix(in srgb, var(--voice-accent) 14%, var(--message-surface, #303030));
+    --voice-accent-text: #a7f3d0;
   }
 
-  :global(.voice-panel)::after {
-    position: absolute;
-    inset: 0;
-    content: '';
-    background-image: radial-gradient(
-      circle at 2px 2px,
-      rgba(255, 255, 255, 0.05) 1px,
-      transparent 0
-    );
-    background-size: 24px 24px;
-    mask-image: radial-gradient(circle, black 30%, transparent 80%);
-    opacity: 0.4;
-    z-index: -1;
+  .voice-bar.recording,
+  .voice-bar.continuous {
+    border-color: color-mix(in srgb, var(--voice-accent) 36%, var(--message-border, #e6e6e6));
+    background: var(--voice-accent-tint);
   }
 
-  .voice-field {
-    position: absolute;
-    inset: 0;
-    border-radius: inherit;
-    background: radial-gradient(circle at center, rgba(16, 185, 129, 0.1) 0%, transparent 70%);
-    transform: scale(calc(0.5 + var(--voice-level, 0) * 1.2));
-    opacity: calc(0.1 + var(--voice-level, 0) * 0.5);
-    transition: transform 150ms cubic-bezier(0.2, 0, 0.3, 1);
+  .voice-bar.speaking {
+    border-color: color-mix(in srgb, #3b82f6 32%, var(--message-border, #e6e6e6));
+    background: color-mix(in srgb, #3b82f6 7%, var(--message-surface, #f7f7f7));
   }
 
-  :global(.voice-orb) {
-    width: 100px;
-    height: 100px;
+  .voice-trigger {
+    position: relative;
+    display: inline-grid;
+    flex-shrink: 0;
+    width: 2.125rem;
+    height: 2.125rem;
+    place-items: center;
     border: 0;
     border-radius: 999px;
-    color: white;
-    background: #06120f;
-    position: relative;
-    display: grid;
-    place-items: center;
-    transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+    background: var(--message-text, #171717);
+    color: var(--message-bg, #ffffff);
+    cursor: pointer;
+    transition:
+      background-color 160ms ease-out,
+      color 160ms ease-out,
+      transform 140ms var(--anda-spring, ease-out),
+      opacity 160ms ease-out;
   }
 
-  :global(.voice-orb:hover:not(:disabled)) {
-    transform: scale(1.05);
+  .voice-trigger:hover:not(:disabled) {
+    opacity: 0.9;
   }
 
-  :global(.voice-orb)::before {
+  .voice-trigger:active:not(:disabled) {
+    transform: scale(0.94);
+  }
+
+  .voice-trigger:focus-visible,
+  .voice-pill:focus-visible,
+  .voice-switch-item:focus-visible {
+    outline: 2px solid var(--voice-accent);
+    outline-offset: 2px;
+  }
+
+  .voice-trigger:disabled {
+    cursor: not-allowed;
+    opacity: 0.35;
+  }
+
+  .voice-trigger.recording,
+  .voice-trigger.recorded {
+    background: var(--voice-accent-bg);
+    color: var(--voice-accent-fg);
+  }
+
+  .voice-trigger.recording::after {
+    position: absolute;
+    inset: -4px;
+    border: 1.5px solid color-mix(in srgb, var(--voice-accent) 55%, transparent);
+    border-radius: inherit;
     content: '';
-    position: absolute;
-    inset: -2px;
-    border-radius: inherit;
-    background: linear-gradient(135deg, #10b981, #3b82f6, #f59e0b);
-    padding: 2px;
-    mask:
-      linear-gradient(#fff 0 0) content-box,
-      linear-gradient(#fff 0 0);
-    mask-composite: exclude;
-    animation: voice-orb-border-rotate 4s linear infinite;
+    pointer-events: none;
+    opacity: 0;
+
+    @media (prefers-reduced-motion: no-preference) {
+      animation: voice-trigger-ring 1.8s cubic-bezier(0, 0, 0.2, 1) infinite;
+    }
   }
 
-  :global(.voice-orb.recording)::after {
-    content: '';
-    position: absolute;
-    inset: -8px;
-    border-radius: inherit;
-    border: 2px solid rgba(16, 185, 129, 0.4);
-    animation: voice-orb-pulse 2s cubic-bezier(0, 0, 0.2, 1) infinite;
+  .voice-main {
+    display: flex;
+    min-width: 0;
+    flex: 1;
+    align-items: center;
+    gap: 0.5rem;
   }
 
-  :global(.voice-orb.recording) {
-    transform: scale(calc(1 + var(--voice-level, 0) * 0.2));
+  .voice-eq {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 2.5px;
+    height: 1.125rem;
+    padding-inline: 1px;
   }
 
-  :global(.voice-orb.processing) {
-    animation: voice-orb-breathing 2s ease-in-out infinite;
-  }
-
-  .voice-orb-core {
-    position: absolute;
-    inset: 6px;
-    border-radius: inherit;
-    background: radial-gradient(circle at 30% 30%, rgba(255, 255, 255, 0.1), transparent);
-    box-shadow:
-      inset 0 0 20px rgba(16, 185, 129, 0.2),
-      0 0 30px rgba(16, 185, 129, 0.1);
-  }
-
-  .voice-orb-icon {
-    position: relative;
-    z-index: 2;
-    display: grid;
-    place-items: center;
-    width: 44px;
-    height: 44px;
+  .voice-eq-bar {
+    width: 2.5px;
+    height: 100%;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.05);
-    backdrop-filter: blur(4px);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
-    transition: all 0.3s ease;
+    background: var(--message-muted-soft, #a0a0a0);
+    opacity: 0.55;
+    transform: scaleY(0.22);
+    transform-origin: center;
+    transition:
+      transform 90ms linear,
+      background-color 180ms ease-out,
+      opacity 180ms ease-out;
   }
 
-  :global(.voice-orb.recording) .voice-orb-icon {
-    background: rgba(16, 185, 129, 0.2);
-    box-shadow: 0 0 15px rgba(16, 185, 129, 0.4);
+  .voice-eq.listening .voice-eq-bar {
+    background: var(--voice-accent);
+    opacity: 0.95;
+    transform: scaleY(calc(0.24 + var(--voice-level, 0) * var(--bar-weight, 0.7) * 0.76));
   }
 
-  .voice-status-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 999px;
-    background: #10b981;
-    box-shadow: 0 0 10px rgba(16, 185, 129, 0.8);
-    transition: all 0.3s ease;
-  }
+  .voice-eq.speaking .voice-eq-bar {
+    background: var(--voice-accent);
+    opacity: 0.9;
+    transform: scaleY(0.5);
 
-  .voice-status-dot.recording {
-    background: #f59e0b;
-    box-shadow: 0 0 15px rgba(245, 158, 11, 0.9);
-    animation: status-dot-blink 1s ease-in-out infinite;
-  }
-
-  @keyframes status-dot-blink {
-    50% {
-      opacity: 0.5;
-      transform: scale(0.8);
+    @media (prefers-reduced-motion: no-preference) {
+      animation: voice-eq-speak 960ms ease-in-out var(--bar-delay, 0ms) infinite;
     }
   }
 
-  @keyframes voice-orb-pulse {
-    0% {
-      transform: scale(1);
-      opacity: 0.8;
-    }
-    100% {
-      transform: scale(1.5);
-      opacity: 0;
-    }
+  .voice-eq.processing .voice-eq-bar {
+    background: var(--voice-accent);
+    opacity: 0.65;
+    transform: scaleY(0.38);
   }
 
-  @keyframes voice-orb-breathing {
-    0%,
-    100% {
-      transform: scale(1);
-      opacity: 0.9;
-    }
-    50% {
-      transform: scale(1.05);
-      opacity: 1;
-    }
+  .voice-copy {
+    display: flex;
+    min-width: 0;
+    flex: 1;
+    flex-direction: column;
+    justify-content: center;
+    gap: 0.0625rem;
   }
 
-  @keyframes voice-orb-border-rotate {
-    from {
-      rotate: 0deg;
-    }
-    to {
-      rotate: 360deg;
-    }
-  }
-
-  @keyframes voice-panel-rotate {
-    from {
-      transform: rotate(0deg);
-    }
-    to {
-      transform: rotate(360deg);
-    }
-  }
-
-  .voice-service {
-    max-width: 100%;
-  }
-
-  .voice-service-label {
-    max-width: 136px;
+  .voice-status {
     overflow: hidden;
-    color: rgba(236, 253, 245, 0.78);
-    font-weight: 650;
+    color: var(--message-muted, #737373);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    line-height: 1.25rem;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
+  .voice-status.active {
+    color: var(--message-text, #171717);
+  }
+
+  .voice-status.unavailable {
+    color: var(--message-text, #171717);
+    font-weight: 600;
+    line-height: 1.15rem;
+  }
+
+  .voice-hint {
+    display: -webkit-box;
+    overflow: hidden;
+    color: var(--message-muted, #737373);
+    font-size: 0.72rem;
+    line-height: 1.05rem;
+    -webkit-box-orient: vertical;
+    line-clamp: 2;
+    -webkit-line-clamp: 2;
+  }
+
+  .voice-transcript {
+    display: -webkit-box;
+    margin: 0;
+    overflow: hidden;
+    color: var(--message-text, #171717);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    line-height: 1.2rem;
+    -webkit-box-orient: vertical;
+    line-clamp: 2;
+    -webkit-line-clamp: 2;
+  }
+
+  .voice-controls {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 0.375rem;
+  }
+
+  .voice-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.35rem;
+    height: 1.875rem;
+    padding-inline: 0.625rem;
+    border: 1px solid var(--message-border, #e6e6e6);
+    border-radius: 999px;
+    background: var(--message-bg, #ffffff);
+    color: var(--message-text, #171717);
+    font-size: 0.75rem;
+    font-weight: 550;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background-color 140ms ease-out,
+      border-color 140ms ease-out,
+      color 140ms ease-out,
+      transform 140ms var(--anda-spring, ease-out);
+  }
+
+  .voice-pill:hover:not(:disabled) {
+    background: var(--message-surface-hover, #eeeeee);
+  }
+
+  .voice-pill:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+
+  .voice-pill:disabled {
+    cursor: not-allowed;
+    opacity: 0.45;
+  }
+
+  .voice-pill-active,
+  .voice-pill-accent {
+    border-color: color-mix(in srgb, var(--voice-accent) 42%, var(--message-border, #e6e6e6));
+    background: var(--voice-accent-tint);
+    color: var(--voice-accent-text);
+  }
+
+  .voice-pill-active:hover:not(:disabled),
+  .voice-pill-accent:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--voice-accent) 18%, var(--message-surface, #f7f7f7));
+  }
+
   .voice-service-switch {
     display: inline-flex;
+    align-items: center;
     padding: 2px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 8px;
-    background: rgba(6, 18, 15, 0.42);
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--message-border, #e6e6e6);
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--message-surface, #f7f7f7) 90%, transparent);
+  }
+
+  .voice-switch-item {
+    height: 1.5rem;
+    padding-inline: 0.5rem;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--message-muted, #737373);
+    font-size: 0.7rem;
+    font-weight: 600;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background-color 140ms ease-out,
+      color 140ms ease-out;
+  }
+
+  .voice-switch-item:hover:not(:disabled):not(.selected) {
+    color: var(--message-text, #171717);
+  }
+
+  .voice-switch-item.selected {
+    background: var(--message-bg, #ffffff);
+    color: var(--message-text, #171717);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  }
+
+  .voice-switch-item:disabled {
+    cursor: not-allowed;
+    opacity: 0.42;
+  }
+
+  @media (max-width: 440px) {
+    .voice-pill.icon-compact .voice-pill-label {
+      display: none;
+    }
+
+    .voice-pill.icon-compact {
+      width: 1.875rem;
+      padding-inline: 0;
+    }
+  }
+
+  @supports (container-type: inline-size) {
+    @media (max-width: 440px) {
+      .voice-pill.icon-compact .voice-pill-label {
+        display: inline;
+      }
+
+      .voice-pill.icon-compact {
+        width: auto;
+        padding-inline: 0.625rem;
+      }
+    }
+
+    @container (max-width: 440px) {
+      .voice-pill.icon-compact .voice-pill-label {
+        display: none;
+      }
+
+      .voice-pill.icon-compact {
+        width: 1.875rem;
+        padding-inline: 0;
+      }
+    }
+
+    @container (max-width: 320px) {
+      .voice-bar {
+        flex-wrap: wrap;
+      }
+
+      .voice-controls {
+        width: 100%;
+        justify-content: flex-end;
+      }
+    }
+  }
+
+  @keyframes voice-trigger-ring {
+    0% {
+      transform: scale(1);
+      opacity: 0.75;
+    }
+    100% {
+      transform: scale(1.32);
+      opacity: 0;
+    }
+  }
+
+  @keyframes voice-eq-speak {
+    0%,
+    100% {
+      transform: scaleY(0.28);
+    }
+    50% {
+      transform: scaleY(0.95);
+    }
   }
 </style>

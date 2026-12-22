@@ -3001,5 +3001,29 @@
   },
   "clearQueuedMessages": {
     "message": "مسح القائمة"
+  },
+  "voiceNotConfigured": {
+    "message": "غير مفعّل"
+  },
+  "voiceAndaSetupHint": {
+    "message": "فعّل التفريغ الصوتي (و TTS للردود الصوتية) في الإعدادات ← إعدادات الوكيل، احفظ ثم أعد تشغيل Anda."
+  },
+  "voiceTtsSetupHint": {
+    "message": "فعّل TTS (tts.enabled) في الإعدادات ← إعدادات الوكيل، احفظ ثم أعد تشغيل Anda."
+  },
+  "openVoiceConfig": {
+    "message": "فتح إعدادات الصوت"
+  },
+  "configTtsDisabledWarning": {
+    "message": "تم إعداد موفّر TTS، لكن تحويل النص إلى كلام ما يزال معطّلاً (tts.enabled: false). فعّله واحفظ ثم أعد تشغيل Anda لتفعيل النطق الصوتي."
+  },
+  "configTranscriptionDisabledWarning": {
+    "message": "تم إعداد موفّر للتفريغ الصوتي، لكن التفريغ ما يزال معطّلاً (transcription.enabled: false). فعّله واحفظ ثم أعد تشغيل Anda لتفعيل الإدخال الصوتي في Anda."
+  },
+  "configEnableNow": {
+    "message": "تفعيل الآن"
+  },
+  "configRestartDaemon": {
+    "message": "إعادة تشغيل Anda"
   }
 }

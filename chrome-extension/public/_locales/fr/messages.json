@@ -3001,5 +3001,29 @@
   },
   "clearQueuedMessages": {
     "message": "Vider la file"
+  },
+  "voiceNotConfigured": {
+    "message": "Non activé"
+  },
+  "voiceAndaSetupHint": {
+    "message": "Activez la transcription (et le TTS pour les réponses vocales) dans Paramètres → Configuration de l’agent, enregistrez, puis redémarrez Anda."
+  },
+  "voiceTtsSetupHint": {
+    "message": "Activez TTS (tts.enabled) dans Paramètres → Configuration de l’agent, enregistrez, puis redémarrez Anda."
+  },
+  "openVoiceConfig": {
+    "message": "Ouvrir la configuration vocale"
+  },
+  "configTtsDisabledWarning": {
+    "message": "Un fournisseur TTS est configuré, mais la synthèse vocale est encore désactivée (tts.enabled: false). Activez-la, enregistrez et redémarrez Anda pour activer la lecture vocale."
+  },
+  "configTranscriptionDisabledWarning": {
+    "message": "Un fournisseur de transcription est configuré, mais la transcription est encore désactivée (transcription.enabled: false). Activez-la, enregistrez et redémarrez Anda pour utiliser l’entrée vocale Anda."
+  },
+  "configEnableNow": {
+    "message": "Activer maintenant"
+  },
+  "configRestartDaemon": {
+    "message": "Redémarrer Anda"
   }
 }

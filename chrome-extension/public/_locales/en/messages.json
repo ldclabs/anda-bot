@@ -3001,5 +3001,29 @@
   },
   "clearQueuedMessages": {
     "message": "Clear queue"
+  },
+  "voiceNotConfigured": {
+    "message": "Not enabled"
+  },
+  "voiceAndaSetupHint": {
+    "message": "Enable transcription (and TTS for spoken replies) in Settings → Agent configuration, save, then restart Anda."
+  },
+  "voiceTtsSetupHint": {
+    "message": "Enable TTS (tts.enabled) in Settings → Agent configuration, save, then restart Anda."
+  },
+  "openVoiceConfig": {
+    "message": "Open voice config"
+  },
+  "configTtsDisabledWarning": {
+    "message": "A TTS provider is configured, but Text to speech is still disabled (tts.enabled: false). Enable it, save, and restart Anda for speech playback to work."
+  },
+  "configTranscriptionDisabledWarning": {
+    "message": "A transcription provider is configured, but Transcription is still disabled (transcription.enabled: false). Enable it, save, and restart Anda for Anda voice input to work."
+  },
+  "configEnableNow": {
+    "message": "Enable now"
+  },
+  "configRestartDaemon": {
+    "message": "Restart Anda"
   }
 }

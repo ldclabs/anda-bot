@@ -7,7 +7,7 @@
   import { defaultSettings, errorToMessage } from '$lib/service-worker/settings'
   import type { SettingsState } from '$lib/service-worker/types'
   import { AlertCircle, LoaderCircle, Plus, Save, SlidersHorizontal, Trash2 } from '@lucide/svelte'
-  import { onMount, tick } from 'svelte'
+  import { onMount, tick, untrack } from 'svelte'
   import { DaemonConfigApi, loadConfigSettings } from './lib/anda/config/api'
   import type { FieldSchema, JsonObject } from './lib/anda/config/schema'
   import {
@@ -44,9 +44,16 @@
   type SectionId = 'runtime' | 'models' | 'tts' | 'transcription' | 'channels' | 'users'
 
   let {
+    sectionRequest = null,
     onModelsChanged,
+    onRestartDaemon,
     dirty = $bindable(false)
-  }: { onModelsChanged?: () => void | Promise<void>; dirty?: boolean } = $props()
+  }: {
+    sectionRequest?: { id: number; section: SectionId } | null
+    onModelsChanged?: () => void | Promise<void>
+    onRestartDaemon?: () => void | Promise<void>
+    dirty?: boolean
+  } = $props()
 
   const sections: { id: SectionId; label: string; detail: string }[] = [
     {
@@ -81,9 +88,12 @@
   let draft = $state<JsonObject>(normalizeConfigDraft({}))
   let source = $state('')
   let configRevision = $state<string | undefined>()
-  let activeSection = $state<SectionId>('runtime')
+  let activeSection = $state<SectionId>(untrack(() => sectionRequest?.section || 'runtime'))
+  let lastSectionRequestId = untrack(() => sectionRequest?.id || 0)
   let loading = $state(true)
   let saving = $state(false)
+  let restartingDaemon = $state(false)
+  let savedRestartPrompt = $state(false)
   let savedSource = $state<string | null>(null)
   let invalidYaml = $state(false)
   let editVersion = 0
@@ -96,6 +106,23 @@
   const tts = $derived(getObject(draft, 'tts'))
   const transcription = $derived(getObject(draft, 'transcription'))
   const channels = $derived(getObject(draft, 'channels'))
+  const ttsConfiguredWhileDisabled = $derived(
+    tts.enabled !== true &&
+      Object.keys(ttsProviderSchemas).some((provider) => Boolean(optionalObject(tts, provider)))
+  )
+  const transcriptionConfiguredWhileDisabled = $derived(
+    transcription.enabled !== true &&
+      Object.keys(transcriptionProviderSchemas).some((provider) =>
+        Boolean(optionalObject(transcription, provider))
+      )
+  )
+
+  $effect(() => {
+    const request = sectionRequest
+    if (!request || request.id === lastSectionRequestId) return
+    lastSectionRequestId = request.id
+    void selectSection(request.section)
+  })
 
   onMount(() => {
     void loadConfig()
@@ -116,6 +143,7 @@
     loading = true
     errorMessage = ''
     statusMessage = ''
+    savedRestartPrompt = false
     try {
       settings = await loadConfigSettings()
       const response = await new DaemonConfigApi(settings).load()
@@ -272,13 +300,25 @@
         draft = parseConfigDraft(response.content) || normalizeConfigDraft(response.config)
         source = response.content
         statusMessage = getMessage('configSaved')
+        savedRestartPrompt = true
       }
       if (response.models_error) errorMessage = response.models_error
+      await Promise.resolve(onModelsChanged?.()).catch(() => {})
     } catch (error) {
       errorMessage = errorToMessage(error)
     } finally {
       saving = false
       updateDirty()
+    }
+  }
+
+  async function restartDaemon() {
+    if (!onRestartDaemon || restartingDaemon || saving || loading) return
+    restartingDaemon = true
+    try {
+      await onRestartDaemon()
+    } finally {
+      restartingDaemon = false
     }
   }
 </script>
@@ -522,6 +562,24 @@
                 getMessage('configTtsTitle'),
                 getMessage('configTtsDescription')
               )}
+              {#if ttsConfiguredWhileDisabled}
+                <div
+                  role="alert"
+                  class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300/70 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/40 dark:text-amber-200"
+                >
+                  <span>{getMessage('configTtsDisabledWarning')}</span>
+                  <button
+                    type="button"
+                    class={buttonClass('outline', 'xs', 'shrink-0 bg-background')}
+                    onclick={() => {
+                      tts.enabled = true
+                      markFormDirty()
+                    }}
+                  >
+                    {getMessage('configEnableNow')}
+                  </button>
+                </div>
+              {/if}
               {@render objectEditor(tts, ttsFields)}
               <div class="grid gap-3">
                 {#each Object.entries(ttsProviderSchemas) as [provider, fields]}
@@ -559,6 +617,24 @@
                 getMessage('configSectionTranscription'),
                 getMessage('configTranscriptionDescription')
               )}
+              {#if transcriptionConfiguredWhileDisabled}
+                <div
+                  role="alert"
+                  class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300/70 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/40 dark:text-amber-200"
+                >
+                  <span>{getMessage('configTranscriptionDisabledWarning')}</span>
+                  <button
+                    type="button"
+                    class={buttonClass('outline', 'xs', 'shrink-0 bg-background')}
+                    onclick={() => {
+                      transcription.enabled = true
+                      markFormDirty()
+                    }}
+                  >
+                    {getMessage('configEnableNow')}
+                  </button>
+                </div>
+              {/if}
               {@render objectEditor(transcription, transcriptionFields)}
               <div class="grid gap-3">
                 {#each Object.entries(transcriptionProviderSchemas) as [provider, fields]}
@@ -727,6 +803,15 @@
             {statusMessage || (dirty ? getMessage('configUnsaved') : '')}
           </p>{/if}
       </div>
+      {#if savedRestartPrompt && !dirty && onRestartDaemon}<button
+          type="button"
+          class={buttonClass('outline', 'sm')}
+          disabled={loading || saving || restartingDaemon}
+          onclick={restartDaemon}
+        >
+          {#if restartingDaemon}<LoaderCircle class="size-3.5 animate-spin" />{/if}
+          {getMessage('configRestartDaemon')}
+        </button>{/if}
       {#if dirty}<button
           type="button"
           class={buttonClass('ghost', 'sm')}

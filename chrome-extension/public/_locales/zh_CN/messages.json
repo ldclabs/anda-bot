@@ -3001,5 +3001,29 @@
   },
   "clearQueuedMessages": {
     "message": "清空队列"
+  },
+  "voiceNotConfigured": {
+    "message": "未启用"
+  },
+  "voiceAndaSetupHint": {
+    "message": "请在「设置 → Agent 配置」中启用语音转写（如需语音回复请同时启用 TTS），保存后重启 Anda。"
+  },
+  "voiceTtsSetupHint": {
+    "message": "请在「设置 → Agent 配置 → TTS」中勾选「已启用」，保存后重启 Anda。"
+  },
+  "openVoiceConfig": {
+    "message": "打开语音配置"
+  },
+  "configTtsDisabledWarning": {
+    "message": "已配置语音合成提供商，但文本转语音仍处于禁用状态（tts.enabled: false）。启用并保存后，重启 Anda 即可生效。"
+  },
+  "configTranscriptionDisabledWarning": {
+    "message": "已配置语音转写提供商，但语音转写仍处于禁用状态（transcription.enabled: false）。启用并保存后，重启 Anda 即可使用 Anda 语音识别。"
+  },
+  "configEnableNow": {
+    "message": "立即启用"
+  },
+  "configRestartDaemon": {
+    "message": "重启 Anda"
   }
 }

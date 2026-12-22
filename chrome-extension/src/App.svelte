@@ -847,6 +847,7 @@
         onVoiceDuck={() => andaClient.voice.duckSpeaking()}
         onVoiceUnduck={() => andaClient.voice.unduckSpeaking()}
         onVoiceCommitCue={() => andaClient.voice.playCommitCue()}
+        onRefreshVoiceCapabilities={() => andaClient.voice.refreshCapabilities().catch(() => {})}
         openSpeechInput={(signal, caption) => andaClient.voice.openTranscription(signal, caption)}
         warmSpeechInput={() => andaClient.voice.warmTranscription()}
         approvalMode={andaClient.settings.approvalMode || 'on_risk'}

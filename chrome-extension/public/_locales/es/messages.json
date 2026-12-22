@@ -3001,5 +3001,29 @@
   },
   "clearQueuedMessages": {
     "message": "Vaciar cola"
+  },
+  "voiceNotConfigured": {
+    "message": "No activado"
+  },
+  "voiceAndaSetupHint": {
+    "message": "Activa la transcripción (y TTS para respuestas habladas) en Ajustes → Configuración del agente, guarda y reinicia Anda."
+  },
+  "voiceTtsSetupHint": {
+    "message": "Activa TTS (tts.enabled) en Ajustes → Configuración del agente, guarda y reinicia Anda."
+  },
+  "openVoiceConfig": {
+    "message": "Abrir configuración de voz"
+  },
+  "configTtsDisabledWarning": {
+    "message": "Hay un proveedor TTS configurado, pero el texto a voz sigue desactivado (tts.enabled: false). Actívalo, guarda y reinicia Anda para habilitar la reproducción de voz."
+  },
+  "configTranscriptionDisabledWarning": {
+    "message": "Hay un proveedor de transcripción configurado, pero la transcripción sigue desactivada (transcription.enabled: false). Actívala, guarda y reinicia Anda para usar la entrada de voz de Anda."
+  },
+  "configEnableNow": {
+    "message": "Activar ahora"
+  },
+  "configRestartDaemon": {
+    "message": "Reiniciar Anda"
   }
 }

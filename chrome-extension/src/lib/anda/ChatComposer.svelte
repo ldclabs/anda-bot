@@ -88,6 +88,7 @@
   } from '$lib/anda/ui'
   import {
     ArrowUp,
+    AudioLines,
     CornerDownLeft,
     Keyboard,
     Check,
@@ -121,6 +122,7 @@
     queuePaused = false,
     voiceAvailable = false,
     voiceEnabled = true,
+    browserSpeechEnabled = true,
     voiceCapabilities = { transcription: [], daemonTts: [], chromeTts: false },
     onSend,
     onQueue,
@@ -133,6 +135,8 @@
     onVoiceDuck,
     onVoiceUnduck,
     onVoiceCommitCue,
+    onConfigureVoice,
+    onRefreshVoiceCapabilities,
     openSpeechInput,
     warmSpeechInput,
     voiceSpeaking = false,
@@ -177,6 +181,7 @@
     queuePaused?: boolean
     voiceAvailable?: boolean
     voiceEnabled?: boolean
+    browserSpeechEnabled?: boolean
     voiceCapabilities?: VoiceCapabilities
     submitKeyMode?: SubmitKeyMode
     onSend: (payload: ComposerSubmitPayload) => Promise<void> | void
@@ -189,6 +194,8 @@
     onVoiceDuck?: () => void
     onVoiceUnduck?: () => void
     onVoiceCommitCue?: () => void
+    onConfigureVoice?: () => void
+    onRefreshVoiceCapabilities?: () => void | Promise<unknown>
     openSpeechInput?: OpenSpeechInput
     warmSpeechInput?: () => void
     voiceSpeaking?: boolean
@@ -344,16 +351,30 @@
     isQueueActive && inputMode === 'text' && !hasDraft && !disabled && !connectAction
   )
   const showStopButton = $derived(Boolean(onStop) && stoppable && inputMode === 'text')
-  const showSubmitButton = $derived(inputMode === 'text' && (!showStopButton || hasDraft))
-  const stopTitle = $derived(
-    getMessage(stopPending ? 'stoppingTask' : 'stopTask') ||
-      (stopPending ? 'Stopping current task' : 'Stop current task')
-  )
   const canUseBrowserSpeech = $derived(
-    voiceEnabled && (Boolean(onBrowserSpeechStart && onBrowserSpeechStop) || browserSpeechAvailable)
+    voiceEnabled &&
+      browserSpeechEnabled &&
+      (Boolean(onBrowserSpeechStart && onBrowserSpeechStop) || browserSpeechAvailable)
   )
   const canUseAndaVoice = $derived(
     voiceEnabled && (voiceAvailable || voiceCapabilities.transcription.length > 0)
+  )
+  const showLiveVoiceButton = $derived(
+    inputMode === 'text' &&
+      !connectAction &&
+      !showStopButton &&
+      !hasDraft &&
+      canUseAndaVoice &&
+      !disabled &&
+      !sending &&
+      !preparingAttachments
+  )
+  const showSubmitButton = $derived(
+    inputMode === 'text' && !showLiveVoiceButton && (!showStopButton || hasDraft)
+  )
+  const stopTitle = $derived(
+    getMessage(stopPending ? 'stoppingTask' : 'stopTask') ||
+      (stopPending ? 'Stopping current task' : 'Stop current task')
   )
   const canUseSelectedVoiceProvider = $derived(
     recorder.provider === 'chrome' ? canUseBrowserSpeech : canUseAndaVoice
@@ -363,7 +384,9 @@
       ? voiceCapabilities.chromeTts
       : voiceCapabilities.daemonTts.length > 0
   )
-  const canUseVoice = $derived(canUseBrowserSpeech || canUseAndaVoice)
+  const canUseVoice = $derived(
+    canUseBrowserSpeech || canUseAndaVoice || (voiceEnabled && Boolean(onConfigureVoice))
+  )
   const canRecordVoice = $derived(
     canUseSelectedVoiceProvider &&
       !disabled &&
@@ -378,6 +401,7 @@
     recorder.provider === 'chrome' ? getMessage('useBrowserVoice') : getMessage('useAndaVoice')
   )
   const voiceStatus = $derived.by(() => {
+    if (!canUseSelectedVoiceProvider) return getMessage('voiceNotConfigured')
     if (voiceSpeaking) return getMessage('voiceSpeaking')
     if (recorder.stage === 'recorded') return getMessage('voiceRecordingLimit')
     if (recorder.stage === 'recording') return getMessage('listening')
@@ -548,7 +572,7 @@
       if (recorder.provider === 'anda' && !canUseAndaVoice && canUseBrowserSpeech) {
         recorder.provider = 'chrome'
       }
-      if (recorder.provider === 'chrome' && !canUseBrowserSpeech && canUseAndaVoice) {
+      if (recorder.provider === 'chrome' && !canUseBrowserSpeech) {
         recorder.provider = 'anda'
       }
     }
@@ -1098,6 +1122,21 @@
     attachments = [...attachments, ...items.filter((item) => !existingIds.has(item.id))]
   }
 
+  function startContinuousVoiceMode() {
+    if (!canUseAndaVoice || disabled || sending) return
+    inputMode = 'voice'
+    recorder.error = ''
+    if (recorder.provider !== 'anda') {
+      recorder.selectProvider('anda')
+    }
+    if (voiceCapabilities.daemonTts.length > 0) {
+      ttsEnabled = true
+    }
+    if (!recorder.continuous) {
+      void recorder.toggleContinuous()
+    }
+  }
+
   function toggleInputMode() {
     if (inputMode === 'voice') {
       void recorder.cancel()
@@ -1108,6 +1147,12 @@
     if (canUseVoice) {
       inputMode = 'voice'
       recorder.error = ''
+      if (
+        voiceCapabilities.transcription.length === 0 ||
+        voiceCapabilities.daemonTts.length === 0
+      ) {
+        void onRefreshVoiceCapabilities?.()
+      }
     }
   }
 </script>
@@ -1218,6 +1263,7 @@
         voiceTranscript={recorder.transcript}
         onToggleRecording={() => recorder.toggle()}
         onSelectVoiceProvider={(provider) => recorder.selectProvider(provider)}
+        {onConfigureVoice}
       />
       {#if recorder.error}
         <div
@@ -1480,7 +1526,9 @@
             aria-label={ttsEnabled ? getMessage('disablePlayback') : getMessage('enablePlayback')}
             title={selectedVoiceTtsAvailable
               ? `${voiceProviderLabel} ${ttsEnabled ? getMessage('playbackOn') : getMessage('playbackOff')}`
-              : `${voiceProviderLabel} ${getMessage('playbackUnavailable')}`}
+              : recorder.provider === 'anda'
+                ? getMessage('voiceTtsSetupHint')
+                : `${voiceProviderLabel} ${getMessage('playbackUnavailable')}`}
             onclick={() => {
               ttsEnabled = !ttsEnabled
               if (!ttsEnabled) onVoiceInterrupt?.()
@@ -1528,6 +1576,33 @@
                 <Tooltip.Portal>
                   <Tooltip.Content side="top" sideOffset={6} class={tooltipContentClass()}>
                     {stopTitle}
+                    <Tooltip.Arrow>
+                      {#snippet child({ props })}
+                        <div class={tooltipArrowClass()} {...props}></div>
+                      {/snippet}
+                    </Tooltip.Arrow>
+                  </Tooltip.Content>
+                </Tooltip.Portal>
+              </Tooltip.Root>
+            {/if}
+            {#if showLiveVoiceButton}
+              <Tooltip.Root>
+                <Tooltip.Trigger>
+                  {#snippet child({ props })}
+                    <button
+                      {...props}
+                      type="button"
+                      class={buttonClass('default', 'icon-sm', 'composer-live-voice rounded-full')}
+                      aria-label={getMessage('voiceStartContinuous')}
+                      onclick={startContinuousVoiceMode}
+                    >
+                      <AudioLines class="size-4" />
+                    </button>
+                  {/snippet}
+                </Tooltip.Trigger>
+                <Tooltip.Portal>
+                  <Tooltip.Content side="top" sideOffset={6} class={tooltipContentClass()}>
+                    {getMessage('voiceStartContinuous')}
                     <Tooltip.Arrow>
                       {#snippet child({ props })}
                         <div class={tooltipArrowClass()} {...props}></div>
