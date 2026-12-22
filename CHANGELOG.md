@@ -4,6 +4,25 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+## [0.16.8] — 2026-12-22
+
+### Added
+
+- Added a one-click hands-free voice button in the empty text composer for Anda Desktop and the Chrome side panel to jump straight into continuous voice conversation with spoken replies enabled.
+- Added inline setup warnings in Settings → Agent configuration whenever a speech-to-text or text-to-speech provider is configured while `enabled` is still `false`, with a one-click **Enable now** action (when `default_provider` matches a configured provider) and a **Restart Anda** footer button in Anda Desktop after saving changes.
+
+### Changed
+
+- Redesigned the voice input area in Anda Desktop and the Chrome side panel from a tall dark card into a compact single-row inline voice bar matching the composer's light and dark themes, featuring a live 5-bar level equalizer, inline recording status and transcript, responsive narrow-pane controls, and a setup link to Settings when Anda speech is disabled.
+- Clarified enabling `transcription.enabled` and `tts.enabled` in `README.md`, `README_cn.md`, and the localized documentation configuration guides.
+- Bumped `anda_bot`, Anda Desktop, and the Chrome extension to `0.16.8`.
+
+### Fixed
+
+- Disabled Chromium's non-functional `webkitSpeechRecognition` in Electron so Anda Desktop no longer falls back to offline browser speech errors or displays an unusable Browser/Anda provider toggle.
+- Refreshed missing daemon speech capabilities before opening voice mode or starting hands-free recording, kept status notices (such as the 120-second cap) visible above live transcripts, and kept the disabled speaker tooltip readable on hover.
+- Preserved deliberately stopped daemons when saving configuration offline in Anda Desktop, verified the new daemon instance on restart with inline error reporting, and ensured one-shot Settings navigation requests do not re-trigger on subsequent edits.
+
 ## [0.16.7] — 2026-12-21
 
 ### Added
