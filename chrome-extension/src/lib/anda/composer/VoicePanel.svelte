@@ -114,13 +114,11 @@
       {/if}
 
       <div class="voice-copy" aria-live="polite">
+        <span class="voice-status" class:active class:unavailable>{voiceStatus}</span>
         {#if unavailable}
-          <span class="voice-status unavailable">{voiceStatus}</span>
           <span class="voice-hint">{getMessage('voiceAndaSetupHint')}</span>
         {:else if voiceTranscript}
           <p class="voice-transcript" title={voiceTranscript}>{voiceTranscript}</p>
-        {:else}
-          <span class="voice-status" class:active>{voiceStatus}</span>
         {/if}
       </div>
     </div>
@@ -205,6 +203,7 @@
     --voice-accent-tint: color-mix(in srgb, var(--voice-accent) 10%, var(--message-surface, #f7f7f7));
     --voice-accent-text: #065f46;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.5rem;
     min-height: 2.75rem;
@@ -298,7 +297,7 @@
   .voice-main {
     display: flex;
     min-width: 0;
-    flex: 1;
+    flex: 1 1 8rem;
     align-items: center;
     gap: 0.5rem;
   }
@@ -358,13 +357,11 @@
   }
 
   .voice-status {
-    overflow: hidden;
     color: var(--message-muted, #737373);
     font-size: 0.8125rem;
     font-weight: 500;
     line-height: 1.25rem;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
 
   .voice-status.active {
@@ -378,14 +375,10 @@
   }
 
   .voice-hint {
-    display: -webkit-box;
-    overflow: hidden;
     color: var(--message-muted, #737373);
     font-size: 0.72rem;
     line-height: 1.05rem;
-    -webkit-box-orient: vertical;
-    line-clamp: 2;
-    -webkit-line-clamp: 2;
+    overflow-wrap: anywhere;
   }
 
   .voice-transcript {
@@ -403,9 +396,12 @@
 
   .voice-controls {
     display: flex;
-    flex-shrink: 0;
+    max-width: 100%;
+    flex-wrap: wrap;
     align-items: center;
+    justify-content: flex-end;
     gap: 0.375rem;
+    margin-inline-start: auto;
   }
 
   .voice-pill {
@@ -497,7 +493,7 @@
     opacity: 0.42;
   }
 
-  @media (max-width: 440px) {
+  @media (max-width: 600px) {
     .voice-pill.icon-compact .voice-pill-label {
       display: none;
     }
@@ -509,7 +505,7 @@
   }
 
   @supports (container-type: inline-size) {
-    @media (max-width: 440px) {
+    @media (max-width: 600px) {
       .voice-pill.icon-compact .voice-pill-label {
         display: inline;
       }
@@ -520,7 +516,7 @@
       }
     }
 
-    @container (max-width: 440px) {
+    @container (max-width: 600px) {
       .voice-pill.icon-compact .voice-pill-label {
         display: none;
       }
@@ -528,17 +524,6 @@
       .voice-pill.icon-compact {
         width: 1.875rem;
         padding-inline: 0;
-      }
-    }
-
-    @container (max-width: 320px) {
-      .voice-bar {
-        flex-wrap: wrap;
-      }
-
-      .voice-controls {
-        width: 100%;
-        justify-content: flex-end;
       }
     }
   }

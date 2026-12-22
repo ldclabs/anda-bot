@@ -29,7 +29,7 @@
     t,
     category = $bindable('general'),
     configDirty = $bindable(false),
-    configSectionRequest = null,
+    configSectionRequest = $bindable(null),
     visible,
     runtime
   }: {
@@ -37,7 +37,7 @@
     t: (key: Label) => string
     visible: boolean
     configDirty?: boolean
-    configSectionRequest?: { id: number; section: ConfigSectionId } | null
+    configSectionRequest?: ConfigSectionId | null
     category?: SettingsCategory
     runtime: RuntimeActions
   } = $props()
@@ -80,6 +80,13 @@
       client.fail(error)
     }
   }
+  async function restartConfiguredDaemon(): Promise<boolean> {
+    const previousInstance = client.connection.instanceId
+    await runtime.restart()
+    if (!client.authorized) throw new Error(client.connection.error || t('disconnected'))
+    // The native confirmation can be cancelled. Verify a new daemon instance.
+    return Boolean(client.connection.instanceId && client.connection.instanceId !== previousInstance)
+  }
 </script>
 
 {#snippet toggle(checked: boolean, name: string, onchange: (value: boolean) => void)}
@@ -110,17 +117,9 @@
       {:then module}
         <module.default
           bind:dirty={configDirty}
-          sectionRequest={configSectionRequest}
-          onModelsChanged={async () => {
-            await window.anda.connect()
-            if (client.authorized) {
-              await Promise.allSettled([
-                client.refreshModelState(),
-                client.voice.refreshCapabilities()
-              ])
-            }
-          }}
-          onRestartDaemon={client.authorized ? runtime.restart : undefined}
+          bind:sectionRequest={configSectionRequest}
+          onConfigChanged={() => client.refreshAfterConfigChange()}
+          onRestartDaemon={client.authorized ? restartConfiguredDaemon : undefined}
         />
       {:catch error}<p role="alert" class="workbench-error">{String(error)}</p>{/await}
     </div>{/if}

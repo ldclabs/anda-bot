@@ -3023,6 +3023,9 @@
   "configEnableNow": {
     "message": "Activer maintenant"
   },
+  "configSpeechDefaultProviderWarning": {
+    "message": "Sélectionnez un fournisseur configuré comme fournisseur par défaut avant d’activer ce service vocal."
+  },
   "configRestartDaemon": {
     "message": "Redémarrer Anda"
   }

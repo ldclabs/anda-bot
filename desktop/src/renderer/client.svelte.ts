@@ -662,6 +662,13 @@ export class DesktopClient extends EventTarget implements DaemonApi {
   async refreshModelState(reload = false): Promise<void> {
     this.modelState = await fetchDaemonModelState(this, reload)
   }
+  async refreshAfterConfigChange(): Promise<void> {
+    // Setup can become ready after saving. Offline edits must preserve a stopped daemon.
+    if (this.connection.needsSetup) this.connection = await window.anda.connect()
+    if (this.authorized) {
+      await Promise.allSettled([this.refreshModelState(), this.voice.refreshCapabilities()])
+    }
+  }
   async setActiveModel(name: string): Promise<void> {
     this.modelState = await selectDaemonModel(this, name)
   }

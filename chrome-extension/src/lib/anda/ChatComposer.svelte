@@ -1122,18 +1122,31 @@
     attachments = [...attachments, ...items.filter((item) => !existingIds.has(item.id))]
   }
 
+  function refreshVoiceCapabilitiesIfNeeded() {
+    if (
+      voiceCapabilities.transcription.length === 0 ||
+      voiceCapabilities.daemonTts.length === 0
+    ) {
+      return onRefreshVoiceCapabilities?.()
+    }
+  }
+
+  function toggleContinuousVoice() {
+    void recorder.toggleContinuous(async (signal) => {
+      await refreshVoiceCapabilitiesIfNeeded()
+      if (!signal.aborted && selectedVoiceTtsAvailable) ttsEnabled = true
+    })
+  }
+
   function startContinuousVoiceMode() {
-    if (!canUseAndaVoice || disabled || sending) return
+    if (!showLiveVoiceButton) return
     inputMode = 'voice'
     recorder.error = ''
     if (recorder.provider !== 'anda') {
       recorder.selectProvider('anda')
     }
-    if (voiceCapabilities.daemonTts.length > 0) {
-      ttsEnabled = true
-    }
     if (!recorder.continuous) {
-      void recorder.toggleContinuous()
+      toggleContinuousVoice()
     }
   }
 
@@ -1147,12 +1160,7 @@
     if (canUseVoice) {
       inputMode = 'voice'
       recorder.error = ''
-      if (
-        voiceCapabilities.transcription.length === 0 ||
-        voiceCapabilities.daemonTts.length === 0
-      ) {
-        void onRefreshVoiceCapabilities?.()
-      }
+      void refreshVoiceCapabilitiesIfNeeded()
     }
   }
 </script>
@@ -1251,10 +1259,7 @@
         continuous={recorder.continuous}
         speaking={voiceSpeaking}
         onInterrupt={() => onVoiceInterrupt?.()}
-        onContinuous={() => {
-          if (!recorder.continuous && selectedVoiceTtsAvailable) ttsEnabled = true
-          void recorder.toggleContinuous()
-        }}
+        onContinuous={toggleContinuousVoice}
         {voiceOrbStyle}
         {voiceStatus}
         voiceProvider={recorder.provider}
@@ -1517,7 +1522,7 @@
             class={buttonClass(
               ttsEnabled ? 'secondary' : 'ghost',
               'icon-sm',
-              'composer-icon-button rounded-full'
+              'composer-icon-button rounded-full disabled:pointer-events-auto'
             )}
             disabled={disabled ||
               sending ||

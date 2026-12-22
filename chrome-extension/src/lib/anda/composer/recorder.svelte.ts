@@ -162,7 +162,8 @@ export class VoiceRecorder {
     this.error = ''
   }
 
-  async toggleContinuous(): Promise<void> {
+  /** Optional preparation runs under the same cancellation signal as microphone capture. */
+  async toggleContinuous(prepare?: (signal: AbortSignal) => Promise<void>): Promise<void> {
     if (this.continuous) return this.cancel()
     if (this.stage !== 'idle' || this.provider !== 'anda' || this.#starting) return
     this.error = ''
@@ -241,6 +242,10 @@ export class VoiceRecorder {
       if (!listener.signal.aborted) this.#options.warmSpeechInput?.()
     }
     try {
+      if (prepare) {
+        await prepare(listener.signal)
+        if (listener.signal.aborted) return
+      }
       continuousHandle = await listenContinuously(listener.signal, {
         ready: () => {
           this.stage = 'recording'

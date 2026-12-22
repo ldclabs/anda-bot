@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import {
   VoiceRecorder,
   type LocalRecording,
@@ -7,6 +7,7 @@ import {
 } from './recorder.svelte'
 import type { VoiceCapabilities, VoiceRecordingInput } from '../client/types'
 import type { BrowserSpeechRecognition } from './voice'
+import * as continuousVoice from './continuous-voice'
 
 /** A SpeechRecognition stand-in whose events the test drives by hand. */
 function fakeRecognition() {
@@ -161,6 +162,36 @@ describe('VoiceRecorder path selection', () => {
     expect(startRecording).toHaveBeenCalled()
     expect(recorder.stage).toBe('recording')
   })
+})
+
+describe('VoiceRecorder continuous startup', () => {
+  it.each([false, true])(
+    'waits for preparation before opening the mic (cancelled: %s)',
+    async (cancel) => {
+      const { recorder } = createRecorder({ capabilities: { transcription: ['wav'] } })
+      const listen = vi.spyOn(continuousVoice, 'listenContinuously').mockResolvedValue({
+        setCaption: vi.fn()
+      })
+      onTestFinished(() => {
+        listen.mockRestore()
+      })
+      const pending = Promise.withResolvers<void>()
+      const prepare = vi.fn((_signal: AbortSignal) => pending.promise)
+
+      const starting = recorder.toggleContinuous(prepare)
+      expect(recorder.continuous).toBe(true)
+      expect(recorder.stage).toBe('processing')
+      expect(listen).not.toHaveBeenCalled()
+
+      if (cancel) await recorder.cancel()
+      pending.resolve()
+      await starting
+
+      expect(prepare.mock.calls[0]?.[0].aborted).toBe(cancel)
+      expect(listen).toHaveBeenCalledTimes(cancel ? 0 : 1)
+      await recorder.cancel()
+    }
+  )
 })
 
 describe('VoiceRecorder page speech', () => {

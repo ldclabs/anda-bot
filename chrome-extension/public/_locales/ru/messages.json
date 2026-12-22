@@ -3023,6 +3023,9 @@
   "configEnableNow": {
     "message": "Включить сейчас"
   },
+  "configSpeechDefaultProviderWarning": {
+    "message": "Выберите настроенного провайдера по умолчанию перед включением голосовой службы."
+  },
   "configRestartDaemon": {
     "message": "Перезапустить Anda"
   }

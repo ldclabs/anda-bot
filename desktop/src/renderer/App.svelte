@@ -192,7 +192,7 @@
   let renameTitle = $state('')
   let renameWhere = $state<'sidebar' | 'header'>('sidebar')
   let settingsCategory = $state<SettingsCategory>('general')
-  let configSectionRequest = $state<{ id: number; section: ConfigSectionId } | null>(null)
+  let configSectionRequest = $state<ConfigSectionId | null>(null)
   let configDirty = $state(false)
   let reloadingModels = $state(false)
   let confirmStopOpen = $state(false)
@@ -889,7 +889,7 @@
     }
   }
   function openAgentConfig(section?: ConfigSectionId) {
-    if (section) configSectionRequest = { id: ++requestId, section }
+    configSectionRequest = section ?? null
     client.view = 'settings'
     settingsCategory = 'config'
   }
@@ -1783,7 +1783,7 @@
     {#if client.ready && (client.view === 'settings' || configDirty)}<SettingsPage
         visible={client.view === 'settings'}
         bind:configDirty
-        {configSectionRequest}
+        bind:configSectionRequest
         {client}
         {t}
         bind:category={settingsCategory}

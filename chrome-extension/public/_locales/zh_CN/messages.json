@@ -3023,6 +3023,9 @@
   "configEnableNow": {
     "message": "立即启用"
   },
+  "configSpeechDefaultProviderWarning": {
+    "message": "请先将默认提供商设为已配置的提供商，再启用语音服务。"
+  },
   "configRestartDaemon": {
     "message": "重启 Anda"
   }

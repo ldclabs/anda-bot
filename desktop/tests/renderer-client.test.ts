@@ -140,7 +140,39 @@ it('keeps a new unsent chat open when the previous folder finishes registering',
   expect(reopened.state.preferences.activeSource).toBe('desktop:saved')
 })
 
-it('refreshes activeModel after daemon restart and instance changes', async () => {
+it('refreshes model and voice capabilities after config changes without starting a stopped daemon', async () => {
+  const { client, rpc } = await setup()
+  const connect = vi.fn(async () => ({ ...client.connection, connected: true, needsSetup: false }))
+  vi.stubGlobal('window', { anda: { ...window.anda, connect } })
+  rpc.mockImplementation(async (method) => {
+    if (method === 'model_names') return { active_model: 'test', model_names: ['test'] }
+    if (method === 'capabilities') return { transcription: ['wav'], tts: ['mp3'] }
+    throw new Error(`Unexpected RPC: ${method}`)
+  })
+
+  client.connection.connected = false
+  await client.refreshAfterConfigChange()
+  expect(connect).not.toHaveBeenCalled()
+  expect(rpc).not.toHaveBeenCalled()
+
+  client.connection.connected = true
+  await client.refreshAfterConfigChange()
+  expect(connect).not.toHaveBeenCalled()
+  expect(client.modelState.activeModel).toBe('test')
+  expect(client.voice.capabilities).toEqual({
+    transcription: ['wav'],
+    daemonTts: ['mp3'],
+    chromeTts: false
+  })
+
+  client.connection.connected = false
+  client.connection.needsSetup = true
+  await client.refreshAfterConfigChange()
+  expect(connect).toHaveBeenCalledOnce()
+  expect(client.authorized).toBe(true)
+})
+
+it('refreshes activeModel and voice capabilities after daemon restart and instance changes', async () => {
   const baseDaemon: DaemonView = {
     connected: true,
     home: '/tmp/anda',
@@ -211,17 +243,27 @@ it('refreshes activeModel after daemon restart and instance changes', async () =
   serverVoiceCaps = { transcription: ['wav', 'ogg'], tts: ['wav'] }
   listener?.({ type: 'connection', value: { ...baseDaemon, connected: false, liveEvents: false, instanceId: undefined } })
   listener?.({ type: 'connection', value: { ...baseDaemon, instanceId: 'daemon-2' } })
-  await vi.waitFor(() => expect(client.modelState.activeModel).toBe('gpt-6.2-astra'))
-  expect(client.voice.capabilities).toEqual({
-    transcription: ['wav', 'ogg'],
-    daemonTts: ['wav'],
-    chromeTts: false
+  await vi.waitFor(() => {
+    expect(client.modelState.activeModel).toBe('gpt-6.2-astra')
+    expect(client.voice.capabilities).toEqual({
+      transcription: ['wav', 'ogg'],
+      daemonTts: ['wav'],
+      chromeTts: false
+    })
   })
   expect(modelCalls()).toBe(2)
 
   // Direct reconnect to a newer daemon instance also refreshes even without a false frame.
   serverModel = 'deepseek-flash'
+  serverVoiceCaps = { transcription: ['webm'], tts: [] }
   listener?.({ type: 'connection', value: { ...baseDaemon, instanceId: 'daemon-3' } })
-  await vi.waitFor(() => expect(client.modelState.activeModel).toBe('deepseek-flash'))
+  await vi.waitFor(() => {
+    expect(client.modelState.activeModel).toBe('deepseek-flash')
+    expect(client.voice.capabilities).toEqual({
+      transcription: ['webm'],
+      daemonTts: [],
+      chromeTts: false
+    })
+  })
   expect(modelCalls()).toBe(3)
 })

@@ -3023,6 +3023,9 @@
   "configEnableNow": {
     "message": "تفعيل الآن"
   },
+  "configSpeechDefaultProviderWarning": {
+    "message": "اختر موفّرًا مُعدًّا كموفّر افتراضي قبل تفعيل خدمة الصوت."
+  },
   "configRestartDaemon": {
     "message": "إعادة تشغيل Anda"
   }

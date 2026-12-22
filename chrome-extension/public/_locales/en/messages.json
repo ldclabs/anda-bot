@@ -3023,6 +3023,9 @@
   "configEnableNow": {
     "message": "Enable now"
   },
+  "configSpeechDefaultProviderWarning": {
+    "message": "Select a configured provider as the default before enabling this voice service."
+  },
   "configRestartDaemon": {
     "message": "Restart Anda"
   }
