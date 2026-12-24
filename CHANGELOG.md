@@ -4,6 +4,8 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+## [0.17.0] — 2026-12-24
+
 ### Upgrade notes
 
 - **Back up `~/.anda` before upgrading.** Stop Anda first. The new storage release opens existing databases without a migration step, but older Anda versions cannot open them afterwards. The first start converts text indexes and takes longer.
@@ -14,12 +16,13 @@ All notable changes to Anda Bot.
 ### Added
 
 - The agent, side questions, delegated skills and attachment analysis can use `read_output` to page through or search the complete text of a shortened tool result instead of running the tool again. Outputs last for the current run.
-- Python Code Mode reads and writes files with `open()` and `pathlib.Path`, under the same access rules as `read_file` and `write_file`, and supports `json.load` and `json.dump`.
+- Python Code Mode reads and writes files with `open()` and `pathlib.Path`, under the same access rules as `read_file` and `write_file`, and supports `json.load` and `json.dump`. Appending works on the writable workspace and stops before writing when the existing content cannot be kept exactly, such as a file that is not UTF-8.
 - Python Code Mode can import `bisect`, `calendar`, `copy`, `html`, `string`, `textwrap` and `typing`, and `datetime.strptime` works.
 
 ### Changed
 
-- Updated to Anda Core 0.19, Engine and Engine Server 0.22, Brain 0.15, AndaDB 0.15, Cognitive Nexus 0.17, KIP 0.16.3, `rmcp` 3.17, and `ic_auth_types` 0.11.1 without its default features.
+- Bumped `anda_bot`, Anda Desktop, and the Chrome extension to `0.17.0`.
+- Updated to Anda Core 0.19, Engine 0.22.1, Engine Server 0.22, Brain 0.15, AndaDB 0.15, Cognitive Nexus 0.17, KIP 0.16.3, `rmcp` 3.17, and `ic_auth_types` 0.11.1 without its default features.
 - Removed `anda_web3_client` and with it the Internet Computer agent, Candid and canister crates. The bot's identity and existing principals stay the same.
 - Tool calls that change state now run one at a time, in the order the model asked for them, while reads still overlap. This covers shell commands, file edits, browser input and navigation, IM messages, cron jobs, MCP settings and automations, bookmarks, local skills, resource downloads and Python Code Mode.
 - Cron jobs, bookmarks, resources, channel history, MCP event automations and memory activity no longer flush the database after each write. The daemon flushes it every five minutes and closes it on shutdown.
@@ -37,10 +40,11 @@ All notable changes to Anda Bot.
 - Python Code Mode no longer loses results. A `parallel` result that is too large fails alone, a final result over 32 KiB comes back with its size and beginning, failed scripts report what they printed, and iterators such as `dict.values()` can be returned.
 - Python Code Mode names the CPU or memory limit that ended a script, includes the expected parameters when a tool rejects its arguments, runs code under `if __name__ == "__main__":`, and returns the output that saved functions print.
 - Turns with more than 16 messages reach long-term memory. Brain refused them whole, and a refused window also held back the rest of its conversation. Anda now sends them in parts and, on the first start, submits the refused ones again in the background; this uses the memory model and can take a while.
+- Tools the agent called through `tools_call` stay usable after a long conversation is summarized. It no longer has to select each of them again.
 - The `/goal` progress check sees which tool produced a result when the agent called it through `tools_call`.
-- `/goal` works in conversations that do not write to memory, and no longer checks progress over and over while background tasks are still running.
+- `/goal` works in conversations that do not write to memory, and no longer checks progress over and over while background tasks are still running. A new message still leads to a check once it is handled.
 - Fetching web pages works behind a proxy whose DNS returns placeholder addresses.
-- Conversations interrupted by a restart no longer stay marked as working.
+- Conversations interrupted by a restart no longer stay marked as working, including IM chats interrupted before their first message was saved.
 - A new conversation starts even when memory cannot be read. The agent is told that memory is unavailable.
 - IM chats keep their conversation across a daemon restart. The route bindings were never stored, so each chat started a new conversation after every restart.
 

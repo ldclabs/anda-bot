@@ -106,7 +106,9 @@ pymath = { version = "=0.2.0", default-features = false, features = [
   "malachite-bigint",
 ] }
 # RustPython's PyInt and pymath exchange this type across the module boundary.
-# pymath accepts any 0.x version. Keep its lockfile entry on RustPython's 0.12.
+# pymath accepts any 0.x version, so `cargo update` gives it a newer copy and
+# `math.rs` stops compiling. Return it to RustPython's version afterwards:
+# cargo update -p malachite-bigint@<newer version> --precise 0.12.0
 malachite-bigint = "0.12.0"
 num-traits = "0.2"
 # Pulled in only to install a process-level CryptoProvider at startup. `aws_lc_rs`
