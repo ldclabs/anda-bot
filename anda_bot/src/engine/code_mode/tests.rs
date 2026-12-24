@@ -1187,6 +1187,31 @@ return list(original[-10:])
 }
 
 #[tokio::test]
+async fn code_mode_reads_paged_text_whose_exact_bytes_it_cannot_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let bot = Fixture::open(dir.path()).await;
+    let path = dir.path().join("log.txt");
+    // One other line ending after the first page is not in the pages.
+    let original = format!("{}odd\r\nlast\n", "a row\n".repeat(50_000));
+    tokio::fs::write(&path, &original).await.unwrap();
+    let code = r#"
+lines = open('log.txt').readlines()
+try:
+    open('log.txt', 'a')
+except OSError as error:
+    refused = str(error)
+return [len(lines), lines[-2:], 'line endings' in refused]
+"#;
+    let output = bot.call(EXEC, json!({"code":code}), None).await;
+    assert_eq!(
+        output.output["result"]["value"],
+        json!([50_002, ["odd\n", "last\n"], true]),
+        "{output:?}"
+    );
+    assert!(tokio::fs::read(&path).await.unwrap() == original.as_bytes());
+}
+
+#[tokio::test]
 async fn code_mode_does_not_append_to_an_incomplete_read() {
     let dir = tempfile::tempdir().unwrap();
     let bot = Fixture::open(dir.path()).await;

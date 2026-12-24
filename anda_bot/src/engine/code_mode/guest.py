@@ -220,7 +220,10 @@ def _file_tool(name, args, for_append=False):
 
 
 def _read_file(path, exact, for_append=False):
-    """Return the content and its detected encoding so append can preserve it."""
+    """The file's text, or its bytes if `exact`.
+
+    Append saves what it read again, so it needs every byte as well.
+    """
     def read(start, limit=0):
         return _file_tool("read_file", {"path": path, "start_line": start, "limit": limit}, for_append)
 
@@ -230,7 +233,7 @@ def _read_file(path, exact, for_append=False):
             page = read(start)
         except FileNotFoundError:
             if for_append and first is None:
-                return (b"" if exact else ""), "utf8"
+                return b"" if exact else ""
             raise
         first = first or page
         text = page["content"]
@@ -241,7 +244,7 @@ def _read_file(path, exact, for_append=False):
                 raise ValueError(f"{path} is not text; open it with mode 'rb'")
             if page.get("truncated"):
                 raise OSError(f"{path} is too large to read as binary here; use the shell tool")
-            return _b64decode(text), "base64"
+            return _b64decode(text)
         # The first page is a byte prefix. Even with a cursor it can end
         # mid-line, e.g. after an empty first line and a very long second.
         if page.get("truncated") and (
@@ -256,23 +259,24 @@ def _read_file(path, exact, for_append=False):
         start = page.get("next_start_line")
         pages.append(text)
     text = pages[0]
-    if not exact and not first.get("truncated"):
-        return text, first["encoding"]
     if len(pages) > 1:
         # Only the first page retains line endings. Later pages join lines
-        # with LF and omit the final terminator. A byte count alone cannot
-        # distinguish a missing CR from a missing final LF.
+        # with LF and omit the final terminator.
         newline = "\r\n" if text.endswith("\r\n") else "\n"
         text = text.removesuffix(newline) + newline + "\n".join(pages[1:]).replace("\n", newline)
     data = text.encode()
-    if first.get("truncated") and len(data) < first["size"]:
+    if first.get("truncated") and len(data) != first["size"]:
         newline = "\r\n" if first["size"] - len(data) == 2 else "\n"
         text += newline
         data += newline.encode()
+    if not exact and not for_append:
+        # Mixed line endings and other encodings do not matter to a text read.
+        return text
     if (first["encoding"] != "utf8" or len(data) != first["size"]
             or (first.get("sha256") and _sha256(data) != first["sha256"])):
-        raise OSError(f"{path}: cannot reconstruct the file from its pages; use the shell tool")
-    return (data if exact else text), first["encoding"]
+        raise OSError(f"{path}: its exact content is unavailable here, because it is not UTF-8 "
+                      "or mixes line endings; use the shell tool")
+    return data if exact else text
 
 
 _unsaved = []
@@ -320,7 +324,7 @@ def open_file(file, mode="r", buffering=-1, encoding=None, errors=None, newline=
     """Python's open() over read_file, which detects the encoding, and write_file."""
     kind, path = mode.replace("t", ""), str(file)
     if kind in ("r", "rb"):
-        data, _ = _read_file(path, kind == "rb")
+        data = _read_file(path, kind == "rb")
         if kind == "r" and newline is None:
             data = data.replace("\r\n", "\n").replace("\r", "\n")
         return _io.BytesIO(data) if kind == "rb" else _io.StringIO(data)
@@ -329,8 +333,10 @@ def open_file(file, mode="r", buffering=-1, encoding=None, errors=None, newline=
     binary = kind[-1] == "b"
     data = b"" if binary else ""
     if kind[0] == "a":
-        data, detected = _read_file(path, binary, for_append=True)
-        encoding = encoding or detected
+        data = _read_file(path, binary, for_append=True)
+        # The whole file is saved in one encoding, and what it has is UTF-8.
+        if not binary and not data.isascii() and (encoding or "utf8").lower().replace("-", "") != "utf8":
+            raise ValueError(f"{path} is UTF-8 text; append to it without encoding={encoding!r}")
     stream = _BytesOutput() if binary else _TextOutput()
     stream.name, stream._encoding = path, encoding or "utf8"
     stream._append = kind[0] == "a"

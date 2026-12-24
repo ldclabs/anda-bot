@@ -23,7 +23,7 @@ Los scripts pueden importar `json`, `re`, `math`, `datetime`, `collections`, `fu
 
 `open()` y `pathlib.Path` leen y escriben archivos de texto y binarios mediante `read_file` y `write_file`, con las mismas reglas de acceso. El archivo se lee entero y se guarda al cerrarlo. El directorio de proyecto de un chat se puede leer, pero no modificar. Cada parte de hasta 256 KiB cuenta como una llamada. Para líneas de texto de más de 256 KiB o archivos binarios de más de 192 KiB, usa el shell.
 
-Los modos de adición (`a` y `ab`) usan el espacio de trabajo con permiso de escritura aunque el proyecto del chat contenga un archivo con el mismo nombre. Si Code Mode no puede reconstruir el archivo completo a partir de las páginas, se detiene antes de escribir. En ese caso, usa el shell.
+Los modos de adición (`a` y `ab`) usan el espacio de trabajo con permiso de escritura aunque el proyecto del chat contenga un archivo con el mismo nombre. Al añadir se vuelve a guardar el archivo completo, así que Code Mode se detiene antes de escribir si no puede conservar exactamente el contenido existente, por ejemplo, si el archivo no es UTF-8 o supera los 256 KiB y mezcla finales de línea. Usa el shell para esos archivos. Leerlos como texto sigue funcionando.
 
 Cada script dispone de 5 segundos de CPU, 256 MiB de memoria y 128 llamadas a herramientas, y devuelve hasta 32 KiB de JSON. Si el resultado es mayor, el error incluye su tamaño y su comienzo. Un script que falla también devuelve lo que imprimió. En un lote `parallel` solo falla el resultado que no cabe.
 

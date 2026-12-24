@@ -390,6 +390,9 @@ fn code_mode_worker_reads_and_writes_files_through_the_file_tools() {
             // Two GBK Chinese characters (4 bytes on disk, 6 bytes in UTF-8).
             json!({"value":{"content":"你好\n","encoding":"gbk","size":5}})
         }
+        ("read_file", "cn.txt") => {
+            json!({"value":{"content":"你好\n","encoding":"utf8","size":7}})
+        }
         ("read_file", "budget.txt") => {
             json!({"error":{"code":"resource_limit","message":"a script may make 128 tool calls; this one did not run"}})
         }
@@ -426,15 +429,27 @@ with open('out.json', 'w') as out:
 (Path('dir') / 'note.txt').write_text('hi')
 open('raw.out', 'wb').write(raw)
 open('log.txt', 'a').write('d\n')
-open('gbk.txt', 'a', encoding='gbk').write('世界\n')
-open('gbk.txt', 'a').write('!\n')
-return [data, log, len(exact), list(raw), errors]
+open('cn.txt', 'a', encoding='UTF-8').write('世界\n')
+# Saving the whole file again would change what it already has.
+for path, encoding in (('gbk.txt', None), ('gbk.txt', 'utf-8'), ('cn.txt', 'gbk')):
+    try:
+        open(path, 'a', encoding=encoding)
+    except (OSError, ValueError) as error:
+        errors.append(type(error).__name__)
+return [data, log, len(exact), list(raw), errors, open('gbk.txt').read()]
 "#,
         answer,
     );
     assert_eq!(
         result["value"]["value"],
-        json!([{"k":[1,2]},["a","","b","c"],7,[0,255],["OSError","OSError","ValueError","FileNotFoundError","OSError"]]),
+        json!([
+            {"k":[1,2]},
+            ["a","","b","c"],
+            7,
+            [0,255],
+            ["OSError","OSError","ValueError","FileNotFoundError","OSError","OSError","OSError","ValueError"],
+            "你好\n"
+        ]),
         "{result}"
     );
     let writes: Vec<_> = calls
@@ -449,8 +464,7 @@ return [data, log, len(exact), list(raw), errors]
             json!({"path":"dir/note.txt","content":"hi","encoding":"utf8"}),
             json!({"path":"raw.out","content":"AP8=","encoding":"base64"}),
             json!({"path":"log.txt","content":"a\n\nb\nc\nd\n","encoding":"utf8"}),
-            json!({"path":"gbk.txt","content":"你好\n世界\n","encoding":"gbk"}),
-            json!({"path":"gbk.txt","content":"你好\n!\n","encoding":"gbk"}),
+            json!({"path":"cn.txt","content":"你好\n世界\n","encoding":"UTF-8"}),
         ]
     );
     // A file that nobody closes is saved as well, and its error is not lost.
