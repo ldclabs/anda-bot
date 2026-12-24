@@ -116,6 +116,12 @@ fn route(meta: &RequestMeta) -> Value {
     ])
 }
 
+/// Workers for all conversations together. One that waits for an approval
+/// keeps its worker but takes little memory and no CPU.
+fn worker_slots() -> usize {
+    std::thread::available_parallelism().map_or(4, |cores| cores.get().clamp(4, 8))
+}
+
 impl CodeMode {
     pub(crate) fn new(
         home: PathBuf,
@@ -131,7 +137,7 @@ impl CodeMode {
             grants,
             digest_key,
             libraries: Default::default(),
-            slots: Arc::new(Semaphore::new(2)),
+            slots: Arc::new(Semaphore::new(worker_slots())),
             effects: Arc::new(|_, _| ToolEffect::Undeclared),
         }
     }
@@ -306,6 +312,9 @@ impl RequestCatalog for CodeMode {
                 "dict: out['replacements'], out['total_matches'], out['size'], out.get('sha256'), out.get('diff')"
             }
             "write_file" => "dict: out['size'] (bytes written), out['created'], out.get('sha256')",
+            "read_output" => {
+                "out['text'], out['total_bytes'], out.get('next_offset'), out.get('matches')"
+            }
             "apply_patch" => {
                 "out['changes'], out['diff']. On partial failure check ToolError.data['changes'] before retrying"
             }
@@ -407,13 +416,16 @@ impl Tool<BaseCtx> for CodeTool {
                 "tools['name-with-dash'](**kwargs). A call returns the tool's JSON; a failure raises ",
                 "ToolError (.code, .message, .data). For independent calls use ",
                 "parallel([(name, kwargs), ...]): items keep their order, each a value or a ToolError, ",
-                "and their approvals are asked together. Imports: json, re, math, datetime, ",
-                "collections, functools, itertools, operator and heapq; no files, network or ",
-                "processes. datetime has no strptime and its local time may be UTC, so pass time ",
-                "zones explicitly; dates become ISO strings in results and tool arguments. ",
-                "Limits: 5 s CPU, 128 tool ",
-                "calls, 32 KiB result, 4 KiB print output. Call a single tool directly, use shell for ",
-                "local files and programs, and keep original text when the answer depends on reading it."
+                "and their approvals are asked together. open() and pathlib.Path read files as ",
+                "read_file does and save them as write_file does when closed, with the same access: ",
+                "a chat's project directory is read-only here. List files with tools.search_file. ",
+                "Imports: json, re, math, datetime, collections, functools, itertools, operator, ",
+                "heapq, bisect, calendar, copy, html, string, textwrap and typing; no network, ",
+                "processes or os. Local time may be UTC, so pass time zones explicitly; dates become ",
+                "ISO strings in results and tool arguments. Limits: 5 s CPU, 128 tool calls (each ",
+                "part of a large file is one), 32 KiB result, 4 KiB print output. Call a single tool ",
+                "directly, use shell to run programs or change project files, and keep original text ",
+                "when the answer depends on reading it."
             ),
             REGISTER => concat!(
                 "Save or remove a Python tool for this owner and workspace. Save one annotated ",
@@ -636,7 +648,14 @@ impl ToolProvider<BaseCtx> for Scripts {
                 let request = json!({"op":"invoke","source":script.source,"name":script.declaration.name,"args":args,"revision":script.revision});
                 let mut output = self.mode.run(&ctx, request).await?;
                 if output.is_error != Some(true) {
-                    output.output = json!({"result":output.output["result"]["value"]});
+                    let mut run = output.output["result"].take();
+                    output.output = json!({"result":run["value"].take()});
+                    if run["stdout"].as_str().is_some_and(|text| !text.is_empty()) {
+                        output.output["stdout"] = run["stdout"].take();
+                        if run["stdout_truncated"] == true {
+                            output.output["stdout_truncated"] = true.into();
+                        }
+                    }
                 }
                 Ok(output)
             }

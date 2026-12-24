@@ -43,6 +43,11 @@ pub(crate) trait RootedFsTool: Tool<BaseCtx> + Sized {
 
     fn with_roots(roots: Vec<PathBuf>) -> Self;
 
+    /// The tool as a Python script calls it, whose results no model reads.
+    fn for_script(self) -> Self {
+        self
+    }
+
     /// The file whose content the call returns to the model, if any.
     fn read_path(_args: &Self::Args) -> Option<&str> {
         None
@@ -54,6 +59,11 @@ impl RootedFsTool for ReadFileTool {
 
     fn with_roots(roots: Vec<PathBuf>) -> Self {
         Self::with_workspaces(roots)
+    }
+
+    fn for_script(self) -> Self {
+        // Its largest page: open() reads a file page by page.
+        self.with_max_inline_bytes(256 * 1024)
     }
 
     fn read_path(args: &Self::Args) -> Option<&str> {
@@ -81,6 +91,7 @@ impl RootedFsTool for SearchContentTool {
 /// `T` over the configured roots, plus the chat's registered project.
 pub(crate) struct ProjectFsTool<T> {
     tool: T,
+    script_tool: T,
     roots: Vec<PathBuf>,
     grants: CliWorkspaceGrants,
     description: String,
@@ -92,6 +103,7 @@ impl<T: RootedFsTool> ProjectFsTool<T> {
         let description = format!("{} {}", tool.description(), T::PROJECT_NOTE);
         Self {
             tool,
+            script_tool: T::with_roots(roots.clone()).for_script(),
             roots,
             grants,
             description,
@@ -144,13 +156,19 @@ impl<T: RootedFsTool> Tool<BaseCtx> for ProjectFsTool<T> {
         if T::READS_MULTIPLE_FILES && scope.external_user {
             return Err("External users cannot search workspace file contents".into());
         }
+        let in_script = called_by_script(&ctx);
+        let tool = if in_script {
+            &self.script_tool
+        } else {
+            &self.tool
+        };
         let Some(project) = call_workspace(Some(&self.grants), &ctx).await? else {
-            return self.tool.call(ctx, args, resources).await;
+            return tool.call(ctx, args, resources).await;
         };
         match scope.mode {
             ApprovalMode::RequestApproval => {
-                let name = self.tool.name();
-                return self.tool.call(ctx, args, resources).await.map_err(|err| {
+                let name = tool.name();
+                return tool.call(ctx, args, resources).await.map_err(|err| {
                     BoxError::from(format!(
                         "{err}. This chat asks before every tool call, so {name} does not open its project directory {}; read files there with the shell, which asks the user first",
                         project.display()
@@ -159,7 +177,7 @@ impl<T: RootedFsTool> Tool<BaseCtx> for ProjectFsTool<T> {
             }
             ApprovalMode::OnRisk | ApprovalMode::Custom => {
                 if T::READS_MULTIPLE_FILES {
-                    return self.tool.call(ctx, args, resources).await;
+                    return tool.call(ctx, args, resources).await;
                 }
                 if let Some(path) = T::read_path(&args) {
                     refuse_secret(&project, path).await?;
@@ -176,7 +194,23 @@ impl<T: RootedFsTool> Tool<BaseCtx> for ProjectFsTool<T> {
             .flatten()
             .chain(self.roots.iter().cloned())
             .collect();
-        T::with_roots(roots).call(ctx, args, resources).await
+        let tool = T::with_roots(roots);
+        let tool = if in_script { tool.for_script() } else { tool };
+        tool.call(ctx, args, resources).await
+    }
+}
+
+/// Whether a Python script makes this call.
+fn called_by_script(ctx: &BaseCtx) -> bool {
+    #[cfg(feature = "code-mode")]
+    {
+        ctx.get_state::<super::code_mode::CallSite>()
+            .is_some_and(|site| site.is_direct(ctx))
+    }
+    #[cfg(not(feature = "code-mode"))]
+    {
+        let _ = ctx;
+        false
     }
 }
 

@@ -19,7 +19,11 @@ code_mode:
 
 `code_exec` 运行 Python 函数体，返回 `return` 的值或末尾表达式的值。用具名参数调用工具，用 `parallel` 提交独立调用。`code_register` 保存带参数类型标注和文档字符串的函数。用 `code_list` 查名称和修订号，再用 `tools_search` 加载该函数即可直接调用。脚本库按所有者和工作区隔离，更新和删除需要当前修订号。关闭功能后，已保存的脚本仍在磁盘上。
 
-脚本可导入 `json`、`re`、`math`、`datetime`、`collections`、`functools`、`itertools`、`operator` 和 `heapq`。不提供 `datetime.strptime`；工作进程内的本地时间可能是 UTC，请显式指定时区。文件、网络和消息操作使用当前会话获准的宿主工具。
+脚本可导入 `json`、`re`、`math`、`datetime`、`collections`、`functools`、`itertools`、`operator`、`heapq`、`bisect`、`calendar`、`copy`、`html`、`string`、`textwrap` 和 `typing`。工作进程内的本地时间可能是 UTC，请显式指定时区。网络和消息操作使用当前会话获准的宿主工具。
+
+`open()` 和 `pathlib.Path` 通过 `read_file` 和 `write_file` 读写文本与二进制文件，访问规则也相同。文件会整个读入，关闭时保存。对话的项目目录只能读，不能写。每读取一段（最多 256 KiB）算一次工具调用。单行超过 256 KiB 的文本，或超过 192 KiB 的二进制文件，请用 shell 处理。
+
+每个脚本最多使用 5 秒 CPU 时间、256 MiB 内存和 128 次工具调用，返回的 JSON 不超过 32 KiB。结果超出时会报错，并附上总大小和开头部分。脚本失败时也会返回已打印的内容。`parallel` 批次中只有放不下的那一项会报错。
 
 在脚本外发现工具。已知工具名时，用 `tools_select` 一次获取多个工具的参数定义，再在 Python 中用 `tools[name](**kwargs)` 调用。调用失败会抛出 `ToolError`，可从 `error.data` 查看修复提示或部分结果。多文件补丁在写入过程中失败时，先检查 `error.data["changes"]` 中每个文件的应用状态并核对文件内容，再决定如何重试。
 

@@ -33,7 +33,7 @@ fn read(child: &mut Child) -> Value {
         .expect("isolated worker returned a protocol frame");
     assert_eq!(header[0], 1);
     let len = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
-    assert!(len <= 1024 * 1024);
+    assert!(len <= 8 * 1024 * 1024);
     let mut data = vec![0; len];
     stream.read_exact(&mut data).unwrap();
     serde_json::from_slice(&data).unwrap()
@@ -184,7 +184,8 @@ fn code_mode_worker_limits_output_and_imports() {
         "import socket",
         "import ctypes",
         "import _ctypes",
-        "open('data.txt')",
+        "import _io",
+        "open('data.txt', 'r+')",
     ] {
         assert_eq!(
             execute(json!({"op":"exec","source":source}))["code"],
@@ -227,9 +228,237 @@ fn code_mode_worker_limits_output_and_imports() {
         escaped_stdout["value"]["value"].as_str().unwrap().len(),
         30000
     );
+}
+
+/// Runs a script against `answer`, which stands in for the host's tools.
+fn converse(source: &str, answer: impl Fn(&str, &Value) -> Value) -> (Value, Vec<Value>) {
+    let mut worker = start(json!({"op":"exec","source":source}));
+    let child = &mut worker.child;
+    let mut calls = Vec::new();
+    loop {
+        let message = read(child);
+        if message["op"] != "calls" {
+            assert!(child.wait().unwrap().success());
+            return (message, calls);
+        }
+        let batch = message["calls"].as_array().unwrap();
+        let items: Vec<_> = batch
+            .iter()
+            .map(|call| answer(call[0].as_str().unwrap(), &call[1]))
+            .collect();
+        calls.extend(batch.iter().cloned());
+        send(child, json!({"op":"results","items":items}));
+    }
+}
+
+#[test]
+fn code_mode_worker_keeps_the_output_of_scripts_that_fail() {
+    let failed = execute(json!({"op":"exec","source":"print('step 1')\nraise ValueError('no')"}));
+    assert_eq!(failed["code"], "script_error");
+    assert_eq!(failed["stdout"], "step 1\n", "{failed}");
+
+    let (failed, _) = converse(
+        "print('step 1')\ntools.save(id=1)",
+        |_, _| json!({"error":{"code":"tool_error","message":"no","data":{"hint":"h"}}}),
+    );
+    assert_eq!(failed["message"], "no");
+    assert_eq!(failed["data"]["hint"], "h");
+    assert_eq!(failed["line"], 2);
+    assert_eq!(failed["stdout"], "step 1\n", "{failed}");
+
+    // A batch over the call budget reaches no tool, and the script goes on.
+    let (result, calls) = converse(
+        "try:\n    parallel([('save', {'id': i}) for i in range(129)])\nexcept ValueError as e:\n    return str(e)",
+        |_, _| json!({"value":null}),
+    );
+    assert!(calls.is_empty());
+    assert!(
+        result["value"]["value"]
+            .as_str()
+            .unwrap()
+            .starts_with("parallel() got 129 calls"),
+        "{result}"
+    );
+
+    // The beginning, the size and the shape of a result over the limit.
+    let large = execute(json!({"op":"exec","source":"print('hi')\nreturn list(range(20000))"}));
+    assert_eq!(large["code"], "resource_limit");
     assert_eq!(
-        execute(json!({"op":"exec","source":"return 'x' * 50000"}))["code"],
-        "resource_limit"
+        large["output_shape"],
+        json!({"type":"array","items":20000,"bytes":108891})
+    );
+    let preview = large["preview"].as_str().unwrap();
+    assert!(
+        preview.len() == 8192 && preview.starts_with("[0,1,2,"),
+        "{preview}"
+    );
+    assert_eq!(large["stdout"], "hi\n");
+
+    // The end of a long traceback names the error.
+    let deep = execute(json!({"op":"exec","source":"def f():\n    return f()\nf()"}));
+    assert!(
+        deep["message"]
+            .as_str()
+            .unwrap()
+            .trim_end()
+            .contains("RecursionError"),
+        "{deep}"
+    );
+}
+
+#[test]
+fn code_mode_worker_returns_iterables_and_unusual_values() {
+    let result = execute(json!({"op":"exec","source":
+        "import re\nd = {'a': 1, 'b': 2}\nreturn [d.keys(), d.values(), d.items(), filter(None, [0, 1]), (n * n for n in range(3)), re.match('a', 'a'), 2 ** 70, b'ok']"}));
+    assert_eq!(
+        result["value"]["value"],
+        json!([
+            ["a", "b"],
+            [1, 2],
+            [["a", 1], ["b", 2]],
+            [1],
+            [0, 1, 4],
+            "<re.Match object; span=(0, 1), match='a'>",
+            "1180591620717411303424",
+            "ok"
+        ]),
+        "{result}"
+    );
+    let (result, calls) = converse(
+        "ids = {'a': 1}\nif __name__ == '__main__':\n    return tools.page(ids=ids.keys())",
+        |_, args| json!({"value":args["ids"]}),
+    );
+    assert_eq!(calls, [json!(["page", {"ids":["a"]}])]);
+    assert_eq!(result["value"]["value"], json!(["a"]), "{result}");
+}
+
+#[test]
+fn code_mode_worker_parses_json_as_python_does() {
+    let source = r#"
+import json
+texts = ['[1.5, -0.0, 1e400, NaN, 9223372036854775807]', '18446744073709551616', '-9223372036854775809', '-0',
+         '{"a": 1, "b": "\u4e2d 99999999999999999999", "a": 2}', 'null', b'[1]', '[1,]', '', '{} x']
+parsed = []
+for text in texts:
+    try:
+        parsed.append(repr(json.loads(text)))
+    except json.JSONDecodeError as error:
+        parsed.append(f'{error.lineno}:{error.colno}')
+return parsed
+"#;
+    let result = execute(json!({"op":"exec","source":source}));
+    assert_eq!(
+        result["value"]["value"],
+        json!([
+            "[1.5, -0.0, inf, nan, 9223372036854775807]",
+            "18446744073709551616",
+            "-9223372036854775809",
+            "0",
+            "{'a': 2, 'b': '中 99999999999999999999'}",
+            "None",
+            "[1]",
+            "1:3",
+            "1:1",
+            "1:4"
+        ]),
+        "{result}"
+    );
+}
+
+#[test]
+fn code_mode_worker_reads_and_writes_files_through_the_file_tools() {
+    // Files are read in pages of whole lines and written once, when closed.
+    let answer = |name: &str, args: &Value| match (name, args["path"].as_str().unwrap()) {
+        ("read_file", "data.json") => {
+            json!({"value":{"content":"{\"k\":[1,2]}\n","encoding":"utf8","size":12}})
+        }
+        ("read_file", "log.txt") => match args["start_line"].as_u64() {
+            Some(1) => {
+                json!({"value":{"content":"a\n\n","encoding":"utf8","size":7,"truncated":true,"start_line":1,"end_line":2,"next_start_line":3}})
+            }
+            _ => {
+                json!({"value":{"content":"b\nc","encoding":"utf8","size":7,"start_line":3,"end_line":4}})
+            }
+        },
+        ("read_file", "wide.txt") => {
+            json!({"value":{"content":"xx","encoding":"utf8","size":9,"truncated":true,"start_line":1,"end_line":1,"next_start_line":2}})
+        }
+        ("read_file", "raw.bin") => {
+            json!({"value":{"content":"AP8=","encoding":"base64","size":2}})
+        }
+        ("read_file", _) => {
+            json!({"error":{"code":"tool_error","message":"File not found: x (workspaces: /w)"}})
+        }
+        ("write_file", "denied.txt") => {
+            json!({"error":{"code":"approval_denied","message":"denied"}})
+        }
+        ("write_file", _) => json!({"value":{"size":1,"created":true}}),
+        _ => panic!("unexpected {name}"),
+    };
+    let (result, calls) = converse(
+        r#"
+import json
+from pathlib import Path
+data = json.load(open('data.json'))
+with open('log.txt') as lines:
+    log = [line.rstrip('\n') for line in lines]
+exact = open('log.txt', 'rb').read()
+raw = Path('raw.bin').read_bytes()
+errors = []
+for path in ('wide.txt', 'raw.bin', 'missing.txt'):
+    try:
+        open(path)
+    except (OSError, ValueError) as error:
+        errors.append(type(error).__name__)
+with open('out.json', 'w') as out:
+    json.dump(data, out)
+    out.write('\n')
+(Path('dir') / 'note.txt').write_text('hi')
+open('raw.out', 'wb').write(raw)
+open('log.txt', 'a').write('d\n')
+return [data, log, len(exact), list(raw), errors]
+"#,
+        answer,
+    );
+    assert_eq!(
+        result["value"]["value"],
+        json!([{"k":[1,2]},["a","","b","c"],7,[0,255],["OSError","ValueError","FileNotFoundError"]]),
+        "{result}"
+    );
+    let writes: Vec<_> = calls
+        .iter()
+        .filter(|call| call[0] == "write_file")
+        .map(|call| call[1].clone())
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            json!({"path":"out.json","content":"{\"k\":[1,2]}\n","encoding":"utf8"}),
+            json!({"path":"dir/note.txt","content":"hi","encoding":"utf8"}),
+            json!({"path":"raw.out","content":"AP8=","encoding":"base64"}),
+            json!({"path":"log.txt","content":"a\n\nb\nc\nd\n","encoding":"utf8"}),
+        ]
+    );
+    // A file that nobody closes is saved as well, and its error is not lost.
+    let (failed, calls) = converse("open('denied.txt', 'w').write('x')\nreturn 1", answer);
+    assert_eq!(calls.len(), 1);
+    assert!(
+        failed["message"]
+            .as_str()
+            .unwrap()
+            .contains("PermissionError: denied"),
+        "{failed}"
+    );
+}
+
+#[test]
+fn code_mode_worker_imports_text_modules_and_parses_dates() {
+    let result = execute(json!({"op":"exec","source":
+        "import bisect, calendar, copy, html, string, textwrap\nfrom datetime import datetime\nfrom typing import Any, Optional\ndef first(items: list, default: Optional[Any] = None) -> Any:\n    return items[0] if items else default\nreturn [bisect.bisect_left([1, 3], 3), calendar.monthrange(2024, 2)[1], copy.deepcopy({'a': [1]}), html.unescape('&lt;&eacute;'), string.digits, textwrap.dedent('  a\\n  b'), first([]), datetime.strptime('24/Dec/2026 10:11 +0800', '%d/%b/%Y %H:%M %z')]"}));
+    assert_eq!(
+        result["value"]["value"],
+        json!([1, 29, {"a":[1]}, "<é", "0123456789", "a\nb", null, "2026-12-24T10:11:00+08:00"]),
+        "{result}"
     );
 }
 
@@ -267,21 +496,39 @@ return [pretty, json.dumps({'k': '中'}), json.loads(pretty.encode(), parse_int=
 }
 
 #[test]
-fn code_mode_worker_cpu_budget_terminates_a_busy_script() {
-    let mut worker = start(json!({"op":"exec","source":"while True:\n    pass"}));
-    let child = &mut worker.child;
-    let deadline = Instant::now() + Duration::from_secs(40);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(!status.success());
-            break;
+fn code_mode_worker_cpu_budget_ends_a_busy_script() {
+    // Each script burns its whole budget, so they run side by side. Native
+    // code and a script that catches everything end without a report.
+    let busy = "print('start')\nwhile True:\n    pass";
+    let deaf = "while True:\n    try:\n        while True:\n            pass\n    except BaseException:\n        pass";
+    let native = "return sum(range(10 ** 12))";
+    let mut workers =
+        [busy, deaf, native].map(|source| start(json!({"op":"exec","source":source})));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for worker in &mut workers {
+        while worker.child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                worker.child.kill().unwrap();
+                worker.child.wait().unwrap();
+                panic!("worker exceeded its CPU budget")
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("worker exceeded its CPU budget")
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    }
+    let [mut busy, mut deaf, mut native] = workers;
+    for worker in [&mut deaf, &mut native] {
+        assert!(!worker.child.wait().unwrap().success());
+    }
+    // Windows ends the process at the limit.
+    if cfg!(unix) {
+        let report = read(&mut busy.child);
+        assert_eq!(report["code"], "resource_limit", "{report}");
+        assert_eq!(report["stdout"], "start\n");
+        let message = report["message"].as_str().unwrap();
+        assert!(
+            message.contains("5 s of CPU") && message.contains("line 3"),
+            "{message}"
+        );
     }
 }
 

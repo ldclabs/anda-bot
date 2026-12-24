@@ -2,18 +2,43 @@
 //! Its only host capability is the framed stdin/stdout tool protocol.
 use super::sandbox;
 use anda_core::BoxError;
-use rustpython_vm::{Interpreter, PyObjectRef, PyResult, VirtualMachine, py_serde};
-use serde_json::{Value, json};
-use std::io::{self, Read, Write};
+use base64::{Engine, prelude::BASE64_STANDARD};
+use rustpython_vm::{
+    AsObject, Interpreter, PyObjectRef, PyResult, VirtualMachine,
+    builtins::{PyBaseExceptionRef, PyBytesRef, PyDict, PyList, PyStr, PyStrRef, PyTuple},
+    py_serde,
+};
+use serde::Deserialize;
+use serde_json::{Value, json, value::RawValue};
+use std::{
+    cell::RefCell,
+    io::{self, Read, Write},
+};
 
-pub(super) const FRAME_LIMIT: usize = 1024 * 1024;
+pub(super) const FRAME_LIMIT: usize = 8 * 1024 * 1024;
 pub(super) const VERSION: u8 = 1;
+/// CPU time a script gets. Its process may use a little more to report.
+pub(super) const CPU_SECONDS: u64 = 5;
 pub(super) const OUTPUT_LIMIT: usize = 32 * 1024;
+pub(super) const STDOUT_LIMIT: usize = 4096;
 pub(super) const SOURCE_LIMIT: usize = 64 * 1024;
+/// How much of an oversized result comes back with the error.
+const PREVIEW_LIMIT: usize = 8 * 1024;
+/// Error data and declarations.
+const DATA_LIMIT: usize = 512 * 1024;
 pub(crate) const ARG: &str = "--internal-code-mode-worker";
 pub(super) const ALLOCATOR_OPTION: &str = "MIMALLOC_DISALLOW_ARENA_ALLOC";
 
-fn read_frame() -> Result<Value, BoxError> {
+thread_local! {
+    /// What the script and the saved functions it calls printed.
+    static STDOUT: RefCell<Printed> = const { RefCell::new(Printed { text: String::new(), truncated: false }) };
+}
+struct Printed {
+    text: String,
+    truncated: bool,
+}
+
+fn read_frame() -> Result<Vec<u8>, BoxError> {
     let mut input = io::stdin().lock();
     let mut version = [0];
     input.read_exact(&mut version)?;
@@ -28,7 +53,7 @@ fn read_frame() -> Result<Value, BoxError> {
     }
     let mut data = vec![0; size];
     input.read_exact(&mut data)?;
-    Ok(serde_json::from_slice(&data)?)
+    Ok(data)
 }
 
 fn write_raw_frame(bytes: &[u8]) -> Result<(), BoxError> {
@@ -74,10 +99,7 @@ fn encode(vm: &VirtualMachine, obj: &PyObjectRef, limit: usize) -> Result<Vec<u8
     Ok(writer.bytes)
 }
 
-fn py_error(
-    vm: &VirtualMachine,
-    message: impl ToString,
-) -> rustpython_vm::builtins::PyBaseExceptionRef {
+fn py_error(vm: &VirtualMachine, message: impl ToString) -> PyBaseExceptionRef {
     vm.new_value_error(message.to_string())
 }
 
@@ -85,24 +107,57 @@ fn from_json(value: Value, vm: &VirtualMachine) -> PyResult<PyObjectRef> {
     py_serde::deserialize(vm, value).map_err(|e| py_error(vm, e))
 }
 
-fn exchange_with_code(
-    request: PyObjectRef,
-    guest_code: &rustpython_vm::PyRef<rustpython_vm::builtins::PyCode>,
-    vm: &VirtualMachine,
-) -> PyResult<PyObjectRef> {
-    let bytes = encode(vm, &request, FRAME_LIMIT).map_err(|e| py_error(vm, e))?;
-    write_raw_frame(&bytes).map_err(|e| py_error(vm, e))?;
-    loop {
-        let reply = read_frame().map_err(|e| py_error(vm, e))?;
-        match reply["op"].as_str() {
-            Some("results") => return from_json(reply["items"].clone(), vm),
-            Some("invoke" | "inspect") => {
-                let result = evaluate(vm, guest_code, reply);
-                write_frame(&result).map_err(|e| py_error(vm, e))?;
+/// Builds the Python objects while parsing, without a JSON tree in between.
+fn parse(text: &str, vm: &VirtualMachine) -> serde_json::Result<PyObjectRef> {
+    let mut json = serde_json::Deserializer::from_str(text);
+    let value = py_serde::deserialize(vm, &mut json)?;
+    json.end()?;
+    Ok(value)
+}
+
+/// Whether the text has an integer that serde_json would turn into a float.
+fn has_big_integer(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
             }
-            _ => return Err(py_error(vm, "unexpected worker response")),
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                while i < bytes.len()
+                    && matches!(bytes[i], b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E')
+                {
+                    i += 1;
+                }
+                let number = &text[start..i];
+                if number == "-0"
+                    || (number.len() > 18
+                        && !number.contains(['.', 'e', 'E'])
+                        && number.parse::<i64>().is_err()
+                        && number.parse::<u64>().is_err())
+                {
+                    return true;
+                }
+            }
+            _ => i += 1,
         }
     }
+    false
+}
+
+/// `json.loads` without options, or `None` where Python's own decoder has to
+/// decide: invalid JSON, `NaN`, and integers beyond 64 bits.
+fn loads(text: PyStrRef, vm: &VirtualMachine) -> Option<PyObjectRef> {
+    let text = text.to_str()?;
+    (!has_big_integer(text))
+        .then(|| parse(text, vm).ok())
+        .flatten()
 }
 
 fn dumps(value: PyObjectRef, vm: &VirtualMachine) -> PyResult<String> {
@@ -110,38 +165,121 @@ fn dumps(value: PyObjectRef, vm: &VirtualMachine) -> PyResult<String> {
         .map_err(|e| py_error(vm, e))
 }
 
-fn oversized(vm: &VirtualMachine, envelope: &PyObjectRef) -> Value {
-    use rustpython_vm::builtins::{PyDict, PyList, PyStr, PyTuple};
-    let value = envelope
-        .downcast_ref::<PyDict>()
-        .and_then(|dict| dict.get_item("value", vm).ok());
-    let (kind, items) = value.as_ref().map_or(("value", None), |value| {
-        if let Some(v) = value.downcast_ref::<PyList>() {
-            ("array", Some(v.borrow_vec().len()))
-        } else if let Some(v) = value.downcast_ref::<PyTuple>() {
-            ("array", Some(v.as_slice().len()))
-        } else if let Some(v) = value.downcast_ref::<PyDict>() {
-            ("object", Some(v.size().used))
-        } else if value.downcast_ref::<PyStr>().is_some() {
-            ("string", None)
-        } else {
-            ("value", None)
-        }
+fn print(text: PyStrRef) {
+    let text = text.to_string_lossy();
+    STDOUT.with_borrow_mut(|out| {
+        let room = STDOUT_LIMIT - out.text.len();
+        out.truncated |= text.len() > room;
+        out.text.push_str(&text[..text.floor_char_boundary(room)]);
     });
-    json!({"op":"failed","code":"resource_limit","message":"final JSON exceeds 32 KiB",
-        "output_shape":{"type":kind,"items":items,"bytes_at_least":OUTPUT_LIMIT+1}})
+}
+
+fn b64encode(data: PyBytesRef) -> String {
+    BASE64_STANDARD.encode(data.as_bytes())
+}
+
+fn b64decode(text: PyStrRef, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+    BASE64_STANDARD
+        .decode(text.as_bytes())
+        .map_err(|e| py_error(vm, e))
+}
+
+fn exchange_with_code(
+    request: PyObjectRef,
+    guest_code: &rustpython_vm::PyRef<rustpython_vm::builtins::PyCode>,
+    vm: &VirtualMachine,
+) -> PyResult<PyObjectRef> {
+    #[derive(Deserialize)]
+    struct Reply<'a> {
+        op: String,
+        #[serde(borrow)]
+        items: Option<&'a RawValue>,
+    }
+    let bytes = encode(vm, &request, FRAME_LIMIT).map_err(|e| py_error(vm, e))?;
+    write_raw_frame(&bytes).map_err(|e| py_error(vm, e))?;
+    loop {
+        let frame = read_frame().map_err(|e| py_error(vm, e))?;
+        let reply: Reply = serde_json::from_slice(&frame).map_err(|e| py_error(vm, e))?;
+        match (reply.op.as_str(), reply.items) {
+            ("results", Some(items)) => {
+                return parse(items.get(), vm).map_err(|e| py_error(vm, e));
+            }
+            ("invoke" | "inspect", _) => {
+                let request = serde_json::from_slice(&frame).map_err(|e| py_error(vm, e))?;
+                let result = evaluate(vm, guest_code, request);
+                write_frame(&result).map_err(|e| py_error(vm, e))?;
+            }
+            _ => return Err(py_error(vm, "unexpected worker response")),
+        }
+    }
+}
+
+/// Keeps the first `limit` bytes and counts the rest.
+struct CountedBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+    total: usize,
+}
+impl Write for CountedBuffer {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let room = self.limit - self.bytes.len();
+        self.bytes.extend_from_slice(&b[..b.len().min(room)]);
+        self.total += b.len();
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The frame for a script's value. One over the limit fails with its size,
+/// shape and beginning: the script's calls ran, so it should not run again.
+fn finished(vm: &VirtualMachine, value: &PyObjectRef) -> Result<Value, BoxError> {
+    let mut out = CountedBuffer {
+        bytes: Vec::new(),
+        limit: OUTPUT_LIMIT,
+        total: 0,
+    };
+    py_serde::serialize(vm, value, &mut serde_json::Serializer::new(&mut out))?;
+    if out.total <= OUTPUT_LIMIT {
+        let value: Value = serde_json::from_slice(&out.bytes)?;
+        return Ok(json!({"op":"done","value":{"value":value}}));
+    }
+    let mut preview = String::from_utf8_lossy(&out.bytes).into_owned();
+    let (kind, items) = if let Some(v) = value.downcast_ref::<PyList>() {
+        ("array", Some(v.borrow_vec().len()))
+    } else if let Some(v) = value.downcast_ref::<PyTuple>() {
+        ("array", Some(v.as_slice().len()))
+    } else if let Some(v) = value.downcast_ref::<PyDict>() {
+        ("object", Some(v.size().used))
+    } else if let Some(v) = value.downcast_ref::<PyStr>() {
+        // The text itself reads better than its JSON escapes.
+        preview = v.to_string_lossy().into_owned();
+        ("string", None)
+    } else {
+        ("value", None)
+    };
+    preview.truncate(preview.floor_char_boundary(PREVIEW_LIMIT));
+    Ok(json!({"op":"failed","code":"resource_limit",
+        "message":format!("the result is {} bytes of JSON, over the 32 KiB limit; preview holds its beginning. Calls that completed took effect, so do not repeat them", out.total),
+        "output_shape":{"type":kind,"items":items,"bytes":out.total},"preview":preview}))
 }
 
 /// A VM without RustPython's standard library: its built-in modules, `math`
 /// and the pure Python modules frozen from `pylib`. The guest's allowlist
 /// decides which of them scripts import.
-fn interpreter() -> Interpreter {
+fn interpreter() -> io::Result<Interpreter> {
     let builder = Interpreter::builder(Default::default());
+    #[cfg(unix)]
+    let builder = {
+        let interrupts = cpu_limit::install()?;
+        builder.init_hook(|vm| vm.set_user_signal_channel(interrupts))
+    };
     let math = super::math::module_def(&builder.ctx);
-    builder
+    Ok(builder
         .add_native_module(math)
         .add_frozen_modules(rustpython_vm::py_freeze!(dir = "pylib"))
-        .build()
+        .build())
 }
 
 fn evaluate(
@@ -153,81 +291,140 @@ fn evaluate(
     let result: PyResult<PyObjectRef> = (|| {
         let scope = vm.new_scope_with_builtins();
         let nested_code = guest_code.clone();
-        scope.globals.set_item(
-            "_exchange",
-            vm.new_function("_exchange", move |req: PyObjectRef, vm: &VirtualMachine| {
-                exchange_with_code(req, &nested_code, vm)
-            })
-            .into(),
-            vm,
-        )?;
-        scope
-            .globals
-            .set_item("_dumps", vm.new_function("_dumps", dumps).into(), vm)?;
+        let exchange =
+            move |req: PyObjectRef, vm: &VirtualMachine| exchange_with_code(req, &nested_code, vm);
+        for (name, function) in [
+            ("_exchange", vm.new_function("_exchange", exchange)),
+            ("_loads", vm.new_function("_loads", loads)),
+            ("_dumps", vm.new_function("_dumps", dumps)),
+            ("_print", vm.new_function("_print", print)),
+            ("_b64encode", vm.new_function("_b64encode", b64encode)),
+            ("_b64decode", vm.new_function("_b64decode", b64decode)),
+        ] {
+            scope.globals.set_item(name, function.into(), vm)?;
+        }
         vm.run_code_obj(guest_code.clone(), scope.clone())?;
         let f = scope.globals.get_item("evaluate", vm)?;
         f.call((from_json(request, vm)?,), vm)
     })();
-    match result {
-        Ok(obj) => {
-            let tool_error = obj
-                .downcast_ref::<rustpython_vm::builtins::PyDict>()
-                .and_then(|dict| dict.get_item("tool_error", vm).ok());
-            if let Some(error) = tool_error {
-                if let Ok(bytes) = encode(vm, &error, FRAME_LIMIT / 2)
-                    && let Ok(error) = serde_json::from_slice::<Value>(&bytes)
-                {
-                    return json!({"op":"failed","code":error["code"],"message":error["message"],"data":error["data"]});
-                }
-                let dict = error.downcast_ref::<rustpython_vm::builtins::PyDict>();
-                let field = |key| {
-                    dict.and_then(|d| d.get_item(key, vm).ok())
-                        .and_then(|v| encode(vm, &v, 4096).ok())
-                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                };
-                return json!({
-                    "op": "failed",
-                    "code": field("code").unwrap_or_else(|| json!("tool_error")),
-                    "message": field("message").unwrap_or_else(|| json!("tool failed")),
-                    "data": Value::Null,
-                });
-            }
-            if !inspecting
-                && let Some(inner_value) = obj
-                    .downcast_ref::<rustpython_vm::builtins::PyDict>()
-                    .and_then(|dict| dict.get_item("value", vm).ok())
-                && let Err(e) = encode(vm, &inner_value, OUTPUT_LIMIT)
-            {
-                return if e.to_string().contains("JSON exceeds the byte limit") {
-                    oversized(vm, &obj)
-                } else {
-                    json!({"op":"failed","code":"script_error","message":e.to_string()})
-                };
-            }
-            let bound = if inspecting {
-                FRAME_LIMIT / 2
-            } else {
-                // Worst-case JSON escaping expands 4 KiB stdout up to 24 KiB.
-                OUTPUT_LIMIT + 32 * 1024
-            };
-            match encode(vm, &obj, bound).and_then(|b| Ok(serde_json::from_slice::<Value>(&b)?)) {
-                Ok(value) => json!({"op":"done","value":value}),
-                Err(e) if e.to_string().contains("JSON exceeds the byte limit") => {
-                    oversized(vm, &obj)
-                }
-                Err(e) => json!({"op":"failed","code":"script_error","message":e.to_string()}),
-            }
+    let failed = |code: &str, message: String| json!({"op":"failed","code":code,"message":message});
+    let obj = match result {
+        Ok(obj) => obj,
+        Err(e) if e.fast_isinstance(vm.ctx.exceptions.memory_error) => {
+            return failed("resource_limit", "worker memory budget exceeded".into());
         }
         Err(e) => {
-            use rustpython_vm::AsObject;
-            if e.fast_isinstance(vm.ctx.exceptions.memory_error) {
-                return json!({"op":"failed","code":"resource_limit","message":"worker memory budget exceeded"});
+            let mut trace = String::new();
+            let _ = vm.write_exception(&mut trace, &e);
+            if trace.len() > 4000 {
+                // The end names the error, the beginning where it started.
+                let end = trace.ceil_char_boundary(trace.len() - 3000);
+                let start = trace.floor_char_boundary(1000);
+                trace = format!("{}\n...\n{}", &trace[..start], &trace[end..]);
             }
-            let mut message = String::new();
-            let _ = vm.write_exception(&mut message, &e);
-            message.truncate(message.floor_char_boundary(4000));
-            json!({"op":"failed","code":if inspecting {"invalid_source"}else{"script_error"},"message":message})
+            return if inspecting {
+                failed("invalid_source", trace)
+            } else if e.fast_isinstance(vm.ctx.exceptions.keyboard_interrupt) {
+                failed(
+                    "resource_limit",
+                    format!("the script used up its {CPU_SECONDS} s of CPU time\n{trace}"),
+                )
+            } else {
+                failed("script_error", trace)
+            };
         }
+    };
+    let field = |object: &PyObjectRef, key: &str| {
+        object
+            .downcast_ref::<PyDict>()
+            .and_then(|dict| dict.get_item(key, vm).ok())
+    };
+    let decoded = |object: &PyObjectRef, limit| {
+        encode(vm, object, limit).and_then(|b| Ok(serde_json::from_slice::<Value>(&b)?))
+    };
+    if inspecting {
+        return match decoded(&obj, DATA_LIMIT) {
+            Ok(value) => json!({"op":"done","value":value}),
+            Err(e) => failed("invalid_source", e.to_string()),
+        };
+    }
+    if let Some(error) = field(&obj, "tool_error") {
+        let part = |key, limit| {
+            field(&error, key)
+                .and_then(|value| decoded(&value, limit).ok())
+                .unwrap_or_default()
+        };
+        let text = |key, fallback: &str| match part(key, 64 * 1024) {
+            Value::String(text) => text,
+            _ => fallback.to_owned(),
+        };
+        let mut frame = failed(&text("code", "tool_error"), text("message", "tool failed"));
+        frame["data"] = part("data", DATA_LIMIT);
+        frame["line"] = part("line", 64);
+        return frame;
+    }
+    field(&obj, "value")
+        .ok_or_else(|| "missing script value".into())
+        .and_then(|value| finished(vm, &value))
+        .unwrap_or_else(|e| failed("script_error", e.to_string()))
+}
+
+/// The script's frame with what it printed. A saved function called by a
+/// script prints to the same output, which the script itself reports.
+fn with_stdout(mut frame: Value, inspecting: bool) -> Value {
+    if !inspecting {
+        let printed = STDOUT.with_borrow_mut(
+            |out| json!({"stdout":std::mem::take(&mut out.text),"stdout_truncated":out.truncated}),
+        );
+        let target = if frame["op"] == "done" {
+            &mut frame["value"]
+        } else {
+            &mut frame
+        };
+        for (key, value) in printed.as_object().into_iter().flatten() {
+            target[key] = value.clone();
+        }
+    }
+    frame
+}
+
+/// The CPU limit's first signal becomes an exception, so the script can still
+/// report where it was. The second one kills a script that goes on.
+#[cfg(unix)]
+mod cpu_limit {
+    use rustpython_vm::{VirtualMachine, signal};
+    use std::{io, mem::MaybeUninit, sync::OnceLock};
+
+    static INTERRUPT: OnceLock<signal::UserSignalSender> = OnceLock::new();
+
+    extern "C" fn interrupt(_signal: libc::c_int) {
+        if let Some(sender) = INTERRUPT.get() {
+            // Neither this closure nor a message after the first allocates,
+            // which a signal handler must not do.
+            let _ = sender.send(Box::new(|vm: &VirtualMachine| {
+                Err(vm.new_exception_empty(vm.ctx.exceptions.keyboard_interrupt.to_owned()))
+            }));
+        }
+        // Linux signals again every second. macOS does not even enforce the
+        // hard limit, so ask for the second signal there.
+        #[cfg(target_os = "macos")]
+        let _ = super::sandbox::limit_cpu(super::CPU_SECONDS + 1);
+    }
+
+    pub(super) fn install() -> io::Result<signal::UserSignalReceiver> {
+        let (sender, receiver) = signal::user_signal_channel();
+        let _ = sender.send(Box::new(|_: &VirtualMachine| Ok(())));
+        let _ = INTERRUPT.set(sender);
+        let mut action = unsafe { MaybeUninit::<libc::sigaction>::zeroed().assume_init() };
+        action.sa_sigaction = interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // The next signal finds the default action, which ends the process.
+        action.sa_flags = libc::SA_RESTART | libc::SA_RESETHAND;
+        // The zeroed mask blocks no other signal, and the handler only uses
+        // memory that exists by now.
+        if unsafe { libc::sigaction(libc::SIGXCPU, &action, std::ptr::null_mut()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(receiver)
     }
 }
 
@@ -243,7 +440,7 @@ pub(crate) fn main() -> Result<(), BoxError> {
         );
         return Err(err);
     }
-    let request = read_frame()?;
+    let request: Value = serde_json::from_slice(&read_frame()?)?;
     if request["op"] == "check_isolation" {
         // The host supplies a readable, empty sentinel outside the worker cwd.
         // Only the result of these checks crosses the boundary.
@@ -266,7 +463,7 @@ pub(crate) fn main() -> Result<(), BoxError> {
         );
     }
     let execute = move || {
-        let vm = interpreter();
+        let vm = interpreter()?;
         let result = vm.enter(|vm| {
             let guest_code = match vm.compile(
                 include_str!("guest.py"),
@@ -278,7 +475,8 @@ pub(crate) fn main() -> Result<(), BoxError> {
                     return json!({"op":"failed","code":"script_error","message":e.to_string()});
                 }
             };
-            evaluate(vm, &guest_code, request)
+            let inspecting = request["op"] == "inspect";
+            with_stdout(evaluate(vm, &guest_code, request), inspecting)
         });
         write_frame(&result)
     };

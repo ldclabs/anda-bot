@@ -3,7 +3,7 @@ use crate::engine::MemoryPolicy;
 use anda_core::{AgentContext, AgentOutput, BoxPinFut, CompletionRequest, ToolCall};
 use anda_engine::{
     engine::EngineBuilder,
-    extension::fs::{EditFileTool, ReadFileTool, SearchContentTool},
+    extension::fs::{EditFileTool, ReadFileTool, SearchContentTool, WriteFileTool},
     model::{CompletionFeaturesDyn, Model},
 };
 use std::{
@@ -156,6 +156,8 @@ impl Fixture {
             .register_tool(Arc::new(SearchContentTool::new(home.into())))
             .unwrap()
             .register_tool(Arc::new(EditFileTool::new(home.into())))
+            .unwrap()
+            .register_tool(Arc::new(WriteFileTool::new(home.into())))
             .unwrap()
             .register_tool(Arc::new(CronRuns(calls.clone())))
             .unwrap()
@@ -840,7 +842,14 @@ async fn code_mode_stop_reports_results_the_engine_discarded() {
 async fn code_mode_admission_and_oversized_results_preserve_receipts() {
     let dir = tempfile::tempdir().unwrap();
     let bot = Fixture::open(dir.path()).await;
-    let occupied = bot.mode.slots.clone().acquire_many_owned(2).await.unwrap();
+    let slots = worker_slots() as u32;
+    let occupied = bot
+        .mode
+        .slots
+        .clone()
+        .acquire_many_owned(slots)
+        .await
+        .unwrap();
     let busy = bot.call(EXEC, json!({"code":"return 1"}), None).await;
     assert_eq!(busy.output["error"]["data"]["reason"], "worker_busy");
     // A root run waits for a worker that frees up in time.
@@ -858,12 +867,14 @@ async fn code_mode_admission_and_oversized_results_preserve_receipts() {
     bot.ctx
         .base
         .set_state(super::super::SessionRequestMeta::new(meta));
-    let output=bot.call(EXEC,json!({"code":"tools.list_cron_runs(job_id=42, limit=20, cursor=None)\nreturn 'x' * 50000"}),None).await;
+    let output=bot.call(EXEC,json!({"code":"tools.list_cron_runs(job_id=42, limit=20, cursor=None)\nprint('listed')\nreturn 'x' * 50000"}),None).await;
     let error = &output.output["error"];
     assert_eq!(error["code"], "resource_limit", "{output:?}");
     assert_eq!(error["data"]["counts"]["completed"], 1);
     assert_eq!(error["data"]["receipts"][0]["tool"], "list_cron_runs");
-    assert_eq!(error["data"]["output_shape"]["bytes_at_least"], 32769);
+    assert_eq!(error["data"]["output_shape"]["bytes"], 50002);
+    assert_eq!(error["data"]["preview"], "x".repeat(8192));
+    assert_eq!(error["data"]["stdout"], "listed\n");
     assert_eq!(bot.calls.load(Ordering::SeqCst), 1);
     let path = bot.mode.home.join("runs/42");
     done.acknowledge(&[], false).await;
@@ -921,7 +932,10 @@ async fn code_mode_dropping_a_run_expires_its_card_and_reaps_its_worker() {
     assert!(runtime.respond(&caller, 42, late).await.is_err());
     let permits = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        bot.mode.slots.clone().acquire_many_owned(2),
+        bot.mode
+            .slots
+            .clone()
+            .acquire_many_owned(worker_slots() as u32),
     )
     .await
     .unwrap()
@@ -1011,4 +1025,107 @@ async fn code_mode_interfaces_describe_builtin_return_shapes() {
         strict: Some(true),
     };
     assert!(bot.mode.interface(&bot.ctx.base, &groups_def).is_none());
+}
+
+#[tokio::test]
+async fn code_mode_reports_wrong_arguments_and_the_output_of_saved_scripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let bot = Fixture::open(dir.path()).await;
+    let code = "try:\n    tools.read_file(file='a')\nexcept ToolError as error:\n    return sorted(error.data['parameters']['properties'])";
+    let output = bot.call(EXEC, json!({"code":code}), None).await;
+    assert_eq!(
+        output.output["result"]["value"],
+        json!(["limit", "path", "start_line"]),
+        "{output:?}"
+    );
+
+    let source =
+        "def greet() -> str:\n    \"\"\"Greet.\"\"\"\n    print('hello')\n    return 'done'";
+    bot.call(REGISTER, save(source, None), None).await;
+    let direct = bot
+        .call(
+            TOOLS_CALL_NAME,
+            json!({"name":"script__greet","arguments":{}}),
+            None,
+        )
+        .await;
+    assert_eq!(
+        direct.output,
+        json!({"result":"done","stdout":"hello\n"}),
+        "{direct:?}"
+    );
+    // Called by a script, it prints to that script's output.
+    let nested = bot
+        .call(
+            EXEC,
+            json!({"code":"print('a')\nvalue = tools.script__greet()\nprint('b')\nreturn value"}),
+            None,
+        )
+        .await;
+    assert_eq!(nested.output["result"]["value"], "done", "{nested:?}");
+    assert_eq!(nested.output["result"]["stdout"], "a\nhello\nb\n");
+}
+
+#[tokio::test]
+async fn code_mode_calls_beyond_the_budget_fail_one_by_one() {
+    let dir = tempfile::tempdir().unwrap();
+    tokio::fs::write(dir.path().join("a.txt"), "a")
+        .await
+        .unwrap();
+    let bot = Fixture::open(dir.path()).await;
+    let code = "done = 0\nwhile True:\n    try:\n        tools.read_file(path='a.txt')\n        done += 1\n    except ToolError as error:\n        return [done, error.code]";
+    let output = bot.call(EXEC, json!({"code":code}), None).await;
+    assert_eq!(
+        output.output["result"]["value"],
+        json!([128, "resource_limit"]),
+        "{output:?}"
+    );
+}
+
+#[tokio::test]
+async fn code_mode_names_the_limit_that_ended_a_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let bot = Fixture::open(dir.path()).await;
+    let code = "rows = []\nwhile True:\n    rows.append([0] * 10000)";
+    let output = bot.call(EXEC, json!({"code":code}), None).await;
+    let error = &output.output["error"];
+    assert_eq!(error["code"], "resource_limit", "{output:?}");
+    assert!(
+        error["message"].as_str().unwrap().contains("memory"),
+        "{output:?}"
+    );
+}
+
+#[tokio::test]
+async fn code_mode_scripts_read_and_write_workspace_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let lines: String = (0..20_000).map(|n| format!("line {n}\n")).collect();
+    tokio::fs::write(dir.path().join("log.txt"), &lines)
+        .await
+        .unwrap();
+    let bot = Fixture::open(dir.path()).await;
+    let code = r#"
+with open('log.txt') as log:
+    lines = log.readlines()
+with open('odd.txt', 'w') as out:
+    out.writelines(lines[1::2])
+try:
+    open('../outside.txt')
+except OSError as error:
+    refused = type(error).__name__
+return [len(lines), lines[-1], len(open('odd.txt').read()), refused]
+"#;
+    let output = bot.call(EXEC, json!({"code":code}), None).await;
+    let odd: String = lines.split_inclusive('\n').skip(1).step_by(2).collect();
+    let value = &output.output["result"]["value"];
+    assert_eq!(value[0], 20_000, "{output:?}");
+    assert_eq!(value[1], "line 19999\n");
+    assert_eq!(value[2], odd.len());
+    assert!(value[3].is_string());
+    let written = tokio::fs::read_to_string(dir.path().join("odd.txt"))
+        .await
+        .unwrap();
+    assert_eq!(written, odd);
+    // A 218 KB file takes several 64 KiB pages.
+    assert!(output.tools_usage["read_file"].requests > 3, "{output:?}");
 }

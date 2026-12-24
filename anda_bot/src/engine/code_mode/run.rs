@@ -1,6 +1,6 @@
 use super::{
     CodeMode, Failure, ToolEffects, route,
-    worker::{ARG, FRAME_LIMIT, SOURCE_LIMIT},
+    worker::{ARG, CPU_SECONDS, FRAME_LIMIT, OUTPUT_LIMIT, SOURCE_LIMIT, STDOUT_LIMIT},
 };
 use crate::{
     engine::{action::live_request_meta, agent::memory_policy::MemoryPolicy},
@@ -23,14 +23,14 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     sync::Arc,
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{ChildStdin, ChildStdout, Command},
-    sync::{Mutex, OwnedSemaphorePermit},
+    sync::{Mutex, OwnedSemaphorePermit, oneshot},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -46,7 +46,10 @@ struct Receipt {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     read_only: bool,
 }
-#[derive(Serialize, Deserialize)]
+/// A run's journal is this record on the first line and then a line for each
+/// new state of a [`Receipt`]. Earlier releases rewrote the record, with every
+/// receipt in it, instead.
+#[derive(Clone, Serialize, Deserialize)]
 struct Record {
     run_id: String,
     conversation_id: u64,
@@ -57,6 +60,23 @@ struct Record {
     revision: Option<String>,
 }
 impl Record {
+    fn parse(journal: &[u8]) -> serde_json::Result<Self> {
+        let mut lines = journal.split(|byte| *byte == b'\n');
+        let mut record: Self = serde_json::from_slice(lines.next().unwrap_or_default())?;
+        // Only a crash leaves a partial line. It was not on disk yet, so the
+        // call it announces did not start.
+        for receipt in lines.filter_map(|line| serde_json::from_slice::<Receipt>(line).ok()) {
+            match record
+                .calls
+                .iter_mut()
+                .find(|call| call.child_id == receipt.child_id)
+            {
+                Some(call) => *call = receipt,
+                None => record.calls.push(receipt),
+            }
+        }
+        Ok(record)
+    }
     fn reconcile(&mut self) {
         for call in &mut self.calls {
             match call.status.as_str() {
@@ -122,29 +142,58 @@ struct Journal {
 }
 struct RecordState {
     record: Record,
-    has_dispatched: bool,
+    /// The journal, once a call that may change something was prepared.
+    log: Option<tokio::fs::File>,
+    synced: bool,
 }
 impl Journal {
-    async fn persist(&self, state: &mut RecordState, dispatching: bool) -> Result<(), Failure> {
-        if let Some(p) = &self.path {
-            let parent = p
-                .parent()
-                .expect("run records have a conversation directory");
-            if !state.has_dispatched {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            let bytes = serde_json::to_vec(&state.record)?;
-            // After the first dispatch each replacement also carries earlier
-            // receipts. Its contents must survive if the rename survives.
-            write_file_atomically(p, &bytes, dispatching || state.has_dispatched)
+    /// Appends the receipts' states. A stop or restart finds them from here
+    /// on; `sync` makes them survive a power loss as well.
+    async fn append(
+        &self,
+        state: &mut RecordState,
+        receipts: &[Receipt],
+        sync: bool,
+    ) -> Result<(), Failure> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let parent = path
+            .parent()
+            .expect("run records have a conversation directory");
+        if state.log.is_none() {
+            tokio::fs::create_dir_all(parent).await?;
+            let record = Record {
+                calls: Vec::new(),
+                ..state.record.clone()
+            };
+            // Renamed into place, a journal always has its record.
+            write_file_atomically(path, &serde_json::to_vec(&record)?, false)
                 .await
                 .map_err(Failure::io)?;
-            if dispatching {
-                // Each rename replaces the directory entry. Make this child's
-                // intent durable before allowing its tool to run.
+            state.log = Some(
+                tokio::fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .await?,
+            );
+        }
+        let log = state.log.as_mut().expect("the journal was opened above");
+        let mut lines = Vec::new();
+        for receipt in receipts {
+            // A line break first keeps a line that failed halfway apart.
+            lines.push(b'\n');
+            serde_json::to_writer(&mut lines, receipt)?;
+        }
+        log.write_all(&lines).await?;
+        log.flush().await?;
+        if sync {
+            log.sync_data().await?;
+            if !state.synced {
+                // The directory entry of a new file is separate.
                 #[cfg(unix)]
                 tokio::fs::File::open(parent).await?.sync_all().await?;
-                state.has_dispatched = true;
+                state.synced = true;
             }
         }
         Ok(())
@@ -156,7 +205,10 @@ impl Journal {
     ) -> Result<Vec<u32>, Failure> {
         let mut state = self.record.lock().await;
         if state.record.calls.len() + calls.len() > 128 {
-            return Err(Failure::new("resource_limit", "128 child calls per script"));
+            return Err(Failure::new(
+                "resource_limit",
+                "a script may make 128 tool calls; this one did not run",
+            ));
         }
         let mut ids = Vec::with_capacity(calls.len());
         for (name, args) in calls {
@@ -186,23 +238,31 @@ impl Journal {
             });
             ids.push(id);
         }
-        // `prepared` calls have not been dispatched yet; atomic rename keeps
-        // them visible to stop/recovery without stalling on fsync per call.
-        if state.record.calls.iter().any(|call| !call.read_only) {
-            self.persist(&mut state, false).await?;
+        let prepared: Vec<_> = state.record.calls[state.record.calls.len() - calls.len()..]
+            .iter()
+            .filter(|call| !call.read_only)
+            .cloned()
+            .collect();
+        if !prepared.is_empty() {
+            self.append(&mut state, &prepared, false).await?;
         }
         Ok(ids)
     }
     async fn status(&self, id: u32, status: &str) -> Result<(), Failure> {
         let mut state = self.record.lock().await;
-        if let Some(call) = state.record.calls.get_mut(id.saturating_sub(1) as usize) {
-            call.status = status.into();
-            // A call that changes nothing needs no durable receipt.
-            if call.read_only {
-                return Ok(());
-            }
+        let Some(call) = state.record.calls.get_mut(id.saturating_sub(1) as usize) else {
+            return Ok(());
+        };
+        call.status = status.into();
+        // A call that changes nothing needs no receipt.
+        if call.read_only {
+            return Ok(());
         }
-        self.persist(&mut state, status == "dispatching").await
+        let receipt = call.clone();
+        // The intent is on disk before the tool runs. Losing the outcome only
+        // turns it into an unknown one.
+        self.append(&mut state, &[receipt], status == "dispatching")
+            .await
     }
 }
 
@@ -216,46 +276,124 @@ struct Accounting {
 struct Pipes {
     input: ChildStdin,
     output: ChildStdout,
+    exit: oneshot::Receiver<ExitStatus>,
     aborted: Option<Failure>,
 }
 impl Pipes {
-    async fn send(&mut self, value: &Value) -> Result<(), Failure> {
+    async fn send(&mut self, frame: &[u8]) -> Result<(), Failure> {
         if let Some(err) = &self.aborted {
             return Err(err.clone());
         }
-        let bytes = serde_json::to_vec(value)?;
-        if bytes.len() > FRAME_LIMIT {
-            return Err(Failure::new("resource_limit", "worker frame exceeds 1 MiB"));
+        if frame.len() > FRAME_LIMIT {
+            return Err(Failure::new("resource_limit", "worker frame exceeds 8 MiB"));
         }
-        self.input.write_u8(super::worker::VERSION).await?;
-        self.input.write_u32(bytes.len() as u32).await?;
-        self.input.write_all(&bytes).await?;
-        self.input.flush().await?;
-        Ok(())
+        let sent = async {
+            self.input.write_u8(super::worker::VERSION).await?;
+            self.input.write_u32(frame.len() as u32).await?;
+            self.input.write_all(frame).await?;
+            self.input.flush().await
+        };
+        match sent.await {
+            Ok(()) => Ok(()),
+            Err(err) => Err(self.exited(err).await),
+        }
     }
     async fn read(&mut self) -> Result<Value, Failure> {
-        let version =
-            self.output.read_u8().await.map_err(|e| {
-                Failure::new("worker_exited", format!("worker closed its pipe: {e}"))
-            })?;
-        if version != super::worker::VERSION {
+        let mut header = [0; 5];
+        if let Err(err) = self.output.read_exact(&mut header).await {
+            return Err(self.exited(err).await);
+        }
+        if header[0] != super::worker::VERSION {
             return Err(Failure::new(
                 "protocol_error",
                 "unsupported Code Mode protocol version",
             ));
         }
-        let len =
-            self.output.read_u32().await.map_err(|e| {
-                Failure::new("worker_exited", format!("worker closed its pipe: {e}"))
-            })? as usize;
+        let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
         if len > FRAME_LIMIT {
-            return Err(Failure::new("resource_limit", "worker frame exceeds 1 MiB"));
+            return Err(Failure::new("resource_limit", "worker frame exceeds 8 MiB"));
         }
         let mut bytes = vec![0; len];
-        self.output.read_exact(&mut bytes).await?;
+        if let Err(err) = self.output.read_exact(&mut bytes).await {
+            return Err(self.exited(err).await);
+        }
         Ok(serde_json::from_slice(&bytes)?)
     }
+    /// Why the worker closed its pipe.
+    async fn exited(&mut self, err: std::io::Error) -> Failure {
+        let status = tokio::time::timeout(Duration::from_secs(2), &mut self.exit)
+            .await
+            .ok()
+            .and_then(Result::ok);
+        match status {
+            Some(status) => exit_failure(status),
+            None => Failure::new("worker_exited", format!("worker closed its pipe: {err}")),
+        }
+    }
 }
+
+/// A worker that reaches a limit in native code dies without a report.
+fn exit_failure(status: ExitStatus) -> Failure {
+    #[cfg(unix)]
+    let (cpu, memory) = {
+        use std::os::unix::process::ExitStatusExt;
+        let signal = status.signal();
+        (signal == Some(libc::SIGXCPU), signal == Some(libc::SIGABRT))
+    };
+    // The job object ends the process with ERROR_NOT_ENOUGH_QUOTA. Rust
+    // aborts through __fastfail when an allocation fails.
+    #[cfg(windows)]
+    let (cpu, memory) = (
+        status.code() == Some(1816),
+        status.code() == Some(0xC000_0409_u32 as i32),
+    );
+    let lost = "What it printed is lost. Calls that completed took effect";
+    if cpu {
+        Failure::new(
+            "resource_limit",
+            format!("the script used up its {CPU_SECONDS} s of CPU time. {lost}"),
+        )
+    } else if memory {
+        Failure::new(
+            "resource_limit",
+            format!("the script used up its 256 MiB of memory. {lost}"),
+        )
+    } else {
+        Failure::new(
+            "worker_exited",
+            format!("the worker stopped ({status}). {lost}"),
+        )
+    }
+}
+
+/// One frame with every result. A result that no longer fits becomes an error
+/// of its own, so the script keeps the others.
+fn results_frame(items: &[Value]) -> Result<Vec<u8>, Failure> {
+    // Leaves room for each item to become such an error.
+    let budget = FRAME_LIMIT - 512 * (items.len() + 1);
+    let mut frame = br#"{"op":"results","items":["#.to_vec();
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            frame.push(b',');
+        }
+        let start = frame.len();
+        serde_json::to_writer(&mut frame, item)?;
+        let bytes = frame.len() - start;
+        if frame.len() > budget {
+            frame.truncate(start);
+            let error = Failure::new(
+                "resource_limit",
+                format!(
+                    "the call ran, but its {bytes}-byte result does not fit in the 8 MiB that one call or parallel() batch may return. Ask for less or use smaller batches"
+                ),
+            );
+            serde_json::to_writer(&mut frame, &json!({"error":error}))?;
+        }
+    }
+    frame.extend_from_slice(b"]}");
+    Ok(frame)
+}
+
 #[derive(Clone)]
 struct WorkerRun {
     id: String,
@@ -315,7 +453,9 @@ impl CodeMode {
         let check = async {
             let mut pipes = spawn(permit, cancel).await?;
             pipes
-                .send(&json!({"op":"check_isolation","file":sentinel.path()}))
+                .send(&serde_json::to_vec(
+                    &json!({"op":"check_isolation","file":sentinel.path()}),
+                )?)
                 .await?;
             let result = pipes.read().await?;
             if result["op"] == "failed" {
@@ -426,7 +566,8 @@ impl CodeMode {
                             calls: Vec::new(),
                             revision: request["revision"].as_str().map(str::to_owned),
                         },
-                        has_dispatched: false,
+                        log: None,
+                        synced: false,
                     }),
                 })
             });
@@ -469,11 +610,10 @@ impl CodeMode {
                     state.record.reconcile();
                 }
                 let mut data = state.record.summary();
-                if let Some(shape) = e.data.get("output_shape") {
-                    data["output_shape"] = shape.clone();
-                }
-                if !e.data.is_null() {
-                    data["details"] = e.data;
+                if let Value::Object(details) = e.data {
+                    for (key, value) in details {
+                        data[key] = value;
+                    }
                 }
                 e.data = data;
                 e.output()
@@ -572,7 +712,7 @@ impl CodeMode {
             if e.path().extension().is_none_or(|v| v != "json") || !e.file_type().await?.is_file() {
                 continue;
             }
-            let mut rec: Record = serde_json::from_slice(&tokio::fs::read(e.path()).await?)?;
+            let mut rec = Record::parse(&tokio::fs::read(e.path()).await?)?;
             if rec.conversation_id != conv
                 || rec.caller != ctx.caller().to_text()
                 || rec.route != route(meta)
@@ -682,7 +822,7 @@ impl FinishedRuns {
             let Some(mut rec) = tokio::fs::read(&path)
                 .await
                 .ok()
-                .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
+                .and_then(|bytes| Record::parse(&bytes).ok())
             else {
                 continue;
             };
@@ -822,9 +962,11 @@ async fn spawn(permit: OwnedSemaphorePermit, cancel: CancellationToken) -> Resul
         profile
     };
     let mut child = cmd.spawn()?;
+    let (exited, exit) = oneshot::channel();
     let pipes = Pipes {
         input: child.stdin.take().unwrap(),
         output: child.stdout.take().unwrap(),
+        exit,
         aborted: None,
     };
     tokio::spawn(async move {
@@ -832,7 +974,17 @@ async fn spawn(permit: OwnedSemaphorePermit, cancel: CancellationToken) -> Resul
         let _permit = permit;
         #[cfg(windows)]
         let _profile = profile;
-        tokio::select! {_=child.wait()=>{},_=cancel.cancelled()=>{let _=child.kill().await;let _=child.wait().await;}}
+        tokio::select! {
+            status = child.wait() => {
+                if let Ok(status) = status {
+                    let _ = exited.send(status);
+                }
+            }
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
     });
     Ok(pipes)
 }
@@ -857,20 +1009,38 @@ impl WorkerRun {
             }
         };
         if reply["op"] == "failed" {
+            // What the script got done: its output, the line it stopped at and
+            // the beginning of a result over the limit.
+            let mut data = serde_json::Map::new();
+            for (key, name) in [
+                ("line", "line"),
+                ("stdout", "stdout"),
+                ("stdout_truncated", "stdout_truncated"),
+                ("output_shape", "output_shape"),
+                ("preview", "preview"),
+                ("data", "details"),
+            ] {
+                match &reply[key] {
+                    Value::Null | Value::Bool(false) => {}
+                    Value::String(text) if text.is_empty() => {}
+                    value => {
+                        data.insert(name.into(), value.clone());
+                    }
+                }
+            }
             return Err(Failure {
                 code: reply["code"].as_str().unwrap_or("script_error").into(),
                 message: reply["message"].as_str().unwrap_or("worker failed").into(),
-                data: reply
-                    .get("output_shape")
-                    .map(|shape| json!({"output_shape":shape}))
-                    .unwrap_or_else(|| reply["data"].clone()),
+                data: data.into(),
             });
         }
         let value = &reply["value"];
         if !inspect {
             let bytes = serde_json::to_vec(&value["value"])?.len();
-            if bytes > super::worker::OUTPUT_LIMIT
-                || value["stdout"].as_str().is_none_or(|s| s.len() > 4096)
+            if bytes > OUTPUT_LIMIT
+                || value["stdout"]
+                    .as_str()
+                    .is_some_and(|s| s.len() > STDOUT_LIMIT)
             {
                 return Err(Failure {
                     code: "resource_limit".into(),
@@ -890,7 +1060,11 @@ impl WorkerRun {
         stack: Vec<String>,
     ) -> Result<Value, Failure> {
         let inspect = request["op"] == "inspect";
-        self.pipes.lock().await.send(&request).await?;
+        self.pipes
+            .lock()
+            .await
+            .send(&serde_json::to_vec(&request)?)
+            .await?;
         loop {
             let message = self.pipes.lock().await.read().await?;
             match message["op"].as_str() {
@@ -920,7 +1094,17 @@ impl WorkerRun {
                             "every call needs a tool name and a named argument object",
                         ));
                     }
-                    let ids = self.journal.start_batch(&calls, &self.effects).await?;
+                    let ids = match self.journal.start_batch(&calls, &self.effects).await {
+                        Ok(ids) => ids,
+                        // The script can still return what it has.
+                        Err(err) if err.code == "resource_limit" => {
+                            let refused = vec![json!({"error":err}); calls.len()];
+                            let reply = results_frame(&refused)?;
+                            self.pipes.lock().await.send(&reply).await?;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    };
                     for ((name, args), id) in calls.into_iter().zip(ids) {
                         let site = CallSite {
                             run: self.clone(),
@@ -935,7 +1119,7 @@ impl WorkerRun {
                     // Poll all approvals. Each call separately takes one of the four
                     // execution permits and releases it while a card is waiting.
                     let items: Vec<_> = stream::iter(jobs).buffered(128).collect().await;
-                    let reply = json!({"op":"results","items":items});
+                    let reply = results_frame(&items)?;
                     self.pipes.lock().await.send(&reply).await?;
                 }
                 _ => {
@@ -998,7 +1182,9 @@ impl WorkerRun {
         if !dispatch.permits(ctx, &name) {
             return Err(Failure::new(
                 "scope_denied",
-                "tool is not permitted in this script",
+                format!(
+                    "{name} is not available to this script. If tools_search lists it, load it with tools_select first."
+                ),
             ));
         }
         let child = ctx.with_caller(*ctx.caller());
@@ -1051,8 +1237,15 @@ impl WorkerRun {
         if output.is_error == Some(true) || !error.is_null() {
             let mut data =
                 json!({"details":error.get("data"),"partial_result":output.output.get("result")});
-            if let Some(hint) = error.get("hint") {
-                data["hint"] = hint.clone();
+            // The engine answers wrong arguments with the tool's `parameters`,
+            // or with a hint how to look up a large schema.
+            for (key, value) in [
+                ("hint", error.get("hint").or(output.output.get("hint"))),
+                ("parameters", output.output.get("parameters")),
+            ] {
+                if let Some(value) = value {
+                    data[key] = value.clone();
+                }
             }
             // A multi-file patch can fail after earlier writes committed.
             // Preserve each path's applied flag without echoing the full diff.
@@ -1077,5 +1270,83 @@ impl WorkerRun {
         } else {
             Ok(output.output)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_result_over_the_batch_limit_fails_alone() {
+        let large = "x".repeat(5 * 1024 * 1024);
+        let items = [
+            json!({"value":large}),
+            json!({"value":large}),
+            json!({"value":"small"}),
+        ];
+        let frame = results_frame(&items).unwrap();
+        assert!(frame.len() <= FRAME_LIMIT);
+        let frame: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(frame["items"][0], items[0]);
+        assert_eq!(frame["items"][1]["error"]["code"], "resource_limit");
+        assert_eq!(frame["items"][2], items[2]);
+    }
+
+    #[tokio::test]
+    async fn a_journal_keeps_the_last_state_of_each_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("42/run.json");
+        let journal = Journal {
+            path: Some(path.clone()),
+            digest_key: [1; 48],
+            record: Mutex::new(RecordState {
+                record: Record {
+                    run_id: "run".into(),
+                    conversation_id: 42,
+                    caller: "owner".into(),
+                    route: Value::Null,
+                    outer_call_id: None,
+                    calls: Vec::new(),
+                    revision: None,
+                },
+                log: None,
+                synced: false,
+            }),
+        };
+        let effects: ToolEffects = Arc::new(|name, _| match name {
+            "read" => ToolEffect::ReadOnly,
+            _ => ToolEffect::Undeclared,
+        });
+        let call = |name: &str| (name.to_string(), json!({"id":1}));
+        journal
+            .start_batch(&[call("read")], &effects)
+            .await
+            .unwrap();
+        journal.status(1, "completed").await.unwrap();
+        assert!(!path.exists());
+
+        let ids = journal
+            .start_batch(&[call("send"), call("read"), call("save")], &effects)
+            .await
+            .unwrap();
+        assert_eq!(ids, [2, 3, 4]);
+        for (id, status) in [(2, "dispatching"), (2, "completed"), (4, "dispatching")] {
+            journal.status(id, status).await.unwrap();
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        // A power loss can cut the last line short.
+        bytes.extend_from_slice(b"\n{\"child_id\":4,\"tool\":\"sa");
+        let mut record = Record::parse(&bytes).unwrap();
+        record.reconcile();
+        let states: Vec<_> = record
+            .calls
+            .iter()
+            .map(|call| (call.child_id, call.tool.as_str(), call.status.as_str()))
+            .collect();
+        assert_eq!(
+            states,
+            [(2, "send", "completed"), (4, "save", "outcome_unknown")]
+        );
     }
 }

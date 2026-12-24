@@ -19,7 +19,11 @@ code_mode:
 
 `code_exec` exécute le corps d’une fonction Python et renvoie la valeur de `return` ou de l’expression finale. Utilisez des arguments nommés et `parallel` pour des appels indépendants. Enregistrez une fonction annotée avec une docstring via `code_register`. Retrouvez son nom et sa révision avec `code_list`, puis chargez sa définition via `tools_search`. La bibliothèque est privée par propriétaire et espace de travail. Toute modification ou suppression exige la révision actuelle. La désactivation conserve les scripts.
 
-Les scripts peuvent importer `json`, `re`, `math`, `datetime`, `collections`, `functools`, `itertools`, `operator` et `heapq`. `datetime.strptime` n’est pas disponible et l’heure locale du processus peut être UTC, donc indiquez explicitement le fuseau horaire. Les fichiers, le réseau et les messages passent par les outils autorisés de la session.
+Les scripts peuvent importer `json`, `re`, `math`, `datetime`, `collections`, `functools`, `itertools`, `operator`, `heapq`, `bisect`, `calendar`, `copy`, `html`, `string`, `textwrap` et `typing`. L’heure locale du processus peut être UTC, donc indiquez explicitement le fuseau horaire. Le réseau et les messages passent par les outils autorisés de la session.
+
+`open()` et `pathlib.Path` lisent et écrivent les fichiers texte et binaires via `read_file` et `write_file`, avec les mêmes règles d’accès. Le fichier est lu en entier et enregistré à sa fermeture. Le répertoire de projet d’une conversation est accessible en lecture seule. Chaque partie de 256 Kio au plus compte pour un appel. Pour une ligne de texte de plus de 256 Kio ou un fichier binaire de plus de 192 Kio, utilisez le shell.
+
+Un script dispose de 5 secondes de temps processeur, de 256 Mio de mémoire et de 128 appels d’outils, et renvoie au plus 32 Kio de JSON. Au-delà, l’erreur indique la taille du résultat et son début. Un script qui échoue renvoie aussi ce qu’il a affiché. Dans un lot `parallel`, seul le résultat trop volumineux échoue.
 
 Recherchez les outils en dehors du script. Utilisez `tools_select` pour obtenir en une fois les schémas de plusieurs outils connus, puis appelez-les en Python avec `tools[name](**kwargs)`. En cas d’échec, l’appel lève une exception `ToolError`. Consultez `error.data` pour trouver un conseil ou un résultat partiel. Si l’application d’un correctif à plusieurs fichiers échoue en cours d’écriture, examinez chaque entrée de `error.data["changes"]` et vérifiez les fichiers concernés avant de réessayer.
 

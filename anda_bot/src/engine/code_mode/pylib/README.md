@@ -1,18 +1,20 @@
 # Frozen Python modules for Code Mode
 
 The worker compiles these sources into its binary with
-`rustpython_vm::py_freeze!`, so scripts can use `json`, `re`, `datetime`,
-`collections`, `functools` and `heapq` without file access.
+`rustpython_vm::py_freeze!`, so scripts can use modules such as `json`, `re`
+and `datetime` without file access. `_MODULES` in `guest.py` lists the ones
+scripts may import.
 
-All files except `warnings.py` are copied unchanged from the `Lib`
-directory of `rustpython-pylib` 0.6.0, the release that matches
+All files except `locale.py`, `os.py` and `warnings.py` are copied unchanged
+from the `Lib` directory of `rustpython-pylib` 0.6.0, the release that matches
 `rustpython-vm`. They are under the Python Software Foundation License; see
-`PSF-LICENSE`. `warnings.py` is Anda's stub: the upstream module needs the
-native `_contextvars`, which the worker does not include.
+`PSF-LICENSE`. The three exceptions are Anda's stubs. `warnings` needs the
+native `_contextvars` upstream, and `_strptime` and `calendar` need only a few
+names of `locale` and `os`, which the worker does not include.
 
-The set is the import closure of `json`, `re` and `datetime`, plus `heapq` for
-`Counter.most_common()`. Modules such as `_sre`, `_abc`, `itertools`,
-`time` and `copyreg` are built into the VM.
+The set is the import closure of the allowed modules, with `_strptime` for
+`datetime.strptime()` and `heapq` for `Counter.most_common()`. Modules such as
+`_sre`, `_abc`, `itertools`, `time` and `copyreg` are built into the VM.
 
 When upgrading RustPython, copy the same files from the new
 `rustpython-pylib` release. `re` must match the VM's `_sre`:

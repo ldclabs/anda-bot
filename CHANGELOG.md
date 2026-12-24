@@ -14,6 +14,8 @@ All notable changes to Anda Bot.
 ### Added
 
 - The agent, side questions, delegated skills and attachment analysis can use `read_output` to page through or search the complete text of a shortened tool result instead of running the tool again. Outputs last for the current run.
+- Python Code Mode reads and writes files with `open()` and `pathlib.Path`, under the same access rules as `read_file` and `write_file`, and supports `json.load` and `json.dump`.
+- Python Code Mode can import `bisect`, `calendar`, `copy`, `html`, `string`, `textwrap` and `typing`, and `datetime.strptime` works.
 
 ### Changed
 
@@ -23,13 +25,16 @@ All notable changes to Anda Bot.
 - Cron jobs, bookmarks, resources, channel history, MCP event automations and memory activity no longer flush the database after each write. The daemon flushes it every five minutes and closes it on shutdown.
 - `tools_search` returns names with one-line descriptions, and `tools_select` returns the schemas. The agent's instructions follow this order.
 - Saving a long conversation after each step no longer indexes all of it again. Tool calls and outputs of a running turn become searchable with the answer.
-- Python Code Mode keeps no recovery receipts for calls that only read, so they no longer wait for the disk, and stopping such a script no longer holds back later tools.
+- Python Code Mode keeps no recovery receipts for calls that only read, so they no longer wait for the disk, and stopping such a script no longer holds back later tools. Receipts of other calls are appended to a log, which waits for the disk once per call instead of several times.
+- Python Code Mode parses JSON natively, accepts up to 8 MiB of tool results at a time and runs four to eight scripts at once instead of two.
 - Removed search indexes on channel messages and resources that nothing queried, and limited the in-memory cache of newly created databases to 256 MiB each.
 - Commands that name a path outside the workspace through an option, a variable or `~`, and Git or `rg` options that can write files or run programs, now need approval.
 - The configured `https_proxy` also covers web page fetches and MCP connections, including MCP sign-in.
 
 ### Fixed
 
+- Python Code Mode no longer loses results. A `parallel` result that is too large fails alone, a final result over 32 KiB comes back with its size and beginning, failed scripts report what they printed, and iterators such as `dict.values()` can be returned.
+- Python Code Mode names the CPU or memory limit that ended a script, includes the expected parameters when a tool rejects its arguments, runs code under `if __name__ == "__main__":`, and returns the output that saved functions print.
 - Turns with more than 16 messages reach long-term memory. Brain refused them whole, and a refused window also held back the rest of its conversation. Anda now sends them in parts and, on the first start, submits the refused ones again in the background; this uses the memory model and can take a while.
 - `/goal` works in conversations that do not write to memory, and no longer checks progress over and over while background tasks are still running.
 - Fetching web pages works behind a proxy whose DNS returns placeholder addresses.

@@ -2,9 +2,14 @@ use anda_core::BoxError;
 
 #[cfg(unix)]
 fn limit(resource: libc::c_int, value: libc::rlim_t) -> std::io::Result<()> {
+    limits(resource, value, value)
+}
+
+#[cfg(unix)]
+fn limits(resource: libc::c_int, soft: libc::rlim_t, hard: libc::rlim_t) -> std::io::Result<()> {
     let limits = libc::rlimit {
-        rlim_cur: value,
-        rlim_max: value,
+        rlim_cur: soft,
+        rlim_max: hard,
     };
     // Both fields are initialized, and the pointer is valid for this call.
     if unsafe { libc::setrlimit(resource as _, &limits) } == 0 {
@@ -12,6 +17,14 @@ fn limit(resource: libc::c_int, value: libc::rlim_t) -> std::io::Result<()> {
     } else {
         Err(std::io::Error::last_os_error())
     }
+}
+
+/// Signals the process at `seconds` of CPU time. The hard limit leaves room
+/// for a worker that handles the signal to report it.
+#[cfg(unix)]
+pub(super) fn limit_cpu(seconds: u64) -> std::io::Result<()> {
+    let hard = (super::worker::CPU_SECONDS + 2) as libc::rlim_t;
+    limits(libc::RLIMIT_CPU as _, seconds as libc::rlim_t, hard)
 }
 
 #[cfg(target_os = "linux")]
@@ -75,7 +88,7 @@ pub(super) fn enter() -> Result<(), BoxError> {
         // A daemon dependency may have opened a descriptor without CLOEXEC.
         // The dedicated worker owns only stdin, stdout and stderr.
         close_inherited_fds();
-        limit(libc::RLIMIT_CPU as _, 5)?;
+        limit_cpu(super::worker::CPU_SECONDS)?;
         limit(libc::RLIMIT_CORE as _, 0)?;
         #[cfg(target_os = "linux")]
         limit_address_space()?;

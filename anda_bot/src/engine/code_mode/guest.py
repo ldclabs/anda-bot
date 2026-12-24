@@ -146,38 +146,36 @@ def parallel(calls):
         if not (isinstance(call, (tuple, list)) and len(call) == 2
                 and isinstance(call[0], str) and isinstance(call[1], dict)):
             raise TypeError("parallel() takes (tool_name, kwargs) pairs, such as parallel([('name', {'key': value})])")
+    if len(calls) > 128:
+        raise ValueError(f"parallel() got {len(calls)} calls, but a script may make 128 tool calls; none of these ran")
     return _call_batch(calls, True)
 
 
-_stdout = bytearray()
-_truncated = False
-_print = print
+_builtin_print = print
 
 
 def capture(*args, sep=" ", end="\n", file=None, flush=False):
-    global _truncated
     if file is not None:
-        return _print(*args, sep=sep, end=end, file=file, flush=flush)
+        return _builtin_print(*args, sep=sep, end=end, file=file, flush=flush)
     sep = " " if sep is None else sep
     end = "\n" if end is None else end
-    data = (sep.join(str(arg) for arg in args) + end).encode()
-    remaining = 4096 - len(_stdout)
-    _stdout.extend(data[:remaining])
-    _truncated = _truncated or len(data) > remaining
+    _print(sep.join(str(arg) for arg in args) + end)
 
 
 _import = __import__
+_io = _import("_io")
 # Pure computation modules: native in the VM or frozen into the worker.
-_MODULES = ("collections", "datetime", "functools", "heapq", "itertools", "math", "operator", "re")
+_MODULES = ("bisect", "calendar", "collections", "copy", "datetime", "functools", "heapq", "html", "itertools",
+            "math", "operator", "re", "string", "textwrap", "typing")
 
 
 def import_data(name, globals=None, locals=None, fromlist=(), level=0):
-    if level == 0 and name == "json":
-        return _json_module
+    if level == 0 and name in _FACADES:
+        return _FACADES[name]
     if level == 0 and name.partition(".")[0] in _MODULES:
         return _import(name, None, None, fromlist, 0)
-    raise ImportError("Code Mode can import only " + ", ".join(sorted(_MODULES + ("json",)))
-                      + "; files, network and processes are unavailable")
+    raise ImportError("Code Mode can import only " + ", ".join(sorted([*_MODULES, *_FACADES]))
+                      + "; network and processes are unavailable")
 
 
 class JsonModule:
@@ -187,6 +185,11 @@ class JsonModule:
 
     @staticmethod
     def loads(s, **options):
+        if not options and isinstance(s, str):
+            value = _loads(s)
+            # None is also what the text "null" decodes to.
+            if value is not None:
+                return value
         return _import("json").loads(s, **options)
 
     @staticmethod
@@ -196,38 +199,210 @@ class JsonModule:
             return _dumps(obj)
         return _import("json").dumps(obj, **options)
 
+    def load(self, fp, **options):
+        return self.loads(fp.read(), **options)
 
-_json_module = JsonModule()
+    def dump(self, obj, fp, **options):
+        fp.write(self.dumps(obj, **options))
 
 
-def plain(value):
-    """Return parallel() errors, sets and dates as JSON data; JSON keys are strings."""
+def _file_tool(name, args):
+    """Call a file tool; its refusals and failures become the errors open() raises."""
+    item = _call_batch([(name, args)], False)[0]
+    if not isinstance(item, ToolError):
+        return item
+    if "not found:" in item.message:
+        raise FileNotFoundError(item.message) from None
+    raise (OSError if item.code == "tool_error" else PermissionError)(item.message) from None
+
+
+def _read_file(path, exact):
+    """The file's text, or its bytes if `exact`. read_file returns it in pages of whole lines."""
+    pages, start, first = [], 1, None
+    while start:
+        page = _file_tool("read_file", {"path": path, "start_line": start, "limit": 0})
+        first = first or page
+        text = page["content"]
+        if page["encoding"] == "base64":
+            if not exact:
+                raise ValueError(f"{path} is not text; open it with mode 'rb'")
+            if page.get("truncated"):
+                raise OSError(f"{path} is too large to read as binary here; use the shell tool")
+            return _b64decode(text)
+        if page.get("sha256") != first.get("sha256"):
+            raise OSError(f"{path} changed while it was being read")
+        # A page of one line may hold only the beginning of that line.
+        if page.get("truncated") and page["start_line"] == page["end_line"]:
+            line = _file_tool("read_file", {"path": path, "start_line": start, "limit": 1})
+            if line.get("truncated"):
+                raise OSError(f"{path}: line {start} is too long to read here; use the shell tool")
+        start = page.get("next_start_line")
+        if page is first and start:
+            text = text.removesuffix("\n")
+        pages.append(text)
+    text = "\n".join(pages)
+    # Later pages do not tell whether the last line ends with a newline.
+    if len(pages) > 1 and len(text.encode()) != first["size"]:
+        text += "\n"
+    if not exact:
+        return text
+    data = text.encode()
+    if len(data) != first["size"]:
+        raise OSError(f"{path} is not plain UTF-8 text, so its exact bytes are unavailable here; use the shell tool")
+    return data
+
+
+_unsaved = []
+
+
+class _Output:
+    """Saves the whole file with write_file when it is closed."""
+
+    def close(self):
+        if not self.closed:
+            content = self.getvalue()
+            super().close()
+            args = {"path": self.name, "content": content, "encoding": self._encoding}
+            if isinstance(content, bytes):
+                args.update(content=_b64encode(content), encoding="base64")
+            _file_tool("write_file", args)
+
+    def __del__(self):
+        # `open(path, "w").write(text)` closes the file here, where an error cannot be raised.
+        try:
+            self.close()
+        except Exception as error:
+            _unsaved.append(error)
+
+
+class _TextOutput(_Output, _io.StringIO):
+    pass
+
+
+class _BytesOutput(_Output, _io.BytesIO):
+    pass
+
+
+def open_file(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None):
+    """Python's open() over read_file, which detects the encoding, and write_file."""
+    kind, path = mode.replace("t", ""), str(file)
+    if kind in ("r", "rb"):
+        data = _read_file(path, kind == "rb")
+        if kind == "r" and newline is None:
+            data = data.replace("\r\n", "\n").replace("\r", "\n")
+        return _io.BytesIO(data) if kind == "rb" else _io.StringIO(data)
+    if kind not in ("w", "wb", "a", "ab"):
+        raise ValueError(f"open() here supports the modes r, rb, w, wb, a and ab, not {mode!r}")
+    data = b""
+    if kind[0] == "a":
+        try:
+            data = _read_file(path, True)
+        except FileNotFoundError:
+            pass
+    stream = _BytesOutput() if kind[-1] == "b" else _TextOutput()
+    stream.name, stream._encoding = path, encoding or "utf8"
+    stream.write(data if kind[-1] == "b" else data.decode())
+    return stream
+
+
+class Path(str):
+    """The parts of pathlib.Path that need no directory access."""
+
+    def __new__(cls, *parts):
+        path = ""
+        for part in map(str, parts):
+            path = part if part.startswith("/") or not path else path.rstrip("/") + "/" + part
+        return super().__new__(cls, path)
+
+    def __truediv__(self, other):
+        return Path(self, other)
+
+    @property
+    def name(self):
+        return self.rstrip("/").rpartition("/")[2]
+
+    @property
+    def suffix(self):
+        stem, dot, suffix = self.name.rpartition(".")
+        return dot + suffix if stem and suffix else ""
+
+    @property
+    def stem(self):
+        return self.name.removesuffix(self.suffix)
+
+    @property
+    def parent(self):
+        head, slash, _ = self.rstrip("/").rpartition("/")
+        return Path(head or slash or ".")
+
+    def open(self, mode="r", **options):
+        return open_file(self, mode, **options)
+
+    def read_text(self, encoding=None, errors=None):
+        return open_file(self).read()
+
+    def read_bytes(self):
+        return open_file(self, "rb").read()
+
+    def write_text(self, data, encoding=None, errors=None, newline=None):
+        with open_file(self, "w", encoding=encoding) as stream:
+            return stream.write(data)
+
+    def write_bytes(self, data):
+        with open_file(self, "wb") as stream:
+            return stream.write(data)
+
+
+class PathModule:
+    Path = Path
+
+
+_FACADES = {"json": JsonModule(), "pathlib": PathModule()}
+
+
+def plain(value, lenient=False):
+    """Return parallel() errors, dates and iterables as JSON data; JSON keys are strings.
+
+    A script's result is lenient: its tools already ran, so a value JSON cannot
+    hold comes back as text instead of failing the script.
+    """
+    if value is None or isinstance(value, (str, bool, float)):
+        return value
+    if isinstance(value, int):
+        return str(value) if lenient and not -(1 << 63) <= value < 1 << 64 else value
     if isinstance(value, ToolError):
-        return {"error": {"code": value.code, "message": value.message, "data": plain(value.data)}}
+        return {"error": {"code": value.code, "message": value.message, "data": plain(value.data, lenient)}}
     if isinstance(value, dict):
-        return {key if isinstance(key, str) else str(key): plain(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple, set, frozenset)):
-        return [plain(item) for item in value]
+        return {key if isinstance(key, str) else str(key): plain(item, lenient) for key, item in value.items()}
     if type(value).__module__ in ("datetime", "_pydatetime") and hasattr(type(value), "isoformat"):
         return value.isoformat()
-    return value
+    if hasattr(type(value), "__iter__") and not isinstance(value, (bytes, bytearray)):
+        return [plain(item, lenient) for item in value]
+    if not lenient:
+        return value
+    return value.decode("utf-8", "backslashreplace") if isinstance(value, (bytes, bytearray)) else repr(value)
 
 
 def evaluate(request):
     try:
         return _evaluate(request)
     except ToolError as error:
-        return {"tool_error": {"code": error.code, "message": error.message, "data": error.data}}
+        line, trace = None, error.__traceback__
+        while trace is not None:
+            if trace.tb_frame.f_code.co_filename in ("<code_exec>", "<saved>"):
+                line = trace.tb_lineno
+            trace = trace.tb_next
+        return {"tool_error": {"code": error.code, "message": error.message, "data": error.data, "line": line}}
 
 
 def _evaluate(request):
     if request["op"] == "inspect":
         return inspect_source(request["source"])
     safe = dict(__builtins__ if isinstance(__builtins__, dict) else vars(__builtins__))
-    for name in ("open", "input", "breakpoint", "help"):
+    for name in ("input", "breakpoint", "help"):
         safe.pop(name, None)
-    safe.update({"__import__": import_data, "print": capture})
-    scope = {"__builtins__": safe, "__name__": "__anda__", "tools": Tools(), "parallel": parallel, "ToolError": ToolError}
+    safe.update({"__import__": import_data, "print": capture, "open": open_file})
+    scope = {"__builtins__": safe, "__name__": "__main__", "tools": Tools(), "parallel": parallel, "ToolError": ToolError}
     source = request["source"]
     if request["op"] == "invoke":
         if inspect_source(source)["name"] != request["name"]:
@@ -249,4 +424,8 @@ def _evaluate(request):
             wrapped.body[0].body = body
         exec(compile(wrapped, "<code_exec>", "exec"), scope)
         value = scope["_cell"]()
-    return {"value": plain(value), "stdout": _stdout.decode("utf-8", "ignore"), "stdout_truncated": _truncated}
+    # Generators run here, so their tools and files are done as well.
+    value = plain(value, True)
+    if _unsaved:
+        raise _unsaved[0]
+    return {"value": value}
