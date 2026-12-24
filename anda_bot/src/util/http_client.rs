@@ -307,6 +307,9 @@ async fn check_proxied_http_target(
         || [".localhost", ".local", ".internal", ".lan", ".home.arpa"]
             .iter()
             .any(|suffix| name.ends_with(suffix));
+    if local {
+        return Err(format!("URL {url} points at a private or internal address").into());
+    }
     // A network that only reaches out through its proxy may resolve nothing.
     let addresses: Vec<_> = match tokio::net::lookup_host((host, port)).await {
         Ok(addresses) => addresses.map(|address| address.ip()).collect(),
@@ -314,7 +317,7 @@ async fn check_proxied_http_target(
     };
     let internal = !addresses.iter().copied().any(is_fake_ip)
         && addresses.iter().any(|ip| !policy.permits(*ip));
-    if local || internal {
+    if internal {
         return Err(format!("URL {url} points at a private or internal address").into());
     }
     Ok(())

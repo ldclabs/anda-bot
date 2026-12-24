@@ -213,7 +213,9 @@ def _file_tool(name, args):
         return item
     if "not found:" in item.message:
         raise FileNotFoundError(item.message) from None
-    raise (OSError if item.code == "tool_error" else PermissionError)(item.message) from None
+    if item.code in ("scope_denied", "approval_denied", "approval_required", "external_user"):
+        raise PermissionError(item.message) from None
+    raise OSError(item.message) from None
 
 
 def _read_file(path, exact):
@@ -231,11 +233,14 @@ def _read_file(path, exact):
             return _b64decode(text)
         if page.get("sha256") != first.get("sha256"):
             raise OSError(f"{path} changed while it was being read")
-        # A page of one line may hold only the beginning of that line.
-        if page.get("truncated") and page["start_line"] == page["end_line"]:
-            line = _file_tool("read_file", {"path": path, "start_line": start, "limit": 1})
+        # A page of one line, or a truncated final page, may hold only the beginning of a line.
+        if page.get("truncated") and (
+            page["start_line"] == page["end_line"] or not page.get("next_start_line")
+        ):
+            line_no = page.get("end_line") or start
+            line = _file_tool("read_file", {"path": path, "start_line": line_no, "limit": 1})
             if line.get("truncated"):
-                raise OSError(f"{path}: line {start} is too long to read here; use the shell tool")
+                raise OSError(f"{path}: line {line_no} is too long to read here; use the shell tool")
         start = page.get("next_start_line")
         if page is first and start:
             text = text.removesuffix("\n")
@@ -293,15 +298,16 @@ def open_file(file, mode="r", buffering=-1, encoding=None, errors=None, newline=
         return _io.BytesIO(data) if kind == "rb" else _io.StringIO(data)
     if kind not in ("w", "wb", "a", "ab"):
         raise ValueError(f"open() here supports the modes r, rb, w, wb, a and ab, not {mode!r}")
-    data = b""
+    binary = kind[-1] == "b"
+    data = b"" if binary else ""
     if kind[0] == "a":
         try:
-            data = _read_file(path, True)
+            data = _read_file(path, binary)
         except FileNotFoundError:
             pass
-    stream = _BytesOutput() if kind[-1] == "b" else _TextOutput()
+    stream = _BytesOutput() if binary else _TextOutput()
     stream.name, stream._encoding = path, encoding or "utf8"
-    stream.write(data if kind[-1] == "b" else data.decode())
+    stream.write(data)
     return stream
 
 

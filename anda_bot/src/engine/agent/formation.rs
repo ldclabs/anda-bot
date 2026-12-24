@@ -156,6 +156,7 @@ impl AndaBot {
         for row in rows {
             let id = row.bot_conversation;
             match self.resubmit_formation(&journal, row).await {
+                Ok(0) => {}
                 Ok(messages) => {
                     log::info!(conversation = id; "resubmitted {messages} message(s) to memory")
                 }
@@ -172,6 +173,18 @@ impl AndaBot {
         row: FormationSubmission,
     ) -> Result<usize, BoxError> {
         let provenance = row.provenance.ok_or("the window has no provenance")?;
+        let has_live_session = self.with_live_sessions(|sessions| {
+            sessions.values().any(|session| {
+                !session.sender.is_closed()
+                    && session
+                        .conversation_id
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        == row.bot_conversation
+            })
+        });
+        if has_live_session {
+            return Ok(0);
+        }
         let conversation = self
             .inner
             .conversations
@@ -182,6 +195,9 @@ impl AndaBot {
             || !MemoryPolicy::from_conversation(&conversation)?.may_write()
         {
             return Err("the conversation may not be remembered".into());
+        }
+        if row.window_start >= conversation.messages.len() {
+            return Ok(0);
         }
         let context = Some(InputContext {
             counterparty: provenance.counterparty.clone(),
@@ -203,7 +219,7 @@ impl AndaBot {
         while !journal.formations_settled(conversation._id).await? {
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
-        Ok(reached - range.start)
+        Ok(reached.saturating_sub(range.start))
     }
 }
 
@@ -370,6 +386,9 @@ mod tests {
                 (22, FormationState::Accepted, false),
             ]
         );
+        // A single oversized message cannot be split, so startup resubmission
+        // does not retry it on every restart.
+        assert!(journal.rejected_session_windows().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -421,5 +440,26 @@ mod tests {
         }
         assert!(journal.rejected_session_windows().await.unwrap().is_empty());
         assert!(!journal.formations_settled(conversation._id).await.unwrap());
+
+        // An unaccepted Pending row (from an interrupted submission) is never
+        // refreshed by ActivityStore, so it must not stall formations_settled.
+        let orphan = FormationSubmission {
+            bot_conversation: conversation._id + 2,
+            state: FormationState::Pending,
+            brain_conversation: None,
+            failure_stage: None,
+            error: None,
+            ..row
+        };
+        journal
+            .write(&format!("formation/{}/0", orphan.bot_conversation), &orphan)
+            .await
+            .unwrap();
+        assert!(
+            journal
+                .formations_settled(orphan.bot_conversation)
+                .await
+                .unwrap()
+        );
     }
 }

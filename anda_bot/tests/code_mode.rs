@@ -383,6 +383,16 @@ fn code_mode_worker_reads_and_writes_files_through_the_file_tools() {
         ("read_file", "wide.txt") => {
             json!({"value":{"content":"xx","encoding":"utf8","size":9,"truncated":true,"start_line":1,"end_line":1,"next_start_line":2}})
         }
+        ("read_file", "blank_wide.txt") => {
+            json!({"value":{"content":"\nxx","encoding":"utf8","size":10,"truncated":true,"start_line":1,"end_line":2}})
+        }
+        ("read_file", "gbk.txt") => {
+            // Two GBK Chinese characters (4 bytes on disk, 6 bytes in UTF-8).
+            json!({"value":{"content":"你好\n","encoding":"gbk","size":5}})
+        }
+        ("read_file", "budget.txt") => {
+            json!({"error":{"code":"resource_limit","message":"a script may make 128 tool calls; this one did not run"}})
+        }
         ("read_file", "raw.bin") => {
             json!({"value":{"content":"AP8=","encoding":"base64","size":2}})
         }
@@ -405,7 +415,7 @@ with open('log.txt') as lines:
 exact = open('log.txt', 'rb').read()
 raw = Path('raw.bin').read_bytes()
 errors = []
-for path in ('wide.txt', 'raw.bin', 'missing.txt'):
+for path in ('wide.txt', 'blank_wide.txt', 'raw.bin', 'missing.txt', 'budget.txt'):
     try:
         open(path)
     except (OSError, ValueError) as error:
@@ -416,13 +426,14 @@ with open('out.json', 'w') as out:
 (Path('dir') / 'note.txt').write_text('hi')
 open('raw.out', 'wb').write(raw)
 open('log.txt', 'a').write('d\n')
+open('gbk.txt', 'a', encoding='gbk').write('世界\n')
 return [data, log, len(exact), list(raw), errors]
 "#,
         answer,
     );
     assert_eq!(
         result["value"]["value"],
-        json!([{"k":[1,2]},["a","","b","c"],7,[0,255],["OSError","ValueError","FileNotFoundError"]]),
+        json!([{"k":[1,2]},["a","","b","c"],7,[0,255],["OSError","OSError","ValueError","FileNotFoundError","OSError"]]),
         "{result}"
     );
     let writes: Vec<_> = calls
@@ -437,6 +448,7 @@ return [data, log, len(exact), list(raw), errors]
             json!({"path":"dir/note.txt","content":"hi","encoding":"utf8"}),
             json!({"path":"raw.out","content":"AP8=","encoding":"base64"}),
             json!({"path":"log.txt","content":"a\n\nb\nc\nd\n","encoding":"utf8"}),
+            json!({"path":"gbk.txt","content":"你好\n世界\n","encoding":"gbk"}),
         ]
     );
     // A file that nobody closes is saved as well, and its error is not lost.

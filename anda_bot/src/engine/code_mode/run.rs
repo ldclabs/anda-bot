@@ -264,6 +264,9 @@ impl Journal {
         self.append(&mut state, &[receipt], status == "dispatching")
             .await
     }
+    async fn close(&self) {
+        self.record.lock().await.log = None;
+    }
 }
 
 #[derive(Default)]
@@ -623,6 +626,10 @@ impl CodeMode {
         output.usage = accounting.usage;
         output.tools_usage = accounting.tools;
         output.artifacts = accounting.artifacts;
+        if site.is_none() {
+            // Release the append handle before retiring or removing the file.
+            run.journal.close().await;
+        }
         if site.is_none()
             && let Some(path) = &run.journal.path
         {

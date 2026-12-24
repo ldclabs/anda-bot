@@ -1,5 +1,6 @@
 use anda_core::{
-    BoxError, ByteBufB64, FunctionDefinition, Resource, Tool, ToolGroupInfo, ToolOutput,
+    BoxError, ByteBufB64, FunctionDefinition, Json, Resource, Tool, ToolEffect, ToolGroupInfo,
+    ToolOutput,
 };
 use anda_engine::context::BaseCtx;
 use ic_auth_types::Xid;
@@ -650,6 +651,10 @@ impl Tool<BaseCtx> for TtsManager {
         }
     }
 
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
     fn group(&self) -> Option<ToolGroupInfo> {
         Some(ToolGroupInfo {
             id: "voice".to_string(),
@@ -773,8 +778,10 @@ mod tests {
 
     #[test]
     fn tts_tool_schema_is_openai_strict() {
-        let definition = manager_with_provider("edge", "mp3").definition();
+        let manager = manager_with_provider("edge", "mp3");
+        let definition = manager.definition();
 
+        assert_eq!(manager.effect(&Json::Null), ToolEffect::ReadOnly);
         assert_eq!(definition.strict, Some(true));
         assert_openai_strict_parameters(&definition.parameters);
         assert!(

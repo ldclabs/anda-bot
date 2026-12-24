@@ -1130,12 +1130,13 @@ impl SessionRunner {
             }
         }
 
-        // New input is what a goal waiting for the user needs: evaluate it
-        // again once this input has been worked on.
+        // New input gives a goal something fresh to judge once handled, even
+        // while a background task continues running.
         if (!follow_up_batch.is_empty() || !steer_batch.is_empty())
             && let Some(goal) = self.session.goal.write().as_mut()
         {
             goal.waiting_for_user = false;
+            goal.checked_at = 0;
         }
 
         // Check on the next idle tick, after new input had a chance to clear
@@ -4647,11 +4648,26 @@ mod tests {
             };
         }
 
+        // New input while the background task still runs triggers a prompt check.
+        r.run(
+            vec![input(PromptCommand::Plain {
+                prompt: "check the artifact too".into(),
+            })],
+            &mut snapshot,
+        )
+        .await
+        .unwrap();
+        for _ in 0..4 {
+            r.run(vec![], &mut snapshot).await.unwrap();
+        }
+        assert_eq!(evaluations.load(Ordering::SeqCst), 3);
+        assert!(r.idle_wait_duration() > std::time::Duration::from_secs(30));
+
         // The build ends: there is something to judge again.
         r.session.background_tasks.write().clear();
         assert!(r.idle_wait_duration().is_zero());
         r.run(vec![], &mut snapshot).await.unwrap();
-        assert_eq!(evaluations.load(Ordering::SeqCst), 3);
+        assert_eq!(evaluations.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]

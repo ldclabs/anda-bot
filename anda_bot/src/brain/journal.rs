@@ -280,33 +280,41 @@ impl Journal {
         Ok(rows)
     }
 
-    /// The first window Brain rejected of each conversation a session formed,
-    /// oldest conversation first. Notes other agents left are not a session's.
+    /// The first splittable window Brain rejected of each conversation a
+    /// session formed, oldest conversation first. Notes other agents left are
+    /// not a session's, and a single-message window cannot be split further.
     pub async fn rejected_session_windows(&self) -> Result<Vec<FormationSubmission>, BoxError> {
         let mut rows = self.formations("formation").await?;
         rows.retain(|row| {
             row.rejected()
-                && row
-                    .provenance
-                    .as_ref()
-                    .is_some_and(|provenance| provenance.session.is_some())
+                && row.provenance.as_ref().is_some_and(|provenance| {
+                    provenance.session.is_some()
+                        && (provenance.source_messages.len() > 1
+                            || (provenance.source_messages.is_empty()
+                                && row.window_end > row.window_start + 1))
+                })
         });
         rows.sort_by_key(|row| (row.bot_conversation, row.window_start));
         rows.dedup_by_key(|row| row.bot_conversation);
         Ok(rows)
     }
 
-    /// Whether Brain is done with every window of the conversation.
+    /// Whether Brain is done with every accepted window of the conversation.
+    /// Rows without a `brain_conversation` are never refreshed by
+    /// `ActivityStore`, so they cannot keep a conversation unsettled forever.
     pub async fn formations_settled(&self, conversation: u64) -> Result<bool, BoxError> {
         Ok(self
             .formations(&format!("formation/{conversation}"))
             .await?
             .iter()
             .all(|row| {
-                matches!(
-                    row.state,
-                    FormationState::Completed | FormationState::Failed | FormationState::Suppressed
-                )
+                row.brain_conversation.is_none()
+                    || matches!(
+                        row.state,
+                        FormationState::Completed
+                            | FormationState::Failed
+                            | FormationState::Suppressed
+                    )
             }))
     }
 
