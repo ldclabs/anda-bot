@@ -21,8 +21,11 @@ use super::{
 };
 use crate::engine::{
     conversation::{RequestState, SourceStateRepair},
-    system::system_runtime_prompt,
+    system::{system_runtime_prompt, system_user_message},
 };
+
+/// How long after its last update an interrupted conversation is still resumed.
+const RESUME_WINDOW_MS: u64 = 3 * 24 * 3600 * 1000;
 
 struct StartupConversation {
     source_key: String,
@@ -31,21 +34,26 @@ struct StartupConversation {
 
 impl AndaBot {
     pub(super) async fn startup_self_check(&self, ctx: AgentCtx) {
-        for candidate in self.startup_source_candidates(unix_ms()).await {
+        let now_ms = unix_ms();
+        for candidate in self.startup_source_candidates(now_ms).await {
             if !should_auto_resume_conversation(&candidate.conversation.status) {
                 continue;
             }
             let conversation = candidate.conversation._id;
-            let prompt = startup_recovery_prompt(&candidate.conversation);
             // One unrecoverable conversation must not strand the others.
-            if let Err(err) = self
-                .continue_startup_conversation(
+            let result = if candidate.conversation.updated_at + RESUME_WINDOW_MS > now_ms {
+                let prompt = startup_recovery_prompt(&candidate.conversation);
+                self.continue_startup_conversation(
                     ctx.with_caller(candidate.conversation.user),
                     candidate,
                     prompt,
                 )
                 .await
-            {
+            } else {
+                self.settle_interrupted_conversation(conversation, &candidate.source_key)
+                    .await
+            };
+            if let Err(err) = result {
                 log::error!(conversation; "startup self-check could not resume conversation: {err}");
             }
         }
@@ -62,12 +70,12 @@ impl AndaBot {
                 continue;
             }
             // Sources that already record their owner, are not resumable, and
-            // are older than the 3-day resume window need neither repair nor
+            // are older than the resume window need neither repair nor
             // resumption; skipping them avoids scanning up to 1024 DB records
             // on every daemon start.
             if state.user.is_some()
                 && (state.fresh || !should_auto_resume_conversation(&state.status))
-                && state.timestamp.saturating_add(3 * 24 * 3600 * 1000) <= now_ms
+                && state.timestamp.saturating_add(RESUME_WINDOW_MS) <= now_ms
             {
                 continue;
             }
@@ -86,10 +94,7 @@ impl AndaBot {
                             },
                         );
                     }
-                    if !fresh
-                        && seen.insert(conversation._id)
-                        && conversation.updated_at + 3 * 24 * 3600 * 1000 > now_ms
-                    {
+                    if !fresh && seen.insert(conversation._id) {
                         candidates.push(StartupConversation {
                             source_key,
                             conversation,
@@ -118,6 +123,42 @@ impl AndaBot {
                 .then_with(|| right.conversation._id.cmp(&left.conversation._id))
         });
         candidates
+    }
+
+    /// Ends the turn a restart cut off where nothing resumes it, so that no
+    /// client shows it as running for good. The next message continues the
+    /// conversation.
+    async fn settle_interrupted_conversation(
+        &self,
+        id: u64,
+        source_key: &str,
+    ) -> Result<(), BoxError> {
+        // The user may have continued it since the scan: read it again where
+        // no session can start on it meanwhile.
+        let _session_creation_guard = self.inner.session_creation_lock.lock().await;
+        let mut conversation = self
+            .inner
+            .conversations
+            .conversations
+            .get_conversation(id)
+            .await?;
+        let live = self.find_joinable_session(
+            &conversation.thread.unwrap_or_default(),
+            source_key,
+            &conversation.user.to_string(),
+        );
+        if live.is_some() || !should_auto_resume_conversation(&conversation.status) {
+            return Ok(());
+        }
+        conversation.append_messages(vec![system_user_message(
+            system_runtime_prompt(
+                "task interrupted",
+                "Anda restarted before the current task finished, so it stopped here. The conversation is idle and ready for the next message.",
+            ),
+            unix_ms(),
+        )]);
+        conversation.status = ConversationStatus::Idle;
+        self.persist_conversation_state(&conversation).await
     }
 
     async fn continue_startup_conversation(
@@ -160,7 +201,9 @@ impl AndaBot {
             ..
         } = self.inner.conversations.state_from_meta(&meta);
         if !self.inner.active_im_channels.contains(&source) {
-            return Ok(());
+            return self
+                .settle_interrupted_conversation(conversation._id, &candidate.source_key)
+                .await;
         }
 
         let agent_label = ctx.label.clone();

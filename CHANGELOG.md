@@ -22,9 +22,19 @@ All notable changes to Anda Bot.
 - Tool calls that change state now run one at a time, in the order the model asked for them, while reads still overlap. This covers shell commands, file edits, browser input and navigation, IM messages, cron jobs, MCP settings and automations, bookmarks, local skills, resource downloads and Python Code Mode.
 - Cron jobs, bookmarks, resources, channel history, MCP event automations and memory activity no longer flush the database after each write. The daemon flushes it every five minutes and closes it on shutdown.
 - `tools_search` returns names with one-line descriptions, and `tools_select` returns the schemas. The agent's instructions follow this order.
+- Saving a long conversation after each step no longer indexes all of it again. Tool calls and outputs of a running turn become searchable with the answer.
+- Python Code Mode keeps no recovery receipts for calls that only read, so they no longer wait for the disk, and stopping such a script no longer holds back later tools.
+- Removed search indexes on channel messages and resources that nothing queried, and limited the in-memory cache of newly created databases to 256 MiB each.
+- Commands that name a path outside the workspace through an option, a variable or `~`, and Git or `rg` options that can write files or run programs, now need approval.
+- The configured `https_proxy` also covers web page fetches and MCP connections, including MCP sign-in.
 
 ### Fixed
 
+- Turns with more than 16 messages reach long-term memory. Brain refused them whole, and a refused window also held back the rest of its conversation. Anda now sends them in parts and, on the first start, submits the refused ones again in the background; this uses the memory model and can take a while.
+- `/goal` works in conversations that do not write to memory, and no longer checks progress over and over while background tasks are still running.
+- Fetching web pages works behind a proxy whose DNS returns placeholder addresses.
+- Conversations interrupted by a restart no longer stay marked as working.
+- A new conversation starts even when memory cannot be read. The agent is told that memory is unavailable.
 - IM chats keep their conversation across a daemon restart. The route bindings were never stored, so each chat started a new conversation after every restart.
 
 ## [0.16.8] — 2026-12-22

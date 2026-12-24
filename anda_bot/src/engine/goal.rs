@@ -30,7 +30,17 @@ const EVALUATION_TEXT_LIMIT: usize = 4_000;
 const EVALUATION_TOOL_ARGS_LIMIT: usize = 400;
 const EVALUATION_TOOL_OUTPUT_LIMIT: usize = 2_000;
 pub const SUPERVISOR_AGENT_NAME: &str = "supervisor_agent";
+/// Time between evaluations while background tasks run.
+const BACKGROUND_CHECK_INTERVAL_MS: u64 = 10 * 60 * 1000;
 const SUPERVISOR_INSTRUCTIONS: &str = include_str!("../../assets/SupervisorInstructions.md");
+
+/// Marks the context of the host's own supervisor run.
+#[derive(Clone)]
+struct SupervisorRun;
+
+pub(crate) fn is_supervisor_run(ctx: &AgentCtx) -> bool {
+    ctx.base.get_state::<SupervisorRun>().is_some()
+}
 
 /// The objective a session pursues autonomously in goal mode.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -42,6 +52,9 @@ pub struct GoalState {
     /// active, but is not evaluated again until new input arrives.
     #[serde(default)]
     pub waiting_for_user: bool,
+    /// Unix ms of the last evaluation, 0 before the first.
+    #[serde(default)]
+    pub checked_at: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -255,11 +268,28 @@ impl GoalState {
             prev_objective: None,
             prev_evaluation: None,
             waiting_for_user: false,
+            checked_at: 0,
+        }
+    }
+
+    /// Unix ms from which the supervisor may evaluate the goal, `None` while
+    /// it waits for the user. Work left running in the background usually
+    /// ends the turn with nothing new to judge: evaluating at once would only
+    /// ask the model to go on, turn after turn. A background task may also
+    /// never end, such as a dev server, so evaluations slow down, not stop.
+    pub fn next_check_at(&self, background_tasks: bool) -> Option<u64> {
+        if self.waiting_for_user {
+            None
+        } else if background_tasks && self.checked_at > 0 {
+            Some(self.checked_at + BACKGROUND_CHECK_INTERVAL_MS)
+        } else {
+            Some(0)
         }
     }
 
     fn update_objective(&mut self, objective: String) {
         self.waiting_for_user = false;
+        self.checked_at = 0;
         if objective != self.objective {
             self.prev_objective = Some(std::mem::replace(&mut self.objective, objective));
         }
@@ -274,13 +304,9 @@ impl GoalState {
     ) -> Result<GoalAction, BoxError> {
         let prompt = self.evaluation_prompt(runner.chat_history())?;
         let supervisor = supervisor_agent();
-        let output = supervisor
-            .run(
-                ctx.child(&supervisor.name, &supervisor.name)?,
-                prompt,
-                vec![],
-            )
-            .await?;
+        let ctx = ctx.child(&supervisor.name, &supervisor.name)?;
+        ctx.base.set_state(SupervisorRun);
+        let output = supervisor.run(ctx, prompt, vec![]).await?;
         runner.accumulate(&output.usage);
         if let Some(reason) = output.failed_reason {
             return Err(reason.into());
@@ -295,6 +321,7 @@ impl GoalState {
             GoalAction::Continue(continuation_prompt(&self.objective, &evaluation))
         };
         self.waiting_for_user = matches!(action, GoalAction::Blocked(_));
+        self.checked_at = unix_ms();
         self.prev_evaluation = Some(evaluation);
         Ok(action)
     }
@@ -548,6 +575,7 @@ mod tests {
                 follow_up: "Run cargo check".to_string(),
             }),
             waiting_for_user: false,
+            checked_at: 0,
         };
 
         let value = json!(state);

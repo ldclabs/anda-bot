@@ -75,7 +75,9 @@ The repository also contains:
   share the same types.
 - With the embedded host, Formation windows are Memory Interface `observe`
   intents keyed by conversation, window and attempt; keep that key stable so a
-  retry replays its receipt, and keep recall's barrier bounded.
+  retry replays its receipt, and keep recall's barrier bounded. Brain refuses a
+  source of more than 16 messages or 1 MiB, so longer turns go out as several
+  windows (`engine/agent/formation.rs`).
 - Brain HTTP accepts Engine `KipArgs` (no `kip`, top-level `dry_run`) and returns
   KIP 2.0 responses; native Rust execution uses `anda_kip::Request`. Application
   tools use `util::tool_response::ToolResponse` and preserve their existing wire
@@ -100,6 +102,9 @@ The repository also contains:
   flushes the bot database periodically and closes it on shutdown. Use
   `save_extension*` for collection extensions; `set_extension*` alone waits for a
   flush.
+- Open conversation collections with `conversation_index::connect_conversations`.
+  Its index leaves out the latest tool steps until a message follows them;
+  `Conversations::connect` alone indexes the whole conversation on every step.
 - Declare `Tool::effect` on model-facing tools: the runner runs `Mutating` calls
   of one turn alone and in order. Tool wrappers must forward it, or the inner
   tool's declaration is lost. `util::tool_effect::effect_by_args` covers tools

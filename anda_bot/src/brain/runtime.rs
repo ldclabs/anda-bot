@@ -8,7 +8,7 @@ use axum::{Router, routing};
 use object_store::ObjectStore;
 use std::sync::Arc;
 
-use crate::{config, identity::Ed25519PubKey};
+use crate::{config, daemon::DB_CACHE_MAX_BYTES, identity::Ed25519PubKey};
 use anda_brain::{agents::SELF_USER_ID, handler::*, space::AppState};
 
 pub struct BrainConfig {
@@ -47,7 +47,7 @@ impl Brain {
             description: "Anda Brain database".to_string(),
             storage: StorageConfig {
                 cache_max_capacity: 100000,
-                cache_max_bytes: None,
+                cache_max_bytes: Some(DB_CACHE_MAX_BYTES),
                 compress_level: 3,
                 object_chunk_size: 256 * 1024,
                 bucket_overload_size: 1024 * 1024,

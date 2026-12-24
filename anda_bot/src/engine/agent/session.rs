@@ -448,7 +448,8 @@ impl AgentHook for Session {
         prompt: String,
         resources: Vec<Resource>,
     ) -> Result<(String, Vec<Resource>), BoxError> {
-        if !self.memory_policy.may_write() {
+        // The goal supervisor only judges this conversation and has no tools.
+        if !self.memory_policy.may_write() && !goal::is_supervisor_run(ctx) {
             return Err("Nested agents are unavailable in restricted memory mode.".into());
         }
         // A nested agent keeps its own task list. The session's holds the plan

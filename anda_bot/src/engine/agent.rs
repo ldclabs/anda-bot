@@ -38,6 +38,7 @@ use std::{
 };
 
 pub(crate) mod catalog;
+mod formation;
 mod instructions;
 pub(crate) mod memory_policy;
 mod meta;
@@ -1192,6 +1193,7 @@ impl Agent<AgentCtx> for AndaBot {
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             this.startup_self_check(ctx).await;
+            this.resubmit_rejected_formations().await;
         });
         Ok(())
     }
@@ -2436,6 +2438,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_session_starts_without_what_brain_cannot_read_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, bot) =
+            build_bot_engine_with_brain(dir.path().into(), "http://127.0.0.1:1/v1/anda_bot".into())
+                .await;
+        let ctx = engine
+            .ctx_with(
+                test_caller(),
+                AndaBot::NAME,
+                AndaBot::NAME,
+                RequestMeta::default(),
+            )
+            .unwrap();
+        let instructions = bot
+            .build_system_instructions(&ctx, "/home", "/workspace", &[], false, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            instructions
+                .matches("Memory could not be read when this session started.")
+                .count(),
+            2,
+            "{instructions}"
+        );
+    }
+
+    #[tokio::test]
     async fn memory_policy_full_runs_never_submit_restricted_sources_and_restore_without_profile_initialization()
      {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3254,9 +3283,8 @@ mod tests {
         let now_ms = unix_ms();
 
         // Seed a recent, resumable conversation with saved history and a source
-        // mapping so the startup scan finds and processes it. The bot has no
-        // active IM channels, so the resume bails out before re-running, which
-        // still exercises startup_source_candidates + continue_startup_conversation.
+        // mapping so the startup scan finds it. The bot has no active IM
+        // channels, so the turn is ended instead of resumed.
         let conv = Conversation {
             user: caller,
             messages: vec![json!(Message {
@@ -3296,6 +3324,23 @@ mod tests {
             .unwrap();
 
         bot.startup_self_check(mock_agent_ctx()).await;
+
+        // Nothing resumes this source, so it must not look busy for good.
+        let settled = bot
+            .inner
+            .conversations
+            .conversations
+            .get_conversation(conv_id)
+            .await
+            .unwrap();
+        assert_eq!(settled.status, ConversationStatus::Idle);
+        assert_eq!(settled.messages.len(), 2);
+        assert!(settled.messages[1].to_string().contains("task interrupted"));
+        let source = "telegram:reply_target:chat-1";
+        assert_eq!(
+            bot.inner.conversations.source_conversations()[source].status,
+            ConversationStatus::Idle
+        );
     }
 
     #[tokio::test]

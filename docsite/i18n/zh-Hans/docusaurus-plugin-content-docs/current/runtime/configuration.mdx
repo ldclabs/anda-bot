@@ -25,7 +25,7 @@ code_mode:
 
 `search_content` 在已配置的工作区中搜索不超过 2 MiB 的文本文件，默认跳过 `.git` 和被忽略的文件。仅为当前对话添加的项目目录只在 `full_access` 模式下纳入搜索。外部 IM 用户无法使用 `search_content`。编辑时，可将 `read_file` 返回的 `sha256` 传给 `expected_sha256`，以检测文件变化。`edit_file` 默认要求唯一匹配。要替换全部匹配项，请设置 `replace_all` 为 `true`、`limit` 为 `0`。
 
-如果你在 Code Mode 运行期间停止任务，或者运行中断，Anda 会在会话继续时报告已完成和结果不确定的工具调用，并等你回复后再调用工具。
+如果你在 Code Mode 运行期间停止任务，或者运行中断，Anda 会在会话继续时报告已完成和结果不确定的工具调用，并等你回复后再调用工具。只读取过数据的运行不需要你回复。
 
 在 `request_approval` 模式下，修改脚本库或主动发送 IM 消息需要确认。`on_risk` 模式也会对跨会话发送和带附件的发送请求确认。使用 `parallel` 时可以分别批准或拒绝每个已展示的目标。下面的 `code_exec` 示例统计任务 42 的失败次数。
 
@@ -76,7 +76,7 @@ GLM_API_KEY
 | --- | --- |
 | `addr` | 本地 gateway 地址，默认 `127.0.0.1:8042`。 |
 | `sandbox` | 为 true 时，shell 执行会经过 `~/.anda/sandbox`。 |
-| `https_proxy` | 模型和频道请求使用的代理。 |
+| `https_proxy` | 模型、频道、网页抓取和 MCP 请求（含 MCP 登录授权）使用的代理。 |
 | `model` | Agent 和记忆大脑使用的模型 provider。 |
 | `transcription` | 语音输入和音频附件转写 provider。 |
 | `tts` | 语音播放 provider。 |

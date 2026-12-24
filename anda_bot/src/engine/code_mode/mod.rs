@@ -23,6 +23,7 @@ use anda_engine::context::{
     AgentCtx, BaseCtx, RequestCatalog, RequestToolCatalog, TOOLS_CALL_NAME, TOOLS_GROUPS_NAME,
     TOOLS_SEARCH_NAME, TOOLS_SELECT_NAME,
 };
+use anda_engine::engine::EngineRef;
 use library::{Declaration, Library};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -71,6 +72,22 @@ impl From<serde_json::Error> for Failure {
     }
 }
 
+/// What a call to the named tool declares it does to state.
+pub(crate) type ToolEffects = Arc<dyn Fn(&str, &Value) -> ToolEffect + Send + Sync>;
+
+/// Effects as the engine's registered tools and providers declare them.
+pub(crate) fn engine_effects(engine: Arc<EngineRef>, owner: Principal) -> ToolEffects {
+    Arc::new(move |name, args| {
+        let ctx = engine.get().and_then(|engine| {
+            let agent = engine.default_agent();
+            engine
+                .ctx_with(owner, &agent, &agent, RequestMeta::default())
+                .ok()
+        });
+        ctx.map_or(ToolEffect::Undeclared, |ctx| ctx.tool_effect(name, args))
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct CodeMode {
     home: PathBuf,
@@ -80,6 +97,7 @@ pub(crate) struct CodeMode {
     digest_key: [u8; 48],
     libraries: Arc<Mutex<HashMap<String, Arc<Library>>>>,
     slots: Arc<Semaphore>,
+    effects: ToolEffects,
 }
 
 #[derive(Clone)]
@@ -114,7 +132,14 @@ impl CodeMode {
             digest_key,
             libraries: Default::default(),
             slots: Arc::new(Semaphore::new(2)),
+            effects: Arc::new(|_, _| ToolEffect::Undeclared),
         }
+    }
+
+    /// Tells read-only calls apart: they leave no receipts behind.
+    pub(crate) fn with_effects(mut self, effects: ToolEffects) -> Self {
+        self.effects = effects;
+        self
     }
 
     pub(crate) async fn attach(&self, ctx: &AgentCtx, meta: &RequestMeta) {

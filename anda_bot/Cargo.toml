@@ -43,7 +43,6 @@ anda_core = { workspace = true }
 anda_engine = { workspace = true }
 anda_engine_server = { workspace = true }
 anda_db = { workspace = true }
-anda_db_tfs = { workspace = true }
 anda_db_utils = { workspace = true }
 anda_kip = { workspace = true }
 anda_object_store = { workspace = true }

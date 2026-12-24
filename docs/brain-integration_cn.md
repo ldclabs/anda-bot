@@ -89,7 +89,7 @@ Brain HTTP KIP 使用应用参数：`command`，或带 `execution` 的 `operatio
 
 现有 DB 对象存储中的 `bot-brain/v1/` 宿主日志保留 Recall 交付身份、Brain conversation/receipt、Bot conversation/turn 及可明确对应的模型 tool-call ID。并行重复参数无法区分时不猜测关联。收据仅证明交付；普通检索不改变 utility、trust 或执行权限，legacy trace 不证明贡献。
 
-Formation 在发送前持久化窗口。每个窗口先以 Bot 自己的产品来源身份（产品删除因此仍覆盖它）连同 Formation 上下文暂存为来源，再作为 Memory Interface `observe` 发送：幂等键包含对话、窗口和尝试序号，来源顺序流为该 Bot 对话。窗口记录保存回执及其启动的 Brain conversation，状态跟随回执阶段（recorded → accepted，processed/available → completed，failed → failed）。中断的提交按同一键重发并重放同一回执，不会把窗口整理两次；中断后变长的窗口或明确的拒绝进入下一个尝试序号的键。接受后的原生 Formation 失败仍由 Brain 重试。`/brain formation <id>` 仍查询指定的 Brain conversation，不用全局 high-water mark 推断完成。没有内嵌宿主（仅 HTTP 客户端）时沿用原来的直接 Formation 路径。
+Formation 在发送前持久化窗口。Brain 的每个来源最多接收 16 条消息、1 MiB，较长的回合因此拆成多个连续窗口发送，被 Brain 拒绝的窗口不会阻塞后面的窗口。启动时 Bot 会逐个对话重新提交曾被拒绝的窗口。每个窗口先以 Bot 自己的产品来源身份（产品删除因此仍覆盖它）连同 Formation 上下文暂存为来源，再作为 Memory Interface `observe` 发送：幂等键包含对话、窗口和尝试序号，来源顺序流为该 Bot 对话。窗口记录保存回执及其启动的 Brain conversation，状态跟随回执阶段（recorded → accepted，processed/available → completed，failed → failed）。中断的提交按同一键重发并重放同一回执，不会把窗口整理两次；中断后变长的窗口或明确的拒绝进入下一个尝试序号的键。接受后的原生 Formation 失败仍由 Brain 重试。`/brain formation <id>` 仍查询指定的 Brain conversation，不用全局 high-water mark 推断完成。没有内嵌宿主（仅 HTTP 客户端）时沿用原来的直接 Formation 路径。
 
 ## 独立观察与可选校准
 

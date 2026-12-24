@@ -111,6 +111,18 @@ pub struct FormationSubmission {
     pub attempt: u32,
 }
 
+impl FormationSubmission {
+    /// Whether Brain refused the window itself, so none of it was formed.
+    pub fn rejected(&self) -> bool {
+        self.state == FormationState::Failed
+            && self.brain_conversation.is_none()
+            && matches!(
+                self.failure_stage,
+                Some(FormationFailure::SubmissionRejected)
+            )
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FormationProvenance {
     #[serde(default)]
@@ -252,6 +264,52 @@ impl Journal {
             self.changed.lock().insert(key.into());
         }
     }
+    /// The formation rows under `prefix`, `formation/` or one conversation's.
+    async fn formations(&self, prefix: &str) -> Result<Vec<FormationSubmission>, BoxError> {
+        use futures::TryStreamExt;
+        let path = Path::from(format!("bot-brain/v1/{prefix}"));
+        let entries: Vec<_> = self.store.list(Some(&path)).try_collect().await?;
+        let mut rows = Vec::new();
+        for entry in entries {
+            if let Some(key) = entry.location.as_ref().strip_prefix("bot-brain/v1/")
+                && let Some(row) = self.read(key).await?
+            {
+                rows.push(row);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The first window Brain rejected of each conversation a session formed,
+    /// oldest conversation first. Notes other agents left are not a session's.
+    pub async fn rejected_session_windows(&self) -> Result<Vec<FormationSubmission>, BoxError> {
+        let mut rows = self.formations("formation").await?;
+        rows.retain(|row| {
+            row.rejected()
+                && row
+                    .provenance
+                    .as_ref()
+                    .is_some_and(|provenance| provenance.session.is_some())
+        });
+        rows.sort_by_key(|row| (row.bot_conversation, row.window_start));
+        rows.dedup_by_key(|row| row.bot_conversation);
+        Ok(rows)
+    }
+
+    /// Whether Brain is done with every window of the conversation.
+    pub async fn formations_settled(&self, conversation: u64) -> Result<bool, BoxError> {
+        Ok(self
+            .formations(&format!("formation/{conversation}"))
+            .await?
+            .iter()
+            .all(|row| {
+                matches!(
+                    row.state,
+                    FormationState::Completed | FormationState::Failed | FormationState::Suppressed
+                )
+            }))
+    }
+
     pub async fn record_recall(&self, delivery: &RecallDelivery) -> Result<(), BoxError> {
         self.write(&format!("recall/{}", delivery.invocation), delivery)
             .await
@@ -295,6 +353,9 @@ impl Journal {
     /// same receipt instead of forming the window twice. Only a definite
     /// rejection moves to the next attempt. A native Formation failure after
     /// acceptance is Brain's to retry, as before.
+    ///
+    /// Returns the row once Brain took the window or refused it for good, and
+    /// an error while submitting it again can still help.
     async fn observe_formation(
         &self,
         client: &super::Client,
@@ -380,6 +441,17 @@ impl Journal {
                 outcome => break outcome,
             }
         };
+        // A source outside Brain's limits is refused however often it is sent.
+        let refused = outcome.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<anda_kip::KipError>()
+                .is_some_and(|error| {
+                    matches!(
+                        error.code,
+                        KipErrorCode::InvalidRequestEnvelope | KipErrorCode::ResultLimitExceeded
+                    )
+                })
+        });
         match outcome {
             Ok((receipt_ref, state)) => {
                 submission.receipt_ref = Some(receipt_ref.clone());
@@ -423,8 +495,12 @@ impl Journal {
         self.write(key, &submission).await?;
         match submission.state {
             FormationState::Suppressed => Ok(submission),
-            _ if submission.brain_conversation.is_some() => Ok(submission),
-            state => Err(format!("formation {key}: {state:?}").into()),
+            _ if submission.brain_conversation.is_some() || refused => Ok(submission),
+            state => Err(format!(
+                "formation {key}: {state:?}: {}",
+                submission.error.as_deref().unwrap_or("no reason given")
+            )
+            .into()),
         }
     }
 

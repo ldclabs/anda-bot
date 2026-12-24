@@ -727,7 +727,8 @@ fn shell_approval_decision(
     if has_risky_shell_syntax(command) {
         return ApprovalDecision::Ask("complex shell syntax".to_string());
     }
-    if references_external_path(command, workspace)
+    if expands_variable(command)
+        || references_external_path(command, workspace)
         || args
             .cwd
             .as_deref()
@@ -873,36 +874,88 @@ pub(crate) fn references_sensitive_path(command: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+/// Whether the shell expands a variable, such as `$HOME`, `${VAR}` or
+/// `$env:USERPROFILE`: what the command then names is not visible here. `$1`
+/// and a trailing `$` are for awk programs and patterns.
+fn expands_variable(command: &str) -> bool {
+    // A wrapped shell expands what the outer quotes protect.
+    let wrapped = shell_tokens(command).first().is_some_and(|token| {
+        matches!(
+            normalize_program_token(token).as_str(),
+            "cmd" | "powershell" | "pwsh"
+        )
+    });
+    let mut quote = None;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' | '"' if quote.is_none() => quote = Some(ch),
+            _ if quote == Some(ch) => quote = None,
+            '$' if (quote != Some('\'') || wrapped)
+                && chars
+                    .peek()
+                    .is_some_and(|next| next.is_alphabetic() || matches!(next, '_' | '{')) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn references_external_path(command: &str, workspace: &str) -> bool {
     let workspace = workspace.trim();
+    // Only these read `/b` as a switch; elsewhere `/etc` is a directory.
+    let windows_switches = shell_program(command).is_some_and(|program| {
+        matches!(
+            program.as_str(),
+            "cmd" | "dir" | "findstr" | "where" | "type" | "tasklist" | "systeminfo"
+        )
+    });
     for token in shell_tokens(command) {
         let token = trim_shell_token(&token);
-        if is_windows_switch_token(token) {
+        if windows_switches && is_windows_switch_token(token) {
             continue;
         }
         if token.chars().any(char::is_whitespace) && references_external_path(token, workspace) {
             return true;
         }
-        let path = normalize_path_separators(token);
-        if path == ".." || path.starts_with("../") || path.contains("/../") {
+        // An option can carry its path: `--file=/path` or `-f/path`.
+        let value = token.split_once('=').map(|(_, value)| value);
+        let attached = token
+            .strip_prefix('-')
+            .filter(|option| !option.starts_with('-'))
+            .and_then(|option| option.get(1..))
+            // `awk -F/` names a separator.
+            .filter(|value| *value != "/");
+        if [Some(token), value, attached]
+            .into_iter()
+            .flatten()
+            .any(|path| path_is_external(path, workspace))
+        {
             return true;
-        }
-        if path.starts_with("~/") || path.starts_with("%") {
-            return true;
-        }
-        if is_absolute_path(token) {
-            if path_is_known_temp_path(token) {
-                continue;
-            }
-            if workspace.is_empty() {
-                return true;
-            }
-            if !path_is_within_workspace(token, workspace) {
-                return true;
-            }
         }
     }
     false
+}
+
+fn path_is_external(token: &str, workspace: &str) -> bool {
+    let path = normalize_path_separators(token);
+    if path == ".." || path.starts_with("../") || path.contains("/../") || path.ends_with("/..") {
+        return true;
+    }
+    // `%USERPROFILE%`, unlike the `%h` of a Git format.
+    let variable = path
+        .strip_prefix('%')
+        .and_then(|rest| rest.split_once('%'))
+        .is_some_and(|(name, _)| name.len() > 2);
+    if path.starts_with('~') || variable {
+        return true;
+    }
+    is_absolute_path(token)
+        && !path_is_known_temp_path(token)
+        && (workspace.is_empty() || !path_is_within_workspace(token, workspace))
 }
 
 /// A requested working directory counts as external unless it stays inside the
@@ -1120,6 +1173,19 @@ fn git_approval_decision(command: &str) -> ApprovalDecision {
             "git command may change state or access the network".to_string(),
         );
     }
+    // Even these write a file, or run a program the repository configures. Git
+    // also takes an option by any unambiguous prefix.
+    let side_effect = tokens.iter().skip(2).any(|token| {
+        let name = token.split('=').next().unwrap_or(token);
+        name.len() > 4
+            && name != "--text"
+            && ["--output", "--ext-diff", "--textconv"]
+                .iter()
+                .any(|option| option.starts_with(name))
+    });
+    if side_effect {
+        return ApprovalDecision::Ask("git option may write files or run programs".to_string());
+    }
     if matches!(
         subcommand,
         "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files"
@@ -1171,9 +1237,10 @@ fn fd_has_side_effect_args(command: &str) -> bool {
 }
 
 fn rg_has_side_effect_args(command: &str) -> bool {
-    shell_tokens(command)
-        .iter()
-        .any(|token| token == "--pre" || token.starts_with("--pre="))
+    shell_tokens(command).iter().any(|token| {
+        let name = token.split('=').next().unwrap_or(token);
+        matches!(name, "--pre" | "--hostname-bin")
+    })
 }
 
 fn awk_invocation_is_read_only(command: &str) -> bool {
@@ -2098,6 +2165,60 @@ mod tests {
                 ApprovalDecision::Allow,
                 "{command}"
             );
+        }
+    }
+
+    #[test]
+    fn shell_policy_asks_when_a_path_hides_outside_the_workspace() {
+        let decide = |command: &str| {
+            shell_approval_decision(
+                &CommandArgs {
+                    command: command.to_string(),
+                    ..Default::default()
+                },
+                ApprovalMode::OnRisk,
+                "/work/project",
+            )
+        };
+        for command in [
+            "cat $HOME/Documents/notes.txt",
+            "cat \"${HOME}/notes.txt\"",
+            "Get-Content $env:USERPROFILE\\notes.txt",
+            "powershell -Command 'Get-Content $env:USERPROFILE\\notes.txt'",
+            "ls ~",
+            "ls ~root",
+            "ls src/..",
+            "ls /etc",
+            "grep -r key /etc",
+            "grep -f/etc/hosts notes.txt",
+            "wc --files0-from=/etc/hosts",
+            "wc --files0-from=~/list",
+            "type %USERPROFILE%\\notes.txt",
+            "git diff --output=notes.txt",
+            "git log -p --output notes.txt",
+            "git log -p --ext-diff",
+            "git show --textconv HEAD",
+            "git show --textc HEAD",
+            "rg --hostname-bin ./run.sh key",
+        ] {
+            assert!(
+                matches!(decide(command), ApprovalDecision::Ask(_)),
+                "{command}"
+            );
+        }
+        for command in [
+            "awk '{print $NF}' notes.txt",
+            "awk -F/ '{print $1}' notes.txt",
+            "grep 'done$' notes.txt",
+            "grep --include=*.rs -r main src",
+            "git log --format=%H --oneline",
+            "git log --pretty=format:%h",
+            "git diff --stat HEAD~1",
+            "git diff --text",
+            "cat --number /work/project/notes.txt",
+            "findstr /s main notes.txt",
+        ] {
+            assert_eq!(decide(command), ApprovalDecision::Allow, "{command}");
         }
     }
 

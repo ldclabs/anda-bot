@@ -169,7 +169,7 @@ impl Client {
     pub(super) fn embedded_host(&self) -> Option<super::Host> {
         self.host.clone()
     }
-    pub(super) fn journal(&self) -> Option<super::Journal> {
+    pub(crate) fn journal(&self) -> Option<super::Journal> {
         self.journal.clone()
     }
 

@@ -28,7 +28,6 @@ anda_engine = { version = "0.22" }
 anda_engine_server = { version = "0.22" }
 anda_object_store = "0.15"
 anda_db = { version = "0.15", features = ["full"] }
-anda_db_tfs = { version = "0.15", features = ["full"] }
 anda_db_utils = { version = "0.14" }
 # `autonomous` provides the runtime API, Watch/attention scheduling, Recall
 # receipts and the consequence loop the embedded host relies on.

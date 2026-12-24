@@ -327,18 +327,18 @@ impl SessionRunner {
             wait_ms = wait_ms.min(retry_at.saturating_sub(now_ms));
         }
 
-        if self
-            .session
-            .goal
-            .read()
-            .as_ref()
-            .is_some_and(|goal| !goal.waiting_for_user)
-        {
-            let retry_at = self.session.goal_check_backoff_until.load(Ordering::SeqCst);
-            wait_ms = wait_ms.min(retry_at.saturating_sub(now_ms));
+        if let Some(check_at) = self.goal_check_at() {
+            wait_ms = wait_ms.min(check_at.saturating_sub(now_ms));
         }
 
         std::time::Duration::from_millis(wait_ms)
+    }
+
+    /// Unix ms from which the active goal is due for an evaluation, if any is.
+    fn goal_check_at(&self) -> Option<u64> {
+        let background_tasks = self.session.has_running_background_tasks();
+        let check_at = (self.session.goal.read().as_ref())?.next_check_at(background_tasks)?;
+        Some(check_at.max(self.session.goal_check_backoff_until.load(Ordering::SeqCst)))
     }
 
     /// Sets the conversation's accumulated usage and records the context the
@@ -812,116 +812,62 @@ impl SessionRunner {
 
     /// Submits the saved messages the Brain has not seen yet.
     ///
-    /// The window's source references are indices and digests of
-    /// `self.conversation.messages`, which the memory activity view later
-    /// checks against the stored record, so callers persist the conversation
-    /// before calling this.
+    /// Callers persist the conversation first; see
+    /// [`AndaBot::submit_formation_windows`].
     async fn submit_pending_formation(&self, now_ms: u64) {
-        let saved = &self.conversation.messages;
-        let window_start = self.session.submit_formation_at.load(Ordering::SeqCst) as usize;
+        let saved = self.conversation.messages.len();
+        let start = self.session.submit_formation_at.load(Ordering::SeqCst) as usize;
         if !self.session.memory_policy.may_write() {
             self.session
                 .submit_formation_at
-                .store(saved.len() as u64, Ordering::SeqCst);
+                .store(saved as u64, Ordering::SeqCst);
             return;
         }
-        if now_ms < self.session.formation_backoff_until.load(Ordering::SeqCst)
-            || window_start >= saved.len()
-        {
-            return;
-        }
-
-        let mut source_messages = Vec::new();
-        let mut messages = Vec::new();
-        for (index, value) in saved.iter().enumerate().skip(window_start) {
-            if is_action_message_value(value) {
-                continue;
-            }
-            let Ok(digest) = anda_cognitive_nexus::content_digest(value) else {
-                continue;
-            };
-            let Ok(mut msg) = serde_json::from_value::<Message>(value.clone()) else {
-                continue;
-            };
-            let pruned = msg.prune_content();
-            if msg.content.is_empty() || pruned > 0 && msg.content.len() <= 1 {
-                continue;
-            }
-            source_messages.push(crate::brain::SourceMessageRef {
-                conversation: self.conversation._id.to_string(),
-                index: index.to_string(),
-                role: msg.role.clone(),
-                content_digest: digest,
-                submitted_digest: None,
-            });
-            messages.push(msg);
-        }
-        mark_special_user_messages(&mut messages);
-
-        let next_submit_formation_at = saved.len();
-        if messages.is_empty() {
-            self.session
-                .submit_formation_at
-                .store(next_submit_formation_at as u64, Ordering::SeqCst);
+        if now_ms < self.session.formation_backoff_until.load(Ordering::SeqCst) || start >= saved {
             return;
         }
 
-        let timestamp = rfc3339_datetime(now_ms);
         let meta = self.session.request_meta.get();
         use crate::util::request_meta::request_meta_extra_as;
-        match self
+        let provenance = crate::brain::FormationProvenance {
+            policy_revision: Some(self.session.memory_policy.revision.clone()),
+            version: 1,
+            caller: self.session.caller.clone(),
+            session: Some(self.session.id.to_string()),
+            source_identity: self
+                .ctx
+                .base
+                .get_state::<anda_brain::product::SourceIdentity>(),
+            source: self.session.source_key.clone(),
+            reply_target: request_meta_extra_as(&meta, keys::REPLY_TARGET),
+            thread: request_meta_extra_as(&meta, keys::THREAD),
+            external_user: request_meta_extra_as(&meta, keys::EXTERNAL_USER).unwrap_or(false),
+            counterparty: self
+                .session
+                .formation_context
+                .as_ref()
+                .and_then(|c| c.counterparty.clone()),
+            source_messages: Vec::new(),
+            input_digest: None,
+        };
+        let (reached, result) = self
             .assistant
-            .submit_formation(
-                crate::brain::FormationSubmission {
-                    bot_conversation: self.conversation._id,
-                    window_start,
-                    window_end: next_submit_formation_at,
-                    submitted_at: now_ms,
-                    observed_at: None,
-                    brain_conversation: None,
-                    state: crate::brain::FormationState::Pending,
-                    error: None,
-                    provenance: Some(crate::brain::FormationProvenance {
-                        policy_revision: Some(self.session.memory_policy.revision.clone()),
-                        version: 1,
-                        caller: self.session.caller.clone(),
-                        session: Some(self.session.id.to_string()),
-                        source_identity: self
-                            .ctx
-                            .base
-                            .get_state::<anda_brain::product::SourceIdentity>(),
-                        source: self.session.source_key.clone(),
-                        reply_target: request_meta_extra_as(&meta, keys::REPLY_TARGET),
-                        thread: request_meta_extra_as(&meta, keys::THREAD),
-                        external_user: request_meta_extra_as(&meta, keys::EXTERNAL_USER)
-                            .unwrap_or(false),
-                        counterparty: self
-                            .session
-                            .formation_context
-                            .as_ref()
-                            .and_then(|c| c.counterparty.clone()),
-                        source_messages,
-                        input_digest: None,
-                    }),
-                    updated_at: None,
-                    failure_stage: None,
-                    receipt_ref: None,
-                    attempt: 0,
-                },
-                &messages,
+            .submit_formation_windows(
+                &self.conversation,
+                start..saved,
+                now_ms,
+                &provenance,
                 &self.session.formation_context,
-                &timestamp,
             )
-            .await
-        {
-            Ok(submission) => {
-                self.session
-                    .submit_formation_at
-                    .store(submission.window_end as u64, Ordering::SeqCst);
-                self.session
-                    .formation_backoff_until
-                    .store(0, Ordering::SeqCst);
-            }
+            .await;
+        self.session
+            .submit_formation_at
+            .store(reached as u64, Ordering::SeqCst);
+        match result {
+            Ok(()) => self
+                .session
+                .formation_backoff_until
+                .store(0, Ordering::SeqCst),
             Err(err) => {
                 // Keep the offset so the window is retried after the backoff.
                 self.session.formation_backoff_until.store(
@@ -1345,15 +1291,10 @@ impl SessionRunner {
 
                 // A goal waiting for the user stays put: asking the supervisor
                 // again before new input arrives would get the same verdict.
-                let maybe_goal =
-                    if now_ms >= self.session.goal_check_backoff_until.load(Ordering::SeqCst) {
-                        self.session
-                            .goal
-                            .write()
-                            .take_if(|goal| !goal.waiting_for_user)
-                    } else {
-                        None
-                    };
+                let maybe_goal = self
+                    .goal_check_at()
+                    .filter(|check_at| *check_at <= now_ms)
+                    .and_then(|_| self.session.goal.write().take());
                 let mut goal_continue_prompt: Option<String> = None;
                 if let Some(mut goal) = maybe_goal {
                     let check = tokio::select! {
@@ -4666,6 +4607,90 @@ mod tests {
         assert!(!waiting(&r));
         r.run(vec![], &mut snapshot).await.unwrap();
         assert_eq!(evaluations.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn goal_evaluations_slow_down_while_background_tasks_run() {
+        let bot = build_runner_bot().await;
+        let completer = GoalVerdictCompleter::new(
+            r#"{"complete":false,"blocked":false,"reason":"the build runs","follow_up":"check it"}"#,
+        );
+        let evaluations = completer.evaluations.clone();
+        let ctx = EngineBuilder::new()
+            .with_model(Model::new(Arc::new(completer)))
+            .mock_ctx();
+        let (mut r, _rx) = build_session_runner_with_ctx(&bot, ctx).await;
+        r.session.active_at.store(unix_ms(), Ordering::SeqCst);
+        // Nothing else is due, so only the goal decides how long to wait.
+        r.session
+            .formation_backoff_until
+            .store(u64::MAX, Ordering::SeqCst);
+        r.session
+            .background_tasks
+            .write()
+            .insert("shell:build".into(), Default::default());
+        let mut snapshot = HashMap::new();
+        let mut goal = PromptCommand::Goal {
+            prompt: "ship the build".into(),
+        };
+        // The first look is immediate, and so is one after a new objective.
+        for expected in 1..=2 {
+            r.run(vec![input(goal)], &mut snapshot).await.unwrap();
+            for _ in 0..4 {
+                r.run(vec![], &mut snapshot).await.unwrap();
+            }
+            assert_eq!(evaluations.load(Ordering::SeqCst), expected);
+            assert!(r.runner.is_idle());
+            assert!(r.idle_wait_duration() > std::time::Duration::from_secs(30));
+            goal = PromptCommand::Goal {
+                prompt: "ship it signed".into(),
+            };
+        }
+
+        // The build ends: there is something to judge again.
+        r.session.background_tasks.write().clear();
+        assert!(r.idle_wait_duration().is_zero());
+        r.run(vec![], &mut snapshot).await.unwrap();
+        assert_eq!(evaluations.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn goals_are_evaluated_in_restricted_memory_mode() {
+        use crate::engine::agent::memory_policy::{MemoryMode, MemoryPolicy};
+        let bot = build_runner_bot().await;
+        let ctx = EngineBuilder::new()
+            .with_model(Model::new(Arc::new(GoalVerdictCompleter::new(
+                r#"{"complete":true,"blocked":false,"reason":"verified","follow_up":""}"#,
+            ))))
+            .mock_ctx();
+        let (mut r, _rx) = build_session_runner_with_ctx(&bot, ctx).await;
+        Arc::get_mut(&mut r.session).unwrap().memory_policy =
+            MemoryPolicy::new(MemoryMode::NoStore);
+        r.ctx
+            .base
+            .set_state(anda_engine::hook::DynAgentHook::new(r.session.clone()));
+        *r.session.goal.write() = Some(crate::engine::goal::GoalState::new("ship it".into()));
+        let mut snapshot = HashMap::new();
+        r.run(
+            vec![input(PromptCommand::Plain {
+                prompt: "make progress".into(),
+            })],
+            &mut snapshot,
+        )
+        .await
+        .unwrap();
+        r.run(vec![], &mut snapshot).await.unwrap();
+        assert!(r.session.goal.read().is_none(), "the goal was judged done");
+
+        // Agents the model starts stay refused.
+        use anda_engine::hook::AgentHook;
+        let nested = r.ctx.child("research", "research").unwrap();
+        assert!(
+            r.session
+                .before_agent_run(&nested, "research".into(), Vec::new())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

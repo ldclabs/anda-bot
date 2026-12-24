@@ -25,7 +25,7 @@ Discover tools outside the script. Use `tools_select` to fetch several known sch
 
 `search_content` searches text files up to 2 MiB in configured workspaces. It skips `.git` and ignored files by default. A project added just for the chat is included only in `full_access` mode. External IM users cannot use `search_content`. For edits, pass the `sha256` from `read_file` as `expected_sha256` to detect changes. `edit_file` requires a unique match by default. Set `replace_all` to `true` and `limit` to `0` to replace every match.
 
-If you stop a task during a Code Mode run, or the run is interrupted, Anda reports its completed and uncertain tool calls when the conversation continues, and waits for your reply before making new tool calls.
+If you stop a task during a Code Mode run, or the run is interrupted, Anda reports its completed and uncertain tool calls when the conversation continues, and waits for your reply before making new tool calls. A run that only read data needs no reply.
 
 With `request_approval`, changes to saved functions and proactive IM sends require confirmation. In `on_risk`, sending to a different conversation or attaching a file also prompts. With `parallel`, each displayed target can be approved or denied independently. This `code_exec` example counts failed runs for job 42.
 
@@ -76,7 +76,7 @@ GLM_API_KEY
 | --- | --- |
 | `addr` | Local gateway address, default `127.0.0.1:8042`. |
 | `sandbox` | When true, shell execution goes through `~/.anda/sandbox`. |
-| `https_proxy` | Proxy used for model and channel requests. |
+| `https_proxy` | Proxy used for model, channel, web page and MCP requests, including MCP sign-in. |
 | `model` | Model providers for the agent and memory brain. |
 | `transcription` | Provider for voice input and audio attachment transcription. |
 | `tts` | Provider for voice playback. |

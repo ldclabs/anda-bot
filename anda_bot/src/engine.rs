@@ -5,7 +5,6 @@ use anda_engine::{
     engine::{Engine, EngineRef},
     extension::{fs, mcp::McpToolProvider, output::ReadOutputTool, shell, skill},
     management::{BaseManagement, Visibility},
-    memory::Conversations,
     model::{Models, reqwest},
     store::Store,
     unix_ms,
@@ -37,6 +36,7 @@ mod bookmark;
 mod browser;
 mod browser_ws;
 mod conversation;
+mod conversation_index;
 mod goal;
 mod idle;
 pub(crate) mod mcp;
@@ -561,7 +561,7 @@ impl Engines {
             .cloned()
             .ok_or("At least one workspace must be provided")?;
         let subagent_conversations =
-            Conversations::connect(db.clone(), "subagent".to_string()).await?;
+            conversation_index::connect_conversations(db.clone(), "subagent".to_string()).await?;
         let resource_store = Arc::new(
             ResourceStore::connect(db.clone())
                 .await?
@@ -698,7 +698,8 @@ impl Engines {
                 cfg.owner,
                 cli_workspaces.clone(),
                 root_secret.into(),
-            );
+            )
+            .with_effects(code_mode::engine_effects(engine_ref.clone(), cfg.owner));
             match mode.verify_platform().await {
                 Ok(()) => Some(mode),
                 Err(err) if cfg.code_mode_enabled == Some(true) => return Err(err),

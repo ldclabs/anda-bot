@@ -140,7 +140,6 @@ dependencies = [
  "anda_cognitive_nexus",
  "anda_core",
  "anda_db",
- "anda_db_tfs",
  "anda_db_utils",
  "anda_engine",
  "anda_engine_server",

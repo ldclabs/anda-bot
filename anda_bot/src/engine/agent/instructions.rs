@@ -193,24 +193,33 @@ impl AndaBot {
         } else {
             None
         };
-        let (self_knowledge, user_profile) = tokio::try_join!(
+        // A Brain that cannot answer now costs the session what it would have
+        // known, not the conversation.
+        let unavailable = |what: &str, error: BoxError| {
+            log::warn!("{what} unavailable for a new session: {error}");
+            serde_json::json!({"unavailable": "Memory could not be read when this session started."})
+        };
+        let (self_knowledge, user_profile) = tokio::join!(
             async {
                 if policy.may_read() {
-                    crate::util::boxed(self.inner.brain.self_knowledge()).await
+                    crate::util::boxed(self.inner.brain.self_knowledge())
+                        .await
+                        .unwrap_or_else(|error| unavailable("self knowledge", error))
                 } else {
-                    Ok(serde_json::json!({}))
+                    serde_json::json!({})
                 }
             },
             async {
-                if policy.may_write() {
+                let profile = if policy.may_write() {
                     crate::util::boxed(self.inner.brain.user_info(user.to_string(), None)).await
                 } else if policy.may_read() {
                     crate::util::boxed(self.inner.brain.user_info_readonly(user.to_string())).await
                 } else {
                     Ok(serde_json::json!({}))
-                }
+                };
+                profile.unwrap_or_else(|error| unavailable("user profile", error))
             }
-        )?;
+        );
         let local_date = format_local_date(now_ms);
         let self_knowledge = serde_json::to_string(&self_knowledge)?;
         let user_profile = serde_json::to_string(&user_profile)?;

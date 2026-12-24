@@ -3,7 +3,6 @@ use anda_db::{
     collection::{Collection, CollectionConfig},
     database::AndaDB,
     error::DBError,
-    index::jieba_tokenizer,
     query::{Filter, RangeQuery},
     schema::Fv,
     unix_ms,
@@ -308,15 +307,14 @@ impl ChannelRuntime {
                     description: "channel messages collection".to_string(),
                 },
                 async |collection| {
-                    // set tokenizer
-                    collection.set_tokenizer(jieba_tokenizer());
-                    // create BTree indexes if not exists
-                    collection.create_btree_index_nx(&["sender"]).await?;
-                    collection.create_btree_index_nx(&["reply_target"]).await?;
+                    // Messages are looked up by channel and id only. Earlier
+                    // releases kept these indexes without ever querying them.
                     collection.create_btree_index_nx(&["channel"]).await?;
-                    collection.create_btree_index_nx(&["conversation"]).await?;
+                    for unused in ["sender", "reply_target", "conversation"] {
+                        collection.remove_btree_index(&[unused]).await?;
+                    }
                     collection
-                        .create_bm25_index_nx(&["content", "attachments", "extra"])
+                        .remove_bm25_index(&["content", "attachments", "extra"])
                         .await?;
 
                     Ok::<(), DBError>(())

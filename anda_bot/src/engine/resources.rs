@@ -14,7 +14,6 @@ use anda_db::{
     query::{Filter, Query, RangeQuery},
     schema::Fv,
 };
-use anda_db_tfs::jieba_tokenizer;
 use ic_auth_types::ByteArrayB64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -212,12 +211,14 @@ impl ResourceStore {
                     description: "Resources collection".to_string(),
                 },
                 async |collection| {
-                    collection.set_tokenizer(jieba_tokenizer());
-                    collection.create_btree_index_nx(&["tags"]).await?;
+                    // Resources are looked up by hash and id only. Earlier
+                    // releases kept these indexes without ever querying them.
                     collection.create_btree_index_nx(&["hash"]).await?;
-                    collection.create_btree_index_nx(&["mime_type"]).await?;
+                    for unused in ["tags", "mime_type"] {
+                        collection.remove_btree_index(&[unused]).await?;
+                    }
                     collection
-                        .create_bm25_index_nx(&["name", "description", "metadata"])
+                        .remove_bm25_index(&["name", "description", "metadata"])
                         .await?;
 
                     Ok::<(), DBError>(())
@@ -1130,6 +1131,46 @@ mod tests {
             .map(|_| ())
             .unwrap_err();
         assert!(err.to_string().contains("permission denied"));
+    }
+
+    #[tokio::test]
+    async fn an_older_store_loses_its_unused_indexes_and_nothing_else() {
+        let object_store = Arc::new(object_store::memory::InMemory::new());
+        let db = crate::test_support::db_on_object_store(object_store.clone(), "indexes").await;
+        let resource = Resource {
+            name: "notes.txt".into(),
+            tags: vec!["text".into()],
+            hash: Some(ByteArrayB64([7; 32])),
+            ..Default::default()
+        };
+        let older = db
+            .open_or_create_collection(
+                Resource::schema().unwrap(),
+                CollectionConfig {
+                    name: "resources".to_string(),
+                    description: "Resources collection".to_string(),
+                },
+                async |collection| {
+                    for field in ["tags", "hash", "mime_type"] {
+                        collection.create_btree_index_nx(&[field]).await?;
+                    }
+                    collection
+                        .create_bm25_index_nx(&["name", "description", "metadata"])
+                        .await
+                },
+            )
+            .await
+            .unwrap();
+        let id = older.add_from(&resource).await.unwrap();
+        db.close().await.unwrap();
+
+        let db = crate::test_support::db_on_object_store(object_store, "indexes").await;
+        let store = ResourceStore::connect(db).await.unwrap();
+        let metadata = store.resources.metadata();
+        assert_eq!(metadata.btree_indexes.keys().collect::<Vec<_>>(), ["hash"]);
+        assert!(metadata.bm25_indexes.is_empty());
+        assert_eq!(store.id_by_hash(resource.hash.as_ref()).await.unwrap(), id);
+        assert_eq!(store.get_resource(id).await.unwrap().tags, resource.tags);
     }
 
     #[tokio::test]

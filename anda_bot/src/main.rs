@@ -292,6 +292,14 @@ async fn run(cli: Cli, command_name: Option<&str>) -> Result<(), BoxError> {
         return Ok(());
     }
 
+    if matches!(command, Some(Commands::Daemon))
+        && let Some(proxy) = &daemon.cfg.https_proxy
+    {
+        // SAFETY: nothing runs yet besides this task; the runtime's other
+        // threads are idle and the logger has not started.
+        unsafe { util::http_client::export_proxy_env(proxy) };
+    }
+
     let log_file_prefix = if matches!(command, Some(Commands::Daemon)) {
         logger::DAEMON_LOG_FILE_PREFIX
     } else {

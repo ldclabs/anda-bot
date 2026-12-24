@@ -296,9 +296,10 @@ impl ConversationsTool {
         name: String,
         default_workspace: String,
     ) -> Result<Self, BoxError> {
-        let conversations = Conversations::connect(db.clone(), name.clone()).await?;
-        // `Conversations::connect` has already registered the collection, so
-        // this returns the very handle it holds rather than a second instance.
+        let conversations =
+            super::conversation_index::connect_conversations(db.clone(), name.clone()).await?;
+        // The collection is registered already, so this returns the very
+        // handle `conversations` holds rather than a second instance.
         let store = db.open_collection(name, async |_| Ok(())).await?;
         Ok(Self {
             events: Arc::new(super::app_protocol::AppEvents::default()),

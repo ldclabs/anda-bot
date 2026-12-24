@@ -18,54 +18,75 @@ pub fn install_default_crypto_provider() {
 }
 
 /// The default local/private exemptions merged with the `NO_PROXY` env var.
-fn no_proxy_with_env() -> Option<reqwest::NoProxy> {
-    let merged = match std::env::var("no_proxy").or_else(|_| std::env::var("NO_PROXY")) {
+fn no_proxy_list() -> String {
+    match std::env::var("no_proxy").or_else(|_| std::env::var("NO_PROXY")) {
         Ok(env) if !env.trim().is_empty() => format!("{NO_PROXY},{env}"),
         _ => NO_PROXY.to_string(),
-    };
-    reqwest::NoProxy::from_string(&merged)
+    }
 }
+
+fn no_proxy_with_env() -> Option<reqwest::NoProxy> {
+    reqwest::NoProxy::from_string(&no_proxy_list())
+}
+
+/// The proxy URL in the first of `names` that is set.
+fn env_proxy(names: [&str; 2]) -> Option<String> {
+    names.iter().find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            // Env proxy values commonly omit the scheme ("127.0.0.1:7890").
+            .map(|v| {
+                if v.contains("://") {
+                    v
+                } else {
+                    format!("http://{v}")
+                }
+            })
+    })
+}
+
+const HTTP_PROXY_VARS: [&str; 2] = ["http_proxy", "HTTP_PROXY"];
+const HTTPS_PROXY_VARS: [&str; 2] = ["https_proxy", "HTTPS_PROXY"];
+const ALL_PROXY_VARS: [&str; 2] = ["all_proxy", "ALL_PROXY"];
 
 /// Proxies from the standard environment variables, each exempting local and
 /// private network addresses. reqwest's built-in env-proxy support only
 /// honors `$NO_PROXY`, which routes loopback traffic (daemon gateway, brain,
 /// test mocks) through the proxy on machines where that variable is unset.
 fn env_proxies() -> Vec<Proxy> {
-    fn env_var(names: [&str; 2]) -> Option<String> {
-        names.iter().find_map(|name| {
-            std::env::var(name)
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                // Env proxy values commonly omit the scheme ("127.0.0.1:7890").
-                .map(|v| {
-                    if v.contains("://") {
-                        v
-                    } else {
-                        format!("http://{v}")
-                    }
-                })
-        })
-    }
-
     let no_proxy = no_proxy_with_env();
-    let mut proxies = Vec::new();
-    if let Some(url) = env_var(["http_proxy", "HTTP_PROXY"])
-        && let Ok(proxy) = Proxy::http(&url)
-    {
-        proxies.push(proxy.no_proxy(no_proxy.clone()));
+    [
+        env_proxy(HTTP_PROXY_VARS).and_then(|url| Proxy::http(url).ok()),
+        env_proxy(HTTPS_PROXY_VARS).and_then(|url| Proxy::https(url).ok()),
+        env_proxy(ALL_PROXY_VARS).and_then(|url| Proxy::all(url).ok()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|proxy| proxy.no_proxy(no_proxy.clone()))
+    .collect()
+}
+
+/// Puts the configured proxy, with the local exemptions, into the standard
+/// environment variables. Dependencies that build their own HTTP clients (MCP
+/// servers and their OAuth) know the proxy only from there.
+///
+/// # Safety
+///
+/// As [`std::env::set_var`]: no other thread may read the environment.
+pub unsafe fn export_proxy_env(proxy: &str) {
+    let no_proxy = no_proxy_list();
+    let proxies = [HTTP_PROXY_VARS, HTTPS_PROXY_VARS, ALL_PROXY_VARS].concat();
+    // SAFETY: the caller upholds it.
+    unsafe {
+        for name in proxies {
+            std::env::set_var(name, proxy);
+        }
+        for name in ["no_proxy", "NO_PROXY"] {
+            std::env::set_var(name, &no_proxy);
+        }
     }
-    if let Some(url) = env_var(["https_proxy", "HTTPS_PROXY"])
-        && let Ok(proxy) = Proxy::https(&url)
-    {
-        proxies.push(proxy.no_proxy(no_proxy.clone()));
-    }
-    if let Some(url) = env_var(["all_proxy", "ALL_PROXY"])
-        && let Ok(proxy) = Proxy::all(&url)
-    {
-        proxies.push(proxy.no_proxy(no_proxy));
-    }
-    proxies
 }
 
 /// Drop-in replacement for `reqwest::Client::new()` that keeps proxy env vars
@@ -188,18 +209,27 @@ impl PublicUrlPolicy {
         }
         ip_is_public(ip)
     }
+
+    /// The environment's proxy for `url`, exemptions aside.
+    fn proxy(self, url: &reqwest::Url) -> Option<String> {
+        #[cfg(test)]
+        if self == Self::AllowPrivateForTests {
+            return None;
+        }
+        let names = match url.scheme() {
+            "http" => HTTP_PROXY_VARS,
+            _ => HTTPS_PROXY_VARS,
+        };
+        env_proxy(names).or_else(|| env_proxy(ALL_PROXY_VARS))
+    }
 }
 
-/// Resolve and validate a model-controlled HTTP target. For a domain name it
-/// returns the name with its validated addresses, which are then installed as
-/// reqwest DNS overrides: the actual connection is bound to the exact
-/// addresses checked here instead of resolving the name a second time (which
-/// would permit DNS rebinding). An IP-literal host needs no pin and yields
-/// `None` once it passes.
-async fn resolve_public_http_target(
+/// The host and port of a model-controlled HTTP target. An IP-literal host is
+/// checked here and yields `None`: there is nothing left to resolve.
+fn public_http_host(
     url: &reqwest::Url,
     policy: PublicUrlPolicy,
-) -> Result<Option<(String, Vec<SocketAddr>)>, BoxError> {
+) -> Result<Option<(&str, u16)>, BoxError> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("unsupported public URL scheme: {}", url.scheme()).into());
     }
@@ -219,7 +249,22 @@ async fn resolve_public_http_target(
         }
         return Ok(None);
     }
+    Ok(Some((host, port)))
+}
 
+/// Resolve and validate a model-controlled HTTP target. For a domain name it
+/// returns the name with its validated addresses, which are then installed as
+/// reqwest DNS overrides: the actual connection is bound to the exact
+/// addresses checked here instead of resolving the name a second time (which
+/// would permit DNS rebinding). An IP-literal host needs no pin and yields
+/// `None` once it passes.
+async fn resolve_public_http_target(
+    url: &reqwest::Url,
+    policy: PublicUrlPolicy,
+) -> Result<Option<(String, Vec<SocketAddr>)>, BoxError> {
+    let Some((host, port)) = public_http_host(url, policy)? else {
+        return Ok(None);
+    };
     let mut resolved = Vec::new();
     for addr in tokio::net::lookup_host((host, port)).await? {
         // Every resolved address must be public: a rebinding name that mixes
@@ -239,36 +284,80 @@ async fn resolve_public_http_target(
 
 const MAX_PUBLIC_URL_REDIRECTS: usize = 5;
 
-fn pinned_public_http_client(
-    pin: Option<(String, Vec<SocketAddr>)>,
-) -> Result<reqwest::Client, BoxError> {
+/// Whether a proxy tool made up the address: it answers every name from the
+/// benchmarking range and resolves the real one itself.
+fn is_fake_ip(ip: std::net::IpAddr) -> bool {
+    matches!(ip.to_canonical(), std::net::IpAddr::V4(ip)
+        if ip.octets()[0] == 198 && (18..20).contains(&ip.octets()[1]))
+}
+
+/// Validates a target the proxy resolves and connects to. The proxy often runs
+/// on this machine, so names for the local network are refused, and so is a
+/// name that local DNS maps to an internal address. The proxy resolves the
+/// name again, so unlike a pinned connection this cannot rule out rebinding.
+async fn check_proxied_http_target(
+    url: &reqwest::Url,
+    policy: PublicUrlPolicy,
+) -> Result<(), BoxError> {
+    let Some((host, port)) = public_http_host(url, policy)? else {
+        return Ok(());
+    };
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    let local = !name.contains('.')
+        || [".localhost", ".local", ".internal", ".lan", ".home.arpa"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix));
+    // A network that only reaches out through its proxy may resolve nothing.
+    let addresses: Vec<_> = match tokio::net::lookup_host((host, port)).await {
+        Ok(addresses) => addresses.map(|address| address.ip()).collect(),
+        Err(_) => Vec::new(),
+    };
+    let internal = !addresses.iter().copied().any(is_fake_ip)
+        && addresses.iter().any(|ip| !policy.permits(*ip));
+    if local || internal {
+        return Err(format!("URL {url} points at a private or internal address").into());
+    }
+    Ok(())
+}
+
+fn public_http_client() -> reqwest::ClientBuilder {
     install_default_crypto_provider();
-    // Model-controlled fetches intentionally bypass proxies: a proxy resolves
-    // the target in its own network, which would break the guarantee that the
-    // connection uses the addresses validated above. reqwest sends no
-    // User-Agent by default, and some public hosts reject such requests.
-    let mut builder = reqwest::Client::builder()
+    // reqwest sends no User-Agent by default, and some public hosts reject
+    // such requests.
+    reqwest::Client::builder()
         .no_proxy()
         .user_agent(anda_engine::APP_USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(300));
-    if let Some((domain, addresses)) = pin {
+        .timeout(Duration::from_secs(300))
+}
+
+/// A client for one validated hop. Without a proxy the connection is pinned to
+/// the addresses that passed. With one, every target goes through it: the
+/// usual exemptions would connect to unchecked addresses from here.
+async fn public_http_client_for(
+    url: &reqwest::Url,
+    policy: PublicUrlPolicy,
+    proxy: Option<String>,
+) -> Result<reqwest::Client, BoxError> {
+    let mut builder = public_http_client();
+    if let Some(proxy) = proxy {
+        check_proxied_http_target(url, policy).await?;
+        builder = builder.proxy(Proxy::all(proxy)?);
+    } else if let Some((domain, addresses)) = resolve_public_http_target(url, policy).await? {
         builder = builder.resolve_to_addrs(&domain, &addresses);
     }
     Ok(builder.build()?)
 }
 
-/// Fetches a model-controlled URL while rejecting private/internal targets.
-/// Redirects are followed manually so every hop is validated before any
-/// request is sent, and DNS overrides pin each connection to the addresses
-/// that passed validation.
+/// Fetches a model-controlled URL while rejecting private/internal targets,
+/// through the proxy in the environment when there is one. Redirects are
+/// followed manually so every hop is validated before any request is sent.
 pub async fn fetch_public_url(
     mut url: reqwest::Url,
     policy: PublicUrlPolicy,
 ) -> Result<reqwest::Response, BoxError> {
     for redirect_count in 0..=MAX_PUBLIC_URL_REDIRECTS {
-        let pin = resolve_public_http_target(&url, policy).await?;
-        let client = pinned_public_http_client(pin)?;
+        let client = public_http_client_for(&url, policy, policy.proxy(&url)).await?;
         let response = client.get(url.clone()).send().await?;
         if !matches!(
             response.status(),
@@ -490,6 +579,38 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("redirect scheme"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn proxied_public_fetch_leaves_resolution_to_the_proxy_and_refuses_local_names() {
+        // The proxy sees the absolute URL and answers for the target.
+        let proxy =
+            crate::test_support::spawn_http_mock(axum::Router::new().fallback(
+                |request: axum::extract::Request| async move { request.uri().to_string() },
+            ))
+            .await;
+        let url: reqwest::Url = "http://files.example.com/a.txt".parse().unwrap();
+        let client = public_http_client_for(&url, PublicUrlPolicy::PublicOnly, Some(proxy.clone()))
+            .await
+            .unwrap();
+        let body = client.get(url.clone()).send().await.unwrap();
+        assert_eq!(body.text().await.unwrap(), url.to_string());
+
+        for url in [
+            "http://127.0.0.1/",
+            "http://198.18.0.7/",
+            "http://localhost/",
+            "http://app.localhost./",
+            "http://printer.local/",
+            "http://intranet/",
+        ] {
+            let url: reqwest::Url = url.parse().unwrap();
+            let client =
+                public_http_client_for(&url, PublicUrlPolicy::PublicOnly, Some(proxy.clone()));
+            assert!(client.await.is_err(), "{url}");
+        }
+        assert!(is_fake_ip("198.19.255.1".parse().unwrap()));
+        assert!(!is_fake_ip("198.20.0.1".parse().unwrap()));
     }
 
     #[test]

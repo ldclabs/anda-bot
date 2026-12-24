@@ -46,6 +46,11 @@ const DAEMON_LOCK_FILE: &str = "anda-daemon.lock";
 /// How often the bot database is flushed, the Brain's schedule for its spaces.
 const BOT_DB_FLUSH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
+/// Object bytes one database may keep in memory. Conversations can take
+/// megabytes each, so an entry count alone bounds nothing. AndaDB stores its
+/// storage settings when it creates a database, so an older one keeps its own.
+pub(crate) const DB_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
 pub struct Daemon {
     pub home: PathBuf,
     pub cfg: Config,
@@ -110,7 +115,7 @@ impl Daemon {
             description: "Anda Brain database".to_string(),
             storage: StorageConfig {
                 cache_max_capacity: 100000,
-                cache_max_bytes: None,
+                cache_max_bytes: Some(DB_CACHE_MAX_BYTES),
                 compress_level: 3,
                 object_chunk_size: 256 * 1024,
                 bucket_overload_size: 1024 * 1024,
@@ -776,6 +781,7 @@ mod tests {
         assert_eq!(config.name, "bot_db");
         assert_eq!(config.description, "Anda Brain database");
         assert_eq!(config.storage.cache_max_capacity, 100000);
+        assert_eq!(config.storage.cache_max_bytes, Some(256 * 1024 * 1024));
         assert_eq!(config.storage.compress_level, 3);
         assert_eq!(config.storage.object_chunk_size, 256 * 1024);
         assert_eq!(config.storage.bucket_overload_size, 1024 * 1024);

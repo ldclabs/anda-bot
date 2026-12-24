@@ -1,5 +1,5 @@
 use super::{
-    CodeMode, Failure, route,
+    CodeMode, Failure, ToolEffects, route,
     worker::{ARG, FRAME_LIMIT, SOURCE_LIMIT},
 };
 use crate::{
@@ -10,8 +10,8 @@ use crate::{
     },
 };
 use anda_core::{
-    BoxError, ContentPart, Message, Principal, RequestMeta, Resource, StateFeatures, ToolOutput,
-    Usage,
+    BoxError, ContentPart, Message, Principal, RequestMeta, Resource, StateFeatures, ToolEffect,
+    ToolOutput, Usage,
 };
 use anda_engine::{
     context::{BaseCtx, CallableDispatch},
@@ -42,6 +42,9 @@ struct Receipt {
     argument_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target: Option<String>,
+    /// The tool declares that this call changes nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    read_only: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Record {
@@ -57,8 +60,8 @@ impl Record {
     fn reconcile(&mut self) {
         for call in &mut self.calls {
             match call.status.as_str() {
-                "dispatching" => call.status = "outcome_unknown".into(),
-                "prepared" => call.status = "cancelled".into(),
+                "dispatching" if !call.read_only => call.status = "outcome_unknown".into(),
+                "dispatching" | "prepared" => call.status = "cancelled".into(),
                 _ => {}
             }
         }
@@ -83,12 +86,12 @@ impl Record {
             .collect();
         json!({"run_id":self.run_id,"counts":counts,"receipts":receipts,"omitted":omitted})
     }
-    /// After [`Self::reconcile`], calls that never ran, were refused or
-    /// failed leave nothing for the user to check.
+    /// After [`Self::reconcile`], calls that only read, never ran, were
+    /// refused or failed leave nothing for the user to check.
     fn needs_reconciling(&self) -> bool {
         self.calls
             .iter()
-            .any(|c| matches!(c.status.as_str(), "completed" | "outcome_unknown"))
+            .any(|c| !c.read_only && matches!(c.status.as_str(), "completed" | "outcome_unknown"))
     }
 }
 
@@ -146,7 +149,11 @@ impl Journal {
         }
         Ok(())
     }
-    async fn start_batch(&self, calls: &[(String, Value)]) -> Result<Vec<u32>, Failure> {
+    async fn start_batch(
+        &self,
+        calls: &[(String, Value)],
+        effects: &ToolEffects,
+    ) -> Result<Vec<u32>, Failure> {
         let mut state = self.record.lock().await;
         if state.record.calls.len() + calls.len() > 128 {
             return Err(Failure::new("resource_limit", "128 child calls per script"));
@@ -175,18 +182,25 @@ impl Journal {
                 status: "prepared".into(),
                 argument_digest,
                 target,
+                read_only: effects(name, args) == ToolEffect::ReadOnly,
             });
             ids.push(id);
         }
         // `prepared` calls have not been dispatched yet; atomic rename keeps
         // them visible to stop/recovery without stalling on fsync per call.
-        self.persist(&mut state, false).await?;
+        if state.record.calls.iter().any(|call| !call.read_only) {
+            self.persist(&mut state, false).await?;
+        }
         Ok(ids)
     }
     async fn status(&self, id: u32, status: &str) -> Result<(), Failure> {
         let mut state = self.record.lock().await;
         if let Some(call) = state.record.calls.get_mut(id.saturating_sub(1) as usize) {
             call.status = status.into();
+            // A call that changes nothing needs no durable receipt.
+            if call.read_only {
+                return Ok(());
+            }
         }
         self.persist(&mut state, status == "dispatching").await
     }
@@ -251,6 +265,7 @@ struct WorkerRun {
     lanes: Arc<tokio::sync::Semaphore>,
     pipes: Arc<Mutex<Pipes>>,
     journal: Arc<Journal>,
+    effects: ToolEffects,
     accounting: Arc<Mutex<Accounting>>,
 }
 #[derive(Clone)]
@@ -429,6 +444,7 @@ impl CodeMode {
             lanes,
             pipes: Arc::new(Mutex::new(pipes)),
             journal,
+            effects: self.effects.clone(),
             accounting: Default::default(),
         };
         // The conversation's own run counts as running until it returns, so a
@@ -904,7 +920,7 @@ impl WorkerRun {
                             "every call needs a tool name and a named argument object",
                         ));
                     }
-                    let ids = self.journal.start_batch(&calls).await?;
+                    let ids = self.journal.start_batch(&calls, &self.effects).await?;
                     for ((name, args), id) in calls.into_iter().zip(ids) {
                         let site = CallSite {
                             run: self.clone(),

@@ -142,7 +142,11 @@ impl Fixture {
             owner,
             CliWorkspaceGrants::new(owner),
             [1; 48],
-        );
+        )
+        .with_effects(Arc::new(|name, _| match name {
+            "read_file" | "search_content" => ToolEffect::ReadOnly,
+            _ => ToolEffect::Undeclared,
+        }));
         let model = Arc::new(FixtureModel(Default::default()));
         let calls = Arc::new(AtomicUsize::new(0));
         let mut builder = EngineBuilder::new()
@@ -744,6 +748,39 @@ async fn code_mode_stop_reports_the_calls_of_a_dropped_run() {
     assert!(std::fs::read_dir(&runs).unwrap().next().is_some());
     done.acknowledge(&[], true).await;
     assert!(std::fs::read_dir(&runs).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn code_mode_read_only_calls_leave_no_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    tokio::fs::write(dir.path().join("sample.txt"), "old\n")
+        .await
+        .unwrap();
+    let bot = Fixture::open(dir.path()).await;
+    let mut meta = bot.ctx.meta().clone();
+    meta.extra.insert(keys::CONVERSATION.into(), json!(42));
+    bot.ctx
+        .base
+        .set_state(super::super::SessionRequestMeta::new(meta));
+    let done = FinishedRuns::new(&bot.ctx.base.agent);
+    bot.ctx.base.set_state(done.clone());
+    let runs = bot.mode.home.join("runs/42");
+
+    let read = "tools.read_file(path='sample.txt')\n";
+    let output = bot
+        .call(EXEC, json!({"code":format!("{read}return 1")}), None)
+        .await;
+    assert_eq!(output.output["result"]["value"], 1, "{output:?}");
+    assert!(!runs.exists());
+    // A stop that discards the result has nothing to ask the user about.
+    assert!(done.report_interrupted(&[]).await.is_none());
+
+    // One call that may change something keeps the receipts of its run.
+    let code = format!("{read}tools.list_cron_runs(job_id=42, limit=20, cursor=None)\nreturn 1");
+    bot.call(EXEC, json!({"code":code}), None).await;
+    let note = done.report_interrupted(&[]).await.unwrap();
+    assert!(note.contains("list_cron_runs"), "{note}");
+    done.acknowledge(&[], true).await;
 }
 
 #[tokio::test]
