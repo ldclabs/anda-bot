@@ -598,16 +598,28 @@ fn code_mode_platform_denies_native_host_io() {
 
 #[test]
 fn code_mode_worker_refuses_allocations_above_budget() {
-    let worker = start(
-        json!({"op":"exec","source":"buffer = bytearray(320 * 1024 * 1024)\nreturn len(buffer)"}),
-    );
-    let output = worker.child.wait_with_output().unwrap();
-    if output.status.success() {
-        assert!(output.stdout.len() >= 5);
-        let response: Value = serde_json::from_slice(&output.stdout[5..]).unwrap();
-        assert_eq!(
-            response["op"], "failed",
-            "worker exceeded its memory budget: {response}"
-        );
+    for source in [
+        "buffer = bytearray(320 * 1024 * 1024)\nreturn len(buffer)",
+        "rows = []\nwhile True:\n    rows.append([0] * 10000)",
+    ] {
+        let worker = start(json!({"op":"exec","source":source}));
+        let output = worker.child.wait_with_output().unwrap();
+        if output.status.success() {
+            assert!(output.stdout.len() >= 5);
+            let response: Value = serde_json::from_slice(&output.stdout[5..]).unwrap();
+            assert_eq!(
+                response["op"], "failed",
+                "worker exceeded its memory budget: {response}"
+            );
+        } else {
+            // The host tells a script that ran out of memory by this signal.
+            #[cfg(unix)]
+            assert_eq!(
+                std::os::unix::process::ExitStatusExt::signal(&output.status),
+                Some(libc::SIGABRT),
+                "{:?}",
+                output.status
+            );
+        }
     }
 }

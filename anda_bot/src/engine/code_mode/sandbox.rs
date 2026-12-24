@@ -220,6 +220,25 @@ fn platform() -> Result<(), BoxError> {
         filter.push(equal(call as u32));
         filter.push(stmt(0x06, SECCOMP_RET_ALLOW));
     }
+    // `abort` signals its own thread. Denied that, it ends in a crash
+    // instruction whose signal no longer tells the host that memory ran out.
+    // The first argument is the process for tgkill and the thread for tkill,
+    // and both are this ID: the worker only has its main thread.
+    let own_id = std::process::id();
+    for call in [SYS_tgkill, SYS_tkill] {
+        filter.extend([
+            sock_filter {
+                code: 0x15,
+                jt: 0,
+                jf: 4,
+                k: call as u32,
+            },
+            stmt(0x20, 16),
+            equal(own_id),
+            stmt(0x06, SECCOMP_RET_ALLOW),
+            stmt(0x06, SECCOMP_RET_ERRNO | EPERM as u32),
+        ]);
+    }
     filter.push(stmt(0x06, SECCOMP_RET_ERRNO | EPERM as u32));
     let prog = sock_fprog {
         len: filter.len() as u16,
