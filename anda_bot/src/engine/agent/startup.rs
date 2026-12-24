@@ -150,14 +150,16 @@ impl AndaBot {
         if live.is_some() || !should_auto_resume_conversation(&conversation.status) {
             return Ok(());
         }
+        let now_ms = unix_ms();
         conversation.append_messages(vec![system_user_message(
             system_runtime_prompt(
                 "task interrupted",
                 "Anda restarted before the current task finished, so it stopped here. The conversation is idle and ready for the next message.",
             ),
-            unix_ms(),
+            now_ms,
         )]);
         conversation.status = ConversationStatus::Idle;
+        conversation.updated_at = now_ms;
         self.persist_conversation_state(&conversation).await
     }
 
@@ -219,7 +221,11 @@ impl AndaBot {
         #[cfg(not(feature = "code-mode"))]
         let has_recovery = false;
         if chat_history.is_empty() && !has_recovery {
-            return Ok(());
+            // A restart during attachment preparation can leave the source
+            // bound to a Submitted conversation with no prompt to replay.
+            return self
+                .settle_interrupted_conversation(conversation._id, &candidate.source_key)
+                .await;
         }
         self.ensure_plan_owner(&conversation.user, &meta)?;
 

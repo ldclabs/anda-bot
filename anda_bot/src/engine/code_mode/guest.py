@@ -129,8 +129,9 @@ class Tools:
         return call
 
 
-def _call_batch(calls, batch):
-    items = _exchange({"op": "calls", "batch": batch, "calls": [(name, plain(args)) for name, args in calls]})
+def _call_batch(calls, batch, for_append=False):
+    items = _exchange({"op": "calls", "batch": batch, "for_append": for_append,
+                       "calls": [(name, plain(args)) for name, args in calls]})
     results = []
     for item in items:
         if "error" in item:
@@ -206,9 +207,9 @@ class JsonModule:
         fp.write(self.dumps(obj, **options))
 
 
-def _file_tool(name, args):
+def _file_tool(name, args, for_append=False):
     """Call a file tool; its refusals and failures become the errors open() raises."""
-    item = _call_batch([(name, args)], False)[0]
+    item = _call_batch([(name, args)], False, for_append)[0]
     if not isinstance(item, ToolError):
         return item
     if "not found:" in item.message:
@@ -218,43 +219,60 @@ def _file_tool(name, args):
     raise OSError(item.message) from None
 
 
-def _read_file(path, exact):
-    """The file's text, or its bytes if `exact`. read_file returns it in pages of whole lines."""
+def _read_file(path, exact, for_append=False):
+    """Return the content and its detected encoding so append can preserve it."""
+    def read(start, limit=0):
+        return _file_tool("read_file", {"path": path, "start_line": start, "limit": limit}, for_append)
+
     pages, start, first = [], 1, None
     while start:
-        page = _file_tool("read_file", {"path": path, "start_line": start, "limit": 0})
+        try:
+            page = read(start)
+        except FileNotFoundError:
+            if for_append and first is None:
+                return (b"" if exact else ""), "utf8"
+            raise
         first = first or page
         text = page["content"]
+        if page.get("sha256") != first.get("sha256"):
+            raise OSError(f"{path} changed while it was being read")
         if page["encoding"] == "base64":
             if not exact:
                 raise ValueError(f"{path} is not text; open it with mode 'rb'")
             if page.get("truncated"):
                 raise OSError(f"{path} is too large to read as binary here; use the shell tool")
-            return _b64decode(text)
-        if page.get("sha256") != first.get("sha256"):
-            raise OSError(f"{path} changed while it was being read")
-        # A page of one line, or a truncated final page, may hold only the beginning of a line.
+            return _b64decode(text), "base64"
+        # The first page is a byte prefix. Even with a cursor it can end
+        # mid-line, e.g. after an empty first line and a very long second.
         if page.get("truncated") and (
-            page["start_line"] == page["end_line"] or not page.get("next_start_line")
+            (page is first and not text.endswith("\n"))
+            or (page is not first and page.get("start_line") == page.get("end_line"))
         ):
             line_no = page.get("end_line") or start
-            line = _file_tool("read_file", {"path": path, "start_line": line_no, "limit": 1})
+            line = read(line_no, 1)
             if line.get("truncated"):
                 raise OSError(f"{path}: line {line_no} is too long to read here; use the shell tool")
+            text = text[:text.rfind("\n") + 1] + line["content"]
         start = page.get("next_start_line")
-        if page is first and start:
-            text = text.removesuffix("\n")
         pages.append(text)
-    text = "\n".join(pages)
-    # Later pages do not tell whether the last line ends with a newline.
-    if len(pages) > 1 and len(text.encode()) != first["size"]:
-        text += "\n"
-    if not exact:
-        return text
+    text = pages[0]
+    if not exact and not first.get("truncated"):
+        return text, first["encoding"]
+    if len(pages) > 1:
+        # Only the first page retains line endings. Later pages join lines
+        # with LF and omit the final terminator. A byte count alone cannot
+        # distinguish a missing CR from a missing final LF.
+        newline = "\r\n" if text.endswith("\r\n") else "\n"
+        text = text.removesuffix(newline) + newline + "\n".join(pages[1:]).replace("\n", newline)
     data = text.encode()
-    if len(data) != first["size"]:
-        raise OSError(f"{path} is not plain UTF-8 text, so its exact bytes are unavailable here; use the shell tool")
-    return data
+    if first.get("truncated") and len(data) < first["size"]:
+        newline = "\r\n" if first["size"] - len(data) == 2 else "\n"
+        text += newline
+        data += newline.encode()
+    if (first["encoding"] != "utf8" or len(data) != first["size"]
+            or (first.get("sha256") and _sha256(data) != first["sha256"])):
+        raise OSError(f"{path}: cannot reconstruct the file from its pages; use the shell tool")
+    return (data if exact else text), first["encoding"]
 
 
 _unsaved = []
@@ -262,6 +280,16 @@ _unsaved = []
 
 class _Output:
     """Saves the whole file with write_file when it is closed."""
+
+    def write(self, data):
+        if self._append:
+            self.seek(0, 2)
+        return super().write(data)
+
+    def writelines(self, lines):
+        if self._append:
+            self.seek(0, 2)
+        return super().writelines(lines)
 
     def close(self):
         if not self.closed:
@@ -292,7 +320,7 @@ def open_file(file, mode="r", buffering=-1, encoding=None, errors=None, newline=
     """Python's open() over read_file, which detects the encoding, and write_file."""
     kind, path = mode.replace("t", ""), str(file)
     if kind in ("r", "rb"):
-        data = _read_file(path, kind == "rb")
+        data, _ = _read_file(path, kind == "rb")
         if kind == "r" and newline is None:
             data = data.replace("\r\n", "\n").replace("\r", "\n")
         return _io.BytesIO(data) if kind == "rb" else _io.StringIO(data)
@@ -301,12 +329,11 @@ def open_file(file, mode="r", buffering=-1, encoding=None, errors=None, newline=
     binary = kind[-1] == "b"
     data = b"" if binary else ""
     if kind[0] == "a":
-        try:
-            data = _read_file(path, binary)
-        except FileNotFoundError:
-            pass
+        data, detected = _read_file(path, binary, for_append=True)
+        encoding = encoding or detected
     stream = _BytesOutput() if binary else _TextOutput()
     stream.name, stream._encoding = path, encoding or "utf8"
+    stream._append = kind[0] == "a"
     stream.write(data)
     return stream
 

@@ -23,6 +23,8 @@ Les scripts peuvent importer `json`, `re`, `math`, `datetime`, `collections`, `f
 
 `open()` et `pathlib.Path` lisent et écrivent les fichiers texte et binaires via `read_file` et `write_file`, avec les mêmes règles d’accès. Le fichier est lu en entier et enregistré à sa fermeture. Le répertoire de projet d’une conversation est accessible en lecture seule. Chaque partie de 256 Kio au plus compte pour un appel. Pour une ligne de texte de plus de 256 Kio ou un fichier binaire de plus de 192 Kio, utilisez le shell.
 
+Les modes d’ajout (`a` et `ab`) utilisent l’espace de travail accessible en écriture, même si le projet de la conversation contient un fichier du même nom. Si Code Mode ne peut pas reconstituer le fichier à l’identique à partir des pages, il s’arrête avant l’écriture. Dans ce cas, utilisez le shell.
+
 Un script dispose de 5 secondes de temps processeur, de 256 Mio de mémoire et de 128 appels d’outils, et renvoie au plus 32 Kio de JSON. Au-delà, l’erreur indique la taille du résultat et son début. Un script qui échoue renvoie aussi ce qu’il a affiché. Dans un lot `parallel`, seul le résultat trop volumineux échoue.
 
 Recherchez les outils en dehors du script. Utilisez `tools_select` pour obtenir en une fois les schémas de plusieurs outils connus, puis appelez-les en Python avec `tools[name](**kwargs)`. En cas d’échec, l’appel lève une exception `ToolError`. Consultez `error.data` pour trouver un conseil ou un résultat partiel. Si l’application d’un correctif à plusieurs fichiers échoue en cours d’écriture, examinez chaque entrée de `error.data["changes"]` et vérifiez les fichiers concernés avant de réessayer.

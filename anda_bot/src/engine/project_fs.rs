@@ -156,7 +156,13 @@ impl<T: RootedFsTool> Tool<BaseCtx> for ProjectFsTool<T> {
         if T::READS_MULTIPLE_FILES && scope.external_user {
             return Err("External users cannot search workspace file contents".into());
         }
-        let in_script = called_by_script(&ctx);
+        #[cfg(feature = "code-mode")]
+        let (in_script, read_for_append) = ctx
+            .get_state::<super::code_mode::CallSite>()
+            .filter(|site| site.is_direct(&ctx))
+            .map_or((false, false), |site| (true, site.read_for_append));
+        #[cfg(not(feature = "code-mode"))]
+        let (in_script, read_for_append) = (false, false);
         let tool = if in_script {
             &self.script_tool
         } else {
@@ -185,6 +191,11 @@ impl<T: RootedFsTool> Tool<BaseCtx> for ProjectFsTool<T> {
             }
             ApprovalMode::FullAccess => {}
         }
+        // Append rewrites the file through write_file. Reading from the
+        // project first could replace a different workspace file of the same name.
+        if read_for_append {
+            return tool.call(ctx, args, resources).await;
+        }
         // An absolute path counts as inside a root only when it is spelled
         // under that root, so also root the project as the request names it
         // (through a symlink, say): the model sees and uses that spelling.
@@ -197,20 +208,6 @@ impl<T: RootedFsTool> Tool<BaseCtx> for ProjectFsTool<T> {
         let tool = T::with_roots(roots);
         let tool = if in_script { tool.for_script() } else { tool };
         tool.call(ctx, args, resources).await
-    }
-}
-
-/// Whether a Python script makes this call.
-fn called_by_script(ctx: &BaseCtx) -> bool {
-    #[cfg(feature = "code-mode")]
-    {
-        ctx.get_state::<super::code_mode::CallSite>()
-            .is_some_and(|site| site.is_direct(ctx))
-    }
-    #[cfg(not(feature = "code-mode"))]
-    {
-        let _ = ctx;
-        false
     }
 }
 

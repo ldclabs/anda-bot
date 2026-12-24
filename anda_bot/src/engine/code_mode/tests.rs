@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine::MemoryPolicy;
+use crate::engine::{MemoryPolicy, project_fs::ProjectFsTool};
 use anda_core::{AgentContext, AgentOutput, BoxPinFut, CompletionRequest, ToolCall};
 use anda_engine::{
     engine::EngineBuilder,
@@ -151,7 +151,10 @@ impl Fixture {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut builder = EngineBuilder::new()
             .with_model(Model::new(model.clone()))
-            .register_tool(Arc::new(ReadFileTool::new(home.into())))
+            .register_tool(Arc::new(ProjectFsTool::<ReadFileTool>::new(
+                vec![home.into()],
+                mode.grants.clone(),
+            )))
             .unwrap()
             .register_tool(Arc::new(SearchContentTool::new(home.into())))
             .unwrap()
@@ -1099,7 +1102,7 @@ async fn code_mode_names_the_limit_that_ended_a_worker() {
 #[tokio::test]
 async fn code_mode_scripts_read_and_write_workspace_files() {
     let dir = tempfile::tempdir().unwrap();
-    let lines: String = (0..20_000).map(|n| format!("line {n}\n")).collect();
+    let lines: String = (0..30_000).map(|n| format!("line {n}\n")).collect();
     tokio::fs::write(dir.path().join("log.txt"), &lines)
         .await
         .unwrap();
@@ -1118,14 +1121,85 @@ return [len(lines), lines[-1], len(open('odd.txt').read()), refused]
     let output = bot.call(EXEC, json!({"code":code}), None).await;
     let odd: String = lines.split_inclusive('\n').skip(1).step_by(2).collect();
     let value = &output.output["result"]["value"];
-    assert_eq!(value[0], 20_000, "{output:?}");
-    assert_eq!(value[1], "line 19999\n");
+    assert_eq!(value[0], 30_000, "{output:?}");
+    assert_eq!(value[1], "line 29999\n");
     assert_eq!(value[2], odd.len());
     assert!(value[3].is_string());
     let written = tokio::fs::read_to_string(dir.path().join("odd.txt"))
         .await
         .unwrap();
     assert_eq!(written, odd);
-    // A 218 KB file takes several 64 KiB pages.
-    assert!(output.tools_usage["read_file"].requests > 3, "{output:?}");
+    // At least two pages for log.txt and one for odd.txt. The rejected
+    // outside read does not count as a successful request.
+    assert!(output.tools_usage["read_file"].requests >= 3, "{output:?}");
+}
+
+#[tokio::test]
+async fn code_mode_appends_to_the_workspace_even_when_a_project_file_shadows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let bot = Fixture::open(dir.path()).await;
+    let project = bot.mode.grants.register(project.path()).await.unwrap();
+    let mut meta = bot.ctx.meta().clone();
+    meta.extra.insert(
+        keys::SOURCE.into(),
+        json!(format!("cli:{}", project.display())),
+    );
+    meta.extra.insert(keys::WORKSPACE.into(), json!(project));
+    bot.ctx
+        .base
+        .set_state(crate::engine::SessionRequestMeta::new(meta));
+    let file = dir.path().join("log.txt");
+    tokio::fs::write(&file, "workspace").await.unwrap();
+    let other = project.join("log.txt");
+    tokio::fs::write(&other, "project").await.unwrap();
+    let code = "with open('log.txt', 'a') as f:\n    f.write('!')\nreturn open('log.txt').read()";
+    let output = bot.call(EXEC, json!({"code":code}), None).await;
+    assert_eq!(output.output["result"]["value"], "project", "{output:?}");
+    assert_eq!(tokio::fs::read_to_string(file).await.unwrap(), "workspace!");
+    assert_eq!(tokio::fs::read_to_string(other).await.unwrap(), "project");
+}
+
+#[tokio::test]
+async fn code_mode_preserves_paged_files_when_reading_bytes_and_appending() {
+    let dir = tempfile::tempdir().unwrap();
+    let bot = Fixture::open(dir.path()).await;
+    let path = dir.path().join("log.txt");
+    let code = r#"
+from pathlib import Path
+original = Path('log.txt').read_bytes()
+with open('log.txt', 'a') as log:
+    log.seek(0)
+    log.write('!')
+return list(original[-10:])
+"#;
+    for ending in ["", "\r\n"] {
+        let original = format!("{}last{ending}", "a row\r\n".repeat(40_000));
+        tokio::fs::write(&path, &original).await.unwrap();
+        let output = bot.call(EXEC, json!({"code":code}), None).await;
+        assert_eq!(
+            output.output["result"]["value"],
+            json!(&original.as_bytes()[original.len() - 10..]),
+            "{output:?}"
+        );
+        assert!(tokio::fs::read(&path).await.unwrap() == format!("{original}!").as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn code_mode_does_not_append_to_an_incomplete_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let bot = Fixture::open(dir.path()).await;
+    let path = dir.path().join("wide.txt");
+    let original = format!("\n{}\nlast", "x".repeat(270_000));
+    tokio::fs::write(&path, &original).await.unwrap();
+    let code = "with open('wide.txt', 'a') as f:\n    f.write('!')";
+    let output = bot.call(EXEC, json!({"code":code}), None).await;
+    assert!(
+        output.output["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("line 2 is too long")),
+        "{output:?}"
+    );
+    assert!(tokio::fs::read(&path).await.unwrap() == original.as_bytes());
 }

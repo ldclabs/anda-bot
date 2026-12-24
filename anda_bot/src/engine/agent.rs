@@ -3268,6 +3268,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_settles_an_active_channel_interrupted_before_its_first_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let bot = build_test_bot_with_channels(dir.path().into(), vec!["telegram".into()]).await;
+        let source = "telegram:reply_target:chat-1";
+        let now = unix_ms() - 1000;
+        let conversation = Conversation {
+            user: test_caller(),
+            created_at: now,
+            updated_at: now,
+            status: ConversationStatus::Submitted,
+            ..Default::default()
+        };
+        let store = &bot.inner.conversations;
+        let id = store
+            .conversations
+            .add_conversation(ConversationRef::from(&conversation))
+            .await
+            .unwrap();
+        store
+            .update_source_state(
+                source.into(),
+                SourceState {
+                    conv_id: id,
+                    status: ConversationStatus::Submitted,
+                    timestamp: now,
+                    user: Some(conversation.user),
+                    fresh: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        bot.startup_self_check(mock_agent_ctx()).await;
+        let settled = store.conversations.get_conversation(id).await.unwrap();
+        assert_eq!(settled.status, ConversationStatus::Idle);
+        assert_eq!(
+            store.source_conversations()[source].status,
+            ConversationStatus::Idle
+        );
+        assert_eq!(settled.messages.len(), 1);
+        assert!(settled.updated_at > now);
+        assert_eq!(settled.messages[0]["timestamp"], settled.updated_at);
+    }
+
+    #[tokio::test]
     async fn startup_self_check_is_noop_with_empty_db() {
         let dir = tempfile::tempdir().unwrap();
         let (_engine, bot) = build_bot_engine(dir.path().to_path_buf()).await;

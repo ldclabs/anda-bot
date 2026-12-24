@@ -23,6 +23,8 @@ Scripts can import `json`, `re`, `math`, `datetime`, `collections`, `functools`,
 
 `open()` and `pathlib.Path` work on text and binary files through `read_file` and `write_file`, with the same access rules. A file is read as a whole and saved when it is closed. The project directory of a chat can be read but not written. Each part of up to 256 KiB counts as one tool call. A text line over 256 KiB or a binary file over 192 KiB needs the shell.
 
+Append modes (`a` and `ab`) use the writable workspace even when the chat’s project has a file with the same name. If Code Mode cannot reconstruct a paged file exactly, it stops before writing. Use the shell for that file.
+
 A script gets 5 seconds of CPU time, 256 MiB of memory and 128 tool calls, and returns up to 32 KiB of JSON. A larger result fails with its size and beginning. A failed script still reports what it printed. In a `parallel` batch, only a result that does not fit fails.
 
 Discover tools outside the script. Use `tools_select` to fetch several known schemas together, then call the targets in Python with `tools[name](**kwargs)`. A failed call raises `ToolError`. Check `error.data` for a recovery hint or partial result. If a multi-file patch fails during writes, check each entry in `error.data["changes"]` and verify the affected files before retrying.

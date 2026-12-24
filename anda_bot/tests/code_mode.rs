@@ -427,6 +427,7 @@ with open('out.json', 'w') as out:
 open('raw.out', 'wb').write(raw)
 open('log.txt', 'a').write('d\n')
 open('gbk.txt', 'a', encoding='gbk').write('世界\n')
+open('gbk.txt', 'a').write('!\n')
 return [data, log, len(exact), list(raw), errors]
 "#,
         answer,
@@ -449,6 +450,7 @@ return [data, log, len(exact), list(raw), errors]
             json!({"path":"raw.out","content":"AP8=","encoding":"base64"}),
             json!({"path":"log.txt","content":"a\n\nb\nc\nd\n","encoding":"utf8"}),
             json!({"path":"gbk.txt","content":"你好\n世界\n","encoding":"gbk"}),
+            json!({"path":"gbk.txt","content":"你好\n!\n","encoding":"gbk"}),
         ]
     );
     // A file that nobody closes is saved as well, and its error is not lost.
@@ -461,6 +463,28 @@ return [data, log, len(exact), list(raw), errors]
             .contains("PermissionError: denied"),
         "{failed}"
     );
+}
+
+#[test]
+fn code_mode_worker_always_appends_after_seek() {
+    let (result, calls) = converse(
+        r#"
+with open('log.txt', 'a') as f:
+    f.seek(0)
+    f.write('c')
+with open('log.bin', 'ab') as f:
+    f.seek(0)
+    f.writelines([b'c', b'd'])
+"#,
+        |name, _| match name {
+            "read_file" => json!({"value":{"content":"ab","encoding":"utf8","size":2}}),
+            "write_file" => json!({"value":{"created":false}}),
+            _ => panic!("unexpected {name}"),
+        },
+    );
+    assert_eq!(result["op"], "done", "{result}");
+    assert_eq!(calls[1][1]["content"], "abc");
+    assert_eq!(calls[3][1]["content"], "YWJjZA==");
 }
 
 #[test]
@@ -537,8 +561,12 @@ fn code_mode_worker_cpu_budget_ends_a_busy_script() {
         assert_eq!(report["code"], "resource_limit", "{report}");
         assert_eq!(report["stdout"], "start\n");
         let message = report["message"].as_str().unwrap();
+        // SIGXCPU may interrupt the loop condition or its body.
         assert!(
-            message.contains("5 s of CPU") && message.contains("line 3"),
+            message.contains("5 s of CPU")
+                && [2, 3]
+                    .iter()
+                    .any(|line| message.contains(&format!("File \"<code_exec>\", line {line},"))),
             "{message}"
         );
     }

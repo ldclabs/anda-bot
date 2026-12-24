@@ -412,6 +412,8 @@ struct WorkerRun {
 #[derive(Clone)]
 pub(crate) struct CallSite {
     run: WorkerRun,
+    /// Read the existing contents from the same roots as write_file.
+    pub(crate) read_for_append: bool,
     pub(crate) batch_id: Option<String>,
     pub(crate) child_id: u32,
     siblings: Arc<Mutex<()>>,
@@ -1115,6 +1117,7 @@ impl WorkerRun {
                     for ((name, args), id) in calls.into_iter().zip(ids) {
                         let site = CallSite {
                             run: self.clone(),
+                            read_for_append: name == "read_file" && message["for_append"] == true,
                             batch_id: batch_id.clone(),
                             child_id: id,
                             siblings: siblings.clone(),

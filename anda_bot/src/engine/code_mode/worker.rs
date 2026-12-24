@@ -178,6 +178,14 @@ fn b64encode(data: PyBytesRef) -> String {
     BASE64_STANDARD.encode(data.as_bytes())
 }
 
+fn sha256(data: PyBytesRef) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn b64decode(text: PyStrRef, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
     BASE64_STANDARD
         .decode(text.as_bytes())
@@ -298,6 +306,7 @@ fn evaluate(
             ("_loads", vm.new_function("_loads", loads)),
             ("_dumps", vm.new_function("_dumps", dumps)),
             ("_print", vm.new_function("_print", print)),
+            ("_sha256", vm.new_function("_sha256", sha256)),
             ("_b64encode", vm.new_function("_b64encode", b64encode)),
             ("_b64decode", vm.new_function("_b64decode", b64decode)),
         ] {

@@ -160,7 +160,6 @@ impl BrowserAction {
                 | Self::GetElementInfo
                 | Self::GetViewportSize
                 | Self::GetAccessibilityTree
-                | Self::FindInPage
                 | Self::ReadSelection
                 | Self::ListDownloads
                 | Self::ListTabs
@@ -751,6 +750,8 @@ impl Tool<BaseCtx> for ChromeBrowserTool {
     fn effect(&self, args: &Json) -> ToolEffect {
         effect_by_args(args, |args: &ChromeBrowserToolArgs| {
             args.action.only_reads()
+                // Highlighting changes the matched elements' styles on the page.
+                || args.action == BrowserAction::FindInPage && args.highlight != Some(true)
         })
     }
 
@@ -1854,6 +1855,14 @@ mod tests {
             page.effect(&json!({"action": "snapshot"})),
             ToolEffect::ReadOnly
         );
+        for (highlight, effect) in [(false, ToolEffect::ReadOnly), (true, ToolEffect::Mutating)] {
+            assert_eq!(
+                page.effect(
+                    &json!({"action":"find_in_page", "query":"word", "highlight":highlight})
+                ),
+                effect
+            );
+        }
         assert_eq!(
             page.effect(&json!({"action": "wait_for_element", "selector": "#a"})),
             ToolEffect::Mutating

@@ -23,6 +23,8 @@ Los scripts pueden importar `json`, `re`, `math`, `datetime`, `collections`, `fu
 
 `open()` y `pathlib.Path` leen y escriben archivos de texto y binarios mediante `read_file` y `write_file`, con las mismas reglas de acceso. El archivo se lee entero y se guarda al cerrarlo. El directorio de proyecto de un chat se puede leer, pero no modificar. Cada parte de hasta 256 KiB cuenta como una llamada. Para líneas de texto de más de 256 KiB o archivos binarios de más de 192 KiB, usa el shell.
 
+Los modos de adición (`a` y `ab`) usan el espacio de trabajo con permiso de escritura aunque el proyecto del chat contenga un archivo con el mismo nombre. Si Code Mode no puede reconstruir el archivo completo a partir de las páginas, se detiene antes de escribir. En ese caso, usa el shell.
+
 Cada script dispone de 5 segundos de CPU, 256 MiB de memoria y 128 llamadas a herramientas, y devuelve hasta 32 KiB de JSON. Si el resultado es mayor, el error incluye su tamaño y su comienzo. Un script que falla también devuelve lo que imprimió. En un lote `parallel` solo falla el resultado que no cabe.
 
 Busca las herramientas fuera del script. Usa `tools_select` para obtener a la vez los esquemas de varias herramientas conocidas y llámalas en Python con `tools[name](**kwargs)`. Si una llamada falla, se lanza `ToolError`. Consulta `error.data` por si contiene una sugerencia o un resultado parcial. Si falla la escritura de un parche que afecta a varios archivos, revisa cada entrada de `error.data["changes"]` y comprueba los archivos antes de volver a intentarlo.
