@@ -13,8 +13,9 @@ use anda_engine::{
     },
     extension::{
         fs::{ApplyPatchTool, EditFileTool, WriteFileTool},
+        output::ReadOutputTool,
         shell::{ShellCommandToolHook, ShellSessionScope, ShellTool, ShellToolHook},
-        skill::{SkillManager, SkillToolHook, SkillsListTool, SkillsReadHook, SkillsReadTool},
+        skill::{SkillsListTool, SkillsReadHook, SkillsReadTool},
     },
     hook::DynAgentHook,
     memory::{Conversation, ConversationRef, ConversationStatus},
@@ -174,9 +175,9 @@ pub(super) fn base_tool_dependencies() -> Vec<String> {
         CreateEventTriggerTool::NAME.to_string(),
         ManageEventTriggerTool::NAME.to_string(),
         SubAgentManager::NAME.to_string(),
-        SkillManager::NAME.to_string(),
         SkillsListTool::NAME.to_string(),
         SkillsReadTool::NAME.to_string(),
+        ReadOutputTool::NAME.to_string(),
         cron::CreateCronTool::NAME.to_string(),
         cron::UpdateCronJobTool::NAME.to_string(),
         cron::ManageCronJobTool::NAME.to_string(),
@@ -199,7 +200,8 @@ fn base_tools() -> Vec<String> {
         brain::Client::NAME.to_string(),
         AskUserChoiceTool::NAME.to_string(),
         SubAgentManager::NAME.to_string(),
-        SkillManager::NAME.to_string(),
+        SkillsReadTool::NAME.to_string(),
+        ReadOutputTool::NAME.to_string(),
     ]
 }
 
@@ -495,8 +497,6 @@ impl AndaBot {
         ctx.base.set_state(ShellToolHook::new(session.clone()));
         // Inline skills are only read, never called; book those reads so the
         // Dashboard can tell a used skill from an unused one.
-        ctx.base
-            .set_state(SkillToolHook::new(Arc::new(SkillUsageHook)));
         ctx.base
             .set_state(SkillsReadHook::new(Arc::new(SkillUsageHook)));
         self.insert_session(session.clone());
@@ -2354,7 +2354,7 @@ mod tests {
             .unwrap()
             .register_tool(Arc::new(ChromeBrowserTool::script(bridge.clone())))
             .unwrap()
-            .register_tool(skills.skill_manager())
+            .register_tool(Arc::new(ReadOutputTool::new()))
             .unwrap()
             .register_tool(Arc::new(SkillsListTool::new(skills.skill_manager())))
             .unwrap()

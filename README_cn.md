@@ -158,7 +158,7 @@ anda agent run --workspace . --prompt "介绍这个项目的结构"
 
 `anda --full-access` 以完全访问模式启动交互会话，在策略允许的范围内跳过审批。**Cron 任务和处于活动状态的目标任务使用完全访问权限。** MCP 事件自动化不会获得这一权限提升，需要审批的操作会被拒绝。显式配置的 MCP `ask` 策略在完全访问模式下也仍然要求审批。这些是本地运行时的控制，shell 命令以你的操作系统用户权限执行。
 
-工具发现会适配模型能力。支持原生追加工具的模型可以直接调用选中的工具。对其他模型，`tools_search` 会在 `call_via_tools_call` 中列出目标，智能体通过 `tools_call` 调用，以保持初始工具列表稳定，便于复用提示词缓存。
+工具发现会适配模型能力。支持原生追加工具的模型可以直接调用选中的工具。`tools_search` 按名称和一行描述查找工具，`tools_select` 返回其参数模式。对其他模型，`tools_select` 会在 `call_via_tools_call` 中列出目标，智能体通过 `tools_call` 调用，以保持初始工具列表稳定，便于复用提示词缓存。
 
 ### Python Code Mode
 

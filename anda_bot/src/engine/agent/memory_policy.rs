@@ -32,6 +32,9 @@ impl<T: anda_core::Tool<BaseCtx>> anda_core::Tool<BaseCtx> for MemoryPolicyTool<
     fn group(&self) -> Option<anda_core::ToolGroupInfo> {
         self.0.group()
     }
+    fn effect(&self, args: &Value) -> anda_core::ToolEffect {
+        self.0.effect(args)
+    }
     fn supported_resource_tags(&self) -> Vec<String> {
         self.0.supported_resource_tags()
     }

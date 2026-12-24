@@ -1,6 +1,7 @@
 use super::{AttentionQuery, AttentionResponse, Host};
 use anda_core::{
-    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolGroupInfo, ToolOutput,
+    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo,
+    ToolOutput,
 };
 use anda_engine::context::BaseCtx;
 use serde::Deserialize;
@@ -134,6 +135,13 @@ impl Tool<BaseCtx> for RuntimeTool {
             strict: Some(true),
         }
     }
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        match self.operation {
+            RuntimeOperation::Attention | RuntimeOperation::Status => ToolEffect::ReadOnly,
+            RuntimeOperation::Respond | RuntimeOperation::Feedback => ToolEffect::Mutating,
+        }
+    }
+
     fn group(&self) -> Option<ToolGroupInfo> {
         Some(memory_tool_group())
     }

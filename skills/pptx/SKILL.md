@@ -17,7 +17,7 @@ A `.pptx` is a ZIP archive of XML files. Choose your approach by task:
 
 ## Scripts
 
-Run commands in the current Anda workspace. In the examples, `SKILL_DIR` is the absolute `base_dir` returned for this skill by `skills_manager`. When input is an attachment, call `resources_api` with `DownloadResource` and its `_id`; use the returned path. Write edits to a new workspace file and return its absolute path.
+Run commands in the current Anda workspace. In the examples, `SKILL_DIR` is the absolute `base_dir` returned for this skill by `skills_read`. When input is an attachment, call `resources_api` with `DownloadResource` and its `_id`; use the returned path. Write edits to a new workspace file and return its absolute path.
 
 | Script | What it does |
 |---|---|

@@ -1,12 +1,10 @@
 use anda_core::{BoxError, Principal};
-use anda_web3_client::client::{Identity, identity_from_secret};
 use cose2::{CoseMap, Key as CoseKey, Label, Sign1Message, Value};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use ic_auth_types::{ByteBufB64, BytesB64};
 use ic_ed25519::PublicKey;
 use std::{
     str::FromStr,
-    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -27,17 +25,14 @@ pub fn expiring_claims(lifetime: Duration) -> Result<Claims, BoxError> {
 pub struct Ed25519Key {
     id: Principal,
     key: SigningKey,
-    identity: Arc<dyn Identity>,
 }
 
 impl Ed25519Key {
     pub fn new(mut secret: [u8; 32]) -> Self {
         let key = SigningKey::from_bytes(&secret);
-        let identity = identity_from_secret(key.to_bytes());
         secret.zeroize();
         Self {
             id: pubkey_to_principal(&(key.verifying_key())),
-            identity: Arc::from(identity),
             key,
         }
     }
@@ -55,10 +50,6 @@ impl Ed25519Key {
             id: self.id,
             key: self.key.verifying_key(),
         }
-    }
-
-    pub fn identity(&self) -> Arc<dyn Identity> {
-        self.identity.clone()
     }
 
     pub fn sign_cwt(&self, mut claims: Claims) -> Result<String, BoxError> {

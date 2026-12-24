@@ -1,7 +1,8 @@
+use crate::util::tool_effect::effect_by_args;
 use crate::util::tool_response::ToolResponse as Response;
 use anda_core::{
-    BoxError, CompletionRequest, ContentPart, FunctionDefinition, ModelEffort, Resource,
-    StateFeatures, Tool, ToolGroupInfo, ToolOutput,
+    BoxError, CompletionRequest, ContentPart, FunctionDefinition, Json, ModelEffort, Resource,
+    StateFeatures, Tool, ToolEffect, ToolGroupInfo, ToolOutput,
 };
 use anda_db::{
     collection::{Collection, CollectionConfig},
@@ -215,7 +216,6 @@ impl BookmarkStore {
             return Ok(existing);
         }
 
-        let now = unix_ms();
         let mut bookmark = Bookmark {
             _id: 0,
             user,
@@ -223,11 +223,9 @@ impl BookmarkStore {
             source,
             folder_ids: normalize_folder_ids(folder_ids),
             messages: vec![message],
-            created_at: now,
+            created_at: unix_ms(),
         };
-        let id = self.bookmarks.add_from(&bookmark).await?;
-        bookmark._id = id;
-        self.bookmarks.flush(now).await?;
+        bookmark._id = self.bookmarks.add_from(&bookmark).await?;
         Ok(bookmark)
     }
 
@@ -252,9 +250,6 @@ impl BookmarkStore {
         found.messages.remove(pos);
         if found.messages.is_empty() {
             let removed = self.bookmarks.remove(found._id).await?.is_some();
-            if removed {
-                self.bookmarks.flush(unix_ms()).await?;
-            }
             return Ok((removed, None));
         }
         let updated = self.update_bookmark(found).await?;
@@ -545,14 +540,8 @@ impl BookmarkStore {
         self.update_bookmark(bookmark).await
     }
 
+    /// Writes a row's mutable fields.
     async fn update_bookmark(&self, bookmark: Bookmark) -> Result<Bookmark, BoxError> {
-        self.write_bookmark(&bookmark).await?;
-        self.bookmarks.flush(unix_ms()).await?;
-        Ok(bookmark)
-    }
-
-    /// Writes a row's mutable fields without flushing.
-    async fn write_bookmark(&self, bookmark: &Bookmark) -> Result<(), BoxError> {
         self.bookmarks
             .update(
                 bookmark._id,
@@ -569,10 +558,10 @@ impl BookmarkStore {
                 ]),
             )
             .await?;
-        Ok(())
+        Ok(bookmark)
     }
 
-    /// Drops deleted folder ids from the caller's bookmarks and flushes once.
+    /// Drops deleted folder ids from the caller's bookmarks.
     /// Callers hold `write_lock`.
     async fn remove_folder_ids_from_bookmarks(
         &self,
@@ -580,24 +569,19 @@ impl BookmarkStore {
         folder_ids: &BTreeSet<u64>,
     ) -> Result<(), BoxError> {
         let mut cursor = None;
-        let mut changed = false;
         loop {
             let (rows, next) = self.rows_below(user, cursor, MAX_LIST_LIMIT).await?;
             for mut bookmark in rows {
                 let before = bookmark.folder_ids.len();
                 bookmark.folder_ids.retain(|id| !folder_ids.contains(id));
                 if bookmark.folder_ids.len() != before {
-                    self.write_bookmark(&bookmark).await?;
-                    changed = true;
+                    self.update_bookmark(bookmark).await?;
                 }
             }
             match next {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
-        }
-        if changed {
-            self.bookmarks.flush(unix_ms()).await?;
         }
         Ok(())
     }
@@ -1121,6 +1105,18 @@ impl Tool<BaseCtx> for BookmarksTool {
             parameters: bookmarks_tool_parameters(),
             strict: Some(true),
         }
+    }
+
+    fn effect(&self, args: &Json) -> ToolEffect {
+        effect_by_args(args, |args: &BookmarksToolArgs| {
+            matches!(
+                args,
+                BookmarksToolArgs::ListBookmarks { .. }
+                    | BookmarksToolArgs::GetConversationBookmark { .. }
+                    | BookmarksToolArgs::ListBookmarkFolders {}
+                    | BookmarksToolArgs::ListBookmarksInFolder { .. }
+            )
+        })
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {

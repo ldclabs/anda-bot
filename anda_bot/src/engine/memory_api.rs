@@ -293,7 +293,7 @@ impl MemoryApiState {
     fn authenticate(&self, headers: &HeaderMap) -> Result<(Principal, String), Reply> {
         let caller = self
             .app
-            .verify_user(headers, anda_engine::unix_ms(), None, None)
+            .verify_user(headers, anda_engine::unix_ms())
             .ok()
             .filter(|p| *p != Principal::anonymous())
             .ok_or_else(|| {

@@ -1,5 +1,6 @@
 use anda_core::{
-    BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolGroupInfo, ToolOutput,
+    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo,
+    ToolOutput,
 };
 use anda_engine::context::BaseCtx;
 use async_trait::async_trait;
@@ -503,6 +504,10 @@ impl Tool<BaseCtx> for TranscriptionManager {
             }),
             strict: Some(true),
         }
+    }
+
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
     }
 
     fn supported_resource_tags(&self) -> Vec<String> {

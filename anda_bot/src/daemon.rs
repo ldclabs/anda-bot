@@ -43,6 +43,9 @@ const DAEMON_PID_FILE: &str = "anda-daemon.pid";
 // unrelated process. The file itself is never deleted — only the lock matters.
 const DAEMON_LOCK_FILE: &str = "anda-daemon.lock";
 
+/// How often the bot database is flushed, the Brain's schedule for its spaces.
+const BOT_DB_FLUSH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
 pub struct Daemon {
     pub home: PathBuf,
     pub cfg: Config,
@@ -379,6 +382,7 @@ impl Daemon {
             http_client: outer_http_client.clone(),
         };
         let bot_db = self.connect_bot_db().await?;
+        let flushed_db = bot_db.clone();
         let auto_updater = Arc::new(auto_update::AutoUpdater::new(
             self.home.clone(),
             outer_http_client.clone(),
@@ -445,6 +449,17 @@ impl Daemon {
         // before the engine is ready would be acked upstream and then dropped.
         let channel_handle = channel_runtime.serve(global_cancel_token.child_token());
 
+        // Writes are durable when they return, so neither the engine nor the
+        // bot's stores flush after them; these flushes keep the next open
+        // short. The Brain flushes its own spaces. Stopping closes the
+        // database, so it has its own token, cancelled once every subsystem
+        // has stopped writing.
+        let db_closing = CancellationToken::new();
+        let db_flusher = tokio::spawn({
+            let closing = db_closing.clone();
+            async move { flushed_db.auto_flush(closing, BOT_DB_FLUSH_INTERVAL).await }
+        });
+
         // shutdown_signal only completes on an OS signal; joining it would
         // keep the process alive forever after an HTTP-triggered shutdown.
         // Fail fast: if any subsystem exits (error or panic), cancel the rest
@@ -463,6 +478,11 @@ impl Daemon {
                     log::error!(name = "daemon"; "daemon subsystem failed during shutdown: {error}");
                 }
             }
+        }
+
+        db_closing.cancel();
+        if let Err(err) = db_flusher.await {
+            log::error!(name = "daemon"; "bot database flusher failed: {err}");
         }
 
         first_error.map_or(Ok(()), Err)

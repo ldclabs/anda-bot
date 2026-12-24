@@ -1,11 +1,9 @@
 use anda_core::{AgentOutput, BoxError, Principal};
 use anda_db::database::AndaDB;
 use anda_engine::{
-    context::{
-        AgentCtx, TOOLS_CALL_NAME, TOOLS_GROUPS_NAME, TOOLS_SEARCH_NAME, TOOLS_SELECT_NAME, Web3SDK,
-    },
+    context::{AgentCtx, TOOLS_CALL_NAME, TOOLS_GROUPS_NAME, TOOLS_SEARCH_NAME, TOOLS_SELECT_NAME},
     engine::{Engine, EngineRef},
-    extension::{fs, mcp::McpToolProvider, shell, skill},
+    extension::{fs, mcp::McpToolProvider, output::ReadOutputTool, shell, skill},
     management::{BaseManagement, Visibility},
     memory::Conversations,
     model::{Models, reqwest},
@@ -13,7 +11,6 @@ use anda_engine::{
     unix_ms,
 };
 use anda_engine_server::handler::{AppState, anda_engine};
-use anda_web3_client::client::Client as Web3Client;
 use async_trait::async_trait;
 use axum::{
     Json as AxumJson, Router,
@@ -24,7 +21,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha3::{Digest, Sha3_384};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -149,7 +145,7 @@ pub struct EngineConfig {
     pub tts: config::TtsConfig,
     pub transcription: config::TranscriptionConfig,
     pub https_proxy: Option<String>,
-    /// The daemon's outbound client (model providers, TTS, transcription, Web3).
+    /// The daemon's outbound client (model providers, TTS, transcription, `https_call`).
     pub http_client: reqwest::Client,
     pub auto_updater: Arc<AutoUpdater>,
     /// Listener address; OAuth loopback redirects use the same IP family and port.
@@ -350,6 +346,7 @@ fn build_skill_registry(
         TOOLS_SELECT_NAME.to_string(),
         TOOLS_CALL_NAME.to_string(),
         skill::SkillsReadTool::NAME.to_string(),
+        ReadOutputTool::NAME.to_string(),
         AskUserChoiceTool::NAME.to_string(),
     ]);
     let skills_tool = Arc::new(
@@ -521,11 +518,6 @@ impl Engines {
         let active_im_channels = channel_sender.channels();
         let config_path = config::Config::file_path(&cfg.home_dir);
         let config_write_lock = Arc::new(Mutex::new(()));
-        let root_secret: [u8; 48] = {
-            let mut hasher = Sha3_384::new();
-            hasher.update(cfg.id_key.as_bytes());
-            hasher.finalize().into()
-        };
         let outer_http_client = cfg.http_client.clone();
         let mut runtime_models = RuntimeModels::new(
             cfg.models.clone(),
@@ -536,15 +528,7 @@ impl Engines {
 
         runtime_models.chatgpt = cfg.chatgpt.clone();
 
-        // Initialize Web3 client for ICP network interaction
-        let web3 = Web3Client::builder()
-            .with_identity(cfg.id_key.identity())
-            .with_root_secret(root_secret)
-            .with_http_client(outer_http_client.clone())
-            .build()
-            .await?;
-        let web3 = Arc::new(web3);
-        let my_principal = web3.get_principal();
+        let my_principal = cfg.id_key.id();
 
         let mut managers = BTreeSet::from([Principal::management_canister()]);
         managers.extend(cfg.managers.iter().map(|k| k.id()));
@@ -554,7 +538,6 @@ impl Engines {
             visibility: Visibility::Protected,
         });
 
-        let web3 = Arc::new(Web3SDK::from_web3(web3));
         let object_store = db.object_store().clone();
 
         // The brain client keeps this token for the daemon's lifetime and has
@@ -708,12 +691,13 @@ impl Engines {
         let code_mode = if cfg.code_mode_enabled == Some(false) {
             None
         } else {
+            let root_secret = <sha3::Sha3_384 as sha3::Digest>::digest(cfg.id_key.as_bytes());
             let mode = code_mode::CodeMode::new(
                 cfg.home_dir.clone(),
                 default_workspace.clone(),
                 cfg.owner,
                 cli_workspaces.clone(),
-                root_secret,
+                root_secret.into(),
             );
             match mode.verify_platform().await {
                 Ok(()) => Some(mode),
@@ -770,7 +754,8 @@ impl Engines {
         hooks.add(Box::new(agent::memory_policy::MemoryPolicyHook));
         let mut engine_builder = Engine::builder()
             .with_hooks(Arc::new(hooks))
-            .with_web3_client(web3)
+            .with_id(my_principal)
+            .with_http_client(outer_http_client.clone())
             .with_store(Store::new(object_store))
             .with_management(management)
             .with_models(cfg.models.clone())
@@ -784,6 +769,7 @@ impl Engines {
             .register_tool(record_artifacts(Arc::new(AskUserChoiceTool)))?
             .register_tool(record_artifacts(Arc::new(GoalTool::new())))?
             .register_tool(record_artifacts(Arc::new(plan::UpdatePlanTool)))?
+            .register_tool(Arc::new(ReadOutputTool::new()))?
             .register_tool(record_artifacts(Arc::new(read_file_tool)))?
             .register_tool(record_artifacts(Arc::new(search_file_tool)))?
             .register_tool(record_artifacts(Arc::new(search_content_tool)))?
@@ -817,7 +803,6 @@ impl Engines {
             .register_tool(record_artifacts(browser_page_tool))?
             .register_tool(record_artifacts(browser_input_tool))?
             .register_tool(record_artifacts(browser_script_tool))?
-            .register_tool(record_artifacts(skills_tool.clone()))?
             .register_tool(record_artifacts(Arc::new(skill::SkillsListTool::new(
                 skills_tool.clone(),
             ))))?
@@ -1562,15 +1547,15 @@ fn verify_owner(
     }
 }
 
-/// Signature verification identifies a caller; signed envelopes may be created
-/// by anyone. Daemon controls additionally require a configured trusted user.
+/// A trusted key signs the token, but the token's subject names the caller.
+/// Daemon controls additionally require that caller to be a configured user.
 fn verify_trusted_user(
     app: &AppState,
     headers: &HeaderMap,
     now_ms: u64,
 ) -> Result<Principal, (StatusCode, &'static str)> {
     let caller = app
-        .verify_user(headers, now_ms, None, None)
+        .verify_user(headers, now_ms)
         .ok()
         .filter(|caller| *caller != Principal::anonymous())
         .ok_or((StatusCode::UNAUTHORIZED, "invalid or expired credential"))?;
@@ -1992,45 +1977,52 @@ model:
     }
 
     #[test]
-    fn daemon_auth_requires_a_trusted_identity_for_bearers_and_signed_headers() {
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    fn daemon_auth_requires_a_bearer_naming_a_trusted_user() {
         use ed25519_dalek::Signer;
         let owner = Ed25519Key::new([61; 32]);
         let outsider = Ed25519Key::new([62; 32]);
         let app = minimal_app(vec![owner.pubkey().into()]);
-        for key in [&owner, &outsider] {
-            let signing = ed25519_dalek::SigningKey::from_bytes(key.as_bytes());
-            let digest = [7u8; 32];
-            let mut headers = HeaderMap::new();
-            for (name, value) in [
-                (
-                    "ic-auth-pubkey",
-                    ic_ed25519::PublicKey::convert_raw32_to_der(*key.pubkey().as_bytes()),
-                ),
-                ("ic-auth-content-digest", digest.to_vec()),
-                (
-                    "ic-auth-signature",
-                    signing.sign(&digest).to_bytes().to_vec(),
-                ),
-            ] {
-                headers.insert(name, URL_SAFE_NO_PAD.encode(value).parse().unwrap());
-            }
-            // Both signatures are valid, but only the configured key is authorized.
-            assert_eq!(
-                app.verify_user(&headers, unix_ms(), None, None).unwrap(),
-                key.id()
-            );
-            assert_eq!(
-                verify_trusted_user(&app, &headers, unix_ms()).is_ok(),
-                key.id() == owner.id()
-            );
-            assert_eq!(
-                verify_trusted_user(&app, &authed_headers(key), unix_ms()).is_ok(),
-                key.id() == owner.id()
-            );
-        }
+        let status = |headers: &HeaderMap, now| {
+            verify_trusted_user(&app, headers, now).map_err(|(status, _)| status)
+        };
+
         let headers = authed_headers(&owner);
-        assert!(verify_trusted_user(&app, &headers, unix_ms() + 3_600_000).is_err());
+        assert_eq!(status(&headers, unix_ms()), Ok(owner.id()));
+        assert_eq!(
+            status(&headers, unix_ms() + 3_600_000),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            status(&authed_headers(&outsider), unix_ms()),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+
+        // Signed envelopes are no longer a credential, not even an ignored one.
+        let mut mixed = headers.clone();
+        mixed.insert("ic-auth-user", "someone".parse().unwrap());
+        assert_eq!(status(&mixed, unix_ms()), Err(StatusCode::UNAUTHORIZED));
+
+        // A trusted key can sign a token for any subject.
+        let mut claims = crate::identity::expiring_claims(Duration::from_secs(60)).unwrap();
+        claims.subject = Some(outsider.id().to_string());
+        let claims = claims.to_vec().unwrap();
+        let payload = cose2::tag::skip_tag(cose2::tag::CWT_PREFIX, &claims).to_vec();
+        let mut token = cose2::Sign1Message::new(Some(payload));
+        let signed = token
+            .prepare_signature(Some(iana::AlgorithmEdDSA.into()), None, None)
+            .unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(owner.as_bytes());
+        token
+            .set_signature(key.sign(&signed).to_bytes().to_vec())
+            .unwrap();
+        let token = ic_auth_types::ByteBufB64(token.to_vec().unwrap());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        assert_eq!(app.verify_user(&headers, unix_ms()), Ok(outsider.id()));
+        assert_eq!(status(&headers, unix_ms()), Err(StatusCode::FORBIDDEN));
     }
 
     #[tokio::test]

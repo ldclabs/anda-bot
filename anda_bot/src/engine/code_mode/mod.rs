@@ -17,7 +17,7 @@ use super::{
 use crate::util::request_meta::{keys, request_meta_extra_as};
 use anda_core::{
     BoxError, BoxFut, FunctionDefinition, Principal, RequestMeta, Resource, StateFeatures, Tool,
-    ToolGroupInfo, ToolInput, ToolOutput, ToolProvider,
+    ToolEffect, ToolGroupInfo, ToolInput, ToolOutput, ToolProvider,
 };
 use anda_engine::context::{
     AgentCtx, BaseCtx, RequestCatalog, RequestToolCatalog, TOOLS_CALL_NAME, TOOLS_GROUPS_NAME,
@@ -269,7 +269,7 @@ impl RequestCatalog for CodeMode {
                 "dict: page['result'] is a list; use page.get('next_cursor')"
             }
             "read_file" => {
-                "out['content'], out['encoding'], out.get('truncated', False), out.get('next_offset'), out.get('sha256')"
+                "out['content'], out['encoding'], out.get('truncated', False), out.get('next_start_line'), out.get('sha256')"
             }
             "search_file" => {
                 "out['paths'], out['total_matches'], out.get('next_offset'), out.get('scan_truncated', False)"
@@ -280,7 +280,7 @@ impl RequestCatalog for CodeMode {
             "edit_file" => {
                 "dict: out['replacements'], out['total_matches'], out['size'], out.get('sha256'), out.get('diff')"
             }
-            "write_file" => "dict: out['size'] is bytes written",
+            "write_file" => "dict: out['size'] (bytes written), out['created'], out.get('sha256')",
             "apply_patch" => {
                 "out['changes'], out['diff']. On partial failure check ToolError.data['changes'] before retrying"
             }
@@ -289,12 +289,9 @@ impl RequestCatalog for CodeMode {
             }
             "shell_session" => "dict: out.get('command'), out.get('sessions'), out.get('log')",
             "recall_memory" => "str: recalled memory context or bounded recall packet",
-            "skills_manager" => {
-                "dict: out['name'], out['execution'], out['base_dir'], out['content']"
-            }
             "skills_list" => "dict: out['skills'] (list); use out.get('next_cursor')",
             "skills_read" => {
-                "dict: out['content'], out['base_dir'], out.get('resources', []), out.get('next_cursor')"
+                "dict: out['content'], out['execution'], out['base_dir'], out.get('resources', []), out.get('next_cursor')"
             }
             "mcp_resources" => {
                 "dict: out.get('resources')/out.get('servers')/out.get('templates')/out.get('contents')/out.get('skills')/out.get('text')"
@@ -400,7 +397,7 @@ impl Tool<BaseCtx> for CodeTool {
             ),
             _ => concat!(
                 "List saved Python functions. Use an exact published name, no cursor and ",
-                "include_source=true to read source. Select a saved function with tools_search to inspect its parameters."
+                "include_source=true to read source. Select a saved function with tools_select to inspect its parameters."
             ),
         };
         description.into()
@@ -423,6 +420,14 @@ impl Tool<BaseCtx> for CodeTool {
             strict: Some(true),
         }
     }
+    fn effect(&self, _args: &Value) -> ToolEffect {
+        match self.name {
+            // A script can call any tool, so it is ordered like a shell command.
+            EXEC | REGISTER => ToolEffect::Mutating,
+            _ => ToolEffect::ReadOnly,
+        }
+    }
+
     fn group(&self) -> Option<ToolGroupInfo> {
         Some(ToolGroupInfo {
             id: "code_mode".into(),
@@ -583,6 +588,9 @@ impl ToolProvider<BaseCtx> for Scripts {
     }
     fn contains_lowercase(&self, name: &str) -> bool {
         self.library.get(name).is_some()
+    }
+    fn effect(&self, _name: &str, _args: &Value) -> ToolEffect {
+        ToolEffect::Mutating
     }
     fn call(
         &self,

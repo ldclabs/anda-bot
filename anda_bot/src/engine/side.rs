@@ -1,4 +1,7 @@
-use anda_engine::{extension::shell::ShellTool, subagent::SubAgent};
+use anda_engine::{
+    extension::{output::ReadOutputTool, shell::ShellTool},
+    subagent::SubAgent,
+};
 
 use crate::{brain, cron};
 
@@ -14,6 +17,7 @@ pub fn side_tool_names() -> Vec<String> {
         crate::engine::agent::SHELL_SESSION_NAME.to_string(),
         cron::ListCronJobsTool::NAME.to_string(),
         cron::ListCronRunsTool::NAME.to_string(),
+        ReadOutputTool::NAME.to_string(),
     ];
     tools.extend(super::project_fs::READ_ONLY_TOOLS.map(String::from));
     tools

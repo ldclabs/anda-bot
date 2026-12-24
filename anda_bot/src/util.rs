@@ -9,6 +9,7 @@ pub mod number_or_string;
 pub mod request_meta;
 pub mod text;
 pub mod time;
+pub(crate) mod tool_effect;
 pub mod tool_response;
 pub(crate) mod voice_socket;
 pub mod wav;

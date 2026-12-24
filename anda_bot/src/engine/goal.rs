@@ -1,6 +1,7 @@
 use crate::util::tool_response::ToolResponse as Response;
 use anda_core::{
-    Agent, BoxError, ContentPart, FunctionDefinition, Message, Resource, Tool, ToolOutput,
+    Agent, BoxError, ContentPart, FunctionDefinition, Json, Message, Resource, Tool, ToolEffect,
+    ToolOutput,
 };
 use anda_engine::{
     context::{AgentCtx, BaseCtx, CompletionRunner, json_candidates},
@@ -160,6 +161,10 @@ impl Tool<BaseCtx> for GoalTool {
             }),
             strict: Some(true),
         }
+    }
+
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::Mutating
     }
 
     async fn call(

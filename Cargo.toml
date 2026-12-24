@@ -23,19 +23,18 @@ async-trait = "0.1"
 # Default features already cover http1/json/matched-path/query/tokio; only
 # http2 is additive.
 axum = { version = "0.8", features = ["http2"] }
-anda_core = { version = "0.18" }
-anda_engine = { version = "0.21.1" }
-anda_engine_server = { version = "0.21" }
-anda_web3_client = { version = "0.22", features = ["client"] }
-anda_object_store = "0.14"
-anda_db = { version = "0.14", features = ["full"] }
-anda_db_tfs = { version = "0.14", features = ["full"] }
+anda_core = { version = "0.19" }
+anda_engine = { version = "0.22" }
+anda_engine_server = { version = "0.22" }
+anda_object_store = "0.15"
+anda_db = { version = "0.15", features = ["full"] }
+anda_db_tfs = { version = "0.15", features = ["full"] }
 anda_db_utils = { version = "0.14" }
 # `autonomous` provides the runtime API, Watch/attention scheduling, Recall
 # receipts and the consequence loop the embedded host relies on.
-anda_brain = { version = "0.14.1", features = ["autonomous"] }
+anda_brain = { version = "0.15", features = ["autonomous"] }
 anda_kip = "0.16"
-anda_cognitive_nexus = "0.16"
+anda_cognitive_nexus = "0.17"
 anydoc = "0.2"
 base64 = "0.23"
 cpal = { version = "0.18" }
@@ -68,7 +67,7 @@ serde_json = { version = "1" }
 serde-saphyr = "3"
 sha3 = "0.12"
 sha2 = "0.11"
-ic_auth_types = "0.11"
+ic_auth_types = { version = "0.11.1", default-features = false }
 ic-ed25519 = "0.7"
 icu_properties = "2"
 infer2 = { version = "0.21" }
@@ -86,7 +85,7 @@ reqwest = { version = "0.13", features = [
 # resolve to the rmcp anda_engine uses (one type identity): keep the same
 # version line. The server features serve the memory MCP endpoint other
 # agents connect to (`engine::memory_mcp`).
-rmcp = { version = "3.16", default-features = false, features = [
+rmcp = { version = "3.17", default-features = false, features = [
   "auth",
   "server",
   "transport-streamable-http-server",
@@ -155,7 +154,6 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 # anda_core = { path = "../anda/anda_core" }
 # anda_engine = { path = "../anda/anda_engine" }
 # anda_engine_server = { path = "../anda/anda_engine_server" }
-# anda_web3_client = { path = "../anda/anda_web3_client" }
 # anda_cognitive_nexus = { path = "../anda-db/rs/anda_cognitive_nexus" }
 # anda_db = { path = "../anda-db/rs/anda_db" }
 # anda_db_schema = { path = "../anda-db/rs/anda_db_schema" }

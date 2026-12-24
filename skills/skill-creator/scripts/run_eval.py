@@ -163,8 +163,6 @@ def skill_was_used(output: dict[str, Any], skill_name: str) -> bool:
         args = call.get("args")
         if not isinstance(args, dict):
             continue
-        if name == "skills_manager" and args.get("name") == skill_name:
-            return True
         if name == "skills_read" and args.get("skill") == skill_name:
             return True
     return False

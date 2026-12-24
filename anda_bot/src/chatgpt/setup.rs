@@ -35,10 +35,7 @@ pub async fn serve(
     Ok(complete.is_cancelled() && !cancel.is_cancelled())
 }
 fn authorized(api: &ChatGptApi, headers: &HeaderMap) -> bool {
-    api.auth
-        .verify_user(headers, anda_engine::unix_ms(), None, None)
-        .ok()
-        == Some(api.owner)
+    api.auth.verify_user(headers, anda_engine::unix_ms()).ok() == Some(api.owner)
 }
 async fn config(
     State((api, _)): State<(ChatGptApi, tokio_util::sync::CancellationToken)>,

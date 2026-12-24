@@ -9,7 +9,7 @@ compatibility: Uses local PDF tools according to the operation, such as Poppler,
 
 For a question about an attached document, `attachment_understanding` can inspect its resource ID. When a program needs the bytes, use `resources_api` with `DownloadResource` and the attachment's `_id`. Use the path it returns.
 
-Run available PDF tools through `shell` in the current workspace. Use the skill's `base_dir` returned by `skills_manager` to locate bundled helpers. Keep the original and write to a distinct output file. Read the relevant guide with `skills_read`, passing `pdf` as `skill` and the exact filename as `resource`. Follow `next_cursor` until the guide is complete.
+Run available PDF tools through `shell` in the current workspace. Use the skill's `base_dir` returned by `skills_read` to locate bundled helpers. Keep the original and write to a distinct output file. Read the relevant guide with `skills_read`, passing `pdf` as `skill` and the exact filename as `resource`. Follow `next_cursor` until the guide is complete.
 
 | Task | Local workflow |
 | --- | --- |

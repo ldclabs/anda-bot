@@ -356,11 +356,7 @@ impl ActivityStore {
         })
     }
 
-    async fn index_submission(
-        &self,
-        key: &str,
-        row: &FormationSubmission,
-    ) -> Result<bool, BoxError> {
+    async fn index_submission(&self, key: &str, row: &FormationSubmission) -> Result<(), BoxError> {
         let native_id = row
             .brain_conversation
             .map(|id| id.to_string())
@@ -375,7 +371,7 @@ impl ActivityStore {
                 && old.order.as_deref()
                     == Some(activity_order(&old.user, row.submitted_at, key).as_str())
         }) {
-            return Ok(false);
+            return Ok(());
         }
         let conversation = self
             .conversations
@@ -419,7 +415,7 @@ impl ActivityStore {
         &self,
         existing: Option<ActivityIndex>,
         mut row: ActivityIndex,
-    ) -> Result<bool, BoxError> {
+    ) -> Result<(), BoxError> {
         let order = activity_order(&row.user, row.submitted_at, &row.journal_key);
         row.order = Some(order.clone());
         if let Some(old) = existing {
@@ -436,12 +432,11 @@ impl ActivityStore {
                         ]),
                     )
                     .await?;
-                return Ok(true);
             }
-            return Ok(false);
+            return Ok(());
         }
         self.index.add_from(&row).await?;
-        Ok(true)
+        Ok(())
     }
 
     pub async fn run(&self, cancel: CancellationToken) {
@@ -454,9 +449,6 @@ impl ActivityStore {
                 5
             };
             tokio::select! { _ = cancel.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(delay)) => {} }
-        }
-        if let Err(error) = self.index.flush(anda_engine::unix_ms()).await {
-            log::warn!("Memory activity flush failed: {error}");
         }
     }
 
@@ -476,30 +468,16 @@ impl ActivityStore {
             self.initialized.store(false, Ordering::SeqCst);
         }
         let mut first_error = None;
-        let mut dirty_since_flush = 0usize;
         for (index, key) in keys.iter().enumerate() {
             match self.reconcile_one(key).await {
-                Ok((refresh, dirty)) => {
-                    poll.finish(key, refresh);
-                    if dirty {
-                        dirty_since_flush += 1;
-                    }
-                }
+                Ok(refresh) => poll.finish(key, refresh),
                 Err(error) => {
                     first_error.get_or_insert_with(|| format!("{key}: {error}"));
                 }
             }
-            if dirty_since_flush >= 20 {
-                self.index.flush(anda_engine::unix_ms()).await?;
-                dirty_since_flush = 0;
-            }
             if (index + 1).is_multiple_of(20) {
                 tokio::task::yield_now().await;
             }
-        }
-        // A failed status refresh can still have indexed an accepted mapping.
-        if dirty_since_flush > 0 || first_error.is_some() {
-            self.index.flush(anda_engine::unix_ms()).await?;
         }
         self.initialized
             .store(first_error.is_none(), Ordering::SeqCst);
@@ -509,10 +487,11 @@ impl ActivityStore {
         }
     }
 
-    async fn reconcile_one(&self, key: &str) -> Result<(bool, bool), BoxError> {
+    /// Indexes one journal entry; `true` when it needs another refresh.
+    async fn reconcile_one(&self, key: &str) -> Result<bool, BoxError> {
         if key.starts_with("formation/") {
             let Some(mut row) = self.journal.read::<FormationSubmission>(key).await? else {
-                return Ok((false, false));
+                return Ok(false);
             };
             let needs_refresh = |row: &FormationSubmission| {
                 row.brain_conversation.is_some()
@@ -535,21 +514,21 @@ impl ActivityStore {
                 Ok(())
             };
             // A status outage must not hide an already accepted source mapping.
-            let dirty = self.index_submission(key, &row).await?;
+            self.index_submission(key, &row).await?;
             refreshed?;
-            Ok((needs_refresh(&row), dirty))
+            Ok(needs_refresh(&row))
         } else {
             // A delivery never changes once indexed with its order key, so
             // the startup scan skips its journal read.
             let existing = self.indexed(key).await?;
             if existing.as_ref().is_some_and(|old| old.order.is_some()) {
-                return Ok((false, false));
+                return Ok(false);
             }
             let Some(row) = self.journal.read::<super::RecallDelivery>(key).await? else {
-                return Ok((false, false));
+                return Ok(false);
             };
             let Some(id) = row.bot_conversation else {
-                return Ok((false, false));
+                return Ok(false);
             };
             let conversation = self
                 .conversations
@@ -557,21 +536,20 @@ impl ActivityStore {
                 .get_conversation(id)
                 .await?;
             if conversation.user.to_string() != row.caller {
-                return Ok((false, false));
+                return Ok(false);
             }
-            let dirty = self
-                .index_activity(
-                    existing,
-                    ActivityIndex {
-                        user: row.caller,
-                        conversation: id,
-                        journal_key: key.into(),
-                        submitted_at: row.delivered_at,
-                        ..Default::default()
-                    },
-                )
-                .await?;
-            Ok((false, dirty))
+            self.index_activity(
+                existing,
+                ActivityIndex {
+                    user: row.caller,
+                    conversation: id,
+                    journal_key: key.into(),
+                    submitted_at: row.delivered_at,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            Ok(false)
         }
     }
 
@@ -896,7 +874,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_status_refresh_still_flushes_the_new_activity_mapping() {
+    async fn failed_status_refresh_still_indexes_the_new_activity_mapping() {
         let (mut store, _db, _owner, id) = fixture().await;
         let base = crate::test_support::spawn_http_mock(
             axum::Router::new().fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
@@ -911,7 +889,6 @@ mod tests {
 
         assert!(store.reconcile().await.is_err());
         assert_eq!(store.indexed(&key).await.unwrap().unwrap().native_id, "42");
-        assert!(!store.index.flush(anda_engine::unix_ms()).await.unwrap());
     }
 
     #[tokio::test]

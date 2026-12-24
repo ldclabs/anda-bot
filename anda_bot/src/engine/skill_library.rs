@@ -1,14 +1,14 @@
+use crate::util::tool_effect::effect_by_args;
 use crate::util::tool_response::ToolResponse as Response;
 use anda_core::{
-    BoxError, FunctionDefinition, Resource, Tool, ToolGroupInfo, ToolOutput, Usage,
-    validate_function_name,
+    BoxError, FunctionDefinition, Json, Resource, Tool, ToolEffect, ToolGroupInfo, ToolOutput,
+    Usage, validate_function_name,
 };
 use anda_engine::{
     context::BaseCtx,
     extension::skill::{
-        Skill, SkillArgs, SkillContentOutput, SkillExecution, SkillManager, SkillsReadArgs,
-        SkillsReadOutput, format_skill_md, normalise_skill_agent_name, parse_skill_md,
-        validate_skill_name,
+        Skill, SkillExecution, SkillManager, SkillsReadArgs, SkillsReadOutput, format_skill_md,
+        normalise_skill_agent_name, parse_skill_md, validate_skill_name,
     },
     hook::ToolHook,
     subagent::{SubAgent, SubAgentSet},
@@ -193,7 +193,7 @@ pub struct ManagedSkill {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compatibility: Option<String>,
     /// How the skill runs. `inline` skills are read into the calling agent's
-    /// own context through `skills_manager`; only `subagent` ones become
+    /// own context through `skills_read`; only `subagent` ones become
     /// `SA_<agent_name>` callables.
     #[serde(default)]
     pub execution: SkillExecution,
@@ -722,7 +722,7 @@ impl SkillLibrary {
             source_diagnostics,
         };
         if let Err(err) = self.skill_manager.load().await {
-            log::warn!("failed to reload raw skills_manager after library scan: {err}");
+            log::warn!("failed to reload the skill registry after library scan: {err}");
         }
         Ok(self.list_managed_skills(true))
     }
@@ -978,13 +978,26 @@ impl Tool<BaseCtx> for SkillLibrary {
         }
     }
 
+    fn effect(&self, args: &Json) -> ToolEffect {
+        effect_by_args(args, |args: &SkillsApiArgs| {
+            matches!(
+                args,
+                SkillsApiArgs::ListSkillSources {}
+                    | SkillsApiArgs::ListSkills { .. }
+                    | SkillsApiArgs::GetSkill { .. }
+                    | SkillsApiArgs::GetSkillFile { .. }
+                    | SkillsApiArgs::ValidateSkill { .. }
+            )
+        })
+    }
+
     fn group(&self) -> Option<ToolGroupInfo> {
         Some(ToolGroupInfo {
             id: "skill_management".to_string(),
             title: "Local Skill Package Management".to_string(),
             description: "Author, clone, validate, enable/disable, or reload local skill packages on disk.".to_string(),
             instructions: Some(
-                "Use `skills_manager`, `skills_list`, and `skills_read` to discover and read skills. Use `skills_api` only when creating, updating, validating, enabling/disabling, or reloading local skill packages for the owner.".to_string(),
+                "Use `skills_list` and `skills_read` to discover and read skills. Use `skills_api` only when creating, updating, validating, enabling/disabling, or reloading local skill packages for the owner.".to_string(),
             ),
         })
     }
@@ -1035,26 +1048,11 @@ impl Tool<BaseCtx> for SkillLibrary {
 /// Books each read of an inline skill as one use of that skill.
 ///
 /// A delegated skill is a callable, so the runner already books its calls under
-/// `sa_skill_<name>`. An inline skill is only ever read — through
-/// `skills_manager`, or page by page through `skills_read` when it is too large
-/// for one response — and those reads land on the reader tools' own names, so
-/// every inline skill used to look unused. The use is booked under
-/// `skill_<name>`, the second key [`managed_skill_usage`] sums.
+/// `sa_skill_<name>`. An inline skill is only ever read through `skills_read`,
+/// and those reads land on that tool's own name, so every inline skill would
+/// look unused. The use is booked under `skill_<name>`, the second key
+/// [`managed_skill_usage`] sums.
 pub struct SkillUsageHook;
-
-#[async_trait]
-impl ToolHook<SkillArgs, SkillContentOutput> for SkillUsageHook {
-    async fn after_tool_call(
-        &self,
-        _ctx: &BaseCtx,
-        mut output: ToolOutput<SkillContentOutput>,
-    ) -> Result<ToolOutput<SkillContentOutput>, BoxError> {
-        if output.output.execution == SkillExecution::Inline {
-            book_skill_use(&mut output.tools_usage, &output.output.name);
-        }
-        Ok(output)
-    }
-}
 
 #[async_trait]
 impl ToolHook<SkillsReadArgs, SkillsReadOutput> for SkillUsageHook {
@@ -1789,7 +1787,7 @@ mod tests {
     use anda_core::{Tool, Usage};
     use anda_engine::{
         engine::EngineBuilder,
-        extension::skill::{SkillToolHook, SkillsReadHook, SkillsReadTool, find_skill_files},
+        extension::skill::{SkillsReadHook, SkillsReadTool, find_skill_files},
     };
     use std::{collections::HashMap, fs};
     use tempfile::tempdir;
@@ -1833,9 +1831,9 @@ mod tests {
     /// Reads a skill through the registry's own reader tool, as the model does.
     async fn read_through_registry(lib: &SkillLibrary, name: &str) -> Result<String, BoxError> {
         let output = Tool::call_raw(
-            lib.skill_manager().as_ref(),
+            &SkillsReadTool::new(lib.skill_manager()),
             EngineBuilder::new().mock_ctx().base,
-            json!({ "name": name }),
+            json!({ "skill": name, "resource": null, "cursor": null }),
             vec![],
         )
         .await?;
@@ -1920,32 +1918,17 @@ mod tests {
         lib.reload().await.unwrap();
 
         let ctx = EngineBuilder::new().mock_ctx().base;
-        ctx.set_state(SkillToolHook::new(Arc::new(SkillUsageHook)));
         ctx.set_state(SkillsReadHook::new(Arc::new(SkillUsageHook)));
-        let mgr = lib.skill_manager();
+        let reader = SkillsReadTool::new(lib.skill_manager());
+        let args = |skill| json!({ "skill": skill, "resource": null, "cursor": null });
 
-        let read = Tool::call_raw(
-            mgr.as_ref(),
-            ctx.clone(),
-            json!({ "name": "learn" }),
-            vec![],
-        )
-        .await
-        .unwrap();
+        let read = Tool::call_raw(&reader, ctx.clone(), args("learn"), vec![])
+            .await
+            .unwrap();
         assert_eq!(read.tools_usage["skill_learn"].requests, 1);
 
-        let paged = Tool::call_raw(
-            &SkillsReadTool::new(mgr.clone()),
-            ctx.clone(),
-            json!({ "skill": "learn", "resource": null, "cursor": null }),
-            vec![],
-        )
-        .await
-        .unwrap();
-        assert_eq!(paged.tools_usage["skill_learn"].requests, 1);
-
         // A delegated skill is booked by its callable, not by being read.
-        let delegated = Tool::call_raw(mgr.as_ref(), ctx, json!({ "name": "worker" }), vec![])
+        let delegated = Tool::call_raw(&reader, ctx, args("worker"), vec![])
             .await
             .unwrap();
         assert!(delegated.tools_usage.is_empty());
@@ -2091,7 +2074,7 @@ mod tests {
         );
 
         // With both copies disabled the skill is gone from dispatch and from the
-        // reader tool, instead of `skills_manager` handing back a callable name
+        // reader tool, instead of `skills_read` handing back a callable name
         // that nothing will resolve.
         lib.set_skill_enabled("bundled:worker".to_string(), false)
             .await

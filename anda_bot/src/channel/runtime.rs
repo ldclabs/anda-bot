@@ -31,7 +31,8 @@ use crate::engine::{
 };
 use crate::util::request_meta::{keys, request_meta_extra_as};
 
-type ChannelConversationMap = HashMap<(String, String, Option<String>), u64>;
+type RouteKey = (String, String, Option<String>);
+type ChannelConversationMap = HashMap<RouteKey, u64>;
 
 const CHANNEL_RECONNECT_BASE_DELAY: Duration = Duration::from_secs(2);
 const CHANNEL_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(60);
@@ -103,7 +104,7 @@ impl ChannelRoute {
         }
     }
 
-    fn key(&self) -> (String, String, Option<String>) {
+    fn key(&self) -> RouteKey {
         (
             self.channel.clone(),
             self.reply_target.clone(),
@@ -322,9 +323,11 @@ impl ChannelRuntime {
                 },
             )
             .await?;
-        let mut channels_conversation = messages
-            .get_extension_as::<ChannelConversationMap>("channels_conversation")
-            .unwrap_or_default();
+        let mut channels_conversation: ChannelConversationMap = messages
+            .get_extension_as::<Vec<(RouteKey, u64)>>("channels_conversation")
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         prune_route_conversations(&mut channels_conversation);
         let conversation_routes = build_conversation_routes(&channels_conversation);
         for (channel_name, channel) in &channels {
@@ -558,13 +561,7 @@ impl ChannelRuntimeInner {
                         _ => None,
                     };
                     if let Some(channels_conversation) = channels_conversation {
-                        self.messages.set_extension_from::<ChannelConversationMap>(
-                            "channels_conversation".to_string(),
-                            channels_conversation,
-                        );
-                    }
-                    if let Err(err) = self.messages.flush(unix_ms()).await {
-                        log::error!(name = "channel"; "failed to flush channel history: {err}");
+                        self.save_conversations(&channels_conversation).await;
                     }
                 }
 
@@ -663,6 +660,20 @@ impl ChannelRuntimeInner {
         });
     }
 
+    /// Saves the route bindings now: an extension that is only set waits for
+    /// the next database flush. They are stored as pairs, because AndaDB has no
+    /// tuple map keys. Callers hold `extension_save_lock`.
+    async fn save_conversations(&self, conversations: &ChannelConversationMap) {
+        let bindings: Vec<(&RouteKey, &u64)> = conversations.iter().collect();
+        if let Err(err) = self
+            .messages
+            .save_extension_from("channels_conversation".to_string(), &bindings)
+            .await
+        {
+            log::error!(name = "channel"; "failed to save channel route bindings: {err}");
+        }
+    }
+
     fn bind_conversation(
         &self,
         route: &ChannelRoute,
@@ -745,7 +756,6 @@ impl ChannelRuntimeInner {
             .ok_or_else(|| format!("channel {channel} not found"))?;
         chan.send(message).await?;
 
-        let timestamp = unix_ms();
         let recorded = self
             .messages
             .add_from(&ChannelMessage {
@@ -753,7 +763,7 @@ impl ChannelRuntimeInner {
                 reply_target: message.recipient.clone(),
                 content: message.content.clone(),
                 channel: channel.to_string(),
-                timestamp,
+                timestamp: unix_ms(),
                 thread: message.thread.clone(),
                 attachments: history_resources(&mut message.attachments),
                 conversation,
@@ -762,8 +772,6 @@ impl ChannelRuntimeInner {
             .await;
         if let Err(err) = recorded {
             log::error!(name = "channel"; "message delivered but history write failed: {err}");
-        } else if let Err(err) = self.messages.flush(timestamp).await {
-            log::error!(name = "channel"; "message delivered but history flush failed: {err}");
         }
 
         Ok(())
@@ -895,13 +903,7 @@ impl CompletionHook for Arc<ChannelRuntimeInner> {
                 {
                     let _save_guard = self.extension_save_lock.lock().await;
                     if let Some(channels_conversation) = self.bind_conversation(&route, conv_id) {
-                        self.messages.set_extension_from::<ChannelConversationMap>(
-                            "channels_conversation".to_string(),
-                            channels_conversation,
-                        );
-                        if let Err(err) = self.messages.flush(unix_ms()).await {
-                            log::error!(name = "channel"; "failed to flush channel route binding: {err}");
-                        }
+                        self.save_conversations(&channels_conversation).await;
                     }
                 }
                 (route, false)
@@ -1220,6 +1222,51 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn route_bindings_survive_a_crash_without_a_flush() {
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let connect = || async {
+            ChannelRuntime::connect(
+                crate::test_support::db_on_object_store(store.clone(), "channel_crash").await,
+                Arc::new(EngineRef::new()),
+                Principal::management_canister(),
+                HashMap::new(),
+                HashMap::new(),
+                std::env::temp_dir(),
+            )
+            .await
+            .unwrap()
+        };
+        let threaded = ChannelRoute {
+            channel: "test:crash".to_string(),
+            reply_target: "#anda".to_string(),
+            thread: Some("thread-1".to_string()),
+        };
+        let direct = ChannelRoute {
+            thread: None,
+            ..threaded.clone()
+        };
+
+        let runtime = connect().await;
+        runtime.inner.bind_conversation(&threaded, 42).unwrap();
+        let snapshot = runtime.inner.bind_conversation(&direct, 43).unwrap();
+        runtime.inner.save_conversations(&snapshot).await;
+        drop(runtime);
+
+        let reopened = connect().await.inner;
+        for (route, conversation) in [(&threaded, 42), (&direct, 43)] {
+            assert_eq!(
+                reopened.current_conversation_for_route(route),
+                Some(conversation)
+            );
+            assert_eq!(
+                reopened.route_for_conversation(conversation).as_ref(),
+                Some(route)
+            );
+        }
     }
 
     async fn test_runtime(channel: Arc<TestChannel>) -> ChannelRuntime {

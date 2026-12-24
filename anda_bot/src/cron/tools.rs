@@ -1,6 +1,8 @@
+use crate::util::tool_effect::effect_by_args;
 use crate::util::tool_response::ToolResponse as Response;
 use anda_core::{
-    BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolGroupInfo, ToolOutput,
+    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo,
+    ToolOutput,
 };
 use anda_engine::context::BaseCtx;
 use serde::{Deserialize, Serialize};
@@ -111,6 +113,10 @@ impl Tool<BaseCtx> for CreateCronTool {
         }
     }
 
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::Mutating
+    }
+
     fn group(&self) -> Option<ToolGroupInfo> {
         Some(cron_tool_group_info())
     }
@@ -179,6 +185,10 @@ impl Tool<BaseCtx> for UpdateCronJobTool {
             parameters: update_cron_job_parameters(),
             strict: Some(true),
         }
+    }
+
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::Mutating
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {
@@ -412,6 +422,12 @@ impl Tool<BaseCtx> for ManageCronJobTool {
         }
     }
 
+    fn effect(&self, args: &Json) -> ToolEffect {
+        effect_by_args(args, |args: &ManageCronJobArgs| {
+            matches!(args.action, CronJobAction::Get)
+        })
+    }
+
     fn group(&self) -> Option<ToolGroupInfo> {
         Some(cron_tool_group_info())
     }
@@ -490,6 +506,10 @@ impl Tool<BaseCtx> for ListCronJobsTool {
         }
     }
 
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
     fn group(&self) -> Option<ToolGroupInfo> {
         Some(cron_tool_group_info())
     }
@@ -546,6 +566,10 @@ impl Tool<BaseCtx> for ListCronRunsTool {
             parameters: list_cron_runs_parameters(),
             strict: Some(true),
         }
+    }
+
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {
@@ -853,6 +877,16 @@ mod tests {
         assert_eq!(
             ListCronRunsTool::new(cron.store.clone()).name(),
             "list_cron_runs"
+        );
+
+        let manage = ManageCronJobTool::new(cron.store.clone());
+        assert_eq!(
+            manage.effect(&json!({"action": "get", "id": 1})),
+            ToolEffect::ReadOnly
+        );
+        assert_eq!(
+            manage.effect(&json!({"action": "pause", "id": 1})),
+            ToolEffect::Mutating
         );
 
         for definition in [

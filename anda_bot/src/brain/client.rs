@@ -1,5 +1,6 @@
 use anda_core::{
-    AgentOutput, BoxError, FunctionDefinition, Json, Resource, Tool, ToolGroupInfo, ToolOutput,
+    AgentOutput, BoxError, FunctionDefinition, Json, Resource, Tool, ToolEffect, ToolGroupInfo,
+    ToolOutput,
 };
 use anda_engine::context::BaseCtx;
 use anda_kip::{Request as KipRequest, Response as KipResponse};
@@ -537,6 +538,10 @@ impl Tool<BaseCtx> for Client {
 
     fn description(&self) -> String {
         "Recall information from the assistant's long-term memory (the Cognitive Nexus owned by $self). Use only for information that is not already present in the active conversation. Do not call for facts just mentioned or otherwise available in current context. Formation is asynchronous: recall first waits briefly for this conversation's earlier submitted windows and says when some are still being processed.".to_string()
+    }
+
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {

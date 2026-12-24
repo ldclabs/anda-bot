@@ -4,6 +4,29 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Back up `~/.anda` before upgrading.** Stop Anda first. The new storage release opens existing databases without a migration step, but older Anda versions cannot open them afterwards. The first start converts text indexes and takes longer.
+- `skills_read` replaces the `skills_manager` tool. Rename it in the `allowed-tools` of your own delegated skills and in saved Python tools. The bundled skills are updated.
+- `read_file` takes a 1-based `start_line` instead of `offset` and returns `next_start_line`, and `edit_file` no longer accepts `limit`. Update saved Python tools that pass them.
+- The gateway accepts only bearer tokens signed by a configured user. Signed `ic-auth-*` envelopes return `401`, even next to a valid token.
+
+### Added
+
+- The agent, side questions, delegated skills and attachment analysis can use `read_output` to page through or search the complete text of a shortened tool result instead of running the tool again. Outputs last for the current run.
+
+### Changed
+
+- Updated to Anda Core 0.19, Engine and Engine Server 0.22, Brain 0.15, AndaDB 0.15, Cognitive Nexus 0.17, KIP 0.16.3, `rmcp` 3.17, and `ic_auth_types` 0.11.1 without its default features.
+- Removed `anda_web3_client` and with it the Internet Computer agent, Candid and canister crates. The bot's identity and existing principals stay the same.
+- Tool calls that change state now run one at a time, in the order the model asked for them, while reads still overlap. This covers shell commands, file edits, browser input and navigation, IM messages, cron jobs, MCP settings and automations, bookmarks, local skills, resource downloads and Python Code Mode.
+- Cron jobs, bookmarks, resources, channel history, MCP event automations and memory activity no longer flush the database after each write. The daemon flushes it every five minutes and closes it on shutdown.
+- `tools_search` returns names with one-line descriptions, and `tools_select` returns the schemas. The agent's instructions follow this order.
+
+### Fixed
+
+- IM chats keep their conversation across a daemon restart. The route bindings were never stored, so each chat started a new conversation after every restart.
+
 ## [0.16.8] — 2026-12-22
 
 ### Added

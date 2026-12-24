@@ -1,6 +1,7 @@
 use crate::util::tool_response::ToolResponse as Response;
 use anda_core::{
-    BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolGroupInfo, ToolOutput,
+    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo,
+    ToolOutput,
 };
 use anda_engine::context::BaseCtx;
 use serde::{Deserialize, Serialize};
@@ -79,6 +80,10 @@ impl Tool<BaseCtx> for SendImMessageTool {
             parameters: send_im_message_parameters(),
             strict: Some(true),
         }
+    }
+
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::Mutating
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {
@@ -188,6 +193,10 @@ impl Tool<BaseCtx> for ListImChannelsTool {
             parameters: list_im_channels_parameters(),
             strict: Some(true),
         }
+    }
+
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {

@@ -1,10 +1,11 @@
+use crate::util::tool_effect::effect_by_args;
 use crate::util::{
     request_meta::{keys, request_meta_extra_as},
     tool_response::ToolResponse as Response,
 };
 use anda_core::{
     BoxError, FunctionDefinition, Json, Principal, Resource, ResourceRef, StateFeatures, Tool,
-    ToolOutput, update_resources,
+    ToolEffect, ToolOutput, update_resources,
 };
 use anda_db::{
     collection::{Collection, CollectionConfig},
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anda_core::{BoxFut, ToolGroup, ToolGroupInfo, ToolInput, ToolProvider};
-use anda_engine::{context::BaseCtx, unix_ms};
+use anda_engine::context::BaseCtx;
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
 
@@ -111,6 +112,9 @@ where
     fn group(&self) -> Option<ToolGroupInfo> {
         self.0.group()
     }
+    fn effect(&self, args: &Json) -> ToolEffect {
+        self.0.effect(args)
+    }
     fn supported_resource_tags(&self) -> Vec<String> {
         self.0.supported_resource_tags()
     }
@@ -142,6 +146,9 @@ impl<T: ToolProvider<BaseCtx>> ToolProvider<BaseCtx> for ArtifactProvider<T> {
     }
     fn contains_lowercase(&self, name: &str) -> bool {
         self.0.contains_lowercase(name)
+    }
+    fn effect(&self, name: &str, args: &Json) -> ToolEffect {
+        self.0.effect(name, args)
     }
     fn supported_resource_tags(&self, name: &str) -> Vec<String> {
         self.0.supported_resource_tags(name)
@@ -305,14 +312,10 @@ impl ResourceStore {
         }
 
         let user = user.to_string();
-        let mut changed = false;
         for &index in &fresh {
             let resource = &resources[index];
             let id = match self.resources.add_from(&ResourceRef::from(resource)).await {
-                Ok(id) => {
-                    changed = true;
-                    id
-                }
+                Ok(id) => id,
                 // The same content is already stored. The conflict reports
                 // the rejected new id, so find the stored one by its hash.
                 Err(err) if err.unique_index_conflict().is_some() => {
@@ -320,7 +323,7 @@ impl ResourceStore {
                     // The hash was computed from the bytes this user sent, so
                     // they hold the content: share the stored copy with them.
                     if resource.blob.is_some() {
-                        changed |= self.share_with(id, &user).await?;
+                        self.share_with(id, &user).await?;
                     }
                     id
                 }
@@ -329,9 +332,6 @@ impl ResourceStore {
             resources[index]._id = id;
         }
 
-        if changed {
-            self.resources.flush(unix_ms()).await?;
-        }
         Ok(())
     }
 
@@ -352,12 +352,11 @@ impl ResourceStore {
             .ok_or_else(|| "stored resource with the same content hash not found".into())
     }
 
-    /// Lets `user` read the stored resource `id`, returning whether that
-    /// changed anything.
-    async fn share_with(&self, id: u64, user: &str) -> Result<bool, BoxError> {
+    /// Lets `user` read the stored resource `id`.
+    async fn share_with(&self, id: u64, user: &str) -> Result<(), BoxError> {
         let stored = self.get_resource(id).await?;
         if may_read(&stored, user) {
-            return Ok(false);
+            return Ok(());
         }
         let mut metadata = stored.metadata.unwrap_or_default();
         let shared = metadata
@@ -373,7 +372,7 @@ impl ResourceStore {
                 BTreeMap::from([("metadata".to_string(), Fv::from(metadata))]),
             )
             .await?;
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -542,6 +541,12 @@ impl Tool<BaseCtx> for ResourceStore {
         }
     }
 
+    fn effect(&self, args: &Json) -> ToolEffect {
+        effect_by_args(args, |args: &ResourcesToolArgs| {
+            matches!(args, ResourcesToolArgs::GetResource { .. })
+        })
+    }
+
     fn group(&self) -> Option<ToolGroupInfo> {
         Some(super::conversation::workspace_data_tool_group())
     }
@@ -680,6 +685,42 @@ mod tests {
 
     use anda_core::ByteBufB64;
     use anda_engine::engine::EngineBuilder;
+
+    #[test]
+    fn wrapped_tools_keep_their_effect() {
+        use crate::engine::{agent::memory_policy::MemoryPolicyTool, project_fs::ProjectFsTool};
+        use anda_engine::extension::fs::{EditFileTool, ReadFileTool};
+
+        let roots = || vec![std::env::temp_dir()];
+        let edit = MemoryPolicyTool::new(Arc::new(EditFileTool::with_workspaces(roots())));
+        assert_eq!(
+            record_artifacts(Arc::new(edit)).effect(&Json::Null),
+            ToolEffect::Mutating
+        );
+        let read: ProjectFsTool<ReadFileTool> = ProjectFsTool::new(
+            roots(),
+            crate::engine::CliWorkspaceGrants::new(Principal::anonymous()),
+        );
+        assert_eq!(
+            record_artifacts(Arc::new(read)).effect(&Json::Null),
+            ToolEffect::ReadOnly
+        );
+    }
+
+    #[tokio::test]
+    async fn only_reading_a_resource_leaves_the_disk_alone() {
+        let store = test_resource_store().await;
+        let effect = |args| Tool::<BaseCtx>::effect(&store, &args);
+        assert_eq!(
+            effect(json!({"type": "GetResource", "_id": 1})),
+            ToolEffect::ReadOnly
+        );
+        assert_eq!(
+            effect(json!({"type": "DownloadResource", "_id": 1, "dir": null})),
+            ToolEffect::Mutating
+        );
+        assert_eq!(effect(Json::Null), ToolEffect::Mutating);
+    }
 
     async fn test_resource_store() -> ResourceStore {
         let db = crate::test_support::memory_db("resources").await;

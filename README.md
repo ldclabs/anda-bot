@@ -158,7 +158,7 @@ Interactive sessions request approval for risky shell operations and MCP actions
 
 `anda --full-access` starts an interactive session with approval prompts bypassed where the policy permits. **Cron jobs and active goals run with full access.** MCP event automations do not receive that elevation: operations that need approval are refused. An explicit MCP `ask` policy still requires approval, including in full-access mode. These controls govern the local runtime; shell commands execute with your OS user's permissions.
 
-Tool discovery adapts to the model. Models that support native tool additions can call selected tools directly. For other models, `tools_search` lists targets in `call_via_tools_call` and the agent invokes them through `tools_call`, keeping the initial tool list stable for prompt caching.
+Tool discovery adapts to the model. Models that support native tool additions can call selected tools directly. `tools_search` finds tools by name and one-line description, and `tools_select` returns their schemas. For other models, `tools_select` lists targets in `call_via_tools_call` and the agent invokes them through `tools_call`, keeping the initial tool list stable for prompt caching.
 
 ### Python Code Mode
 

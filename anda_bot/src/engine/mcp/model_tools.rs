@@ -2,8 +2,11 @@
 //! and `manage_mcp_server`. Each asks the user before it changes anything and
 //! then goes through [`McpManager`], like the owner API does.
 
+use crate::util::tool_effect::effect_by_args;
 use crate::util::tool_response::ToolResponse as Response;
-use anda_core::{BoxError, FunctionDefinition, Resource, Tool, ToolGroupInfo, ToolOutput};
+use anda_core::{
+    BoxError, FunctionDefinition, Json, Resource, Tool, ToolEffect, ToolGroupInfo, ToolOutput,
+};
 use anda_engine::context::BaseCtx;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -214,6 +217,10 @@ impl Tool<BaseCtx> for McpServerTool {
             parameters: add_mcp_server_parameters(),
             strict: Some(false),
         }
+    }
+
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::Mutating
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {
@@ -480,6 +487,10 @@ impl Tool<BaseCtx> for McpConnectTool {
         }
     }
 
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::Mutating
+    }
+
     fn group(&self) -> Option<ToolGroupInfo> {
         Some(mcp_management_tool_group())
     }
@@ -679,6 +690,12 @@ impl Tool<BaseCtx> for ManageMcpServerTool {
             parameters: manage_mcp_server_parameters(),
             strict: Some(true),
         }
+    }
+
+    fn effect(&self, args: &Json) -> ToolEffect {
+        effect_by_args(args, |args: &ManageMcpServerArgs| {
+            matches!(args.action, ManageMcpAction::List | ManageMcpAction::Status)
+        })
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {

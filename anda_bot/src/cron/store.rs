@@ -81,7 +81,6 @@ impl CronStore {
 
         let id = self.jobs.add_from(&job).await?;
         job._id = id;
-        self.jobs.flush(now_ms).await?;
         Ok(job)
     }
 
@@ -108,7 +107,6 @@ impl CronStore {
             return Ok(updated);
         }
         let job = self.jobs.update(updated._id, patch).await?;
-        self.jobs.flush(now_ms).await?;
         Ok(job.try_into()?)
     }
 
@@ -138,7 +136,6 @@ impl CronStore {
                 ]),
             )
             .await?;
-        self.jobs.flush(now_ms).await?;
         Ok(job.try_into()?)
     }
 
@@ -164,20 +161,14 @@ impl CronStore {
                 ]),
             )
             .await?;
-        self.jobs.flush(now_ms).await?;
         Ok(job.try_into()?)
     }
 
     pub async fn remove_job(&self, id: u64) -> Result<(), BoxError> {
         let _guard = self.mutations.lock().await;
-        let now_ms = unix_ms();
-        if self.jobs.remove(id).await?.is_none() {
-            return Ok(());
-        }
-
         // Run history is intentionally retained for audit after the job
         // definition is removed; only the `cron_jobs` entry goes away.
-        self.jobs.flush(now_ms).await?;
+        self.jobs.remove(id).await?;
         Ok(())
     }
 

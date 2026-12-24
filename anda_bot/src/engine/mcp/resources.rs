@@ -9,7 +9,8 @@
 //! untrusted, like a tool's result.
 
 use anda_core::{
-    BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolGroupInfo, ToolOutput,
+    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo,
+    ToolOutput,
 };
 use anda_engine::context::BaseCtx;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -199,6 +200,10 @@ impl Tool<BaseCtx> for McpResourcesTool {
             }),
             strict: Some(true),
         }
+    }
+
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {

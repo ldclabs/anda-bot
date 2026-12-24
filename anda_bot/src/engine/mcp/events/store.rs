@@ -280,7 +280,6 @@ impl TriggerStore {
             return Err(format!("at most {MAX_TRIGGERS} MCP event automations can be kept").into());
         }
         trigger._id = self.triggers.add_from(&trigger).await?;
-        self.triggers.flush(unix_ms()).await?;
         Ok(trigger)
     }
 
@@ -328,7 +327,6 @@ impl TriggerStore {
         patch.retain(|key, value| previous.get(key) != Some(value));
         if !patch.is_empty() {
             self.triggers.update(id, patch).await?;
-            self.triggers.flush(unix_ms()).await?;
         }
         Ok(Some((trigger, result)))
     }
@@ -342,9 +340,6 @@ impl TriggerStore {
         for record in self.records_of(id).await? {
             self.events.remove(record._id).await?;
         }
-        let now_ms = unix_ms();
-        self.triggers.flush(now_ms).await?;
-        self.events.flush(now_ms).await?;
         Ok(true)
     }
 
@@ -378,7 +373,6 @@ impl TriggerStore {
         }
         if added > 0 {
             self.drop_overflow(trigger_id).await?;
-            self.events.flush(now_ms).await?;
         }
         Ok(added)
     }
@@ -458,7 +452,6 @@ impl TriggerStore {
             ..Default::default()
         };
         run._id = self.runs.add_from(&run).await?;
-        self.runs.flush(unix_ms()).await?;
         Ok(run)
     }
 
@@ -469,8 +462,7 @@ impl TriggerStore {
         events: &[EventRecord],
         result: &CronJobResult,
     ) -> Result<TriggerRun, BoxError> {
-        let now_ms = unix_ms();
-        run.finished_at = now_ms;
+        run.finished_at = unix_ms();
         run.result = result.result.as_deref().map(preview);
         run.error = result.error.as_deref().map(preview);
         run.conversation_id = result.conversation_id;
@@ -490,8 +482,6 @@ impl TriggerStore {
             }
         }
         self.prune(run.trigger_id).await?;
-        self.runs.flush(now_ms).await?;
-        self.events.flush(now_ms).await?;
         Ok(run)
     }
 
@@ -816,7 +806,9 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
+        // Reopen from storage alone, as after a crash: nothing was flushed.
         drop(store);
+        let db = crate::test_support::db_on_object_store(db.object_store(), db.name()).await;
         let reopened = TriggerStore::connect(db).await.unwrap();
         assert_eq!(
             reopened.pending(trigger._id, 20).await.unwrap()[0].key,

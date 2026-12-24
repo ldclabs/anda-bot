@@ -218,13 +218,13 @@ try:
     tools.edit_file(path=path, old_string=hit["text"], new_string="new")
 except ToolError:
     edited = tools.edit_file(path=path, old_string=hit["text"], new_string="new",
-                             expected_sha256=read["sha256"], replace_all=True, limit=0)
-    return [hit["line"], read["next_offset"], edited["replacements"],
+                             expected_sha256=read["sha256"], replace_all=True)
+    return [hit["line"], read["next_start_line"], edited["replacements"],
             edited["sha256"] != read["sha256"]]"#;
     let result = bot.call(EXEC, json!({"code": code}), None).await;
     assert_eq!(
         result.output["result"]["value"],
-        json!([1, 1, 2, true]),
+        json!([1, 2, 2, true]),
         "{result:?}"
     );
     assert_eq!(tokio::fs::read_to_string(file).await.unwrap(), "new\nnew\n");
@@ -290,8 +290,12 @@ async fn code_mode_register_restart_and_reuse_through_runner() {
         .await
         .pop()
         .unwrap();
-    let selected = bot
+    let found = bot
         .call(TOOLS_SEARCH_NAME, json!({"query":name,"limit":1}), None)
+        .await;
+    assert_eq!(found.output["tools"][0]["name"], name);
+    let selected = bot
+        .call(TOOLS_SELECT_NAME, json!({"tools":[name]}), None)
         .await;
     assert_eq!(selected.output["tools"][0]["name"], name);
     assert!(

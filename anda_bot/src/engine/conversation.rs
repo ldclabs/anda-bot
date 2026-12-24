@@ -1,7 +1,8 @@
+use crate::util::tool_effect::effect_by_args;
 use crate::util::tool_response::ToolResponse as Response;
 use anda_core::{
-    BoxError, Document, FunctionDefinition, Principal, RequestMeta, Resource, StateFeatures, Tool,
-    ToolGroupInfo, ToolOutput, Usage,
+    BoxError, Document, FunctionDefinition, Json, Principal, RequestMeta, Resource, StateFeatures,
+    Tool, ToolEffect, ToolGroupInfo, ToolOutput, Usage,
 };
 use anda_db::{collection::Collection, database::AndaDB, schema::Fv};
 use anda_engine::{
@@ -884,6 +885,12 @@ impl Tool<BaseCtx> for ConversationsTool {
             parameters: conversations_tool_parameters(),
             strict: Some(true),
         }
+    }
+
+    fn effect(&self, args: &Json) -> ToolEffect {
+        effect_by_args(args, |args: &ConversationsToolArgs| {
+            !matches!(args, ConversationsToolArgs::DeleteSourceState { .. })
+        })
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {

@@ -10,8 +10,8 @@
 //! MCP tool, so a skill written for them reaches the same tool.
 
 use anda_core::{
-    BoxError, BoxFut, FunctionDefinition, Json, Resource, StateFeatures, ToolGroup, ToolInput,
-    ToolOutput, ToolProvider, validate_function_name,
+    BoxError, BoxFut, FunctionDefinition, Json, Resource, StateFeatures, ToolEffect, ToolGroup,
+    ToolInput, ToolOutput, ToolProvider, validate_function_name,
 };
 use anda_engine::{
     context::BaseCtx,
@@ -210,6 +210,16 @@ impl ToolProvider<BaseCtx> for McpGate {
     fn contains_lowercase(&self, name: &str) -> bool {
         self.provider.contains_lowercase(name)
             || (parse_alias(name).is_some() && self.route(name).is_some())
+    }
+
+    fn effect(&self, name: &str, args: &Json) -> ToolEffect {
+        // The provider knows an alias only by the tool it stands for.
+        if parse_alias(name).is_none() {
+            return self.provider.effect(name, args);
+        }
+        self.route(name).map_or(ToolEffect::Undeclared, |route| {
+            self.provider.effect(&route.name, args)
+        })
     }
 
     fn supported_resource_tags(&self, name: &str) -> Vec<String> {
@@ -905,7 +915,7 @@ mod tests {
     #[tokio::test]
     async fn other_agents_tool_names_reach_the_tool() {
         let mock = fixture(
-            json!({}),
+            json!({ "concurrency": "read_only_parallel" }),
             vec![
                 test_server::read_only_tool("search"),
                 write_tool("delete"),
@@ -941,6 +951,16 @@ mod tests {
             ]
         );
         assert!(mock.gate.contains_lowercase("mcp__mock__delete"));
+        // Both names of a tool have its effect.
+        for (name, effect) in [
+            ("mcp_mock_search", ToolEffect::ReadOnly),
+            ("mcp__mock__search", ToolEffect::ReadOnly),
+            ("mcp_mock_delete", ToolEffect::Mutating),
+            ("mcp__mock__delete", ToolEffect::Mutating),
+            ("mcp__mock__missing", ToolEffect::Undeclared),
+        ] {
+            assert_eq!(mock.gate.effect(name, &json!({})), effect, "{name}");
+        }
         assert!(!mock.gate.contains_lowercase("mcp__mock__*"));
         assert!(!mock.gate.contains_lowercase("mcp__other__search"));
 

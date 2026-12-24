@@ -1,7 +1,8 @@
+use crate::util::tool_effect::effect_by_args;
 use crate::util::tool_response::ToolResponse as Response;
 use anda_core::{
-    BoxError, FunctionDefinition, Principal, RequestMeta, Resource, StateFeatures, Tool,
-    ToolGroupInfo, ToolOutput,
+    BoxError, FunctionDefinition, Json, Principal, RequestMeta, Resource, StateFeatures, Tool,
+    ToolEffect, ToolGroupInfo, ToolOutput,
 };
 use anda_engine::{context::BaseCtx, unix_ms};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -143,6 +144,29 @@ pub enum BrowserAction {
     #[default]
     ExecuteJavascript,
     HandleDialog,
+}
+
+impl BrowserAction {
+    /// Whether the action only observes the browser. Everything else, including
+    /// waiting for an element, keeps its place among the calls of one turn.
+    fn only_reads(&self) -> bool {
+        matches!(
+            self,
+            Self::GetCurrentTab
+                | Self::Snapshot
+                | Self::ExtractText
+                | Self::GetFullPageHtml
+                | Self::GetStructuredData
+                | Self::GetElementInfo
+                | Self::GetViewportSize
+                | Self::GetAccessibilityTree
+                | Self::FindInPage
+                | Self::ReadSelection
+                | Self::ListDownloads
+                | Self::ListTabs
+                | Self::GetFrames
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
@@ -722,6 +746,12 @@ impl Tool<BaseCtx> for ChromeBrowserTool {
             parameters: browser_tool_parameters(self.kind),
             strict: Some(true),
         }
+    }
+
+    fn effect(&self, args: &Json) -> ToolEffect {
+        effect_by_args(args, |args: &ChromeBrowserToolArgs| {
+            args.action.only_reads()
+        })
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {
@@ -1814,6 +1844,29 @@ mod tests {
         let mut args = browser_args(BrowserAction::Snapshot);
         args.timeout_ms = Some(1_000);
         args
+    }
+
+    #[test]
+    fn page_changes_are_ordered_and_inspections_overlap() {
+        let bridge = Arc::new(BrowserBridge::new());
+        let page = ChromeBrowserTool::page(bridge.clone());
+        assert_eq!(
+            page.effect(&json!({"action": "snapshot"})),
+            ToolEffect::ReadOnly
+        );
+        assert_eq!(
+            page.effect(&json!({"action": "wait_for_element", "selector": "#a"})),
+            ToolEffect::Mutating
+        );
+        assert_eq!(
+            ChromeBrowserTool::input(bridge.clone()).effect(&json!({"action": "click"})),
+            ToolEffect::Mutating
+        );
+        // The script tool's action is implicit.
+        assert_eq!(
+            ChromeBrowserTool::script(bridge).effect(&json!({"code": "1"})),
+            ToolEffect::Mutating
+        );
     }
 
     #[tokio::test]

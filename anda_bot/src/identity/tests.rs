@@ -99,13 +99,12 @@ fn public_key_parser_accepts_raw_public_key_bytes() {
 }
 
 #[test]
-fn key_constructors_derive_matching_principals_and_identity() {
+fn key_constructors_derive_matching_principals() {
     let key = Ed25519Key::new(SECRET);
     let pubkey = key.pubkey();
 
     assert_eq!(key.id(), pubkey.id());
     assert_eq!(key.as_bytes(), &SECRET);
-    assert_eq!(key.identity().sender().unwrap(), key.id());
 }
 
 #[test]

@@ -15,7 +15,7 @@ A `.docx` is a ZIP archive of XML files. Choose your approach by task:
 | **Edit** an existing document | unpack → edit `word/document.xml` → `zip` (docx-js cannot open existing files) |
 | **Read** content | `pandoc -t markdown file.docx` or python-docx for paragraphs and tables |
 
-Run commands in the current Anda workspace. In the examples, `SKILL_DIR` is the absolute `base_dir` returned for this skill by `skills_manager`. When input is an attachment, call `resources_api` with `DownloadResource` and its `_id`; use the returned path. Write edits to a new workspace file and return its absolute path.
+Run commands in the current Anda workspace. In the examples, `SKILL_DIR` is the absolute `base_dir` returned for this skill by `skills_read`. When input is an attachment, call `resources_api` with `DownloadResource` and its `_id`; use the returned path. Write edits to a new workspace file and return its absolute path.
 
 ## Creating with docx-js — gotchas
 

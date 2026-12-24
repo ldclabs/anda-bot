@@ -3,8 +3,10 @@
 //! automation asks the user first, as it lets the agent run on its own on
 //! data from a server.
 
+use crate::util::tool_effect::effect_by_args;
 use anda_core::{
-    BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolGroupInfo, ToolOutput,
+    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo,
+    ToolOutput,
 };
 use anda_engine::context::BaseCtx;
 use serde::{Deserialize, Serialize};
@@ -103,6 +105,10 @@ impl Tool<BaseCtx> for ListMcpEventsTool {
             }),
             strict: Some(true),
         }
+    }
+
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {
@@ -212,6 +218,10 @@ impl Tool<BaseCtx> for CreateEventTriggerTool {
             }),
             strict: Some(true),
         }
+    }
+
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::Mutating
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {
@@ -347,6 +357,15 @@ impl Tool<BaseCtx> for ManageEventTriggerTool {
             }),
             strict: Some(true),
         }
+    }
+
+    fn effect(&self, args: &Json) -> ToolEffect {
+        effect_by_args(args, |args: &ManageEventTriggerArgs| {
+            matches!(
+                args.action,
+                ManageEventTriggerAction::List | ManageEventTriggerAction::Get
+            )
+        })
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {

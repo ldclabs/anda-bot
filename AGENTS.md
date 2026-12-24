@@ -67,8 +67,9 @@ The repository also contains:
 - The package uses Rust edition 2024 and workspace-managed dependencies.
 - Put shared dependency versions in the root `Cargo.toml`, then reference them
   from `anda_bot/Cargo.toml`.
-- Source builds track the KIP 2.0 stack (Brain 0.14.1 with its Memory Interface
-  and `autonomous` runtime, DB 0.14, Nexus/KIP 0.16, Core 0.18, Engine 0.21).
+- Source builds track the KIP 2.0 stack (Brain 0.15 with its Memory Interface
+  and `autonomous` runtime, DB 0.15, Nexus 0.17, KIP 0.16, Core 0.19, Engine
+  0.22). Move Brain, Nexus and DB together: a mismatch compiles two copies.
   These crates resolve from crates.io. When using local Cargo patches for
   development, verify with `cargo metadata` that Brain, Engine and the server
   share the same types.
@@ -95,6 +96,14 @@ The repository also contains:
   behavior is under `anda_bot/src/channel/`; cron is under `anda_bot/src/cron/`.
 - Prefer typed structs, `serde`/`serde_saphyr`, and existing request metadata
   helpers instead of ad hoc JSON/string parsing.
+- AndaDB writes are durable when they return. Do not flush after them: the daemon
+  flushes the bot database periodically and closes it on shutdown. Use
+  `save_extension*` for collection extensions; `set_extension*` alone waits for a
+  flush.
+- Declare `Tool::effect` on model-facing tools: the runner runs `Mutating` calls
+  of one turn alone and in order. Tool wrappers must forward it, or the inner
+  tool's declaration is lost. `util::tool_effect::effect_by_args` covers tools
+  whose arguments decide.
 - When adding persisted fields to DB-backed structs, check schema versions,
   indexes, compatibility defaults, and tests.
 

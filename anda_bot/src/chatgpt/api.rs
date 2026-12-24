@@ -243,12 +243,7 @@ async fn handle(
     headers: HeaderMap,
     Json(request): Json<Request>,
 ) -> impl IntoResponse {
-    if api
-        .auth
-        .verify_user(&headers, anda_engine::unix_ms(), None, None)
-        .ok()
-        != Some(api.owner)
-    {
+    if api.auth.verify_user(&headers, anda_engine::unix_ms()).ok() != Some(api.owner) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error":"Only the local owner may manage ChatGPT accounts"})),

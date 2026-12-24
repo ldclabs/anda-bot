@@ -1,4 +1,4 @@
-use anda_engine::extension::skill::SkillManager;
+use anda_engine::extension::skill::SkillsReadTool;
 
 use super::skill_library::SkillLibrary;
 
@@ -38,7 +38,7 @@ pub enum PromptCommand {
     // '$skill-name prompt' is a shorthand for the same behavior.
     // Routes the prompt through the named skill: a skill declaring
     // `execution: subagent` is delegated to its callable, and an inline one is
-    // read with `skills_manager` and followed in this conversation.
+    // read with `skills_read` and followed in this conversation.
     Skill {
         skill: String,
         prompt: String,
@@ -140,7 +140,7 @@ fn split_skill(input: &str) -> Option<&str> {
 /// callable name when the skill opted into subagent execution.
 ///
 /// Only a skill declaring `execution: subagent` is dispatchable; the rest run
-/// inline, which means the agent reads SKILL.md through `skills_manager` and
+/// inline, which means the agent reads SKILL.md through `skills_read` and
 /// follows it in this conversation, so the instruction has to say which.
 /// `None` when no active skill has that name: the prompt then reaches the
 /// model as typed, since `$HOME ...` names a variable far more often than a
@@ -161,7 +161,7 @@ pub fn skill_command_directive(
             None,
             format!(
                 "Use the {skill} skill to handle this request: read it with {} and follow it in this conversation",
-                SkillManager::NAME
+                SkillsReadTool::NAME
             ),
         )
     })
@@ -311,7 +311,7 @@ mod tests {
 
         let (callable, directive) = skill_command_directive(&skills, "frontend-design").unwrap();
         assert!(callable.is_none());
-        assert!(directive.contains("read it with skills_manager"));
+        assert!(directive.contains("read it with skills_read"));
 
         // `$HOME is unset` has the shape of a skill command but names no skill,
         // so it gets no directive and reaches the model as typed.
