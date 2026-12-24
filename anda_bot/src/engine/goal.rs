@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
+    collections::HashMap,
     fmt::Write,
     sync::{
         Arc,
@@ -328,9 +329,10 @@ impl GoalState {
 
     fn evaluation_prompt(&self, messages: &[Message]) -> Result<String, serde_json::Error> {
         let start = messages.len().saturating_sub(EVALUATION_HISTORY_LIMIT);
+        let targets = proxied_targets(messages);
         let history = messages[start..]
             .iter()
-            .filter_map(evaluation_message)
+            .filter_map(|message| evaluation_message(message, &targets))
             .collect::<Vec<_>>();
 
         let mut prompt = format!(
@@ -359,11 +361,31 @@ impl GoalState {
     }
 }
 
+/// The tools that `tools_call` calls ran, by call ID. An output names only the
+/// proxy, which would not tell parallel results apart.
+fn proxied_targets(messages: &[Message]) -> HashMap<&str, String> {
+    messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|part| match part {
+            ContentPart::ToolCall {
+                name,
+                args,
+                call_id: Some(id),
+            } => Some((
+                id.as_str(),
+                crate::util::proxied_tool_call(name, args)?.name,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Compacts a message into the evidence the supervisor audits: visible text
 /// and tool calls with their outputs, each clipped. Reasoning is the model's
 /// own deliberation rather than evidence, and attachments are not readable
 /// as text. Returns `None` when nothing is left.
-fn evaluation_message(message: &Message) -> Option<Value> {
+fn evaluation_message(message: &Message, targets: &HashMap<&str, String>) -> Option<Value> {
     let content = message
         .content
         .iter()
@@ -385,8 +407,13 @@ fn evaluation_message(message: &Message) -> Option<Value> {
                 name,
                 output,
                 is_error,
+                call_id,
                 ..
             } => {
+                let name = call_id
+                    .as_deref()
+                    .and_then(|id| targets.get(id))
+                    .unwrap_or(name);
                 let output = crate::util::tool_output_text(output);
                 Some(json!({
                     "tool_output": name,
@@ -552,6 +579,39 @@ mod tests {
         assert!(!prompt.contains("AQID"));
         assert!(!prompt.contains("deliberation"));
         assert!(prompt.len() < long_output.len());
+    }
+
+    #[test]
+    fn evaluation_prompt_names_the_tool_behind_a_proxied_output() {
+        let call = |id: &str, tool: &str| ContentPart::ToolCall {
+            name: "tools_call".to_string(),
+            args: json!({ "name": tool, "arguments": {} }),
+            call_id: Some(id.to_string()),
+        };
+        let output = |id: &str, text: &str| ContentPart::ToolOutput {
+            name: "tools_call".to_string(),
+            output: json!(text),
+            is_error: None,
+            call_id: Some(id.to_string()),
+            remote_id: None,
+        };
+        let message = |role: &str, content: Vec<ContentPart>| Message {
+            role: role.to_string(),
+            content,
+            ..Default::default()
+        };
+        let messages = [
+            message(
+                "assistant",
+                vec![call("1", "list_cron_jobs"), call("2", "goal")],
+            ),
+            message("tool", vec![output("1", "no jobs"), output("2", "set")]),
+        ];
+        let targets = proxied_targets(&messages);
+        let shown = evaluation_message(&messages[1], &targets).unwrap();
+        assert_eq!(shown["content"][0]["tool_output"], "list_cron_jobs");
+        assert_eq!(shown["content"][0]["output"], "no jobs");
+        assert_eq!(shown["content"][1]["tool_output"], "goal");
     }
 
     #[test]

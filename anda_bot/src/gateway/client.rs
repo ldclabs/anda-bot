@@ -326,6 +326,8 @@ impl Client {
         self.conversations(
             ConversationsToolArgs::GetConversation {
                 _id: conversation_id,
+                offset: None,
+                limit: None,
             },
             None,
         )

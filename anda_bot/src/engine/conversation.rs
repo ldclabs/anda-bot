@@ -2,12 +2,16 @@ use crate::util::tool_effect::effect_by_args;
 use crate::util::tool_response::ToolResponse as Response;
 use anda_core::{
     BoxError, Document, FunctionDefinition, Json, Principal, RequestMeta, Resource, StateFeatures,
-    Tool, ToolEffect, ToolGroupInfo, ToolOutput, Usage,
+    Tool, ToolEffect, ToolGroupInfo, ToolOutput, ToolPresentation, Usage,
 };
 use anda_db::{collection::Collection, database::AndaDB, schema::Fv};
 use anda_engine::{
     context::BaseCtx,
-    memory::{Conversation, ConversationStatus, Conversations},
+    memory::{
+        Conversation, ConversationStatus, Conversations, ListConversationsArgs,
+        ListConversationsTool, ReadConversationArgs, ReadConversationTool, SearchConversationsArgs,
+        SearchConversationsTool,
+    },
     rfc3339_datetime,
 };
 use parking_lot::RwLock;
@@ -71,7 +75,14 @@ pub enum ConversationsToolArgs {
     GetConversation {
         /// The ID of the conversation to get
         _id: u64,
+        /// The first message to return, counted from 0
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<usize>,
+        /// The most messages to return; all remaining ones by default
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
     },
+    /// For clients that poll a conversation; not in the model's schema.
     GetConversationDelta {
         /// The ID of the conversation to get
         _id: u64,
@@ -82,6 +93,7 @@ pub enum ConversationsToolArgs {
         #[serde(default)]
         artifacts_offset: usize,
     },
+    /// For clients that load many conversations; not in the model's schema.
     BatchGetConversations {
         /// The IDs of the conversations to get
         ids: Vec<u64>,
@@ -793,6 +805,25 @@ fn ok(result: Value) -> ToolOutput<Response> {
     })
 }
 
+/// The engine's summary of conversations, without those that memory policy
+/// left out of `documents`. The model reads this; scripts get the documents.
+fn permitted_rows(view: Option<ToolPresentation>, documents: &Value) -> Option<ToolPresentation> {
+    let mut view = view?;
+    let permitted: HashSet<u64> = documents
+        .as_array()?
+        .iter()
+        .filter_map(|document| document["metadata"]["_id"].as_u64())
+        .collect();
+    let mut summary: Value = serde_json::from_str(&view.text).ok()?;
+    summary["conversations"].as_array_mut()?.retain(|row| {
+        row["_id"]
+            .as_u64()
+            .is_some_and(|id| permitted.contains(&id))
+    });
+    view.text = summary.to_string();
+    Some(view)
+}
+
 fn conversations_tool_parameters() -> Value {
     json!({
         "type": "object",
@@ -804,12 +835,10 @@ fn conversations_tool_parameters() -> Value {
                     "ListSourceState",
                     "DeleteSourceState",
                     "GetConversation",
-                    "GetConversationDelta",
-                    "BatchGetConversations",
                     "ListPrevConversations",
                     "SearchConversations"
                 ],
-                "description": "Conversation operation to perform. Prefer ListSourceState to inspect all source-bound conversation states and discover conv_id values, DeleteSourceState to remove a source binding without deleting conversations, GetConversation to load a full conversation by _id, and SearchConversations to locate history by keyword when the _id is unknown."
+                "description": "Conversation operation to perform. Prefer ListSourceState to inspect all source-bound conversation states and discover conv_id values, DeleteSourceState to remove a source binding without deleting conversations, GetConversation to read a conversation by _id page by page, and SearchConversations to locate history by keyword when the _id is unknown."
             },
             "source": {
                 "type": ["string", "null"],
@@ -819,18 +848,9 @@ fn conversations_tool_parameters() -> Value {
                 "type": ["integer", "null"],
                 "description": "Conversation ID to load. Use the conv_id returned by GetSourceState or ListSourceState. For GetConversation, _id = 0 resolves to the caller's latest conversation."
             },
-            "ids": {
-                "type": ["array", "null"],
-                "items": { "type": "integer" },
-                "description": "The IDs of the conversations to get. Only for BatchGetConversations."
-            },
-            "messages_offset": {
+            "offset": {
                 "type": ["integer", "null"],
-                "description": "Only for GetConversationDelta. Number of messages already known to the caller; use 0 to return from the beginning."
-            },
-            "artifacts_offset": {
-                "type": ["integer", "null"],
-                "description": "Only for GetConversationDelta. Number of artifacts already known to the caller; use 0 to return from the beginning."
+                "description": "Only for GetConversation. First message to read, counted from 0: the `message` number of a search match, or the offset the previous page names. Null starts at the beginning."
             },
             "cursor": {
                 "type": ["string", "null"],
@@ -838,14 +858,14 @@ fn conversations_tool_parameters() -> Value {
             },
             "limit": {
                 "type": ["integer", "null"],
-                "description": "Optional maximum number of conversations to return for ListPrevConversations or SearchConversations. Defaults to 10."
+                "description": "For ListPrevConversations and SearchConversations, the most conversations to return (default 10). For GetConversation, the most messages to read (default: as many as fit in a page); 1 gives one long message the whole page."
             },
             "query": {
                 "type": ["string", "null"],
                 "description": "Keyword, phrase, participant, or topic to search in historical conversations. Required for SearchConversations when the conversation _id is unknown."
             }
         },
-        "required": ["type", "source", "_id", "ids", "messages_offset", "artifacts_offset", "cursor", "limit", "query"],
+        "required": ["type", "source", "_id", "offset", "cursor", "limit", "query"],
         "additionalProperties": false
     })
 }
@@ -873,9 +893,10 @@ impl Tool<BaseCtx> for ConversationsTool {
         concat!(
             "Read the caller's conversation state and conversation history. ",
             "Use ListSourceState to inspect all tracked conversation sources and discover each source's current conversation _id. ",
-            "Use GetConversation to load the full contents of one conversation when you already have its _id. ",
+            "Use GetConversation to read one conversation, a page at a time, when you already have its _id. ",
             "Use DeleteSourceState to remove a source binding without deleting conversation records. ",
-            "Use SearchConversations to find earlier conversations by keyword, topic, or phrase when the _id is unknown. "
+            "Use SearchConversations to find earlier conversations by keyword, topic, or phrase when the _id is unknown. ",
+            "Each result shows its matching messages; pass a match's `message` number as offset to GetConversation to read on from there."
         ).to_string()
     }
 
@@ -972,11 +993,11 @@ impl Tool<BaseCtx> for ConversationsTool {
                     "state": state,
                 })))
             }
-            ConversationsToolArgs::GetConversation { _id } => {
+            ConversationsToolArgs::GetConversation { _id, offset, limit } => {
                 // `_id == 0` means "the caller's latest conversation" — the
                 // globally latest document may belong to another manager and
                 // would make this stably fail with "permission denied".
-                let conversation = if _id == 0 {
+                let mut conversation = if _id == 0 {
                     let (conversations, _) = self
                         .conversations
                         .list_conversations_by_user(caller, None, Some(1))
@@ -990,11 +1011,28 @@ impl Tool<BaseCtx> for ConversationsTool {
                 };
                 self.check_readable(&conversation, caller, is_agent).await?;
 
-                Ok(ok(if is_agent {
-                    json!(Document::from(conversation))
-                } else {
-                    LiveState::of(&conversation).lift(json!(conversation))
-                }))
+                let _id = conversation._id;
+                let offset = offset.unwrap_or(0);
+                conversation
+                    .messages
+                    .drain(..offset.min(conversation.messages.len()));
+                if let Some(limit) = limit {
+                    conversation.messages.truncate(limit.max(1));
+                }
+                if !is_agent {
+                    return Ok(ok(LiveState::of(&conversation).lift(json!(conversation))));
+                }
+                let page = ReadConversationTool::new(self.conversations.clone())
+                    .call(
+                        ctx.clone(),
+                        ReadConversationArgs { _id, offset, limit },
+                        Vec::new(),
+                    )
+                    .await?;
+                Ok(ToolOutput {
+                    model_output: page.model_output,
+                    ..ok(json!(Document::from(conversation)))
+                })
             }
             ConversationsToolArgs::GetConversationDelta {
                 _id,
@@ -1019,23 +1057,55 @@ impl Tool<BaseCtx> for ConversationsTool {
                     .await?))
             }
             ConversationsToolArgs::ListPrevConversations { cursor, limit } => {
+                let limit = limit.unwrap_or(10).max(1);
                 let (conversations, next_cursor) = self
                     .conversations
-                    .list_conversations_by_user(caller, cursor, Some(limit.unwrap_or(10)))
+                    .list_conversations_by_user(caller, cursor.clone(), Some(limit))
                     .await?;
-                Ok(ToolOutput::new(Response::Ok {
-                    result: self.render_conversations(conversations, is_agent).await?,
-                    next_cursor,
-                }))
+                let result = self.render_conversations(conversations, is_agent).await?;
+                let model_output = if is_agent {
+                    let args = ListConversationsArgs {
+                        cursor: cursor.unwrap_or_default(),
+                        limit,
+                    };
+                    let listed = ListConversationsTool::new(self.conversations.clone())
+                        .call(ctx.clone(), args, Vec::new())
+                        .await?;
+                    permitted_rows(listed.model_output, &result)
+                } else {
+                    None
+                };
+                Ok(ToolOutput {
+                    model_output,
+                    ..ToolOutput::new(Response::Ok {
+                        result,
+                        next_cursor,
+                    })
+                })
             }
             ConversationsToolArgs::SearchConversations { query, limit } => {
+                let limit = limit.unwrap_or(10).max(1);
                 let conversations = self
                     .conversations
-                    .search_conversations(caller, query, Some(limit.unwrap_or(10)))
+                    .search_conversations(caller, query.clone(), Some(limit))
                     .await?;
-                Ok(ok(self
-                    .render_conversations(conversations, is_agent)
-                    .await?))
+                let result = self.render_conversations(conversations, is_agent).await?;
+                let model_output = if is_agent {
+                    let found = SearchConversationsTool::new(self.conversations.clone())
+                        .call(
+                            ctx.clone(),
+                            SearchConversationsArgs { query, limit },
+                            Vec::new(),
+                        )
+                        .await?;
+                    permitted_rows(found.model_output, &result)
+                } else {
+                    None
+                };
+                Ok(ToolOutput {
+                    model_output,
+                    ..ok(result)
+                })
             }
         }
     }
@@ -1060,6 +1130,14 @@ mod tests {
     use super::*;
     use crate::util::json_schema::assert_openai_strict_parameters;
 
+    fn get_conversation(_id: u64) -> ConversationsToolArgs {
+        ConversationsToolArgs::GetConversation {
+            _id,
+            offset: None,
+            limit: None,
+        }
+    }
+
     #[test]
     fn conversations_api_schema_is_openai_strict() {
         assert_openai_strict_parameters(&conversations_tool_parameters());
@@ -1071,9 +1149,7 @@ mod tests {
             "type": "GetSourceState",
             "source": null,
             "_id": null,
-            "ids": null,
-            "messages_offset": null,
-            "artifacts_offset": null,
+            "offset": null,
             "cursor": null,
             "limit": null,
             "query": null,
@@ -1623,24 +1699,16 @@ mod tests {
             .unwrap();
 
         let result = ok_result(
-            tool.call(
-                ctx.clone(),
-                ConversationsToolArgs::GetConversation { _id: my_id },
-                Vec::new(),
-            )
-            .await
-            .unwrap(),
+            tool.call(ctx.clone(), get_conversation(my_id), Vec::new())
+                .await
+                .unwrap(),
         );
         assert_eq!(result["_id"], my_id);
         assert_eq!(result[CONTEXT_USAGE_KEY], json!(context));
         assert_eq!(result[PLAN_KEY], plan);
 
         let err = tool
-            .call(
-                ctx.clone(),
-                ConversationsToolArgs::GetConversation { _id: their_id },
-                Vec::new(),
-            )
+            .call(ctx.clone(), get_conversation(their_id), Vec::new())
             .await
             .map(|_| ())
             .unwrap_err();
@@ -1722,6 +1790,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agents_read_search_matches_and_pages_instead_of_whole_conversations() {
+        let tool = test_tool().await;
+        let ctx = EngineBuilder::new().mock_ctx().base;
+        ctx.set_state(AgentCaller);
+        let mut messages: Vec<Value> = (0..40)
+            .map(|i| {
+                json!({
+                    "role": "user",
+                    "content": [{"type": "Text", "text": format!("note {i} {}", "filler ".repeat(300))}],
+                })
+            })
+            .collect();
+        messages[30]["content"][0]["text"] = json!("the narwhal launch moved to Friday");
+        let id = tool
+            .conversations
+            .add_conversation(ConversationRef::from(&Conversation {
+                user: *ctx.caller(),
+                messages,
+                created_at: 1,
+                updated_at: 1,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let read = async |args: ConversationsToolArgs| {
+            let output = tool.call(ctx.clone(), args, Vec::new()).await.unwrap();
+            (output.model_output.clone().unwrap().text, ok_result(output))
+        };
+
+        let (view, documents) = read(ConversationsToolArgs::SearchConversations {
+            query: "narwhal".to_string(),
+            limit: None,
+        })
+        .await;
+        assert!(view.len() < 2_000, "{}", view.len());
+        let summary: Value = serde_json::from_str(&view).unwrap();
+        let found = &summary["conversations"][0];
+        assert_eq!(found["_id"], id);
+        assert_eq!(found["matches"][0]["message"], 30);
+        assert!(view.contains("moved to Friday"));
+        // Scripts still get every message.
+        assert_eq!(documents[0]["content"].as_array().unwrap().len(), 40);
+        // Memory policy filters the documents, and the summary follows them.
+        let hidden = permitted_rows(
+            Some(ToolPresentation {
+                text: view.clone(),
+                media: Vec::new(),
+            }),
+            &json!([]),
+        );
+        assert!(!hidden.unwrap().text.contains("narwhal"));
+
+        let (listed, _) = read(ConversationsToolArgs::ListPrevConversations {
+            cursor: None,
+            limit: None,
+        })
+        .await;
+        assert!(listed.len() < 2_000 && listed.contains("\"messages_count\":40"));
+
+        let (page, _) = read(ConversationsToolArgs::GetConversation {
+            _id: id,
+            offset: Some(30),
+            limit: Some(2),
+        })
+        .await;
+        assert!(page.contains("#30 user:\nthe narwhal launch"), "{page}");
+        assert!(page.contains("#31 user") && !page.contains("#32 user"));
+        assert!(page.contains("pass offset=32"), "{page}");
+        let (page, document) = read(get_conversation(id)).await;
+        assert!(page.len() <= 32 * 1024 && page.contains("pass offset="));
+        assert_eq!(document["content"].as_array().unwrap().len(), 40);
+    }
+
+    #[tokio::test]
     async fn conversation_tool_get_delta_batch_and_list_variants() {
         let tool = test_tool().await;
         let ctx = EngineBuilder::new().mock_ctx().base;
@@ -1747,20 +1889,12 @@ mod tests {
             .unwrap();
 
         // Fetch by explicit id and by 0 (latest).
-        tool.call(
-            ctx.clone(),
-            ConversationsToolArgs::GetConversation { _id: id },
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-        tool.call(
-            ctx.clone(),
-            ConversationsToolArgs::GetConversation { _id: 0 },
-            Vec::new(),
-        )
-        .await
-        .unwrap();
+        tool.call(ctx.clone(), get_conversation(id), Vec::new())
+            .await
+            .unwrap();
+        tool.call(ctx.clone(), get_conversation(0), Vec::new())
+            .await
+            .unwrap();
 
         // Delta, batch, and list variants.
         tool.call(
@@ -1795,13 +1929,9 @@ mod tests {
         // Agent-facing variants render Document/display forms.
         let agent_ctx = ctx.clone();
         agent_ctx.set_state(AgentCaller);
-        tool.call(
-            agent_ctx.clone(),
-            ConversationsToolArgs::GetConversation { _id: id },
-            Vec::new(),
-        )
-        .await
-        .unwrap();
+        tool.call(agent_ctx.clone(), get_conversation(id), Vec::new())
+            .await
+            .unwrap();
         tool.call(
             agent_ctx,
             ConversationsToolArgs::ListPrevConversations {
@@ -1826,13 +1956,9 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            tool.call(
-                ctx,
-                ConversationsToolArgs::GetConversation { _id: other_id },
-                Vec::new()
-            )
-            .await
-            .is_err()
+            tool.call(ctx, get_conversation(other_id), Vec::new())
+                .await
+                .is_err()
         );
     }
 

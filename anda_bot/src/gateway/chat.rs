@@ -211,7 +211,11 @@ async fn fetch_chain(
                 }),
             None => client
                 .conversations::<Conversation>(
-                    ConversationsToolArgs::GetConversation { _id: id },
+                    ConversationsToolArgs::GetConversation {
+                        _id: id,
+                        offset: None,
+                        limit: None,
+                    },
                     Some(CONVERSATION_FETCH_TIMEOUT),
                 )
                 .await
