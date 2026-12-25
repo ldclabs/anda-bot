@@ -13,6 +13,7 @@ All notable changes to Anda Bot.
 - WeChat sign-in tokens are kept under `~/.anda/credentials/channels`. Existing ones are moved there.
 - File tools no longer write to the skills directory. The agent edits the `SKILL.md` of a personal skill through `skills_api`, and other files through the shell.
 - Python Code Mode keeps a worker ready, so scripts start faster.
+- Anda removes the empty folders that deleted records leave in its database directory. It does so at startup, at most once a week.
 
 ### Fixed
 

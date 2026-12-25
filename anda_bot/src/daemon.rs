@@ -42,6 +42,9 @@ const DAEMON_PID_FILE: &str = "anda-daemon.pid";
 // cleanup leaves its pid file behind, and that pid may since belong to an
 // unrelated process. The file itself is never deleted — only the lock matters.
 const DAEMON_LOCK_FILE: &str = "anda-daemon.lock";
+/// Its modification time is when `clean_db_dirs` last ran.
+const DB_CLEANUP_FILE: &str = "db-cleanup";
+const DB_CLEANUP_INTERVAL: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// How often the bot database is flushed, the Brain's schedule for its spaces.
 const BOT_DB_FLUSH_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -129,6 +132,40 @@ impl Daemon {
         let os = LocalFileSystem::new_with_prefix(self.db_dir_path())?;
         let os = MetaStoreBuilder::new(os, 100000).build();
         Ok(Arc::new(os))
+    }
+
+    /// Removes the empty directories that deleted object versions leave behind,
+    /// at most once a week because it walks every object. Must run while the
+    /// database is closed: `LocalFileSystem::with_automatic_cleanup` removes
+    /// them on each delete, which can fail a write to the same directory.
+    async fn clean_db_dirs(&self) {
+        let stamp = self.home.join(DB_CLEANUP_FILE);
+        let versions = self.db_dir_path().join("gen");
+        let cleaned = tokio::task::spawn_blocking(move || {
+            let recent = std::fs::metadata(&stamp)
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age < DB_CLEANUP_INTERVAL));
+            if recent || !versions.is_dir() {
+                return Ok(0);
+            }
+            let mut removed = 0;
+            remove_empty_dirs(&versions, &mut removed)?;
+            std::fs::write(&stamp, "")?;
+            std::io::Result::Ok(removed)
+        })
+        .await;
+        match cleaned {
+            Ok(Ok(0)) => {}
+            Ok(Ok(removed)) => {
+                log::info!(name = "daemon"; "removed {removed} empty database directories")
+            }
+            Ok(Err(err)) => {
+                log::warn!(name = "daemon"; "failed to remove empty database directories: {err}")
+            }
+            Err(err) => {
+                log::warn!(name = "daemon"; "failed to remove empty database directories: {err}")
+            }
+        }
     }
 
     pub async fn connect_bot_db(&self) -> Result<Arc<AndaDB>, BoxError> {
@@ -386,6 +423,7 @@ impl Daemon {
             models: brain_models.clone(),
             http_client: outer_http_client.clone(),
         };
+        self.clean_db_dirs().await;
         let bot_db = self.connect_bot_db().await?;
         let flushed_db = bot_db.clone();
         let auto_updater = Arc::new(auto_update::AutoUpdater::new(
@@ -517,6 +555,26 @@ impl Drop for PidFileGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// Removes the empty directories below `dir` and reports whether `dir` itself
+/// is empty now.
+fn remove_empty_dirs(dir: &Path, removed: &mut usize) -> std::io::Result<bool> {
+    // Read to the end first: removing entries while reading can skip others.
+    let entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    let mut empty = true;
+    for entry in entries {
+        // `remove_dir` refuses a directory that is not empty.
+        if entry.file_type()?.is_dir()
+            && remove_empty_dirs(&entry.path(), removed)?
+            && std::fs::remove_dir(entry.path()).is_ok()
+        {
+            *removed += 1;
+        } else {
+            empty = false;
+        }
+    }
+    Ok(empty)
 }
 
 #[cfg(unix)]
@@ -868,6 +926,42 @@ mod tests {
 
         let config = daemon.load_config_from_disk().await.unwrap();
         assert!(!config.addr.is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_database_directories_are_removed_once_a_week() {
+        let (_dir, daemon) = temp_daemon();
+        // Nothing to clean before the first start creates the database.
+        daemon.clean_db_dirs().await;
+        assert!(!daemon.home.join(DB_CLEANUP_FILE).exists());
+
+        let versions = daemon.db_dir_path().join("gen");
+        let kept = versions.join("bot_db/data/1.cbor/version");
+        let empty = versions.join("bot_db/data/2.cbor");
+        let nested = versions.join("old/data/3.cbor");
+        for dir in [kept.parent().unwrap(), &empty, &nested] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&kept, "v").unwrap();
+
+        daemon.clean_db_dirs().await;
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "v");
+        assert!(!empty.exists());
+        assert!(!versions.join("old").exists());
+
+        std::fs::create_dir_all(&empty).unwrap();
+        daemon.clean_db_dirs().await;
+        assert!(empty.exists());
+
+        let stamp = std::fs::File::options()
+            .write(true)
+            .open(daemon.home.join(DB_CLEANUP_FILE))
+            .unwrap();
+        stamp
+            .set_modified(std::time::SystemTime::now() - DB_CLEANUP_INTERVAL)
+            .unwrap();
+        daemon.clean_db_dirs().await;
+        assert!(!empty.exists());
     }
 
     #[tokio::test]
