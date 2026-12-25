@@ -86,37 +86,44 @@ impl Drop for AgentReceipt {
 
 /// Receipts move with inputs into the runner; dropping queued or active work
 /// resolves its waiter even on cancellation, an early return, or unwinding.
+/// `K` tells the runs apart that share a session, each with its last result.
 #[derive(Default)]
-pub(crate) struct AgentReceipts {
-    pending: Vec<AgentReceipt>,
-    last_result: CronJobResult,
+pub(crate) struct AgentReceipts<K> {
+    pending: Vec<(K, AgentReceipt, CronJobResult)>,
 }
 
-impl AgentReceipts {
-    pub fn push(&mut self, receipt: Option<AgentReceipt>) {
-        self.pending.extend(receipt);
+impl<K: Copy + PartialEq> AgentReceipts<K> {
+    pub fn push(&mut self, run: K, receipt: Option<AgentReceipt>) {
+        self.pending
+            .extend(receipt.map(|receipt| (run, receipt, CronJobResult::default())));
     }
 
-    pub fn record(&mut self, output: &AgentOutput) {
-        if !self.pending.is_empty() {
-            self.last_result = CronJobResult {
-                conversation_id: output.conversation,
-                result: Some(output.content.clone()),
-                error: output.failed_reason.clone(),
-            };
+    /// Notes what a turn of `run` answered.
+    pub fn record(&mut self, run: K, output: &AgentOutput) {
+        for (of, _, result) in &mut self.pending {
+            if *of == run {
+                *result = CronJobResult {
+                    conversation_id: output.conversation,
+                    result: Some(output.content.clone()),
+                    error: output.failed_reason.clone(),
+                };
+            }
         }
     }
 
-    pub fn finish(&mut self) {
-        for receipt in self.pending.drain(..) {
-            receipt.finish(self.last_result.clone());
+    pub fn finish(&mut self, done: impl Fn(K) -> bool) {
+        for (_, receipt, result) in self.pending.extract_if(.., |(run, _, _)| done(*run)) {
+            receipt.finish(result);
         }
-        self.last_result = CronJobResult::default();
     }
 
-    pub fn fail(&mut self, reason: &str) {
-        self.last_result.error = Some(reason.into());
-        self.finish();
+    pub fn fail(&mut self, failed: impl Fn(K) -> bool, reason: &str) {
+        for (run, _, result) in &mut self.pending {
+            if failed(*run) {
+                result.error = Some(reason.into());
+            }
+        }
+        self.finish(failed);
     }
 }
 

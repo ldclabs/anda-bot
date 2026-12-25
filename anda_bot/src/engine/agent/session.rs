@@ -138,68 +138,126 @@ impl SessionControl {
     }
 }
 
+/// Whom a turn works for, and so whose permissions it has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Party {
+    #[default]
+    Owner,
+    /// External IM users.
+    External,
+    /// The runs of one cron job.
+    CronJob(u64),
+    /// The runs of one MCP event automation.
+    McpTrigger(u64),
+}
+
+impl Party {
+    fn of(meta: &RequestMeta) -> Self {
+        if request_meta_extra_as::<bool>(meta, keys::EXTERNAL_USER).unwrap_or(false) {
+            Self::External
+        } else if let Some(id) = request_meta_extra_as(meta, keys::MCP_TRIGGER_ID) {
+            Self::McpTrigger(id)
+        } else if let Some(id) = request_meta_extra_as(meta, keys::CRON_JOB_ID) {
+            Self::CronJob(id)
+        } else {
+            Self::Owner
+        }
+    }
+}
+
+/// The request metadata a turn runs with.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RunScope {
+    pub(super) meta: RequestMeta,
+    pub(super) cron_workspace: Option<crate::cron::CronWorkspaceGrant>,
+}
+
+/// The party of work that recorded its scope. Work without one is the owner's.
+pub(crate) fn scope_party(scope: Option<&RunScope>) -> Party {
+    scope.map_or(Party::Owner, |scope| Party::of(&scope.meta))
+}
+
 /// Metadata of the request a session is serving, shared with its tool calls
 /// and nested agents.
 #[derive(Clone)]
 pub struct SessionRequestMeta {
-    meta: Arc<RwLock<RequestMeta>>,
-    /// The metadata of an external IM user while their turn runs. The owner's
-    /// stays in `meta` and applies again when that turn ends.
-    external: Arc<RwLock<Option<RequestMeta>>>,
+    base: Arc<RwLock<RunScope>>,
+    /// The scope of an external IM user, a cron job or an MCP event automation
+    /// while its turn runs. The owner's stays in `base` and applies again when
+    /// that turn ends.
+    turn: Arc<RwLock<Option<RunScope>>>,
     /// Counts the changes made through [`Self::set_approval_mode`], and wakes
     /// waiting approvals whenever the mode changes.
     approval_changes: tokio::sync::watch::Sender<u64>,
-    cron_workspace: Arc<RwLock<Option<crate::cron::CronWorkspaceGrant>>>,
 }
 
 impl SessionRequestMeta {
     pub fn new(meta: RequestMeta) -> Self {
+        Self::with_scope(RunScope {
+            meta,
+            cron_workspace: None,
+        })
+    }
+
+    fn with_scope(scope: RunScope) -> Self {
         Self {
-            meta: Arc::new(RwLock::new(meta)),
-            external: Default::default(),
+            base: Arc::new(RwLock::new(scope)),
+            turn: Default::default(),
             approval_changes: tokio::sync::watch::channel(0).0,
-            cron_workspace: Default::default(),
         }
+    }
+
+    fn scope(&self) -> RunScope {
+        if let Some(turn) = self.turn.read().as_ref() {
+            return turn.clone();
+        }
+        self.base.read().clone()
     }
 
     pub fn get(&self) -> RequestMeta {
-        if let Some(external) = self.external.read().as_ref() {
-            return external.clone();
-        }
-        self.meta.read().clone()
+        self.scope().meta
+    }
+
+    pub(super) fn party(&self) -> Party {
+        scope_party(Some(&self.scope()))
     }
 
     pub(super) fn is_external_user(&self) -> bool {
-        self.external.read().is_some()
-            || request_meta_extra_as::<bool>(&self.meta.read(), keys::EXTERNAL_USER)
-                .unwrap_or(false)
+        self.party() == Party::External
     }
 
-    pub(super) fn begin_external_turn(&self, meta: RequestMeta) {
-        *self.external.write() = Some(meta);
+    /// What work started now has to run with when it goes on in a later turn,
+    /// or `None` for the owner's, which follows the owner's latest request.
+    pub(crate) fn run_scope(&self) -> Option<RunScope> {
+        Some(self.scope()).filter(|scope| scope_party(Some(scope)) != Party::Owner)
     }
 
-    pub(super) fn end_external_turn(&self) {
-        *self.external.write() = None;
+    pub(super) fn begin_turn(&self, scope: RunScope) {
+        *self.turn.write() = Some(scope);
+    }
+
+    pub(super) fn end_turn(&self) {
+        *self.turn.write() = None;
     }
 
     /// The handle for a nested agent started now. The agent keeps the
     /// permissions of the turn that started it, which it can outlive.
     fn for_nested_agent(&self) -> Self {
-        if self.is_external_user() {
-            return Self::new(self.get());
-        }
-        Self {
-            external: Default::default(),
-            ..self.clone()
+        match self.run_scope() {
+            Some(scope) => Self::with_scope(scope),
+            None => Self {
+                turn: Default::default(),
+                ..self.clone()
+            },
         }
     }
 
     pub(crate) fn set_approval_mode(&self, mode: crate::engine::action::ApprovalMode) {
         let value: Value = mode.as_str().into();
         let previous = self
-            .meta
+            .base
             .write()
+            .meta
             .extra
             .insert(keys::APPROVAL_MODE.into(), value.clone());
         self.approval_changes.send_if_modified(|revision| {
@@ -217,27 +275,26 @@ impl SessionRequestMeta {
     }
 
     pub(super) fn set_conversation(&self, conversation: u64) {
-        let key = keys::CONVERSATION;
-        self.meta
-            .write()
-            .extra
-            .insert(key.into(), conversation.into());
-        if let Some(external) = self.external.write().as_mut() {
-            external.extra.insert(key.into(), conversation.into());
+        let mut turn = self.turn.write();
+        for scope in std::iter::once(&mut *self.base.write()).chain(turn.as_mut()) {
+            scope
+                .meta
+                .extra
+                .insert(keys::CONVERSATION.into(), conversation.into());
         }
     }
 
     pub(crate) fn cron_workspace(&self) -> Option<crate::cron::CronWorkspaceGrant> {
-        self.cron_workspace.read().clone()
+        self.scope().cron_workspace
     }
 
     pub(crate) fn set_cron_workspace(&self, grant: Option<crate::cron::CronWorkspaceGrant>) {
-        *self.cron_workspace.write() = grant;
+        self.base.write().cron_workspace = grant;
     }
 
     pub(super) fn set(&self, meta: RequestMeta) {
         let changed = {
-            let mut current = self.meta.write();
+            let current = &mut self.base.write().meta;
             let key = keys::APPROVAL_MODE;
             let changed = current.extra.get(key) != meta.extra.get(key);
             *current = meta;
@@ -305,6 +362,10 @@ fn background_shell_end_prompt(
     system_runtime_prompt("background shell", message)
 }
 
+fn run_scope(ctx: &BaseCtx) -> Option<RunScope> {
+    ctx.get_state::<SessionRequestMeta>()?.run_scope()
+}
+
 impl Session {
     pub(super) fn bind_cron_receipt(&self, receipt: &mut crate::cron::AgentReceipt) {
         let sender = self.sender.clone();
@@ -346,6 +407,19 @@ impl Session {
             .read()
             .values()
             .any(|task| !task.stopped)
+    }
+
+    /// Whether background work that `party` started is still running.
+    pub(super) fn has_background_task_of(&self, party: Party) -> bool {
+        self.background_tasks
+            .read()
+            .values()
+            .any(|task| !task.stopped && scope_party(task.scope.as_ref()) == party)
+    }
+
+    /// The scope a background task was started with. Its results go on with it.
+    fn background_scope(&self, task_id: &str) -> Option<RunScope> {
+        self.background_tasks.read().get(task_id)?.scope.clone()
     }
 
     // Final background output must be consumed before scheduled work is complete.
@@ -515,6 +589,7 @@ impl AgentHook for Session {
             session_id.to_string(),
             BackgroundTaskInfo {
                 agent_name: ctx.base.agent.clone(),
+                scope: run_scope(&ctx.base),
                 tool_name: None,
                 progress_message: None,
                 stopped: false,
@@ -570,6 +645,7 @@ impl AgentHook for Session {
         };
         self.sender
             .send(ConversationInput {
+                scope: self.background_scope(&session_id),
                 command: PromptCommand::Plain { prompt },
                 resources: output.artifacts,
                 extra: ctx.meta().extra.clone(),
@@ -602,6 +678,7 @@ impl AgentHook for Session {
         Self::record_agent_artifacts(ctx, &mut output).await;
         self.sender
             .send(ConversationInput {
+                scope: self.background_scope(&session_id),
                 command: PromptCommand::Plain {
                     prompt: system_runtime_prompt(
                         "subagent turn completed",
@@ -656,6 +733,7 @@ impl AgentHook for Session {
             subagent_final_output_prompt(&session_id, &output, last_progress_content.as_deref());
         self.sender
             .send(ConversationInput {
+                scope: self.background_scope(&session_id),
                 command: PromptCommand::Plain { prompt },
                 resources: output.artifacts,
                 extra: ctx.meta().extra.clone(),
@@ -701,6 +779,7 @@ impl ToolHook<ExecArgs, ExecOutput> for Session {
             task_id.to_string(),
             BackgroundTaskInfo {
                 agent_name: ctx.agent.clone(),
+                scope: run_scope(ctx),
                 tool_name: Some(ShellTool::NAME.to_string()),
                 progress_message: None,
                 stopped: false,
@@ -729,6 +808,7 @@ impl ToolHook<ExecArgs, ExecOutput> for Session {
             .insert(shell_background_output_key(&task_id), output_json.clone());
         self.sender
             .send(ConversationInput {
+                scope: self.background_scope(&task_id),
                 command: PromptCommand::Plain {
                     prompt: system_runtime_prompt(
                         "background shell",
@@ -773,6 +853,7 @@ impl ToolHook<ExecArgs, ExecOutput> for Session {
             background_shell_end_prompt(&task_id, &output_json, last_progress_output.as_deref());
         self.sender
             .send(ConversationInput {
+                scope: self.background_scope(&task_id),
                 command: PromptCommand::Plain { prompt },
                 usage: output.usage,
                 extra: ctx.meta().extra.clone(),
@@ -801,13 +882,16 @@ pub struct BackgroundTaskInfo {
     /// Whether the subagent session's current turn was reported as completed.
     #[serde(skip)]
     pub turn_result_delivered: bool,
+    /// [`SessionRequestMeta::run_scope`] when the task started.
+    #[serde(skip)]
+    pub(super) scope: Option<RunScope>,
 }
 
 #[derive(Default)]
 pub(super) struct ConversationInput {
     pub(super) cron_receipt: Option<crate::cron::AgentReceipt>,
-    pub(super) request_meta: Option<RequestMeta>,
-    pub(super) cron_workspace: Option<crate::cron::CronWorkspaceGrant>,
+    /// What a request came with, or what a background task was started with.
+    pub(super) scope: Option<RunScope>,
     /// [`SessionRequestMeta::approval_revision`] when the request was sent.
     pub(super) approval_revision: u64,
     pub(super) command: PromptCommand,
@@ -828,11 +912,8 @@ impl ConversationInput {
             )
     }
 
-    /// Whether an external IM user wrote this. Anything else is the owner's,
-    /// including background results: external users cannot start such work.
-    pub(super) fn is_external(&self) -> bool {
-        self.is_request()
-            && self.extra.get(keys::EXTERNAL_USER).and_then(Value::as_bool) == Some(true)
+    pub(super) fn party(&self) -> Party {
+        scope_party(self.scope.as_ref())
     }
 }
 

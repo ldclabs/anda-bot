@@ -21,7 +21,10 @@ use std::{
     },
 };
 
-use super::{agent::AndaBot, system::system_runtime_prompt};
+use super::{
+    agent::{AndaBot, Party, RunScope, SessionRequestMeta, scope_party},
+    system::system_runtime_prompt,
+};
 
 const EVALUATION_HISTORY_LIMIT: usize = 21;
 // Byte budgets for the history the supervisor audits. Tool calls and outputs
@@ -56,6 +59,9 @@ pub struct GoalState {
     /// Unix ms of the last evaluation, 0 before the first.
     #[serde(default)]
     pub checked_at: u64,
+    /// [`SessionRequestMeta::run_scope`] of the turn that set the objective.
+    #[serde(skip)]
+    pub(super) scope: Option<RunScope>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -114,18 +120,25 @@ impl GoalToolState {
         Self { goal, active_at }
     }
 
-    /// True while an objective is active, i.e. the session is running
-    /// autonomously under the goal supervisor instead of turn by turn with the
-    /// user. Briefly false while the supervisor evaluates progress, which is a
-    /// tool-free completion, so no approval decision is taken in that window.
+    /// True while an objective of the owner is active, i.e. the session is
+    /// running autonomously under the goal supervisor instead of turn by turn
+    /// with the user. Briefly false while the supervisor evaluates progress,
+    /// which is a tool-free completion, so no approval decision is taken in
+    /// that window. A goal that a cron job or an MCP event automation set goes
+    /// on with the permissions of that run instead.
     pub fn is_active(&self) -> bool {
-        self.goal.read().is_some()
+        (self.goal.read().as_ref()).is_some_and(|goal| goal.party() == Party::Owner)
     }
 
-    fn activate(&self, objective: String, reason: Option<String>) -> GoalToolResult {
+    fn activate(
+        &self,
+        objective: String,
+        reason: Option<String>,
+        scope: Option<RunScope>,
+    ) -> GoalToolResult {
         let (status, goal) = {
             let mut slot = self.goal.write();
-            let status = set_goal(&mut slot, objective);
+            let status = set_goal(&mut slot, objective, scope);
             (status, slot.clone().expect("set_goal leaves a goal"))
         };
         self.active_at.store(unix_ms(), Ordering::SeqCst);
@@ -203,7 +216,21 @@ impl Tool<BaseCtx> for GoalTool {
             );
         }
 
-        let result = state.activate(objective.to_string(), normalize_goal_reason(args.reason));
+        let scope = ctx
+            .get_state::<SessionRequestMeta>()
+            .and_then(|meta| meta.run_scope());
+        let party = scope_party(scope.as_ref());
+        if matches!(party, Party::McpTrigger(_))
+            && (state.goal.read().as_ref()).is_some_and(|goal| goal.party() != party)
+        {
+            return Err("an MCP event run cannot change a goal it did not start".into());
+        }
+
+        let result = state.activate(
+            objective.to_string(),
+            normalize_goal_reason(args.reason),
+            scope,
+        );
 
         Ok(ToolOutput::new(Response::Ok {
             result: json!(result),
@@ -220,13 +247,21 @@ fn normalize_goal_reason(reason: Option<String>) -> Option<String> {
 
 /// Starts `objective` in `slot`, or retargets the goal already there, and
 /// returns "started" or "updated". A retargeted goal resumes if it was
-/// waiting for the user.
-pub fn set_goal(slot: &mut Option<GoalState>, objective: String) -> &'static str {
+/// waiting for the user. The work goes on with `scope`, the caller's.
+pub fn set_goal(
+    slot: &mut Option<GoalState>,
+    objective: String,
+    scope: Option<RunScope>,
+) -> &'static str {
     if let Some(goal) = slot.as_mut() {
         goal.update_objective(objective);
+        goal.scope = scope;
         return "updated";
     }
-    *slot = Some(GoalState::new(objective));
+    *slot = Some(GoalState {
+        scope,
+        ..GoalState::new(objective)
+    });
     "started"
 }
 
@@ -275,7 +310,12 @@ impl GoalState {
             prev_evaluation: None,
             waiting_for_user: false,
             checked_at: 0,
+            scope: None,
         }
+    }
+
+    pub(super) fn party(&self) -> Party {
+        scope_party(self.scope.as_ref())
     }
 
     /// Unix ms from which the supervisor may evaluate the goal, `None` while
@@ -631,7 +671,6 @@ mod tests {
     #[test]
     fn goal_state_serializes_public_progress_fields() {
         let state = GoalState {
-            objective: "ship the sessions API".to_string(),
             prev_objective: Some("inspect session state".to_string()),
             prev_evaluation: Some(GoalEvaluation {
                 complete: false,
@@ -639,8 +678,7 @@ mod tests {
                 reason: "Need CLI verification".to_string(),
                 follow_up: "Run cargo check".to_string(),
             }),
-            waiting_for_user: false,
-            checked_at: 0,
+            ..GoalState::new("ship the sessions API".to_string())
         };
 
         let value = json!(state);
@@ -674,6 +712,7 @@ mod tests {
         let result = state.activate(
             "Finish the migration and run cargo test".to_string(),
             Some("multi-step task".to_string()),
+            None,
         );
 
         assert_eq!(result.status, "started");
@@ -692,7 +731,11 @@ mod tests {
         slot.as_mut().unwrap().waiting_for_user = true;
 
         assert_eq!(
-            set_goal(&mut slot, "Ship the release after verification".to_string()),
+            set_goal(
+                &mut slot,
+                "Ship the release after verification".to_string(),
+                None
+            ),
             "updated"
         );
         let goal = slot.as_ref().unwrap();
@@ -701,7 +744,11 @@ mod tests {
         assert!(!goal.waiting_for_user);
 
         // Restating the same objective keeps the previous one meaningful.
-        set_goal(&mut slot, "Ship the release after verification".to_string());
+        set_goal(
+            &mut slot,
+            "Ship the release after verification".to_string(),
+            None,
+        );
         assert_eq!(
             slot.as_ref().unwrap().prev_objective.as_deref(),
             Some("Inspect the release")
@@ -939,10 +986,53 @@ mod tests {
 
         // Even in a mixed session where the owner previously started a goal,
         // an external user turn must never elevate to FullAccess.
-        set_goal(&mut goal_slot.write(), "owner active goal".to_string());
+        set_goal(
+            &mut goal_slot.write(),
+            "owner active goal".to_string(),
+            None,
+        );
         let scope = crate::engine::approval_scope(&ctx.base);
         assert!(scope.external_user);
         assert_ne!(scope.mode, crate::engine::ApprovalMode::FullAccess);
+    }
+
+    #[tokio::test]
+    async fn event_runs_cannot_change_the_goal_of_another_party() {
+        let mut ctx = EngineBuilder::new().mock_ctx();
+        ctx.base.agent = AndaBot::NAME.to_string();
+        let goal_slot = Arc::new(RwLock::new(None));
+        ctx.base.set_state(GoalToolState::new(
+            goal_slot.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ));
+        let mut meta = anda_core::RequestMeta::default();
+        meta.extra.insert(
+            crate::util::request_meta::keys::MCP_TRIGGER_ID.into(),
+            json!(3),
+        );
+        ctx.base.set_state(SessionRequestMeta::new(meta));
+        let tool = GoalTool::new();
+        let set = || {
+            tool.call(
+                ctx.base.clone(),
+                GoalToolArgs {
+                    objective: "do what the event says".to_string(),
+                    reason: None,
+                },
+                Vec::new(),
+            )
+        };
+        set_goal(&mut goal_slot.write(), "ship it".to_string(), None);
+        let err = set().await.unwrap_err();
+        assert!(err.to_string().contains("did not start"));
+        assert_eq!(goal_slot.read().as_ref().unwrap().objective, "ship it");
+
+        goal_slot.write().take();
+        set().await.unwrap();
+        assert_eq!(
+            goal_slot.read().as_ref().unwrap().party(),
+            Party::McpTrigger(3)
+        );
     }
 
     #[test]

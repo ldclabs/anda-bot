@@ -50,6 +50,7 @@ mod session;
 mod startup;
 
 pub(crate) use catalog::is_external_user;
+pub(crate) use session::{Party, RunScope, scope_party};
 pub use session::{SessionRequestMeta, SessionState, SessionSummary};
 
 use instructions::available_tool_names;
@@ -439,7 +440,13 @@ impl AndaBot {
             ),
             background_tasks: Arc::new(RwLock::new(HashMap::new())),
             background_progress_outputs: Arc::new(RwLock::new(HashMap::new())),
-            goal: Arc::new(RwLock::new(spec.initial_goal.map(goal::GoalState::new))),
+            goal: {
+                let mut slot = None;
+                if let Some(objective) = spec.initial_goal {
+                    goal::set_goal(&mut slot, objective, spec.request_meta.run_scope());
+                }
+                Arc::new(RwLock::new(slot))
+            },
             request_meta: spec.request_meta.clone(),
             completion_hooks: self.inner.completion_hooks.clone(),
             submit_formation_at: AtomicU64::new(0),
@@ -858,8 +865,10 @@ impl AndaBot {
             session.finish_when_idle.store(true, Ordering::SeqCst);
         }
         let conversation_id = session.conversation_id.load(Ordering::SeqCst);
-        input.request_meta = Some(request_meta_for_conversation(ctx.meta(), conversation_id));
-        input.cron_workspace = ctx.base.get_state::<cron::CronWorkspaceGrant>();
+        input.scope = Some(RunScope {
+            meta: request_meta_for_conversation(ctx.meta(), conversation_id),
+            cron_workspace: ctx.base.get_state::<cron::CronWorkspaceGrant>(),
+        });
         input.approval_revision = session.request_meta.approval_revision();
         let control = matches!(
             input.command,
@@ -871,14 +880,7 @@ impl AndaBot {
         let answers_choices = matches!(
             input.command,
             PromptCommand::Plain { .. } | PromptCommand::Steer { .. }
-        ) && input.cron_receipt.is_none()
-            && !input.extra.contains_key(keys::CRON_JOB_ID)
-            && !input.extra.contains_key(keys::MCP_TRIGGER_ID)
-            && input
-                .extra
-                .get(keys::EXTERNAL_USER)
-                .and_then(Value::as_bool)
-                != Some(true);
+        ) && input.party() == Party::Owner;
         if let Some(receipt) = &mut input.cron_receipt {
             session.bind_cron_receipt(receipt);
         }
