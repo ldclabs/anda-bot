@@ -112,6 +112,7 @@ struct AndaBotInner {
     voice_effort: Option<anda_engine::model::ModelEffort>,
     active_im_channels: HashSet<String>,
     session_creation_lock: tokio::sync::Mutex<()>,
+    backfill_lock: tokio::sync::Mutex<()>,
 }
 
 type ActiveSessions = RwLock<HashMap<Xid, Arc<Session>>>;
@@ -282,6 +283,7 @@ impl AndaBot {
                 voice_effort: None,
                 active_im_channels: active_im_channels.into_iter().collect(),
                 session_creation_lock: tokio::sync::Mutex::new(()),
+                backfill_lock: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -1218,7 +1220,6 @@ impl Agent<AgentCtx> for AndaBot {
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             this.startup_self_check(ctx).await;
-            this.resubmit_rejected_formations().await;
         });
         Ok(())
     }

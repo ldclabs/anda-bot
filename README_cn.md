@@ -174,6 +174,7 @@ anda agent run --workspace . --prompt "介绍这个项目的结构"
 anda memory guide     # 离线入门指南
 anda memory           # 连接与处理状态
 anda memory activity  # 已记录的处理活动
+anda memory backfill  # 查看待手动补录的历史失败记忆
 ```
 
 TUI 提供 `/memory` 和 `/memory activity`。桌面端和扩展仪表盘的「记忆」工作区支持查看记录、实体关系、来源引用，以及经过预览确认的更正和删除。状态查询不调用模型；记忆召回和整理可能调用模型。

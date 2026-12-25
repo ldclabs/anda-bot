@@ -20,6 +20,8 @@ For questions that must survive across conversations, use **Set up a memory inbo
 
 Read the inbox with `anda memory inbox`. Follow the printed `anda memory inbox --cursor <next_cursor>` command for another page. With `--json`, the cursor is in `result.next_cursor`.
 
+Previously rejected historical formation windows are not resubmitted automatically on startup. Inspect them without calling a model using `anda memory backfill`, and submit explicitly when desired with `anda memory backfill run --conversation <id>`, `--limit <n>`, or `--all`.
+
 MIB comparisons and business learning are advanced, separate features. `anda memory evaluate plan --help` describes the isolated CLI workflow in MIB-enabled builds. Costs may be incomplete. A memory comparison does not approve business learning or prove improvement.
 
 

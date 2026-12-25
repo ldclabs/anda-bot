@@ -128,7 +128,7 @@ impl FormationSubmission {
     }
 
     /// Whether this row is a session-formed rejected window with >1 message
-    /// that startup recovery can split and resubmit.
+    /// that an explicit backfill can split and resubmit.
     pub fn is_splittable_rejected(&self) -> bool {
         self.rejected()
             && self.provenance.as_ref().is_some_and(|provenance| {
@@ -316,7 +316,7 @@ impl Journal {
     /// not a session's, and a single-message window cannot be split further.
     ///
     /// Uses the `bot-brain/v1/rejected/` marker index once initialized so
-    /// startup does not read every historical `formation/*` blob.
+    /// backfill checks do not read every historical `formation/*` blob.
     pub async fn rejected_session_windows(&self) -> Result<Vec<FormationSubmission>, BoxError> {
         use futures::TryStreamExt;
         let sentinel = Path::from("bot-brain/v1/rejected/_initialized");
@@ -362,25 +362,6 @@ impl Journal {
         rows.sort_by_key(|row| (row.bot_conversation, row.window_start));
         rows.dedup_by_key(|row| row.bot_conversation);
         Ok(rows)
-    }
-
-    /// Whether Brain is done with every accepted window of the conversation.
-    /// Rows without a `brain_conversation` are never refreshed by
-    /// `ActivityStore`, so they cannot keep a conversation unsettled forever.
-    pub async fn formations_settled(&self, conversation: u64) -> Result<bool, BoxError> {
-        Ok(self
-            .formations(&format!("formation/{conversation}"))
-            .await?
-            .iter()
-            .all(|row| {
-                row.brain_conversation.is_none()
-                    || matches!(
-                        row.state,
-                        FormationState::Completed
-                            | FormationState::Failed
-                            | FormationState::Suppressed
-                    )
-            }))
     }
 
     pub async fn record_recall(&self, delivery: &RecallDelivery) -> Result<(), BoxError> {

@@ -1,12 +1,14 @@
 use crate::{
     brain::{
         agents::{AgentGrant, AgentScope, DEFAULT_GRANT_DAYS, GrantRequest, IssuedGrant},
-        product::MEMORY_GUIDE,
+        product::{
+            BackfillItemStatus, BackfillList, BackfillRequest, BackfillResult, MEMORY_GUIDE,
+        },
     },
     gateway,
 };
 use anda_core::BoxError;
-use clap::{Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand};
 
 #[derive(Args)]
 pub struct MemoryCommand {
@@ -45,6 +47,36 @@ enum MemorySubcommand {
     Agents {
         #[command(subcommand)]
         command: Option<AgentsCommand>,
+    },
+    /// Inspect or explicitly backfill historical conversations whose formation
+    /// was previously rejected (never runs automatically on startup).
+    Backfill {
+        #[command(subcommand)]
+        command: Option<BackfillCommand>,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackfillCommand {
+    /// List rejected historical conversations waiting for backfill (read-only).
+    List,
+    /// Explicitly submit rejected historical conversations to Brain formation.
+    #[command(group(
+        ArgGroup::new("target")
+            .required(true)
+            .multiple(false)
+            .args(["conversation", "limit", "all"])
+    ))]
+    Run {
+        /// Backfill one specific conversation ID.
+        #[arg(long)]
+        conversation: Option<u64>,
+        /// Backfill at most N oldest rejected conversations.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Backfill all rejected historical conversations.
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -106,6 +138,14 @@ impl MemoryCommand {
         }
         if self.is_guide() && self.json {
             return Err("`anda memory guide` does not support --json".into());
+        }
+        if matches!(
+            &self.command,
+            Some(MemorySubcommand::Backfill {
+                command: Some(BackfillCommand::Run { limit: Some(0), .. }),
+            })
+        ) {
+            return Err("--limit must be at least 1".into());
         }
         Ok(())
     }
@@ -192,6 +232,9 @@ pub async fn run(client: &gateway::Client, cmd: &MemoryCommand) -> Result<(), Bo
         Some(MemorySubcommand::Agents { command }) => {
             run_agents(client, command.as_ref(), cmd.json).await?
         }
+        Some(MemorySubcommand::Backfill { command }) => {
+            run_backfill(client, command.as_ref(), cmd.json).await?
+        }
         None | Some(MemorySubcommand::Status) => {
             let overview = client.memory_overview().await?;
             if cmd.json {
@@ -277,6 +320,48 @@ async fn run_agents(
     Ok(())
 }
 
+async fn run_backfill(
+    client: &gateway::Client,
+    command: Option<&BackfillCommand>,
+    json: bool,
+) -> Result<(), BoxError> {
+    match command {
+        None | Some(BackfillCommand::List) => {
+            let list = client.memory_backfill_list().await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({"result":list}))?
+                );
+            } else {
+                println!("{}", render_backfill_list(&list));
+            }
+        }
+        Some(BackfillCommand::Run {
+            conversation,
+            limit,
+            all,
+        }) => {
+            let result = client
+                .memory_backfill_run(&BackfillRequest {
+                    conversation: *conversation,
+                    limit: *limit,
+                    all: *all,
+                })
+                .await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({"result":result}))?
+                );
+            } else {
+                println!("{}", render_backfill_result(&result));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn date(ms: u64) -> String {
     anda_engine::rfc3339_datetime(ms)
         .map(|time| time.chars().take(10).collect())
@@ -336,6 +421,98 @@ fn render_issued(issued: &IssuedGrant, url: &str) -> String {
         scope = scope_label(grant.scope),
         expires = date(grant.expires_at),
     )
+}
+
+fn render_backfill_list(list: &BackfillList) -> String {
+    let mut text = "Memory backfill / 历史记忆补录\n".to_string();
+    if list.items.is_empty() {
+        text.push_str(
+            "\nNo rejected historical formations waiting for backfill.\n暂无待补录的历史失败记忆。",
+        );
+        return text;
+    }
+    let eligible = list.items.iter().filter(|item| item.eligible).count();
+    let total_windows: usize = list.items.iter().map(|item| item.estimated_windows).sum();
+    text.push_str(&format!(
+        "\n{} conversation(s) ({eligible} eligible) · ~{total_windows} window(s)\n共 {} 个历史会话（{} 个可补录）· 约 {total_windows} 个记忆窗口\n",
+        list.items.len(),
+        list.items.len(),
+        eligible
+    ));
+    for item in &list.items {
+        let when = date(item.submitted_at);
+        let span = item.total_messages.saturating_sub(item.window_start);
+        let detail = if let Some(skip) = &item.skip_reason {
+            format!("ineligible ({skip})")
+        } else if let Some(err) = &item.error {
+            err.clone()
+        } else {
+            "rejected".into()
+        };
+        text.push_str(&format!(
+            "\n#{} · {} · {span} msg(s) · {} window(s) · {detail}",
+            item.conversation, when, item.estimated_windows
+        ));
+    }
+    let sample_id = list
+        .items
+        .iter()
+        .find(|item| item.eligible)
+        .unwrap_or(&list.items[0])
+        .conversation;
+    text.push_str(&format!(
+        "\n\nBackfill submits windows to Brain and invokes your memory model.\n\
+         补录会向 Brain 提交窗口并调用记忆模型，请确认模型配置与配额后再执行。\n\n\
+         Run one conversation / 补录单个对话:\n  anda memory backfill run --conversation {sample_id}\n\
+         Run the oldest N conversations / 按顺序补录前 N 个对话:\n  anda memory backfill run --limit 1\n\
+         Run all listed conversations / 补录全部:\n  anda memory backfill run --all"
+    ));
+    text
+}
+
+fn render_backfill_result(result: &BackfillResult) -> String {
+    let mut text = format!(
+        "Memory backfill / 历史记忆补录\n\n\
+         Submitted {} conversation(s) ({} window(s), {} message(s)); skipped {}; failed {}; remaining {}.\n\
+         已提交 {} 个对话（{} 个窗口，{} 条消息）；跳过 {} 个；失败 {} 个；剩余 {} 个。",
+        result.submitted,
+        result.windows,
+        result.messages,
+        result.skipped,
+        result.failed,
+        result.remaining,
+        result.submitted,
+        result.windows,
+        result.messages,
+        result.skipped,
+        result.failed,
+        result.remaining,
+    );
+    for item in &result.items {
+        let status = match item.status {
+            BackfillItemStatus::Submitted => {
+                format!(
+                    "submitted ({} window(s), {} message(s))",
+                    item.windows, item.messages
+                )
+            }
+            BackfillItemStatus::Skipped => {
+                format!("skipped ({})", item.reason.as_deref().unwrap_or("skipped"))
+            }
+            BackfillItemStatus::Failed => format!(
+                "failed ({})",
+                item.reason.as_deref().unwrap_or("unknown error")
+            ),
+        };
+        text.push_str(&format!("\n#{} · {status}", item.conversation));
+    }
+    if result.submitted > 0 {
+        text.push_str(
+            "\n\nBrain processes submitted windows in the background; check `anda memory` or `anda memory activity`.\n\
+             Brain 会在后台异步处理已提交窗口，可通过 `anda memory` 或 `anda memory activity` 查看进度。",
+        );
+    }
+    text
 }
 
 fn render_inbox_page(page: &crate::brain::AttentionPage) -> String {
@@ -462,5 +639,136 @@ mod tests {
             *requests.lock(),
             vec![None, Some("page-two".into()), None, Some("page-two".into())]
         );
+    }
+
+    #[test]
+    fn backfill_cli_requires_explicit_target_and_validates_limit() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            memory: MemoryCommand,
+        }
+
+        // Bare `backfill` and `backfill list` are read-only.
+        let bare = Cli::try_parse_from(["memory", "backfill"]).unwrap();
+        bare.memory.validate().unwrap();
+        assert!(matches!(
+            bare.memory.command,
+            Some(MemorySubcommand::Backfill { command: None })
+        ));
+
+        // `backfill run` without --conversation/--limit/--all is refused by clap.
+        assert!(Cli::try_parse_from(["memory", "backfill", "run"]).is_err());
+        // Conflicting target flags are refused by clap.
+        assert!(
+            Cli::try_parse_from(["memory", "backfill", "run", "--limit", "1", "--all"]).is_err()
+        );
+        // `--limit 0` is rejected by validate().
+        let zero = Cli::try_parse_from(["memory", "backfill", "run", "--limit", "0"]).unwrap();
+        assert!(zero.memory.validate().is_err());
+
+        let one =
+            Cli::try_parse_from(["memory", "backfill", "run", "--conversation", "1003"]).unwrap();
+        one.memory.validate().unwrap();
+        assert!(matches!(
+            one.memory.command,
+            Some(MemorySubcommand::Backfill {
+                command: Some(BackfillCommand::Run {
+                    conversation: Some(1003),
+                    limit: None,
+                    all: false,
+                }),
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn backfill_cli_lists_and_runs_against_daemon_routes() {
+        let calls = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let calls_get = calls.clone();
+        let calls_post = calls.clone();
+        let app = Router::new().route(
+            "/daemon/memory/v1/backfill",
+            get(move || {
+                let calls = calls_get.clone();
+                async move {
+                    calls.lock().push("GET".into());
+                    Json(json!({
+                        "result": {
+                            "schema_version": 1,
+                            "items": [{
+                                "conversation": 1003,
+                                "window_start": 0,
+                                "window_end": 131,
+                                "total_messages": 131,
+                                "estimated_windows": 9,
+                                "submitted_at": 1_792_750_000_000u64,
+                                "error": "InvalidRequestEnvelope: a staged source holds 1..=16 messages",
+                                "eligible": true,
+                                "skip_reason": null
+                            }]
+                        }
+                    }))
+                }
+            })
+            .post(move |Json(body): Json<BackfillRequest>| {
+                let calls = calls_post.clone();
+                async move {
+                    calls.lock().push(format!("POST:{body:?}"));
+                    assert_eq!(body.conversation, Some(1003));
+                    Json(json!({
+                        "result": {
+                            "schema_version": 1,
+                            "submitted": 1,
+                            "skipped": 0,
+                            "failed": 0,
+                            "windows": 9,
+                            "messages": 131,
+                            "remaining": 0,
+                            "items": [{
+                                "conversation": 1003,
+                                "status": "submitted",
+                                "windows": 9,
+                                "messages": 131,
+                                "reason": null
+                            }]
+                        }
+                    }))
+                }
+            }),
+        );
+        let client = gateway::Client::new(
+            crate::test_support::spawn_http_mock(app).await,
+            "token".into(),
+        );
+        run(
+            &client,
+            &MemoryCommand {
+                json: false,
+                command: Some(MemorySubcommand::Backfill { command: None }),
+            },
+        )
+        .await
+        .unwrap();
+        run(
+            &client,
+            &MemoryCommand {
+                json: true,
+                command: Some(MemorySubcommand::Backfill {
+                    command: Some(BackfillCommand::Run {
+                        conversation: Some(1003),
+                        limit: None,
+                        all: false,
+                    }),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.lock().len(), 2);
+        assert_eq!(calls.lock()[0], "GET");
+        assert!(calls.lock()[1].starts_with("POST:"));
     }
 }

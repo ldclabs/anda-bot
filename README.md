@@ -174,6 +174,7 @@ Try telling Anda a stable preference, allow background processing, then start a 
 anda memory guide     # Offline introduction
 anda memory           # Connection and processing status
 anda memory activity  # Recorded processing activity
+anda memory backfill  # Inspect rejected historical formations (manual backfill)
 ```
 
 The TUI provides `/memory` and `/memory activity`. Desktop and the extension dashboard provide a **Memory** workspace with records, entity relationships, source quotes, and reviewed corrections/removals. Status checks do not call a model; recall and memory processing can.

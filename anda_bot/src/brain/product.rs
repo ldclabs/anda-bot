@@ -19,6 +19,80 @@ pub struct SearchResult {
     pub conversation: Option<String>,
     pub budget: anda_brain::types::RecallBudgetReceipt,
 }
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct BackfillCandidate {
+    pub conversation: u64,
+    pub window_start: usize,
+    pub window_end: usize,
+    pub total_messages: usize,
+    pub estimated_windows: usize,
+    pub submitted_at: u64,
+    pub error: Option<String>,
+    pub eligible: bool,
+    pub skip_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BackfillList {
+    pub schema_version: u32,
+    pub items: Vec<BackfillCandidate>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackfillRequest {
+    #[serde(default)]
+    pub conversation: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+impl BackfillRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let selected = usize::from(self.conversation.is_some())
+            + usize::from(self.limit.is_some())
+            + usize::from(self.all);
+        if selected != 1 {
+            return Err("invalid_request");
+        }
+        if matches!(self.limit, Some(0)) {
+            return Err("invalid_request");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackfillItemStatus {
+    Submitted,
+    Skipped,
+    Failed,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct BackfillItemResult {
+    pub conversation: u64,
+    pub status: BackfillItemStatus,
+    pub windows: usize,
+    pub messages: usize,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BackfillResult {
+    pub schema_version: u32,
+    pub submitted: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub windows: usize,
+    pub messages: usize,
+    pub remaining: usize,
+    pub items: Vec<BackfillItemResult>,
+}
 use std::collections::BTreeMap;
 
 pub const MEMORY_GUIDE: &str = include_str!("../../assets/memory-guide.txt");

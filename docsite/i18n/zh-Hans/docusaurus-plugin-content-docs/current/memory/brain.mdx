@@ -20,6 +20,8 @@ description: Anda Brain 的 Formation、Recall、Maintenance 长期记忆循环�
 
 使用 `anda memory inbox` 读取待办，按输出提示运行 `anda memory inbox --cursor <next_cursor>` 读取下一页。使用 `--json` 时，游标位于 `result.next_cursor`。
 
+历史上曾被拒收的记忆形成窗口不会在启动时自动回补。可用 `anda memory backfill` 只读查看待补录的历史会话（不调用模型），确认模型与配额后再显式执行 `anda memory backfill run --conversation <id>`、`--limit <n>` 或 `--all`。
+
 MIB 对照评测和业务学习是独立的高级功能。含 MIB 的构建可运行 `anda memory evaluate plan --help` 查看隔离评测流程，费用可能不完整。普通记忆对照不能充当业务学习批准，也不能证明实际提升。
 
 

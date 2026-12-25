@@ -988,6 +988,7 @@ impl Engines {
             app: self.state.clone(),
             owner: self.cli_workspaces.owner(),
             service: self.memory,
+            bot: Some(self.bot.clone()),
         };
         let auto_update_route_state = AutoUpdateRouteState {
             app: self.state.clone(),

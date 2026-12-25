@@ -1101,6 +1101,7 @@ mod tests {
                 app: app.clone(),
                 owner: auth_key.id(),
                 service: brain::MemoryService::new(brain.clone()),
+                bot: None,
             },
             mcp: {
                 let manager = super::super::mcp::McpManager::for_test(&home).await;

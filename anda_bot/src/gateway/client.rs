@@ -39,6 +39,9 @@ pub const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
 // Memory views are read interactively (CLI, TUI): fail while the user waits.
 const MEMORY_TIMEOUT: Duration = Duration::from_secs(12);
+// Backfill may scan historical formation rows once to initialize markers or
+// stage several conversations' windows synchronously.
+const BACKFILL_TIMEOUT: Duration = Duration::from_secs(60);
 
 // Error messages quote this much of a response body. A mismatched daemon can
 // answer with a whole conversation snapshot.
@@ -203,6 +206,28 @@ impl Client {
                 .post(url)
                 .bearer_auth(&self.auth_token)
                 .timeout(MEMORY_TIMEOUT),
+        )
+        .await
+    }
+
+    pub async fn memory_backfill_list(
+        &self,
+    ) -> Result<crate::brain::product::BackfillList, BoxError> {
+        self.envelope(
+            self.request(reqwest::Method::GET, "/daemon/memory/v1/backfill")
+                .timeout(BACKFILL_TIMEOUT),
+        )
+        .await
+    }
+
+    pub async fn memory_backfill_run(
+        &self,
+        request: &crate::brain::product::BackfillRequest,
+    ) -> Result<crate::brain::product::BackfillResult, BoxError> {
+        self.envelope(
+            self.request(reqwest::Method::POST, "/daemon/memory/v1/backfill")
+                .json(request)
+                .timeout(BACKFILL_TIMEOUT),
         )
         .await
     }

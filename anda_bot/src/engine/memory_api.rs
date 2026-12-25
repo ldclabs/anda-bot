@@ -20,6 +20,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 pub(crate) use super::control_rpc::control_error as error;
 use super::control_rpc::{
@@ -34,7 +35,7 @@ use crate::{
         catalog::RecordQuery,
         entity::{EntityQuery, EntitySearchQuery},
         mutation::{ChangeRequest, CommitRequest},
-        product::{SearchRequest, WatchQuery, WatchRequest},
+        product::{BackfillRequest, SearchRequest, WatchQuery, WatchRequest},
     },
     util::tool_response::ToolResponse,
 };
@@ -44,11 +45,12 @@ pub(crate) struct MemoryApiState {
     pub app: AppState,
     pub owner: Principal,
     pub service: MemoryService,
+    pub bot: Option<Arc<super::AndaBot>>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OverviewQuery {}
+struct EmptyQuery {}
 
 /// One memory operation, whichever transport carried it.
 enum MemoryRequest {
@@ -71,6 +73,8 @@ enum MemoryRequest {
     Agents,
     AgentCreate(GrantRequest),
     AgentRevoke(String),
+    BackfillList,
+    BackfillRun(BackfillRequest),
 }
 
 impl MemoryRequest {
@@ -150,6 +154,16 @@ impl MemoryRequest {
             }
             "memory_agent_revoke" => {
                 Self::AgentRevoke(one(params, "Expected one grant id or client.")?)
+            }
+            "memory_backfill_list" => {
+                none(
+                    &params,
+                    "memory_backfill_list requires an empty parameter array.",
+                )?;
+                Self::BackfillList
+            }
+            "memory_backfill_run" => {
+                Self::BackfillRun(one(params, "Expected one backfill request.")?)
             }
             _ => {
                 return Err(error(
@@ -275,6 +289,14 @@ impl MemoryApiState {
                 }
                 respond(revoked)
             }
+            MemoryRequest::BackfillList => match &self.bot {
+                Some(bot) => respond(bot.list_rejected_formations().await),
+                None => service_error("unsupported_capability".into()),
+            },
+            MemoryRequest::BackfillRun(request) => match &self.bot {
+                Some(bot) => respond(bot.backfill_rejected_formations(request).await),
+                None => service_error("unsupported_capability".into()),
+            },
         }
     }
 
@@ -385,6 +407,10 @@ impl MemoryApiState {
                 "/daemon/memory/v1/agents/{target}/revoke",
                 routing::post(revoke_agent),
             )
+            .route(
+                "/daemon/memory/v1/backfill",
+                routing::get(list_backfill).post(run_backfill),
+            )
             .layer(DefaultBodyLimit::max(MAX_CONTROL_RPC_BYTES))
             .with_state(self)
     }
@@ -479,6 +505,20 @@ fn service_error(err: BoxError) -> Reply {
             error(
                 "memory_change_pending",
                 "Another memory change is still reconciling.",
+            ),
+        ),
+        "backfill_in_progress" => (
+            StatusCode::CONFLICT,
+            error(
+                "backfill_in_progress",
+                "Another memory backfill is already in progress.",
+            ),
+        ),
+        "backfill_not_found" => (
+            StatusCode::NOT_FOUND,
+            error(
+                "backfill_not_found",
+                "No rejected formation backlog was found for that conversation.",
             ),
         ),
         "capacity" => (
@@ -592,7 +632,7 @@ async fn owner_route(
 async fn overview(
     State(state): State<MemoryApiState>,
     headers: HeaderMap,
-    query: Result<Query<OverviewQuery>, QueryRejection>,
+    query: Result<Query<EmptyQuery>, QueryRejection>,
 ) -> Response {
     let request = from_query(
         query,
@@ -750,6 +790,28 @@ async fn revoke_agent(
     owner_route(&state, &headers, Ok(MemoryRequest::AgentRevoke(target))).await
 }
 
+async fn list_backfill(
+    State(state): State<MemoryApiState>,
+    headers: HeaderMap,
+    query: Result<Query<EmptyQuery>, QueryRejection>,
+) -> Response {
+    let request = from_query(
+        query,
+        |_| MemoryRequest::BackfillList,
+        "Backfill list accepts no query parameters.",
+    );
+    owner_route(&state, &headers, request).await
+}
+
+async fn run_backfill(
+    State(state): State<MemoryApiState>,
+    headers: HeaderMap,
+    body: Result<Json<BackfillRequest>, JsonRejection>,
+) -> Response {
+    let request = from_json(body, MemoryRequest::BackfillRun);
+    owner_route(&state, &headers, request).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -771,6 +833,7 @@ mod tests {
                 app,
                 owner: owner.id(),
                 service: MemoryService::new(Client::new("http://127.0.0.1:0".into(), None)),
+                bot: None,
             },
             owner,
             other,
@@ -1072,5 +1135,166 @@ mod tests {
             response.json::<Value>().await.unwrap()["error"]["code"],
             "payload_too_large"
         );
+    }
+
+    #[tokio::test]
+    async fn memory_backfill_routes_require_owner_and_validate_requests() {
+        let (mut state, owner, other) = fixture();
+        let http_client = crate::util::http_client::new_reqwest_client();
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let brain = crate::brain::Brain::new(
+            store.clone(),
+            crate::brain::BrainConfig {
+                managers: vec![owner.pubkey()],
+                http_client: http_client.clone(),
+                models: Arc::new(anda_engine::model::Models::default()),
+                runtime_config: None,
+            },
+        )
+        .await
+        .unwrap();
+        let journal = crate::brain::Journal::new(store);
+        let host = crate::brain::Host::new(brain.state.clone(), None)
+            .unwrap()
+            .with_journal(journal.clone());
+        let client = Client::new("http://127.0.0.1:0".into(), None)
+            .with_http_client(http_client.clone())
+            .with_host(host, journal.clone());
+        let db = crate::test_support::memory_db("memory_api_backfill").await;
+        let conversations =
+            crate::engine::ConversationsTool::connect(db.clone(), "bot".into(), "/tmp".into())
+                .await
+                .unwrap();
+        let mut conversation = anda_engine::memory::Conversation {
+            user: owner.id(),
+            messages: (0..20)
+                .map(|i| {
+                    json!(anda_core::Message {
+                        role: "assistant".into(),
+                        content: vec![anda_core::ContentPart::Text {
+                            text: format!("msg {i}")
+                        }],
+                        ..Default::default()
+                    })
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let conv_id = conversations
+            .conversations
+            .add_conversation(anda_engine::memory::ConversationRef::from(&conversation))
+            .await
+            .unwrap();
+        conversation._id = conv_id;
+        journal
+            .write(
+                &format!("formation/{conv_id}/0"),
+                &crate::brain::FormationSubmission {
+                    bot_conversation: conv_id,
+                    window_start: 0,
+                    window_end: 20,
+                    submitted_at: 1_790_000_000_000,
+                    observed_at: None,
+                    brain_conversation: None,
+                    state: crate::brain::FormationState::Failed,
+                    error: Some("a staged source holds 1..=16 messages".into()),
+                    provenance: Some(crate::brain::FormationProvenance {
+                        policy_revision: None,
+                        version: 1,
+                        caller: owner.id().to_string(),
+                        session: Some("sess-1".into()),
+                        source_identity: None,
+                        source: "cli:test".into(),
+                        reply_target: None,
+                        thread: None,
+                        external_user: false,
+                        counterparty: Some("$self".into()),
+                        source_messages: Vec::new(),
+                        input_digest: None,
+                    }),
+                    updated_at: None,
+                    failure_stage: Some(crate::brain::FormationFailure::SubmissionRejected),
+                    receipt_ref: None,
+                    attempt: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let bot = Arc::new(crate::engine::AndaBot::new(
+            client,
+            Arc::new(anda_engine::model::Models::default()),
+            std::env::temp_dir(),
+            Arc::new(conversations),
+            Arc::new(crate::engine::ResourceStore::connect(db).await.unwrap()),
+            vec![],
+            vec![],
+            crate::engine::SkillLibrary::for_test(
+                std::env::temp_dir().join("memory_api_backfill_home"),
+            ),
+            Arc::new(crate::engine::ChromeBrowserTool::tabs(Arc::new(
+                crate::engine::BrowserBridge::new(),
+            ))),
+            None,
+            None,
+            vec![],
+        ));
+        state.bot = Some(bot);
+
+        let url = crate::test_support::spawn_http_mock(state.into_router()).await;
+        let owner_headers = headers(&owner, false);
+        let other_headers = headers(&other, false);
+
+        // Non-owner is forbidden for both listing and running backfill.
+        let forbidden_get = http_client
+            .get(format!("{url}/daemon/memory/v1/backfill"))
+            .headers(other_headers.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden_get.status(), StatusCode::FORBIDDEN);
+        let forbidden_post = http_client
+            .post(format!("{url}/daemon/memory/v1/backfill"))
+            .headers(other_headers)
+            .json(&json!({"all": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden_post.status(), StatusCode::FORBIDDEN);
+
+        // Empty or contradictory request body is rejected with 400.
+        let bad = http_client
+            .post(format!("{url}/daemon/memory/v1/backfill"))
+            .headers(owner_headers.clone())
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // Owner lists the rejected conversation, then submits it explicitly.
+        let listed = http_client
+            .get(format!("{url}/daemon/memory/v1/backfill"))
+            .headers(owner_headers.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed_json: Value = listed.json().await.unwrap();
+        assert_eq!(listed_json["result"]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(listed_json["result"]["items"][0]["conversation"], conv_id);
+        assert_eq!(listed_json["result"]["items"][0]["estimated_windows"], 2);
+
+        let ran = http_client
+            .post(format!("{url}/daemon/memory/v1/backfill"))
+            .headers(owner_headers)
+            .json(&json!({"conversation": conv_id}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ran.status(), StatusCode::OK);
+        let ran_json: Value = ran.json().await.unwrap();
+        assert_eq!(ran_json["result"]["submitted"], 1);
+        assert_eq!(ran_json["result"]["windows"], 2);
+        assert_eq!(ran_json["result"]["remaining"], 0);
     }
 }
