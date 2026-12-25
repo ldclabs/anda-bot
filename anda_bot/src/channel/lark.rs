@@ -296,12 +296,7 @@ impl LarkChannel {
     }
 
     fn is_user_allowed(&self, open_id: &str) -> bool {
-        let open_id = open_id.trim();
-        !open_id.is_empty()
-            && self
-                .allowed_users
-                .iter()
-                .any(|allowed| allowed == "*" || allowed == open_id)
+        super::is_allowlisted_identity(&self.allowed_users, open_id, false)
     }
 
     fn resolved_bot_open_id(&self) -> Option<String> {
@@ -779,13 +774,24 @@ impl LarkChannel {
         tx: mpsc::Sender<ChannelMessage>,
     ) -> Result<(), BoxError> {
         self.ensure_bot_open_id().await;
+        let port = self.port.ok_or("Lark webhook mode requires port")?;
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([0, 0, 0, 0], port))).await?;
+        self.serve_http_webhook(listener, cancel_token, tx).await
+    }
+
+    async fn serve_http_webhook(
+        &self,
+        listener: tokio::net::TcpListener,
+        cancel_token: CancellationToken,
+        tx: mpsc::Sender<ChannelMessage>,
+    ) -> Result<(), BoxError> {
         use axum::{Json, Router, extract::State, routing::post};
 
         #[derive(Clone)]
         struct AppState {
             verification_token: String,
-            channel: Arc<LarkChannel>,
-            tx: mpsc::Sender<ChannelMessage>,
+            events: mpsc::Sender<Value>,
         }
 
         async fn handle_event(
@@ -810,43 +816,64 @@ impl LarkChannel {
                 return (StatusCode::FORBIDDEN, "invalid token").into_response();
             }
 
-            let messages = state.channel.parse_event_payload(&payload).await;
-            if !messages.is_empty()
-                && state.channel.ack_reactions
-                && let Some(message_id) = payload
-                    .pointer("/event/message/message_id")
-                    .and_then(Value::as_str)
+            if payload
+                .pointer("/header/event_type")
+                .and_then(Value::as_str)
+                == Some("im.message.receive_v1")
+                && state.events.try_send(payload).is_err()
             {
-                state.channel.spawn_ack_reaction(message_id.to_string());
-            }
-
-            for message in messages {
-                if state.tx.send(message).await.is_err() {
-                    break;
-                }
+                return (StatusCode::SERVICE_UNAVAILABLE, "event queue busy").into_response();
             }
 
             (StatusCode::OK, "ok").into_response()
         }
 
-        let port = self.port.ok_or("Lark webhook mode requires port")?;
+        let (events, mut incoming) = mpsc::channel::<Value>(256);
+        let worker_channel = Arc::new(self.clone());
+        let worker_cancel = cancel_token.clone();
+        let worker = tokio::spawn(async move {
+            loop {
+                let payload = tokio::select! {
+                    _ = worker_cancel.cancelled() => break,
+                    item = incoming.recv() => match item {
+                        Some(payload) => payload,
+                        None => break,
+                    },
+                };
+                let messages = worker_channel.parse_event_payload(&payload).await;
+                if !messages.is_empty()
+                    && worker_channel.ack_reactions
+                    && let Some(message_id) = payload
+                        .pointer("/event/message/message_id")
+                        .and_then(Value::as_str)
+                {
+                    worker_channel.spawn_ack_reaction(message_id.to_string());
+                }
+                for message in messages {
+                    if tx.send(message).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+
+        let addr = listener.local_addr()?;
         let state = AppState {
             verification_token: self.verification_token.clone(),
-            channel: Arc::new(self.clone()),
-            tx,
+            events,
         };
         let app = Router::new()
             .route("/lark", post(handle_event))
             .with_state(state);
-        let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
-        let listener = tokio::net::TcpListener::bind(addr).await?;
         log::info!("Lark webhook listener started on {addr}");
 
-        axum::serve(listener, app)
+        let serve_res = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 cancel_token.cancelled().await;
             })
-            .await?;
+            .await;
+        let _ = worker.await;
+        serve_res?;
 
         Ok(())
     }
@@ -2698,6 +2725,104 @@ mod tests {
             .unwrap();
         assert_eq!(message.attachments.len(), 1);
         run.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn webhook_returns_200_immediately_while_attachment_download_runs_in_background() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let app = Router::new()
+            .route(
+                "/auth/v3/tenant_access_token/internal",
+                routing::post(|| async {
+                    axum::Json(serde_json::json!({
+                        "code": 0,
+                        "tenant_access_token": "test-token",
+                        "expire": 7200
+                    }))
+                }),
+            )
+            .route(
+                "/im/v1/messages/om_webhook_slow/resources/img_slow",
+                routing::get({
+                    let started = started.clone();
+                    let release = release.clone();
+                    move || {
+                        let started = started.clone();
+                        let release = release.clone();
+                        async move {
+                            started.notify_one();
+                            release.notified().await;
+                            "PNGDATA"
+                        }
+                    }
+                }),
+            );
+        let base = crate::test_support::spawn_http_mock(app).await;
+        let mut cfg = test_config();
+        cfg.mention_only = false;
+        cfg.ack_reactions = false;
+        cfg.verification_token = Some("verify-secret".into());
+        let mut channel = LarkChannel::new(&cfg, new_reqwest_client());
+        channel.api_base = base;
+
+        let webhook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let webhook_url = format!("http://{}/lark", webhook_listener.local_addr().unwrap());
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(2);
+        let server_cancel = cancel.clone();
+        let server = tokio::spawn(async move {
+            channel
+                .serve_http_webhook(webhook_listener, server_cancel, tx)
+                .await
+                .unwrap();
+        });
+
+        let client = new_reqwest_client();
+        let bad = client
+            .post(&webhook_url)
+            .json(&serde_json::json!({"header":{"token":"wrong","event_type":"im.message.receive_v1"}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let event = serde_json::json!({
+            "header": {
+                "token": "verify-secret",
+                "event_type": "im.message.receive_v1"
+            },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_testuser123" } },
+                "message": {
+                    "message_id": "om_webhook_slow",
+                    "chat_id": "oc_1",
+                    "chat_type": "p2p",
+                    "message_type": "image",
+                    "content": "{\"image_key\":\"img_slow\"}"
+                }
+            }
+        });
+        let resp = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.post(&webhook_url).json(&event).send(),
+        )
+        .await
+        .expect("webhook response must not block on slow attachment download")
+        .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        release.notify_one();
+        let delivered = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivered.attachments.len(), 1);
+        cancel.cancel();
         server.await.unwrap();
     }
 }

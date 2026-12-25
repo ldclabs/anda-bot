@@ -33,6 +33,11 @@ struct ActivityIndex {
     native_id: String,
     #[serde(default)]
     order: Option<String>,
+    /// `Some(true)` once the formation window has reached a terminal state (or
+    /// has no native `brain_conversation` to poll), allowing future startup
+    /// scans to skip reading the journal file unless marked dirty in-process.
+    #[serde(default)]
+    terminal: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -328,7 +333,7 @@ impl ActivityStore {
         client: Client,
     ) -> Result<Self, BoxError> {
         let mut schema = ActivityIndex::schema()?;
-        schema.with_version(1);
+        schema.with_version(2);
         let index = db
             .open_or_create_collection(
                 schema,
@@ -356,43 +361,61 @@ impl ActivityStore {
         })
     }
 
-    async fn index_submission(&self, key: &str, row: &FormationSubmission) -> Result<(), BoxError> {
+    async fn index_submission_with_existing(
+        &self,
+        key: &str,
+        existing: Option<ActivityIndex>,
+        row: &FormationSubmission,
+    ) -> Result<(), BoxError> {
         let native_id = row
             .brain_conversation
             .map(|id| id.to_string())
             .unwrap_or_default();
-        let existing = self.indexed(key).await?;
+        let terminal = Some(
+            row.brain_conversation.is_none()
+                || matches!(
+                    row.state,
+                    FormationState::Completed | FormationState::Failed | FormationState::Suppressed
+                ),
+        );
         // Ownership was verified when the row was first indexed; afterwards
-        // only Brain's native id, a resubmission or a legacy row without its
-        // order key changes it.
+        // only Brain's native id, terminal transition, a resubmission or a
+        // legacy row without its order/terminal key changes it.
         if existing.as_ref().is_some_and(|old| {
             old.native_id == native_id
                 && old.submitted_at == row.submitted_at
+                && old.terminal == terminal
                 && old.order.as_deref()
                     == Some(activity_order(&old.user, row.submitted_at, key).as_str())
         }) {
             return Ok(());
         }
-        let conversation = self
-            .conversations
-            .conversations
-            .get_conversation(row.bot_conversation)
-            .await?;
-        if row
-            .provenance
-            .as_ref()
-            .is_some_and(|p| p.caller != conversation.user.to_string())
-        {
-            return Err("Formation ownership mismatch".into());
-        }
+        let user = if let Some(old) = &existing {
+            old.user.clone()
+        } else {
+            let conversation = self
+                .conversations
+                .conversations
+                .get_conversation(row.bot_conversation)
+                .await?;
+            if row
+                .provenance
+                .as_ref()
+                .is_some_and(|p| p.caller != conversation.user.to_string())
+            {
+                return Err("Formation ownership mismatch".into());
+            }
+            conversation.user.to_string()
+        };
         self.index_activity(
             existing,
             ActivityIndex {
-                user: conversation.user.to_string(),
+                user,
                 conversation: row.bot_conversation,
                 journal_key: key.into(),
                 submitted_at: row.submitted_at,
                 native_id,
+                terminal,
                 ..Default::default()
             },
         )
@@ -419,19 +442,22 @@ impl ActivityStore {
         let order = activity_order(&row.user, row.submitted_at, &row.journal_key);
         row.order = Some(order.clone());
         if let Some(old) = existing {
-            if old.native_id != row.native_id || old.order != row.order || old.user != row.user {
-                self.index
-                    .update(
-                        old._id,
-                        BTreeMap::from([
-                            ("native_id".into(), Fv::Text(row.native_id)),
-                            ("submitted_at".into(), Fv::U64(row.submitted_at)),
-                            ("user".into(), Fv::Text(row.user)),
-                            ("conversation".into(), Fv::U64(row.conversation)),
-                            ("order".into(), Fv::Text(order)),
-                        ]),
-                    )
-                    .await?;
+            if old.native_id != row.native_id
+                || old.order != row.order
+                || old.user != row.user
+                || old.terminal != row.terminal
+            {
+                let mut fields = BTreeMap::from([
+                    ("native_id".into(), Fv::Text(row.native_id)),
+                    ("submitted_at".into(), Fv::U64(row.submitted_at)),
+                    ("user".into(), Fv::Text(row.user)),
+                    ("conversation".into(), Fv::U64(row.conversation)),
+                    ("order".into(), Fv::Text(order)),
+                ]);
+                if let Some(terminal) = row.terminal {
+                    fields.insert("terminal".into(), Fv::Bool(terminal));
+                }
+                self.index.update(old._id, fields).await?;
             }
             return Ok(());
         }
@@ -457,8 +483,8 @@ impl ActivityStore {
     /// conversation read.
     pub(super) async fn reconcile(&self) -> Result<(), BoxError> {
         let mut poll = self.reconciliation.lock().await;
-        let keys = match poll.keys(&self.journal, &["formation/", "recall/"]).await {
-            Ok(keys) => keys,
+        let (keys, dirty) = match poll.keys(&self.journal, &["formation/", "recall/"]).await {
+            Ok(res) => res,
             Err(error) => {
                 self.initialized.store(false, Ordering::SeqCst);
                 return Err(error);
@@ -469,7 +495,7 @@ impl ActivityStore {
         }
         let mut first_error = None;
         for (index, key) in keys.iter().enumerate() {
-            match self.reconcile_one(key).await {
+            match self.reconcile_one(key, dirty.contains(key)).await {
                 Ok(refresh) => poll.finish(key, refresh),
                 Err(error) => {
                     first_error.get_or_insert_with(|| format!("{key}: {error}"));
@@ -488,8 +514,16 @@ impl ActivityStore {
     }
 
     /// Indexes one journal entry; `true` when it needs another refresh.
-    async fn reconcile_one(&self, key: &str) -> Result<bool, BoxError> {
+    async fn reconcile_one(&self, key: &str, dirty: bool) -> Result<bool, BoxError> {
         if key.starts_with("formation/") {
+            let existing = self.indexed(key).await?;
+            if !dirty
+                && existing
+                    .as_ref()
+                    .is_some_and(|old| old.terminal == Some(true) && old.order.is_some())
+            {
+                return Ok(false);
+            }
             let Some(mut row) = self.journal.read::<FormationSubmission>(key).await? else {
                 return Ok(false);
             };
@@ -514,7 +548,8 @@ impl ActivityStore {
                 Ok(())
             };
             // A status outage must not hide an already accepted source mapping.
-            self.index_submission(key, &row).await?;
+            self.index_submission_with_existing(key, existing, &row)
+                .await?;
             refreshed?;
             Ok(needs_refresh(&row))
         } else {
@@ -1025,7 +1060,7 @@ mod tests {
 
     #[tokio::test]
     async fn activity_orders_rebuilt_and_retried_rows_by_time_with_stable_pages() {
-        let (store, _, owner, id) = fixture().await;
+        let (store, db, owner, id) = fixture().await;
         for (start, at) in [(0, 100), (2, 200), (10, 300)] {
             let mut row = submission(id);
             row.window_start = start;
@@ -1091,6 +1126,45 @@ mod tests {
             "idle tick must not reread completed history"
         );
         assert_eq!(store.index.stats().search_count, searches);
+        assert!(
+            store
+                .journal
+                .rejected_session_windows()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Simulated daemon restart: a fresh ActivityStore with a fresh
+        // JournalPoll (and a fresh Journal sharing the same ObjectStore) must
+        // skip reading already-terminal `formation/*` entries from disk.
+        let fresh_journal = Journal::new(store.journal.object_store());
+        let restarted = ActivityStore::connect(
+            db,
+            store.conversations.clone(),
+            fresh_journal.clone(),
+            store.client.clone(),
+        )
+        .await
+        .unwrap();
+        restarted.reconcile().await.unwrap();
+        assert_eq!(
+            fresh_journal.read_count(),
+            0,
+            "startup reconciliation must skip already-terminal formation blobs"
+        );
+        assert!(
+            fresh_journal
+                .rejected_session_windows()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            fresh_journal.read_count(),
+            0,
+            "rejected_session_windows must use marker index without reading settled blobs"
+        );
     }
 
     #[tokio::test]
@@ -1277,8 +1351,9 @@ mod tests {
             .await
             .unwrap();
             store.reconcile().await.unwrap();
-            // Once indexed with its order key, a delivery is never reread.
-            assert_eq!(store.journal.read_count(), if round == 0 { 2 } else { 1 });
+            // Once indexed with its order and terminal flags, neither a
+            // delivery nor a settled formation window is reread on restart.
+            assert_eq!(store.journal.read_count(), if round == 0 { 2 } else { 0 });
             let page = store.page(owner, ActivityQuery::default()).await.unwrap();
             assert_eq!(page.items.len(), 2);
             assert!(page.items.iter().any(|item| item.id == key));
@@ -1292,7 +1367,7 @@ mod tests {
                     Some(activity_order(&owner.to_string(), 1, journal_key))
                 );
             }
-            assert_eq!(store.index.schema().version(), 1);
+            assert_eq!(store.index.schema().version(), 2);
             db.close().await.unwrap();
         }
     }

@@ -12,9 +12,7 @@
 //! edit and write tools keep their own roots, since they have no approval
 //! card and on_risk asks before the shell writes to a project.
 
-use anda_core::{
-    BoxError, FunctionDefinition, Json, Resource, Tool, ToolEffect, ToolGroupInfo, ToolOutput,
-};
+use anda_core::{BoxError, FunctionDefinition, Resource, Tool, ToolOutput};
 use anda_engine::{
     context::BaseCtx,
     extension::fs::{ReadFileTool, SearchContentTool, SearchFileTool},
@@ -115,9 +113,7 @@ impl<T: RootedFsTool> Tool<BaseCtx> for ProjectFsTool<T> {
     type Args = T::Args;
     type Output = T::Output;
 
-    fn name(&self) -> String {
-        self.tool.name()
-    }
+    crate::util::tool_effect::delegate_tool_core_methods!(tool);
 
     fn description(&self) -> String {
         self.description.clone()
@@ -136,14 +132,6 @@ impl<T: RootedFsTool> Tool<BaseCtx> for ProjectFsTool<T> {
             }
         }
         definition
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        self.tool.group()
-    }
-
-    fn effect(&self, args: &Json) -> ToolEffect {
-        self.tool.effect(args)
     }
 
     async fn call(

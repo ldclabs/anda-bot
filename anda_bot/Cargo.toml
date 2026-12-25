@@ -32,12 +32,13 @@ code-mode = [
   "dep:malachite-bigint",
   "dep:num-traits",
 ]
-mib = ["anda_brain/experiments"]
+mib = ["dep:anda_mib", "anda_brain/experiments"]
 learning = ["anda_brain/learning"]
 
 [dependencies]
 anda_cognitive_nexus = { workspace = true }
 anda_brain = { workspace = true }
+anda_mib = { workspace = true, optional = true }
 async-trait = { workspace = true }
 anda_core = { workspace = true }
 anda_engine = { workspace = true }

@@ -481,7 +481,9 @@ impl CodeMode {
         };
         tokio::time::timeout(Duration::from_secs(15), check)
             .await?
-            .map_err(|e| format!("Code Mode isolation check failed: {}", e.message).into())
+            .map_err(|e| format!("Code Mode isolation check failed: {}", e.message))?;
+        self.standby.replenish_in_background();
+        Ok(())
     }
 
     pub(super) async fn run(
@@ -576,7 +578,7 @@ impl CodeMode {
                     }),
                 })
             });
-        let pipes = spawn(permit, cancel.clone()).await?;
+        let pipes = self.standby.acquire(permit, cancel.clone()).await?;
         let lanes = site
             .as_ref()
             .map(|s| s.run.lanes.clone())
@@ -930,7 +932,79 @@ impl RecoveryHold {
     }
 }
 
+#[derive(Default)]
+pub(super) struct StandbyWorker {
+    parked: parking_lot::Mutex<Option<(Pipes, CancellationToken)>>,
+    spawning: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for StandbyWorker {
+    fn drop(&mut self) {
+        if let Some((_, cancel)) = self.parked.get_mut().take() {
+            cancel.cancel();
+        }
+    }
+}
+
+impl StandbyWorker {
+    pub(super) fn replenish_in_background(self: &Arc<Self>) {
+        if self.parked.lock().is_some()
+            || self
+                .spawning
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let pool = self.clone();
+        tokio::spawn(async move {
+            let cancel = CancellationToken::new();
+            let spawned = spawn_raw(None, cancel.clone()).await;
+            pool.spawning
+                .store(false, std::sync::atomic::Ordering::Release);
+            if let Ok(pipes) = spawned {
+                let mut guard = pool.parked.lock();
+                if guard.is_none() {
+                    *guard = Some((pipes, cancel));
+                } else {
+                    cancel.cancel();
+                }
+            }
+        });
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        permit: OwnedSemaphorePermit,
+        run_cancel: CancellationToken,
+    ) -> Result<Pipes, Failure> {
+        let taken = self.parked.lock().take();
+        self.replenish_in_background();
+        if let Some((mut pipes, worker_cancel)) = taken {
+            if matches!(
+                pipes.exit.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ) {
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    run_cancel.cancelled().await;
+                    worker_cancel.cancel();
+                });
+                return Ok(pipes);
+            }
+            worker_cancel.cancel();
+        }
+        spawn(permit, run_cancel).await
+    }
+}
+
 async fn spawn(permit: OwnedSemaphorePermit, cancel: CancellationToken) -> Result<Pipes, Failure> {
+    spawn_raw(Some(permit), cancel).await
+}
+
+async fn spawn_raw(
+    permit: Option<OwnedSemaphorePermit>,
+    cancel: CancellationToken,
+) -> Result<Pipes, Failure> {
     let empty = tempfile::tempdir()?;
     let executable = std::env::current_exe()?;
     // Cargo builds anda alongside the integration tests. Unit test harnesses

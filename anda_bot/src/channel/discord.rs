@@ -162,12 +162,7 @@ impl DiscordChannel {
     }
 
     fn is_user_allowed(&self, user_id: &str) -> bool {
-        let user_id = user_id.trim();
-        !user_id.is_empty()
-            && self
-                .allowed_users
-                .iter()
-                .any(|allowed| allowed == "*" || allowed == user_id)
+        super::is_allowlisted_identity(&self.allowed_users, user_id, false)
     }
 
     fn bot_user_id_from_token(token: &str) -> Option<String> {

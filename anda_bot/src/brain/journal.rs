@@ -30,16 +30,21 @@ pub(super) struct JournalPoll {
 }
 
 impl JournalPoll {
+    /// Returns pending keys to reconcile and the subset marked dirty in-process
+    /// since the last poll (as opposed to keys discovered by the one-time
+    /// startup directory scan).
     pub async fn keys(
         &mut self,
         journal: &Journal,
         prefixes: &[&str],
-    ) -> Result<Vec<String>, BoxError> {
+    ) -> Result<(Vec<String>, BTreeSet<String>), BoxError> {
+        let mut dirty = BTreeSet::new();
         {
             let mut changed = journal.changed.lock();
             changed.retain(|key| {
                 if prefixes.iter().any(|prefix| key.starts_with(prefix)) {
                     self.pending.insert(key.clone());
+                    dirty.insert(key.clone());
                     false
                 } else {
                     true
@@ -59,7 +64,7 @@ impl JournalPoll {
             }
             self.scanned = true;
         }
-        Ok(self.pending.iter().cloned().collect())
+        Ok((self.pending.iter().cloned().collect(), dirty))
     }
 
     pub fn finish(&mut self, key: &str, refresh: bool) {
@@ -120,6 +125,18 @@ impl FormationSubmission {
                 self.failure_stage,
                 Some(FormationFailure::SubmissionRejected)
             )
+    }
+
+    /// Whether this row is a session-formed rejected window with >1 message
+    /// that startup recovery can split and resubmit.
+    pub fn is_splittable_rejected(&self) -> bool {
+        self.rejected()
+            && self.provenance.as_ref().is_some_and(|provenance| {
+                provenance.session.is_some()
+                    && (provenance.source_messages.len() > 1
+                        || (provenance.source_messages.is_empty()
+                            && self.window_end > self.window_start + 1))
+            })
     }
 }
 
@@ -223,21 +240,24 @@ impl Journal {
         self.reads.load(std::sync::atomic::Ordering::Relaxed)
     }
     pub async fn write<T: Serialize>(&self, key: &str, value: &T) -> Result<(), BoxError> {
+        let bytes = serde_json::to_vec(value)?;
         self.store
             .put(
                 &Path::from(format!("bot-brain/v1/{key}")),
-                serde_json::to_vec(value)?.into(),
+                bytes.clone().into(),
             )
             .await?;
+        self.sync_rejected_marker(key, &bytes).await;
         self.mark_changed(key);
         Ok(())
     }
     pub async fn create<T: Serialize>(&self, key: &str, value: &T) -> Result<bool, BoxError> {
+        let bytes = serde_json::to_vec(value)?;
         match self
             .store
             .put_opts(
                 &Path::from(format!("bot-brain/v1/{key}")),
-                serde_json::to_vec(value)?.into(),
+                bytes.clone().into(),
                 PutOptions {
                     mode: PutMode::Create,
                     ..Default::default()
@@ -246,6 +266,7 @@ impl Journal {
             .await
         {
             Ok(_) => {
+                self.sync_rejected_marker(key, &bytes).await;
                 self.mark_changed(key);
                 Ok(true)
             }
@@ -254,6 +275,20 @@ impl Journal {
                 | object_store::Error::Precondition { .. },
             ) => Ok(false),
             Err(err) => Err(err.into()),
+        }
+    }
+
+    async fn sync_rejected_marker(&self, key: &str, bytes: &[u8]) {
+        let Some(suffix) = key.strip_prefix("formation/") else {
+            return;
+        };
+        let marker = Path::from(format!("bot-brain/v1/rejected/{suffix}"));
+        let is_rejected = serde_json::from_slice::<FormationSubmission>(bytes)
+            .is_ok_and(|row| row.is_splittable_rejected());
+        if is_rejected {
+            let _ = self.store.put(&marker, Vec::<u8>::new().into()).await;
+        } else {
+            let _ = self.store.delete(&marker).await;
         }
     }
     fn mark_changed(&self, key: &str) {
@@ -283,17 +318,51 @@ impl Journal {
     /// The first splittable window Brain rejected of each conversation a
     /// session formed, oldest conversation first. Notes other agents left are
     /// not a session's, and a single-message window cannot be split further.
+    ///
+    /// Uses the `bot-brain/v1/rejected/` marker index once initialized so
+    /// startup does not read every historical `formation/*` blob.
     pub async fn rejected_session_windows(&self) -> Result<Vec<FormationSubmission>, BoxError> {
-        let mut rows = self.formations("formation").await?;
-        rows.retain(|row| {
-            row.rejected()
-                && row.provenance.as_ref().is_some_and(|provenance| {
-                    provenance.session.is_some()
-                        && (provenance.source_messages.len() > 1
-                            || (provenance.source_messages.is_empty()
-                                && row.window_end > row.window_start + 1))
-                })
-        });
+        use futures::TryStreamExt;
+        let sentinel = Path::from("bot-brain/v1/rejected/_initialized");
+        let mut rows = if self.store.head(&sentinel).await.is_ok() {
+            let prefix = Path::from("bot-brain/v1/rejected");
+            let entries: Vec<_> = self.store.list(Some(&prefix)).try_collect().await?;
+            let mut found = Vec::new();
+            for entry in entries {
+                let Some(suffix) = entry
+                    .location
+                    .as_ref()
+                    .strip_prefix("bot-brain/v1/rejected/")
+                else {
+                    continue;
+                };
+                if suffix == "_initialized" {
+                    continue;
+                }
+                match self
+                    .read::<FormationSubmission>(&format!("formation/{suffix}"))
+                    .await?
+                {
+                    Some(row) if row.is_splittable_rejected() => found.push(row),
+                    _ => {
+                        let _ = self.store.delete(&entry.location).await;
+                    }
+                }
+            }
+            found
+        } else {
+            let mut all = self.formations("formation").await?;
+            all.retain(FormationSubmission::is_splittable_rejected);
+            for row in &all {
+                let marker = Path::from(format!(
+                    "bot-brain/v1/rejected/{}/{}",
+                    row.bot_conversation, row.window_start
+                ));
+                let _ = self.store.put(&marker, Vec::<u8>::new().into()).await;
+            }
+            let _ = self.store.put(&sentinel, Vec::<u8>::new().into()).await;
+            all
+        };
         rows.sort_by_key(|row| (row.bot_conversation, row.window_start));
         rows.dedup_by_key(|row| row.bot_conversation);
         Ok(rows)

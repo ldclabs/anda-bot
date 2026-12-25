@@ -127,10 +127,8 @@ impl WechatChannel {
     }
 
     async fn saved_token(&self) -> Option<String> {
-        let path = self.workspace.path()?.join("token.txt");
-        let token = read_text_file(path).await.ok()?;
-        let token = token.trim().to_string();
-        (!token.is_empty()).then_some(token)
+        let workspace = self.workspace.path()?;
+        load_wechat_token(&workspace).await
     }
 
     async fn resolve_token(&self) -> Result<String, BoxError> {
@@ -166,7 +164,7 @@ impl WechatChannel {
                     log::info!("{}", info);
                     println!("{}\n\nYou can now close this terminal if you like.", info);
                     tokio::fs::write(workspace.join("bot.txt"), &info).await?;
-                    tokio::fs::write(workspace.join("token.txt"), &bot_token).await?;
+                    save_wechat_token(workspace, &bot_token).await?;
                     return Ok(bot_token);
                 }
                 LoginStatus::Scanned => {
@@ -438,7 +436,7 @@ impl MessageHandler for WechatMessageHandler {
             return Ok(());
         }
 
-        let trusted_user = is_identity_allowed(&self.allowed_users, &ctx.from);
+        let trusted_user = super::is_allowlisted_identity(&self.allowed_users, &ctx.from, false);
         if !trusted_user && !self.allow_external_users {
             log::warn!(
                 "WeChat ignoring message from unauthorized user: {}",
@@ -724,12 +722,65 @@ fn split_message_for_wechat(message: &str) -> Vec<String> {
     )
 }
 
-fn is_identity_allowed(allowed_users: &[String], identity: &str) -> bool {
-    let identity = normalize_identity(identity);
-    !identity.is_empty()
-        && allowed_users
-            .iter()
-            .any(|allowed| allowed == "*" || allowed == &identity)
+fn wechat_token_paths(workspace: &Path) -> (PathBuf, Option<PathBuf>) {
+    if let Some(channel_dir) = workspace.file_name()
+        && let Some(channels_parent) = workspace
+            .parent()
+            .filter(|parent| parent.file_name() == Some(std::ffi::OsStr::new("channels")))
+        && let Some(home) = channels_parent.parent()
+    {
+        let primary = home
+            .join("credentials")
+            .join("channels")
+            .join(channel_dir)
+            .join("token.txt");
+        return (primary, Some(workspace.join("token.txt")));
+    }
+    (workspace.join("token.txt"), None)
+}
+
+async fn save_wechat_token(workspace: &Path, token: &str) -> Result<(), BoxError> {
+    let (primary, legacy) = wechat_token_paths(workspace);
+    if let Some(parent) = primary.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+        if legacy.is_some() {
+            for dir in [
+                parent,
+                parent.parent().unwrap_or(parent),
+                parent.parent().and_then(Path::parent).unwrap_or(parent),
+            ] {
+                let _ = crate::util::fs::restrict_secret_dir_permissions(dir);
+            }
+        }
+    }
+    crate::util::fs::write_file_atomically(&primary, token.as_bytes(), true).await?;
+    if let Some(legacy) = legacy {
+        let _ = tokio::fs::remove_file(legacy).await;
+    }
+    Ok(())
+}
+
+async fn load_wechat_token(workspace: &Path) -> Option<String> {
+    let (primary, legacy) = wechat_token_paths(workspace);
+    if let Ok(raw) = read_text_file(&primary).await {
+        let trimmed = raw.trim().to_string();
+        if !trimmed.is_empty() {
+            let _ = crate::util::fs::restrict_secret_file_permissions(&primary);
+            return Some(trimmed);
+        }
+    }
+    if let Some(legacy_path) = legacy
+        && let Ok(raw) = read_text_file(&legacy_path).await
+    {
+        let trimmed = raw.trim().to_string();
+        if !trimmed.is_empty() {
+            if let Err(err) = save_wechat_token(workspace, &trimmed).await {
+                log::warn!("failed to migrate WeChat token out of channels workspace: {err}");
+            }
+            return Some(trimmed);
+        }
+    }
+    None
 }
 
 fn print_qr_hint(content: &str) {
@@ -903,6 +954,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(channel.resolve_token().await.unwrap(), "saved-token");
+
+        // Under `<home>/channels/<id>`, tokens live in `<home>/credentials/channels/<id>/token.txt`
+        // (outside agent-accessible workspaces) and legacy `channels/<id>/token.txt` is migrated.
+        let home = tempfile::tempdir().unwrap();
+        let chan_ws = home.path().join("channels").join("wechat_test");
+        tokio::fs::create_dir_all(&chan_ws).await.unwrap();
+        tokio::fs::write(chan_ws.join("token.txt"), " legacy-secret \n")
+            .await
+            .unwrap();
+        let migrated_channel = WechatChannel::new(&cfg);
+        migrated_channel.set_workspace(chan_ws.clone());
+        assert_eq!(
+            migrated_channel.resolve_token().await.unwrap(),
+            "legacy-secret"
+        );
+        assert!(!chan_ws.join("token.txt").exists());
+        let cred_file = home
+            .path()
+            .join("credentials")
+            .join("channels")
+            .join("wechat_test")
+            .join("token.txt");
+        assert!(cred_file.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&cred_file).unwrap().permissions().mode();
+            assert_eq!(file_mode & 0o777, 0o600);
+            let dir_mode = std::fs::metadata(cred_file.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(dir_mode & 0o777, 0o700);
+        }
     }
 
     #[tokio::test]
@@ -1023,12 +1108,20 @@ mod tests {
     #[test]
     fn identity_allowlist_normalizes_and_supports_wildcard() {
         let allowed = vec!["alice".to_string(), "*".to_string()];
-        assert!(is_identity_allowed(&allowed, "@Alice"));
-        assert!(is_identity_allowed(&allowed, "anyone"));
-        assert!(!is_identity_allowed(&allowed, "  "));
+        assert!(super::super::is_allowlisted_identity(
+            &allowed, "@Alice", false
+        ));
+        assert!(super::super::is_allowlisted_identity(
+            &allowed, "anyone", false
+        ));
+        assert!(!super::super::is_allowlisted_identity(
+            &allowed, "  ", false
+        ));
 
         let strict = vec!["alice".to_string()];
-        assert!(!is_identity_allowed(&strict, "bob"));
+        assert!(!super::super::is_allowlisted_identity(
+            &strict, "bob", false
+        ));
     }
 
     #[test]

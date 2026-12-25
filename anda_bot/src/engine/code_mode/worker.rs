@@ -449,44 +449,49 @@ pub(crate) fn main() -> Result<(), BoxError> {
         );
         return Err(err);
     }
-    let request: Value = serde_json::from_slice(&read_frame()?)?;
-    if request["op"] == "check_isolation" {
-        // The host supplies a readable, empty sentinel outside the worker cwd.
-        // Only the result of these checks crosses the boundary.
-        let path = request["file"]
-            .as_str()
-            .ok_or("missing isolation sentinel")?;
-        let file_denied = std::fs::File::open(path).is_err();
-        #[cfg(windows)]
-        let network_denied = sandbox::network_denied();
-        #[cfg(not(windows))]
-        let network_denied = std::net::TcpListener::bind(("127.0.0.1", 0)).is_err();
-        let process_denied = std::process::Command::new(executable)
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_err();
-        return write_frame(
-            &json!({"op":if file_denied && network_denied && process_denied {"isolated"}else{"isolation_failed"}}),
-        );
-    }
-    let execute = move || {
+    // Pre-initialize the Python VM and compile `guest.py` immediately after
+    // entering the OS sandbox (before blocking on `read_frame()`), so a warm
+    // standby worker is ready to evaluate user code the instant the first
+    // request frame arrives on stdin.
+    let execute = move || -> Result<(), BoxError> {
         let vm = interpreter()?;
-        let result = vm.enter(|vm| {
-            let guest_code = match vm.compile(
+        let precompiled = vm.enter(|vm| {
+            vm.compile(
                 include_str!("guest.py"),
                 rustpython_vm::compiler::Mode::Exec,
                 "<anda>",
-            ) {
-                Ok(code) => code,
-                Err(e) => {
-                    return json!({"op":"failed","code":"script_error","message":e.to_string()});
-                }
-            };
-            let inspecting = request["op"] == "inspect";
-            with_stdout(evaluate(vm, &guest_code, request), inspecting)
+            )
+            .map_err(|e| e.to_string())
         });
+        let request: Value = serde_json::from_slice(&read_frame()?)?;
+        if request["op"] == "check_isolation" {
+            // The host supplies a readable, empty sentinel outside the worker cwd.
+            // Only the result of these checks crosses the boundary.
+            let path = request["file"]
+                .as_str()
+                .ok_or("missing isolation sentinel")?;
+            let file_denied = std::fs::File::open(path).is_err();
+            #[cfg(windows)]
+            let network_denied = sandbox::network_denied();
+            #[cfg(not(windows))]
+            let network_denied = std::net::TcpListener::bind(("127.0.0.1", 0)).is_err();
+            let process_denied = std::process::Command::new(executable)
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_err();
+            return write_frame(
+                &json!({"op":if file_denied && network_denied && process_denied {"isolated"}else{"isolation_failed"}}),
+            );
+        }
+        let result = match precompiled {
+            Ok(guest_code) => vm.enter(|vm| {
+                let inspecting = request["op"] == "inspect";
+                with_stdout(evaluate(vm, &guest_code, request), inspecting)
+            }),
+            Err(message) => json!({"op":"failed","code":"script_error","message":message}),
+        };
         write_frame(&result)
     };
     #[cfg(windows)]

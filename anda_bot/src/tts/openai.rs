@@ -1,9 +1,8 @@
 use anda_core::BoxError;
-use reqwest::header::CONTENT_TYPE;
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use super::{TTS_TIMEOUT, TtsProvider, stream_pcm_response};
+use super::{TTS_TIMEOUT, TtsProvider, ensure_pcm_content_type, stream_pcm_response};
 use crate::{config, util::http_client::check_http_response};
 
 const OPENAI_TTS_URL: &str = "https://api.openai.com/v1/audio/speech";
@@ -65,17 +64,7 @@ impl TtsProvider for OpenAiTtsProvider {
 
     async fn play(&self, text: &str, audio: mpsc::Sender<Vec<u8>>) -> Result<(), BoxError> {
         let resp = self.request(text, "pcm").await?;
-        let mime = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        if mime.starts_with("text/") || mime == "application/json" {
-            return Err(format!("OpenAI TTS returned unexpected content-type '{mime}'").into());
-        }
+        ensure_pcm_content_type(&resp, "OpenAI TTS", false)?;
         stream_pcm_response(resp, 24_000, audio, "OpenAI TTS").await
     }
 

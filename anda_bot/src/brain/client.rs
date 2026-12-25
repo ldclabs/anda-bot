@@ -565,6 +565,9 @@ impl Tool<BaseCtx> for Client {
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         use anda_core::StateFeatures;
+        if crate::engine::is_external_user(&ctx) {
+            return Err("Memory recall is unavailable to external IM users".into());
+        }
         if !crate::engine::MemoryPolicy::current(&ctx).may_read() {
             return Err("Memory recall is disabled for this conversation".into());
         }

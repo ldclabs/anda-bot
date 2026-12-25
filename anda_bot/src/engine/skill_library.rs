@@ -1082,12 +1082,12 @@ fn book_skill_use(tools_usage: &mut HashMap<String, Usage>, name: &str) {
 }
 
 fn skills_api_parameters() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "type": {
-                "type": "string",
-                "enum": [
+    use crate::util::json_schema::{enum_prop, opt_bool, opt_str, strict_object};
+    strict_object([
+        (
+            "type",
+            enum_prop(
+                &[
                     "ListSkillSources",
                     "ListSkills",
                     "GetSkill",
@@ -1098,61 +1098,49 @@ fn skills_api_parameters() -> Value {
                     "SetSkillEnabled",
                     "DeletePersonalSkill",
                     "ValidateSkill",
-                    "ReloadSkills"
+                    "ReloadSkills",
                 ],
-                "description": "Skill management operation to perform."
-            },
-            "include_inactive": {
-                "type": ["boolean", "null"],
-                "description": "For ListSkills, include disabled, shadowed, and invalid skills."
-            },
-            "id": {
-                "type": ["string", "null"],
-                "description": "Managed skill id such as personal:learn, bundled:pdf, or shared:docx."
-            },
-            "path": {
-                "type": ["string", "null"],
-                "description": "Skill-relative file path for GetSkillFile, such as SKILL.md or references/api.md."
-            },
-            "name": {
-                "type": ["string", "null"],
-                "description": "Kebab-case skill name for CreateSkill or CloneSkill."
-            },
-            "new_name": {
-                "type": ["string", "null"],
-                "description": "Optional new Personal skill name for CloneSkill."
-            },
-            "description": {
-                "type": ["string", "null"],
-                "description": "Short skill description for CreateSkill when content has no frontmatter."
-            },
-            "content": {
-                "type": ["string", "null"],
-                "description": "Full SKILL.md content, or body text for CreateSkill."
-            },
-            "expected_version": {
-                "type": ["string", "null"],
-                "description": "Current version hash from GetSkill, used to prevent overwriting a changed Personal skill."
-            },
-            "enabled": {
-                "type": ["boolean", "null"],
-                "description": "Whether the skill should be enabled."
-            }
-        },
-        "required": [
-            "type",
+                "Skill management operation to perform.",
+            ),
+        ),
+        (
             "include_inactive",
+            opt_bool("For ListSkills, include disabled, shadowed, and invalid skills."),
+        ),
+        (
             "id",
+            opt_str("Managed skill id such as personal:learn, bundled:pdf, or shared:docx."),
+        ),
+        (
             "path",
+            opt_str(
+                "Skill-relative file path for GetSkillFile, such as SKILL.md or references/api.md.",
+            ),
+        ),
+        (
             "name",
+            opt_str("Kebab-case skill name for CreateSkill or CloneSkill."),
+        ),
+        (
             "new_name",
+            opt_str("Optional new Personal skill name for CloneSkill."),
+        ),
+        (
             "description",
+            opt_str("Short skill description for CreateSkill when content has no frontmatter."),
+        ),
+        (
             "content",
+            opt_str("Full SKILL.md content, or body text for CreateSkill."),
+        ),
+        (
             "expected_version",
-            "enabled"
-        ],
-        "additionalProperties": false
-    })
+            opt_str(
+                "Current version hash from GetSkill, used to prevent overwriting a changed Personal skill.",
+            ),
+        ),
+        ("enabled", opt_bool("Whether the skill should be enabled.")),
+    ])
 }
 
 /// Reads one `SKILL.md` into a record. Never fails: whatever goes wrong becomes

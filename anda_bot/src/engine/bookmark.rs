@@ -849,12 +849,12 @@ pub enum BookmarksToolArgs {
 }
 
 fn bookmarks_tool_parameters() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "type": {
-                "type": "string",
-                "enum": [
+    use crate::util::json_schema::{enum_prop, int_prop, opt_arr, opt_int, opt_str, strict_object};
+    strict_object([
+        (
+            "type",
+            enum_prop(
+                &[
                     "AddBookmark",
                     "RemoveBookmark",
                     "ListBookmarks",
@@ -867,77 +867,79 @@ fn bookmarks_tool_parameters() -> Value {
                     "SetBookmarkFolders",
                     "AddBookmarkToFolder",
                     "RemoveBookmarkFromFolder",
-                    "ListBookmarksInFolder"
+                    "ListBookmarksInFolder",
                 ],
-                "description": "Bookmark operation to perform."
-            },
-            "message_id": {
-                "type": ["string", "null"],
-                "description": "Stable client message id `m-<conversation>-<index>`. Required for AddBookmark, RemoveBookmark, SetBookmarkFolders, AddBookmarkToFolder, and RemoveBookmarkFromFolder."
-            },
-            "conversation": {
-                "type": ["integer", "null"],
-                "description": "Conversation the message belongs to. Required for AddBookmark and GetConversationBookmark."
-            },
-            "source": {
-                "type": ["string", "null"],
-                "description": "Channel source key. Only for AddBookmark."
-            },
-            "role": {
-                "type": ["string", "null"],
-                "description": "Message role, usually `assistant`. Only for AddBookmark."
-            },
-            "text": {
-                "type": ["string", "null"],
-                "description": "Original message text used to generate the preview. Only for AddBookmark."
-            },
-            "folder_ids": {
-                "type": ["array", "null"],
-                "items": { "type": "integer" },
-                "description": "Bookmark folder ids. Optional for AddBookmark; required for SetBookmarkFolders."
-            },
-            "folder_id": {
-                "type": ["integer", "null"],
-                "description": "Bookmark folder id. Required for RenameBookmarkFolder, DeleteBookmarkFolder, MoveBookmarkFolder, AddBookmarkToFolder, RemoveBookmarkFromFolder, and ListBookmarksInFolder (0 means unfiled there)."
-            },
-            "name": {
-                "type": ["string", "null"],
-                "description": "Bookmark folder name. Required for CreateBookmarkFolder and RenameBookmarkFolder."
-            },
-            "parent_id": {
-                "type": ["integer", "null"],
-                "description": "Parent folder id for CreateBookmarkFolder and MoveBookmarkFolder; null means top level."
-            },
-            "order": {
-                "type": ["integer", "null"],
-                "description": "Manual folder order for MoveBookmarkFolder; null places it after its siblings."
-            },
-            "cursor": {
-                "type": ["string", "null"],
-                "description": "Pagination cursor from a previous ListBookmarks or ListBookmarksInFolder response. Omit for the first page."
-            },
-            "limit": {
-                "type": ["integer", "null"],
-                "description": "Optional page size for ListBookmarks and ListBookmarksInFolder. Defaults to 20, max 100."
-            }
-        },
-        "required": [
-            "type",
+                "Bookmark operation to perform.",
+            ),
+        ),
+        (
             "message_id",
+            opt_str(
+                "Stable client message id `m-<conversation>-<index>`. Required for AddBookmark, RemoveBookmark, SetBookmarkFolders, AddBookmarkToFolder, and RemoveBookmarkFromFolder.",
+            ),
+        ),
+        (
             "conversation",
+            opt_int(
+                "Conversation the message belongs to. Required for AddBookmark and GetConversationBookmark.",
+            ),
+        ),
+        (
             "source",
+            opt_str("Channel source key. Only for AddBookmark."),
+        ),
+        (
             "role",
+            opt_str("Message role, usually `assistant`. Only for AddBookmark."),
+        ),
+        (
             "text",
+            opt_str("Original message text used to generate the preview. Only for AddBookmark."),
+        ),
+        (
             "folder_ids",
+            opt_arr(
+                int_prop(""),
+                "Bookmark folder ids. Optional for AddBookmark; required for SetBookmarkFolders.",
+            ),
+        ),
+        (
             "folder_id",
+            opt_int(
+                "Bookmark folder id. Required for RenameBookmarkFolder, DeleteBookmarkFolder, MoveBookmarkFolder, AddBookmarkToFolder, RemoveBookmarkFromFolder, and ListBookmarksInFolder (0 means unfiled there).",
+            ),
+        ),
+        (
             "name",
+            opt_str(
+                "Bookmark folder name. Required for CreateBookmarkFolder and RenameBookmarkFolder.",
+            ),
+        ),
+        (
             "parent_id",
+            opt_int(
+                "Parent folder id for CreateBookmarkFolder and MoveBookmarkFolder; null means top level.",
+            ),
+        ),
+        (
             "order",
+            opt_int(
+                "Manual folder order for MoveBookmarkFolder; null places it after its siblings.",
+            ),
+        ),
+        (
             "cursor",
-            "limit"
-        ],
-        "additionalProperties": false
-    })
+            opt_str(
+                "Pagination cursor from a previous ListBookmarks or ListBookmarksInFolder response. Omit for the first page.",
+            ),
+        ),
+        (
+            "limit",
+            opt_int(
+                "Optional page size for ListBookmarks and ListBookmarksInFolder. Defaults to 20, max 100.",
+            ),
+        ),
+    ])
 }
 
 /// A tool for the bookmarks API.
@@ -1129,6 +1131,9 @@ impl Tool<BaseCtx> for BookmarksTool {
         args: Self::Args,
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
+        if super::is_external_user(&ctx) {
+            return Err("bookmarks_api is unavailable to external IM users".into());
+        }
         let user = ctx.caller().to_text();
         let output = match args {
             BookmarksToolArgs::AddBookmark {

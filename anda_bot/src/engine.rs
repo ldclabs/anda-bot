@@ -35,6 +35,7 @@ mod app_protocol;
 mod bookmark;
 mod browser;
 mod browser_ws;
+pub(crate) mod control_rpc;
 mod conversation;
 mod conversation_index;
 mod goal;
@@ -52,8 +53,8 @@ mod project_fs;
 mod prompt;
 mod resources;
 mod shell_runtime;
-#[cfg(feature = "code-mode")]
 pub(crate) use action::approve_im_send;
+pub(crate) use agent::is_external_user;
 pub(crate) use shell_runtime::CliWorkspaceGrants;
 mod side;
 mod skill_library;
@@ -69,6 +70,7 @@ use crate::{
     util::http_client::NO_PROXY,
 };
 use browser_ws::{BrowserVoiceCapabilities, BrowserWebSocketState, browser_websocket};
+pub(crate) use resources::SessionArtifacts;
 use resources::record_artifacts;
 
 #[cfg(test)]
@@ -300,15 +302,11 @@ impl RuntimeModels {
 
         let primary = |models: &Models| models.get_model().map(|model| model.model_name());
         let (brain_was, brain_is) = (primary(&self.brain_models), primary(&next_brain_models));
-        if brain_was != brain_is {
-            // The Brain snapshots this registry when it loads a Space, and the
-            // Bot's Space stays loaded for the daemon's lifetime.
-            log::warn!(
-                "Brain model changed from {brain_was:?} to {brain_is:?}; the loaded Brain keeps the old one until anda restarts"
-            );
-        }
         self.models.replace(&next_models);
         self.brain_models.replace(&next_brain_models);
+        if brain_was != brain_is {
+            log::info!("Brain model reloaded from {brain_was:?} to {brain_is:?}");
+        }
         Ok(self.current())
     }
 }
@@ -753,6 +751,12 @@ impl Engines {
         use agent::memory_policy::{MemoryPolicyAgent, MemoryPolicyTool};
         let mut hooks = anda_engine::hook::Hooks::new();
         hooks.add(Box::new(agent::memory_policy::MemoryPolicyHook));
+        let writable_workspaces: Vec<PathBuf> = cfg
+            .workspaces
+            .iter()
+            .filter(|path| *path != &cfg.skills_dir)
+            .cloned()
+            .collect();
         let mut engine_builder = Engine::builder()
             .with_hooks(Arc::new(hooks))
             .with_id(my_principal)
@@ -775,13 +779,13 @@ impl Engines {
             .register_tool(record_artifacts(Arc::new(search_file_tool)))?
             .register_tool(record_artifacts(Arc::new(search_content_tool)))?
             .register_tool(record_artifacts(Arc::new(
-                fs::EditFileTool::with_workspaces(cfg.workspaces.clone()),
+                fs::EditFileTool::with_workspaces(writable_workspaces.clone()),
             )))?
             .register_tool(record_artifacts(Arc::new(
-                fs::WriteFileTool::with_workspaces(cfg.workspaces.clone()),
+                fs::WriteFileTool::with_workspaces(writable_workspaces.clone()),
             )))?
             .register_tool(record_artifacts(Arc::new(
-                fs::ApplyPatchTool::with_workspaces(cfg.workspaces.clone()),
+                fs::ApplyPatchTool::with_workspaces(writable_workspaces),
             )))?
             .register_tool(record_artifacts(Arc::new(MemoryPolicyTool::new(Arc::new(
                 cron::CreateCronTool::new(cron_runtime.store.clone())

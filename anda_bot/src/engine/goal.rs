@@ -155,24 +155,22 @@ impl Tool<BaseCtx> for GoalTool {
     }
 
     fn definition(&self) -> FunctionDefinition {
+        use crate::util::json_schema::{opt_str, str_prop, strict_object};
         FunctionDefinition {
             name: self.name(),
             description: self.description(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "objective": {
-                        "type": "string",
-                        "description": "The concrete long-running objective to keep active, including explicit deliverables, named artifacts, commands, tests, gates, and verification requirements when known."
-                    },
-                    "reason": {
-                        "type": ["string", "null"],
-                        "description": "Brief reason goal mode is needed for this request."
-                    }
-                },
-                "required": ["objective", "reason"],
-                "additionalProperties": false
-            }),
+            parameters: strict_object([
+                (
+                    "objective",
+                    str_prop(
+                        "The concrete long-running objective to keep active, including explicit deliverables, named artifacts, commands, tests, gates, and verification requirements when known.",
+                    ),
+                ),
+                (
+                    "reason",
+                    opt_str("Brief reason goal mode is needed for this request."),
+                ),
+            ]),
             strict: Some(true),
         }
     }
@@ -195,6 +193,9 @@ impl Tool<BaseCtx> for GoalTool {
         let Some(state) = ctx.get_state::<GoalToolState>() else {
             return Err("goal tool requires an active AndaBot session".into());
         };
+        if super::agent::is_external_user(&ctx) {
+            return Err("external users cannot start or modify goal mode".into());
+        }
         if ctx.agent != AndaBot::NAME {
             return Err(
                 "goal tool can only be called by the main AndaBot session; subagents should report requested goal changes to their caller"
@@ -235,29 +236,33 @@ pub fn supervisor_agent() -> SubAgent {
         description: "Audits long-running objective progress and issues a precise continuation step when evidence is incomplete."
             .to_string(),
         instructions: SUPERVISOR_INSTRUCTIONS.to_string(),
-        output_schema: Some(json!({
-            "type": "object",
-            "properties": {
-                "complete": {
-                    "type": "boolean",
-                    "description": "Whether the objective is completed with observable evidence."
-                },
-                "blocked": {
-                    "type": "boolean",
-                    "description": "Whether the objective is incomplete and cannot advance until the user provides input, a decision, credentials, or an approval. False when complete is true."
-                },
-                "reason": {
-                    "type": "string",
-                    "description": "Brief evidence-based reason for the decision. When blocked, state what the user must provide."
-                },
-                "follow_up": {
-                    "type": "string",
-                    "description": "One concise next-step instruction when complete and blocked are both false. Empty otherwise."
-                }
-            },
-            "required": ["complete", "blocked", "reason", "follow_up"],
-            "additionalProperties": false
-        })),
+        output_schema: Some({
+            use crate::util::json_schema::{bool_prop, str_prop, strict_object};
+            strict_object([
+                (
+                    "complete",
+                    bool_prop("Whether the objective is completed with observable evidence."),
+                ),
+                (
+                    "blocked",
+                    bool_prop(
+                        "Whether the objective is incomplete and cannot advance until the user provides input, a decision, credentials, or an approval. False when complete is true.",
+                    ),
+                ),
+                (
+                    "reason",
+                    str_prop(
+                        "Brief evidence-based reason for the decision. When blocked, state what the user must provide.",
+                    ),
+                ),
+                (
+                    "follow_up",
+                    str_prop(
+                        "One concise next-step instruction when complete and blocked are both false. Empty otherwise.",
+                    ),
+                ),
+            ])
+        }),
         ..Default::default()
     }
 }
@@ -898,6 +903,46 @@ mod tests {
             .map(|_| ())
             .unwrap_err();
         assert!(err.to_string().contains("main AndaBot session"));
+    }
+
+    #[tokio::test]
+    async fn goal_tool_and_approval_elevation_reject_external_users() {
+        let tool = GoalTool::new();
+        let mut ctx = EngineBuilder::new().mock_ctx();
+        ctx.base.agent = AndaBot::NAME.to_string();
+        let goal_slot = Arc::new(RwLock::new(None));
+        ctx.base.set_state(GoalToolState::new(
+            goal_slot.clone(),
+            Arc::new(AtomicU64::new(0)),
+        ));
+        let mut meta = anda_core::RequestMeta::default();
+        meta.extra.insert(
+            crate::util::request_meta::keys::EXTERNAL_USER.into(),
+            json!(true),
+        );
+        ctx.base
+            .set_state(crate::engine::agent::SessionRequestMeta::new(meta));
+
+        let err = tool
+            .call(
+                ctx.base.clone(),
+                GoalToolArgs {
+                    objective: "escalate to full access".to_string(),
+                    reason: None,
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("external users"));
+        assert!(goal_slot.read().is_none());
+
+        // Even in a mixed session where the owner previously started a goal,
+        // an external user turn must never elevate to FullAccess.
+        set_goal(&mut goal_slot.write(), "owner active goal".to_string());
+        let scope = crate::engine::approval_scope(&ctx.base);
+        assert!(scope.external_user);
+        assert_ne!(scope.mode, crate::engine::ApprovalMode::FullAccess);
     }
 
     #[test]

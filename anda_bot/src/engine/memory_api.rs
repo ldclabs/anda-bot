@@ -15,12 +15,17 @@ use axum::{
         rejection::{JsonRejection, QueryRejection},
     },
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    response::Response,
     routing,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
+pub(crate) use super::control_rpc::control_error as error;
+use super::control_rpc::{
+    ControlReply as Reply, MAX_CONTROL_RPC_BYTES, authenticate_bearer, check_rpc_params_size,
+    control_ok as ok, into_control_response as reply,
+};
 use crate::{
     brain::{
         MemoryService,
@@ -31,7 +36,7 @@ use crate::{
         mutation::{ChangeRequest, CommitRequest},
         product::{SearchRequest, WatchQuery, WatchRequest},
     },
-    util::tool_response::{ToolError, ToolResponse},
+    util::tool_response::ToolResponse,
 };
 
 #[derive(Clone)]
@@ -44,20 +49,6 @@ pub(crate) struct MemoryApiState {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OverviewQuery {}
-
-pub(crate) fn error(code: &str, message: &str) -> ToolResponse {
-    ToolResponse::Err {
-        error: ToolError {
-            code: code.into(),
-            message: message.into(),
-            data: Some(json!({"reason":code})),
-            ..Default::default()
-        },
-        result: None,
-    }
-}
-
-type Reply = (StatusCode, ToolResponse);
 
 /// One memory operation, whichever transport carried it.
 enum MemoryRequest {
@@ -181,11 +172,8 @@ impl MemoryApiState {
             Ok(identity) => identity,
             Err((_, error)) => return json!(error),
         };
-        if serde_json::to_vec(&params).map_or(true, |bytes| bytes.len() > 64 * 1024) {
-            return json!(error(
-                "payload_too_large",
-                "Memory requests are limited to 64 KiB."
-            ));
+        if let Err((_, error)) = check_rpc_params_size(&params, "Memory") {
+            return json!(error);
         }
         if method != "memory_activity"
             && let Err((_, error)) = self.authorize_caller(caller)
@@ -291,29 +279,7 @@ impl MemoryApiState {
     }
 
     fn authenticate(&self, headers: &HeaderMap) -> Result<(Principal, String), Reply> {
-        let caller = self
-            .app
-            .verify_user(headers, anda_engine::unix_ms())
-            .ok()
-            .filter(|p| *p != Principal::anonymous())
-            .ok_or_else(|| {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    error("unauthorized", "A valid owner bearer is required."),
-                )
-            })?;
-        headers
-            .get(http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .filter(|s| !s.is_empty())
-            .map(|token| (caller, token.to_string()))
-            .ok_or_else(|| {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    error("unauthorized", "A bearer token is required."),
-                )
-            })
+        authenticate_bearer(&self.app, headers)
     }
 
     fn authorize(&self, headers: &HeaderMap) -> Result<(Principal, String), Reply> {
@@ -419,19 +385,9 @@ impl MemoryApiState {
                 "/daemon/memory/v1/agents/{target}/revoke",
                 routing::post(revoke_agent),
             )
-            .layer(DefaultBodyLimit::max(64 * 1024))
+            .layer(DefaultBodyLimit::max(MAX_CONTROL_RPC_BYTES))
             .with_state(self)
     }
-}
-
-fn ok(result: Value, next_cursor: Option<String>) -> Reply {
-    (
-        StatusCode::OK,
-        ToolResponse::Ok {
-            result,
-            next_cursor,
-        },
-    )
 }
 
 fn respond<T: Serialize>(result: Result<T, BoxError>) -> Reply {
@@ -568,10 +524,6 @@ fn service_error(err: BoxError) -> Reply {
             error("service_unavailable", "Memory data could not be read."),
         ),
     }
-}
-
-fn reply((status, body): Reply) -> Response {
-    (status, Json(body)).into_response()
 }
 
 fn invalid(message: &str) -> Response {

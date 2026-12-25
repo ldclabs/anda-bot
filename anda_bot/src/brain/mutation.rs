@@ -751,6 +751,7 @@ impl MutationService {
         for (index, key) in poll
             .keys(&self.journal, &["changes/"])
             .await?
+            .0
             .iter()
             .enumerate()
         {

@@ -119,7 +119,6 @@ impl Tool<BaseCtx> for SendImMessageTool {
         let conversation =
             request_meta_extra_as::<u64>(&meta, keys::CONVERSATION).filter(|conv_id| *conv_id > 0);
 
-        #[cfg(feature = "code-mode")]
         crate::engine::approve_im_send(
             &ctx,
             &channel,
@@ -205,10 +204,13 @@ impl Tool<BaseCtx> for ListImChannelsTool {
 
     async fn call(
         &self,
-        _ctx: BaseCtx,
+        ctx: BaseCtx,
         args: Self::Args,
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
+        if crate::engine::is_external_user(&ctx) {
+            return Err("list_im_channels is unavailable to external IM users".into());
+        }
         let channels = self.sender.channels();
         let channel = args
             .channel
@@ -241,47 +243,46 @@ impl Tool<BaseCtx> for ListImChannelsTool {
 }
 
 fn send_im_message_parameters() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "channel": {
-                "type": "string",
-                "description": "The configured channel id to send through, e.g. 'wechat:personal' or 'telegram:ops'. Use list_im_channels to discover valid ids."
-            },
-            "recipient": {
-                "type": "string",
-                "description": "The platform recipient id (Telegram chat id, WeChat wxid, Discord channel id, Lark chat id). Use a recipient id seen in list_im_channels."
-            },
-            "content": {
-                "type": "string",
-                "description": "The message text to send."
-            },
-            "thread": {
-                "type": ["string", "null"],
-                "description": "Optional Telegram topic ID, Discord thread channel ID, or Lark/Feishu root message ID (om_...) from list_im_channels; null to send without a thread."
-            }
-        },
-        "required": ["channel", "recipient", "content", "thread"],
-        "additionalProperties": false
-    })
+    use crate::util::json_schema::{opt_str, str_prop, strict_object};
+    strict_object([
+        (
+            "channel",
+            str_prop(
+                "The configured channel id to send through, e.g. 'wechat:personal' or 'telegram:ops'. Use list_im_channels to discover valid ids.",
+            ),
+        ),
+        (
+            "recipient",
+            str_prop(
+                "The platform recipient id (Telegram chat id, WeChat wxid, Discord channel id, Lark chat id). Use a recipient id seen in list_im_channels.",
+            ),
+        ),
+        ("content", str_prop("The message text to send.")),
+        (
+            "thread",
+            opt_str(
+                "Optional Telegram topic ID, Discord thread channel ID, or Lark/Feishu root message ID (om_...) from list_im_channels; null to send without a thread.",
+            ),
+        ),
+    ])
 }
 
 fn list_im_channels_parameters() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "channel": {
-                "type": ["string", "null"],
-                "description": "Optional channel id to restrict recent recipients to, or null for all channels."
-            },
-            "limit": {
-                "type": ["integer", "string", "null"],
-                "description": "Maximum number of recent recipients to return. Numeric strings are accepted. Defaults to 20 and is capped at 100."
-            }
-        },
-        "required": ["channel", "limit"],
-        "additionalProperties": false
-    })
+    use crate::util::json_schema::{opt_int_or_str, opt_str, strict_object};
+    strict_object([
+        (
+            "channel",
+            opt_str(
+                "Optional channel id to restrict recent recipients to, or null for all channels.",
+            ),
+        ),
+        (
+            "limit",
+            opt_int_or_str(
+                "Maximum number of recent recipients to return. Numeric strings are accepted. Defaults to 20 and is capped at 100.",
+            ),
+        ),
+    ])
 }
 
 #[cfg(test)]

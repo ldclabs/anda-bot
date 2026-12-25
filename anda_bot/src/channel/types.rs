@@ -177,6 +177,27 @@ pub(crate) fn random_from_pool(pool: &'static [&'static str]) -> &'static str {
     pool[rand::random_range(0..pool.len())]
 }
 
+/// Checks whether `identity` matches any normalized entry in `allowed_users`
+/// (including `"*"`). When `case_insensitive_handles` is true (e.g. Telegram
+/// `@username` handles), non-numeric entries also match case-insensitively.
+pub(crate) fn is_allowlisted_identity(
+    allowed_users: &[String],
+    identity: &str,
+    case_insensitive_handles: bool,
+) -> bool {
+    let identity = crate::config::normalize_identity(identity);
+    if identity.is_empty() {
+        return false;
+    }
+    allowed_users.iter().any(|allowed| {
+        allowed == "*"
+            || allowed == &identity
+            || (case_insensitive_handles
+                && !allowed.chars().all(|c| c.is_ascii_digit())
+                && allowed.eq_ignore_ascii_case(&identity))
+    })
+}
+
 // Room to close a code fence at the end of a chunk ("\n```") and reopen it
 // at the start of the next one (a fence line of at most `MAX_REOPENED_FENCE`
 // chars plus "\n").

@@ -1,9 +1,9 @@
 use anda_core::BoxError;
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::header::ACCEPT;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
-use super::{TTS_TIMEOUT, TtsProvider, stream_pcm_response};
+use super::{TTS_TIMEOUT, TtsProvider, ensure_pcm_content_type, stream_pcm_response};
 use crate::{config, util::http_client::check_http_response};
 
 /// StepFun rejects TTS input longer than 1000 characters.
@@ -203,17 +203,7 @@ impl TtsProvider for StepFunTtsProvider {
 
     async fn play(&self, text: &str, audio: mpsc::Sender<Vec<u8>>) -> Result<(), BoxError> {
         let resp = self.send_request(text, "pcm", "audio/pcm, audio/*").await?;
-        let mime = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        if mime.starts_with("text/") || mime == "application/json" {
-            return Err(format!("StepFun TTS returned unexpected content-type '{mime}'").into());
-        }
+        ensure_pcm_content_type(&resp, "StepFun TTS", false)?;
         stream_pcm_response(resp, self.sample_rate, audio, "StepFun TTS").await
     }
 

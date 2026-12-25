@@ -92,17 +92,11 @@ impl Tool<BaseCtx> for ListMcpEventsTool {
     }
 
     fn definition(&self) -> FunctionDefinition {
+        use crate::util::json_schema::{str_prop, strict_object};
         FunctionDefinition {
             name: self.name(),
             description: self.description(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "server_id": {"type": "string", "description": "The MCP server's id."}
-                },
-                "required": ["server_id"],
-                "additionalProperties": false
-            }),
+            parameters: strict_object([("server_id", str_prop("The MCP server's id."))]),
             strict: Some(true),
         }
     }
@@ -191,31 +185,32 @@ impl Tool<BaseCtx> for CreateEventTriggerTool {
     }
 
     fn definition(&self) -> FunctionDefinition {
+        use crate::util::json_schema::{opt_int, opt_str, str_prop, strict_object};
         FunctionDefinition {
             name: self.name(),
             description: self.description(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "server_id": {"type": "string", "description": "The MCP server's id."},
-                    "event": {"type": "string", "description": "The event name from list_mcp_events."},
-                    "arguments_json": {
-                        "type": ["string", "null"],
-                        "description": "The subscription arguments as a JSON object string matching the event's input schema, or null for none."
-                    },
-                    "instructions": {
-                        "type": "string",
-                        "description": "What to do with the events, in the user's words. Up to 8 KiB."
-                    },
-                    "name": {"type": ["string", "null"], "description": "A short name, or null for one made from the event."},
-                    "batch_window_secs": {
-                        "type": ["integer", "null"],
-                        "description": "Seconds to collect events into one run, 0 to 3600; null for 30."
-                    }
-                },
-                "required": ["server_id", "event", "arguments_json", "instructions", "name", "batch_window_secs"],
-                "additionalProperties": false
-            }),
+            parameters: strict_object([
+                ("server_id", str_prop("The MCP server's id.")),
+                ("event", str_prop("The event name from list_mcp_events.")),
+                (
+                    "arguments_json",
+                    opt_str(
+                        "The subscription arguments as a JSON object string matching the event's input schema, or null for none.",
+                    ),
+                ),
+                (
+                    "instructions",
+                    str_prop("What to do with the events, in the user's words. Up to 8 KiB."),
+                ),
+                (
+                    "name",
+                    opt_str("A short name, or null for one made from the event."),
+                ),
+                (
+                    "batch_window_secs",
+                    opt_int("Seconds to collect events into one run, 0 to 3600; null for 30."),
+                ),
+            ]),
             strict: Some(true),
         }
     }
@@ -335,26 +330,33 @@ impl Tool<BaseCtx> for ManageEventTriggerTool {
     }
 
     fn definition(&self) -> FunctionDefinition {
+        use crate::util::json_schema::{enum_prop, opt_int, opt_str, strict_object};
         FunctionDefinition {
             name: self.name(),
             description: self.description(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["list", "get", "pause", "resume", "update", "delete"],
-                        "description": "list and get read; pause stops; resume, update and delete ask the user first."
-                    },
-                    "trigger_id": {"type": ["integer", "null"], "description": "The automation's id; required except for list."},
-                    "name": {"type": ["string", "null"], "description": "update: a new name."},
-                    "instructions": {"type": ["string", "null"], "description": "update: new instructions."},
-                    "arguments_json": {"type": ["string", "null"], "description": "update: new subscription arguments as a JSON object string."},
-                    "batch_window_secs": {"type": ["integer", "null"], "description": "update: a new batch window, 0 to 3600 seconds."}
-                },
-                "required": ["action", "trigger_id", "name", "instructions", "arguments_json", "batch_window_secs"],
-                "additionalProperties": false
-            }),
+            parameters: strict_object([
+                (
+                    "action",
+                    enum_prop(
+                        &["list", "get", "pause", "resume", "update", "delete"],
+                        "list and get read; pause stops; resume, update and delete ask the user first.",
+                    ),
+                ),
+                (
+                    "trigger_id",
+                    opt_int("The automation's id; required except for list."),
+                ),
+                ("name", opt_str("update: a new name.")),
+                ("instructions", opt_str("update: new instructions.")),
+                (
+                    "arguments_json",
+                    opt_str("update: new subscription arguments as a JSON object string."),
+                ),
+                (
+                    "batch_window_secs",
+                    opt_int("update: a new batch window, 0 to 3600 seconds."),
+                ),
+            ]),
             strict: Some(true),
         }
     }

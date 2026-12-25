@@ -74,6 +74,34 @@ impl CompletionFeaturesDyn for Fixture {
         })
     }
 }
+fn test_runner_managed_request(
+    input: &Value,
+    memory: &str,
+    transient: &[Value],
+    tools: Vec<FunctionDefinition>,
+    now: &str,
+    max_output_tokens: usize,
+) -> CompletionRequest {
+    CompletionRequest {
+        instructions: format!(
+            "Anda Bot ({now})\n\nThe task runner supplies complete schemas for every callable tool in this request."
+        ),
+        prompt: json!({"request": input, "memory_context": memory, "current_task": transient})
+            .to_string(),
+        tools,
+        max_output_tokens: Some(max_output_tokens),
+        ..Default::default()
+    }
+}
+
+pub(super) fn test_deps() -> MibHostDeps {
+    MibHostDeps {
+        app_version: env!("CARGO_PKG_VERSION"),
+        http_client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        runner_managed_request: test_runner_managed_request,
+    }
+}
+
 pub(super) fn host(mode: Mode) -> (Arc<Host>, Arc<Fixture>) {
     let fixture = Arc::new(Fixture::default());
     let models = Arc::new(Models::default());
@@ -85,6 +113,7 @@ pub(super) fn host(mode: Mode) -> (Arc<Host>, Arc<Fixture>) {
     };
     (
         Arc::new(Host::new(
+            test_deps(),
             models,
             identity,
             mode,

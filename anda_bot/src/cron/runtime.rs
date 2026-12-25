@@ -186,13 +186,23 @@ impl CronRuntime {
                     biased;
                     _ = cancel.cancelled() => break,
                     result = in_flight.join_next(), if !in_flight.is_empty() => {
-                        if let Some(result) = result {
-                            match result {
-                                Ok(id) => { running_ids.remove(&id); }
-                                Err(err) => { failure = Some(err.into()); break; }
+                        if let Some(first) = result {
+                            let mut completed = vec![first];
+                            while let Some(next) = in_flight.try_join_next() {
+                                completed.push(next);
                             }
-                            // AndaDB poisons a collection after a failed checkpoint.
-                            // Stop before admitting more work; restart reopens it.
+                            for item in completed {
+                                match item {
+                                    Ok(id) => { running_ids.remove(&id); }
+                                    Err(err) => { failure = Some(err.into()); break; }
+                                }
+                            }
+                            if failure.is_some() {
+                                break;
+                            }
+                            // Coalesce checkpoints across a burst of completed
+                            // jobs while still halting promptly if AndaDB
+                            // poisons a collection after a failed checkpoint.
                             if let Err(err) = self.store.flush(unix_ms()).await {
                                 failure = Some(err);
                                 break;

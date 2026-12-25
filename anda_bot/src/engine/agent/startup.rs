@@ -2,7 +2,7 @@
 //! daemon restart, and repair the statuses and owners recorded for their
 //! sources.
 
-use anda_core::{BoxError, CompletionRequest};
+use anda_core::BoxError;
 use anda_engine::{
     context::AgentCtx,
     memory::{Conversation, ConversationStatus},
@@ -248,20 +248,19 @@ impl AndaBot {
                 now_ms,
             )
             .await?;
-        let tools = self.initial_tools(&ctx.base, &meta, &available_tools, Vec::new(), now_ms);
-        let initial_req = CompletionRequest {
-            instructions,
-            prompt,
-            chat_history: chat_history.clone(),
-            tools: Self::preload_definitions(&ctx, &tools).await,
-            tool_choice_required: false,
-            ..Default::default()
-        };
-        #[cfg(feature = "code-mode")]
-        let initial_req = match &self.inner.code_mode {
-            Some(mode) => mode.initial_interfaces(&ctx.base, initial_req),
-            None => initial_req,
-        };
+        let initial_req = self
+            .build_initial_completion_request(
+                &ctx,
+                &meta,
+                instructions,
+                prompt,
+                Vec::new(),
+                chat_history.clone(),
+                &available_tools,
+                Vec::new(),
+                now_ms,
+            )
+            .await;
 
         let session_request_meta = SessionRequestMeta::new(meta.clone());
         // A fresh id when the conversation has no thread: the zero default id

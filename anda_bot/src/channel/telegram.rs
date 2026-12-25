@@ -144,13 +144,7 @@ impl TelegramChannel {
     }
 
     fn is_user_allowed(&self, identity: &str) -> bool {
-        let identity = normalize_identity(identity);
-        self.allowed_users.iter().any(|allowed| {
-            allowed == "*"
-                || allowed == &identity
-                || (!allowed.chars().all(|c| c.is_ascii_digit())
-                    && allowed.eq_ignore_ascii_case(&identity))
-        })
+        super::is_allowlisted_identity(&self.allowed_users, identity, true)
     }
 
     fn is_any_user_allowed<'a, I>(&self, identities: I) -> bool

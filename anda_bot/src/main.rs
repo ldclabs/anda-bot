@@ -22,8 +22,6 @@ mod engine;
 mod gateway;
 mod identity;
 mod logger;
-#[cfg(feature = "mib")]
-mod mib;
 mod provider_env;
 mod runtime_admission;
 #[cfg(test)]
@@ -79,7 +77,7 @@ pub enum Commands {
     Auth(cli::auth::AuthCommand),
     /// Serve the isolated MIB evaluation adapter (never starts the daemon).
     #[cfg(feature = "mib")]
-    Mib(mib::MibCommand),
+    Mib(anda_mib::MibCommand),
     /// Run the anda daemon in the foreground.
     Daemon,
     /// Stop the anda daemon if it's running.
@@ -275,7 +273,7 @@ async fn run(cli: Cli, command_name: Option<&str>) -> Result<(), BoxError> {
         if custom_home {
             return Err("MIB runs use private in-memory state; --home is not supported".into());
         }
-        return mib::serve(cmd).await;
+        return anda_mib::serve(cmd, mib_host_deps()).await;
     }
 
     tokio::fs::create_dir_all(&home).await?;
@@ -476,6 +474,15 @@ async fn run(cli: Cli, command_name: Option<&str>) -> Result<(), BoxError> {
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "mib")]
+pub(crate) fn mib_host_deps() -> anda_mib::MibHostDeps {
+    anda_mib::MibHostDeps {
+        app_version: config::APP_VERSION,
+        http_client: util::http_client::new_reqwest_client(),
+        runner_managed_request: engine::AndaBot::runner_managed_request,
+    }
 }
 
 /// Stops the daemon serving this home. `gateway` is an authenticated client

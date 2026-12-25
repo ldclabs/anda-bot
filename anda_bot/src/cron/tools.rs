@@ -241,142 +241,148 @@ pub struct ListCronArgs {
 }
 
 fn create_cron_job_parameters() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "job_kind": {
-                "type": "string",
-                "enum": ["shell", "agent"],
-                "description": "Use 'shell' to execute a shell command, or 'agent' to submit a prompt to the agent runtime."
-            },
-            "job": {
-                "type": "string",
-                "description": "The shell command or agent prompt to execute."
-            },
-            "schedule_kind": {
-                "type": "string",
-                "enum": ["cron", "at", "every", "once"],
-                "description": "How to interpret schedule."
-            },
-            "schedule": {
-                "type": "string",
-                "description": "The schedule value. For 'cron', provide a standard 5-field expression (minute hour day-of-month month day-of-week, 0 or 7 = Sunday), such as '0 9 * * 1-5'; 6- and 7-field forms add seconds and year but count weekdays from 1 = Sunday, so use day names such as MON-FRI there. If both day-of-month and day-of-week are restricted, both must match. For 'at', provide an RFC3339 timestamp. For 'every' and 'once', provide a duration using optional s/m/h/d units, such as '60', '5m', '2h', or '1d'. When omitted, the unit defaults to seconds."
-            },
-            "name": {
-                "type": ["string", "null"],
-                "description": "Optional human-readable name for the cron job."
-            },
-            "tz": {
-                "type": ["string", "null"],
-                "description": "Optional IANA timezone name, only used when schedule_kind is 'cron'."
-            }
-        },
-        "required": ["job_kind", "job", "schedule_kind", "schedule", "name", "tz"],
-        "additionalProperties": false
-    })
+    use crate::util::json_schema::{enum_prop, opt_str, str_prop, strict_object};
+    strict_object([
+        (
+            "job_kind",
+            enum_prop(
+                &["shell", "agent"],
+                "Use 'shell' to execute a shell command, or 'agent' to submit a prompt to the agent runtime.",
+            ),
+        ),
+        (
+            "job",
+            str_prop("The shell command or agent prompt to execute."),
+        ),
+        (
+            "schedule_kind",
+            enum_prop(
+                &["cron", "at", "every", "once"],
+                "How to interpret schedule.",
+            ),
+        ),
+        (
+            "schedule",
+            str_prop(
+                "The schedule value. For 'cron', provide a standard 5-field expression (minute hour day-of-month month day-of-week, 0 or 7 = Sunday), such as '0 9 * * 1-5'; 6- and 7-field forms add seconds and year but count weekdays from 1 = Sunday, so use day names such as MON-FRI there. If both day-of-month and day-of-week are restricted, both must match. For 'at', provide an RFC3339 timestamp. For 'every' and 'once', provide a duration using optional s/m/h/d units, such as '60', '5m', '2h', or '1d'. When omitted, the unit defaults to seconds.",
+            ),
+        ),
+        (
+            "name",
+            opt_str("Optional human-readable name for the cron job."),
+        ),
+        (
+            "tz",
+            opt_str("Optional IANA timezone name, only used when schedule_kind is 'cron'."),
+        ),
+    ])
 }
 
 fn update_cron_job_parameters() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "id": {
-                "type": ["integer", "string"],
-                "description": "The cron job id to update. Numeric strings are accepted."
-            },
-            "job_kind": {
-                "type": ["string", "null"],
-                "enum": ["shell", "agent", null],
-                "description": "New job kind, or null to leave unchanged."
-            },
-            "job": {
-                "type": ["string", "null"],
-                "description": "New shell command or agent prompt, or null to leave unchanged."
-            },
-            "schedule_kind": {
-                "type": ["string", "null"],
-                "enum": ["cron", "at", "every", "once", null],
-                "description": "New schedule kind, or null to leave unchanged."
-            },
-            "schedule": {
-                "type": ["string", "null"],
-                "description": "New schedule value, or null to leave unchanged. For 'cron', provide a standard 5-field expression (0 or 7 = Sunday); in 6- and 7-field forms use day names such as MON-FRI. If both day-of-month and day-of-week are restricted, both must match. For 'at', provide an RFC3339 timestamp. For 'every' and 'once', provide a duration using optional s/m/h/d units."
-            },
-            "name": {
-                "type": ["string", "null"],
-                "description": "New human-readable name. Null leaves unchanged; an empty string clears the name."
-            },
-            "tz": {
-                "type": ["string", "null"],
-                "description": "New IANA timezone name for cron schedules. Null leaves unchanged; an empty string clears the timezone."
-            },
-            "origin": {
-                "type": ["boolean", "null"],
-                "description": "Set true to replace the saved origin with the current caller and request metadata; null or false leaves origin unchanged."
-            }
-        },
-        "required": ["id", "job_kind", "job", "schedule_kind", "schedule", "name", "tz", "origin"],
-        "additionalProperties": false
-    })
+    use crate::util::json_schema::{int_or_str, opt_bool, opt_enum, opt_str, strict_object};
+    strict_object([
+        (
+            "id",
+            int_or_str("The cron job id to update. Numeric strings are accepted."),
+        ),
+        (
+            "job_kind",
+            opt_enum(
+                &["shell", "agent"],
+                "New job kind, or null to leave unchanged.",
+            ),
+        ),
+        (
+            "job",
+            opt_str("New shell command or agent prompt, or null to leave unchanged."),
+        ),
+        (
+            "schedule_kind",
+            opt_enum(
+                &["cron", "at", "every", "once"],
+                "New schedule kind, or null to leave unchanged.",
+            ),
+        ),
+        (
+            "schedule",
+            opt_str(
+                "New schedule value, or null to leave unchanged. For 'cron', provide a standard 5-field expression (0 or 7 = Sunday); in 6- and 7-field forms use day names such as MON-FRI. If both day-of-month and day-of-week are restricted, both must match. For 'at', provide an RFC3339 timestamp. For 'every' and 'once', provide a duration using optional s/m/h/d units.",
+            ),
+        ),
+        (
+            "name",
+            opt_str(
+                "New human-readable name. Null leaves unchanged; an empty string clears the name.",
+            ),
+        ),
+        (
+            "tz",
+            opt_str(
+                "New IANA timezone name for cron schedules. Null leaves unchanged; an empty string clears the timezone.",
+            ),
+        ),
+        (
+            "origin",
+            opt_bool(
+                "Set true to replace the saved origin with the current caller and request metadata; null or false leaves origin unchanged.",
+            ),
+        ),
+    ])
 }
 
 fn manage_cron_job_parameters() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "action": {
-                "type": "string",
-                "enum": ["get", "pause", "resume", "remove"],
-                "description": "The management action to perform on the cron job."
-            },
-            "id": {
-                "type": ["integer", "string"],
-                "description": "The cron job id to manage. Numeric strings are accepted."
-            }
-        },
-        "required": ["action", "id"],
-        "additionalProperties": false
-    })
+    use crate::util::json_schema::{enum_prop, int_or_str, strict_object};
+    strict_object([
+        (
+            "action",
+            enum_prop(
+                &["get", "pause", "resume", "remove"],
+                "The management action to perform on the cron job.",
+            ),
+        ),
+        (
+            "id",
+            int_or_str("The cron job id to manage. Numeric strings are accepted."),
+        ),
+    ])
 }
 
 fn list_cron_jobs_parameters() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "cursor": {
-                "type": ["string", "null"],
-                "description": "Pagination cursor returned by a previous list_cron_jobs call."
-            },
-            "limit": {
-                "type": ["integer", "string", "null"],
-                "description": "Maximum number of jobs to return. Numeric strings are accepted. Defaults to 10 and is capped at 100."
-            }
-        },
-        "required": ["cursor", "limit"],
-        "additionalProperties": false
-    })
+    use crate::util::json_schema::{opt_int_or_str, opt_str, strict_object};
+    strict_object([
+        (
+            "cursor",
+            opt_str("Pagination cursor returned by a previous list_cron_jobs call."),
+        ),
+        (
+            "limit",
+            opt_int_or_str(
+                "Maximum number of jobs to return. Numeric strings are accepted. Defaults to 10 and is capped at 100.",
+            ),
+        ),
+    ])
 }
 
 fn list_cron_runs_parameters() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "job_id": {
-                "type": ["integer", "string", "null"],
-                "description": "Optional cron job id. Numeric strings are accepted. When present, only runs for that job are returned."
-            },
-            "cursor": {
-                "type": ["string", "null"],
-                "description": "Pagination cursor returned by a previous list_cron_runs call."
-            },
-            "limit": {
-                "type": ["integer", "string", "null"],
-                "description": "Maximum number of runs to return. Numeric strings are accepted. Defaults to 10 and is capped at 100."
-            }
-        },
-        "required": ["job_id", "cursor", "limit"],
-        "additionalProperties": false
-    })
+    use crate::util::json_schema::{opt_int_or_str, opt_str, strict_object};
+    strict_object([
+        (
+            "job_id",
+            opt_int_or_str(
+                "Optional cron job id. Numeric strings are accepted. When present, only runs for that job are returned.",
+            ),
+        ),
+        (
+            "cursor",
+            opt_str("Pagination cursor returned by a previous list_cron_runs call."),
+        ),
+        (
+            "limit",
+            opt_int_or_str(
+                "Maximum number of runs to return. Numeric strings are accepted. Defaults to 10 and is capped at 100.",
+            ),
+        ),
+    ])
 }
 
 #[derive(Clone)]

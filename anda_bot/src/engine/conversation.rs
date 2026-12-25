@@ -1,22 +1,19 @@
 use crate::util::tool_effect::effect_by_args;
 use crate::util::tool_response::ToolResponse as Response;
 use anda_core::{
-    BoxError, Document, FunctionDefinition, Json, Principal, RequestMeta, Resource, StateFeatures,
-    Tool, ToolEffect, ToolGroupInfo, ToolOutput, ToolPresentation, Usage,
+    BoxError, ContentPart, Document, FunctionDefinition, Json, Message, Principal, RequestMeta,
+    Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo, ToolOutput, ToolPresentation, Usage,
 };
 use anda_db::{collection::Collection, database::AndaDB, schema::Fv};
 use anda_engine::{
     context::BaseCtx,
-    memory::{
-        Conversation, ConversationStatus, Conversations, ListConversationsArgs,
-        ListConversationsTool, ReadConversationArgs, ReadConversationTool, SearchConversationsArgs,
-        SearchConversationsTool,
-    },
+    grapheme_safe_cutoff,
+    memory::{Conversation, ConversationStatus, Conversations},
     rfc3339_datetime,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -805,8 +802,267 @@ fn ok(result: Value) -> ToolOutput<Response> {
     })
 }
 
+const MAX_AGENT_VIEW_BYTES: usize = 32 * 1024;
+const MAX_EXCERPT_BYTES: usize = 240;
+const MAX_LISTED_MESSAGE_BYTES: usize = 4 * 1024;
+const MAX_LISTED_TOOL_BYTES: usize = 512;
+
+fn message_body_text(value: &Value, max_tool_bytes: usize) -> String {
+    let Ok(message) = Message::deserialize(value) else {
+        return value.to_string();
+    };
+    let clip = |v: &Value| {
+        let text = match v {
+            Value::String(s) => s.clone(),
+            other => ToolPresentation::from_output(other)
+                .map(|view| view.text)
+                .unwrap_or_else(|| other.to_string()),
+        };
+        if text.len() > max_tool_bytes {
+            let cut = grapheme_safe_cutoff(&text, max_tool_bytes);
+            format!("{}... ({} bytes)", &text[..cut], text.len())
+        } else {
+            text
+        }
+    };
+    message
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text { text } => Some(text.trim().to_string()),
+            ContentPart::Reasoning { .. } => None,
+            ContentPart::ToolCall { name, args, .. } => {
+                Some(format!("[call {name}] {}", clip(args)))
+            }
+            ContentPart::ToolOutput { name, output, .. } => {
+                Some(format!("[output of {name}] {}", clip(output)))
+            }
+            ContentPart::FileData { file_uri, .. } if file_uri.starts_with("data:") => {
+                Some("[file]".to_string())
+            }
+            ContentPart::FileData { file_uri, .. } => Some(format!("[file {file_uri}]")),
+            ContentPart::InlineData { mime_type, .. } => Some(format!("[inline {mime_type}]")),
+            ContentPart::Action { name, payload, .. } => {
+                Some(format!("[action {name}] {}", clip(payload)))
+            }
+            ContentPart::Any(v) => Some(clip(v)),
+        })
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn message_excerpt(value: &Value) -> Option<Value> {
+    let role = value.get("role")?.as_str()?;
+    let flat = message_body_text(value, MAX_EXCERPT_BYTES)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let excerpt = if flat.len() > MAX_EXCERPT_BYTES {
+        let cut = grapheme_safe_cutoff(&flat, MAX_EXCERPT_BYTES);
+        format!("{}...", &flat[..cut])
+    } else {
+        flat
+    };
+    Some(json!({ "role": role, "excerpt": excerpt }))
+}
+
+fn query_terms(query: &str) -> Vec<String> {
+    let mut terms: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty() && !matches!(s.as_str(), "and" | "or" | "not"))
+        .collect();
+    if terms.is_empty() && !query.trim().is_empty() {
+        terms.push(query.trim().to_lowercase());
+    }
+    terms.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    terms.dedup();
+    terms
+}
+
+fn find_query_matches(messages: &[Value], terms: &[String]) -> Vec<Value> {
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let mut found: Vec<(usize, usize, Value)> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, msg)| {
+            let text = message_body_text(msg, usize::MAX);
+            let lower = text.to_lowercase();
+            let mut hit_count = 0usize;
+            let mut first_pos = None;
+            for term in terms {
+                if let Some(pos) = lower.find(term.as_str()) {
+                    hit_count += 1;
+                    if first_pos.is_none() {
+                        first_pos = Some((pos, term.len()));
+                    }
+                }
+            }
+            let (pos, len) = first_pos?;
+            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let preview = if flat.len() <= MAX_EXCERPT_BYTES {
+                flat
+            } else {
+                let half = MAX_EXCERPT_BYTES / 2;
+                let mut start = pos.min(text.len()).saturating_sub(half);
+                while start > 0 && !text.is_char_boundary(start) {
+                    start -= 1;
+                }
+                let mut end = (pos + len + half).min(text.len());
+                while end < text.len() && !text.is_char_boundary(end) {
+                    end += 1;
+                }
+                text[start..end]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let role = msg["role"].as_str().unwrap_or("unknown");
+            Some((
+                hit_count,
+                index,
+                json!({ "message": index, "role": role, "text": preview }),
+            ))
+        })
+        .collect();
+    found.sort_by_key(|(hits, idx, _)| (std::cmp::Reverse(*hits), *idx));
+    found.truncate(3);
+    found.sort_by_key(|(_, idx, _)| *idx);
+    found.into_iter().map(|(_, _, row)| row).collect()
+}
+
+fn present_agent_summaries(
+    conversations: &[Conversation],
+    next_cursor: Option<&str>,
+    query: Option<&str>,
+) -> ToolPresentation {
+    let terms = query.map(query_terms).unwrap_or_default();
+    let summaries: Vec<Value> = conversations
+        .iter()
+        .map(|conv| {
+            let mut obj = Map::new();
+            obj.insert("_id".into(), json!(conv._id));
+            obj.insert("status".into(), json!(conv.status));
+            if let Some(label) = &conv.label {
+                obj.insert("label".into(), json!(label));
+            }
+            obj.insert("created_at".into(), json!(conv.created_at));
+            obj.insert("updated_at".into(), json!(conv.updated_at));
+            obj.insert("messages_count".into(), json!(conv.messages.len()));
+            if !conv.resources.is_empty() {
+                obj.insert("resources_count".into(), json!(conv.resources.len()));
+            }
+            if !conv.artifacts.is_empty() {
+                obj.insert("artifacts_count".into(), json!(conv.artifacts.len()));
+            }
+            if let Some(first) = conv.messages.first().and_then(message_excerpt) {
+                obj.insert("first_message".into(), first);
+            }
+            let matches = find_query_matches(&conv.messages, &terms);
+            if !matches.is_empty() {
+                obj.insert("matches".into(), Value::Array(matches));
+            } else if conv.messages.len() > 1
+                && let Some(last) = conv.messages.last().and_then(message_excerpt)
+            {
+                obj.insert("last_message".into(), last);
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    let mut payload = Map::new();
+    payload.insert("conversations".into(), Value::Array(summaries));
+    if let Some(cursor) = next_cursor {
+        payload.insert("next_cursor".into(), json!(cursor));
+    }
+    let mut text = serde_json::to_string(&payload).unwrap_or_default();
+    for fields in [
+        &["first_message", "last_message", "label"][..],
+        &["matches"],
+    ] {
+        if text.len() <= MAX_AGENT_VIEW_BYTES {
+            break;
+        }
+        if let Some(Value::Array(rows)) = payload.get_mut("conversations") {
+            for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                row.retain(|key, _| !fields.contains(&key.as_str()));
+            }
+        }
+        payload.insert("excerpts_omitted".into(), Value::Bool(true));
+        text = serde_json::to_string(&payload).unwrap_or_default();
+    }
+    ToolPresentation {
+        text,
+        media: Vec::new(),
+    }
+}
+
+fn present_agent_page(
+    conversation: &Conversation,
+    offset: usize,
+    total_messages: usize,
+) -> ToolPresentation {
+    let budget = MAX_AGENT_VIEW_BYTES - 1024;
+    let format_entry = |msg: &Value, number: usize, body: String| {
+        let role = msg["role"].as_str().unwrap_or("unknown");
+        let time = msg["timestamp"]
+            .as_u64()
+            .and_then(rfc3339_datetime)
+            .map(|t| format!(" {t}"))
+            .unwrap_or_default();
+        format!("#{number} {role}{time}:\n{body}\n")
+    };
+    let (body_text, shown) = if let [msg] = conversation.messages.as_slice() {
+        (
+            format_entry(msg, offset, message_body_text(msg, usize::MAX)),
+            1,
+        )
+    } else {
+        let mut acc = String::new();
+        let mut count = 0usize;
+        for (i, msg) in conversation.messages.iter().enumerate() {
+            let number = offset + i;
+            let mut body = message_body_text(msg, MAX_LISTED_TOOL_BYTES);
+            if body.len() > MAX_LISTED_MESSAGE_BYTES {
+                body.truncate(grapheme_safe_cutoff(&body, MAX_LISTED_MESSAGE_BYTES));
+                body.push_str(&format!(
+                    "\n[message cut; read it alone with offset={number}, limit=1]"
+                ));
+            }
+            let entry = format_entry(msg, number, body);
+            if count > 0 && acc.len() + entry.len() > budget {
+                break;
+            }
+            acc.push_str(&entry);
+            count += 1;
+        }
+        (acc, count)
+    };
+    let end = offset + shown;
+    let mut text = format!(
+        "[conversation {} | {} | {shown} of {total_messages} messages]\n{body_text}",
+        conversation._id, conversation.status
+    );
+    if end < total_messages {
+        text.push_str(&format!("[more messages; pass offset={end}]"));
+    }
+    if text.len() > MAX_AGENT_VIEW_BYTES {
+        let suffix = "\n[message truncated]";
+        let cut = grapheme_safe_cutoff(&text, MAX_AGENT_VIEW_BYTES.saturating_sub(suffix.len()));
+        text.truncate(cut);
+        text.push_str(suffix);
+    }
+    ToolPresentation {
+        text,
+        media: Vec::new(),
+    }
+}
+
 /// The engine's summary of conversations, without those that memory policy
 /// left out of `documents`. The model reads this; scripts get the documents.
+#[cfg(test)]
 fn permitted_rows(view: Option<ToolPresentation>, documents: &Value) -> Option<ToolPresentation> {
     let mut view = view?;
     let permitted: HashSet<u64> = documents
@@ -825,49 +1081,59 @@ fn permitted_rows(view: Option<ToolPresentation>, documents: &Value) -> Option<T
 }
 
 fn conversations_tool_parameters() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "type": {
-                "type": "string",
-                "enum": [
+    use crate::util::json_schema::{enum_prop, opt_int, opt_str, strict_object};
+    strict_object([
+        (
+            "type",
+            enum_prop(
+                &[
                     "GetSourceState",
                     "ListSourceState",
                     "DeleteSourceState",
                     "GetConversation",
                     "ListPrevConversations",
-                    "SearchConversations"
+                    "SearchConversations",
                 ],
-                "description": "Conversation operation to perform. Prefer ListSourceState to inspect all source-bound conversation states and discover conv_id values, DeleteSourceState to remove a source binding without deleting conversations, GetConversation to read a conversation by _id page by page, and SearchConversations to locate history by keyword when the _id is unknown."
-            },
-            "source": {
-                "type": ["string", "null"],
-                "description": "Source key to delete. Only for DeleteSourceState; use a key returned by ListSourceState."
-            },
-            "_id": {
-                "type": ["integer", "null"],
-                "description": "Conversation ID to load. Use the conv_id returned by GetSourceState or ListSourceState. For GetConversation, _id = 0 resolves to the caller's latest conversation."
-            },
-            "offset": {
-                "type": ["integer", "null"],
-                "description": "Only for GetConversation. First message to read, counted from 0: the `message` number of a search match, or the offset the previous page names. Null starts at the beginning."
-            },
-            "cursor": {
-                "type": ["string", "null"],
-                "description": "Pagination cursor from a previous ListPrevConversations response. Omit for the first page."
-            },
-            "limit": {
-                "type": ["integer", "null"],
-                "description": "For ListPrevConversations and SearchConversations, the most conversations to return (default 10). For GetConversation, the most messages to read (default: as many as fit in a page); 1 gives one long message the whole page."
-            },
-            "query": {
-                "type": ["string", "null"],
-                "description": "Keyword, phrase, participant, or topic to search in historical conversations. Required for SearchConversations when the conversation _id is unknown."
-            }
-        },
-        "required": ["type", "source", "_id", "offset", "cursor", "limit", "query"],
-        "additionalProperties": false
-    })
+                "Conversation operation to perform. Prefer ListSourceState to inspect all source-bound conversation states and discover conv_id values, DeleteSourceState to remove a source binding without deleting conversations, GetConversation to read a conversation by _id page by page, and SearchConversations to locate history by keyword when the _id is unknown.",
+            ),
+        ),
+        (
+            "source",
+            opt_str(
+                "Source key to delete. Only for DeleteSourceState; use a key returned by ListSourceState.",
+            ),
+        ),
+        (
+            "_id",
+            opt_int(
+                "Conversation ID to load. Use the conv_id returned by GetSourceState or ListSourceState. For GetConversation, _id = 0 resolves to the caller's latest conversation.",
+            ),
+        ),
+        (
+            "offset",
+            opt_int(
+                "Only for GetConversation. First message to read, counted from 0: the `message` number of a search match, or the offset the previous page names. Null starts at the beginning.",
+            ),
+        ),
+        (
+            "cursor",
+            opt_str(
+                "Pagination cursor from a previous ListPrevConversations response. Omit for the first page.",
+            ),
+        ),
+        (
+            "limit",
+            opt_int(
+                "For ListPrevConversations and SearchConversations, the most conversations to return (default 10). For GetConversation, the most messages to read (default: as many as fit in a page); 1 gives one long message the whole page.",
+            ),
+        ),
+        (
+            "query",
+            opt_str(
+                "Keyword, phrase, participant, or topic to search in historical conversations. Required for SearchConversations when the conversation _id is unknown.",
+            ),
+        ),
+    ])
 }
 
 pub(super) fn workspace_data_tool_group() -> ToolGroupInfo {
@@ -948,6 +1214,9 @@ impl Tool<BaseCtx> for ConversationsTool {
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let is_agent = ctx.get_state::<AgentCaller>().is_some();
+        if is_agent && super::is_external_user(&ctx) {
+            return Err("conversations_api is unavailable to external IM users".into());
+        }
         let caller = ctx.caller();
         match args {
             ConversationsToolArgs::GetSourceState {} => {
@@ -1011,26 +1280,18 @@ impl Tool<BaseCtx> for ConversationsTool {
                 };
                 self.check_readable(&conversation, caller, is_agent).await?;
 
-                let _id = conversation._id;
-                let offset = offset.unwrap_or(0);
-                conversation
-                    .messages
-                    .drain(..offset.min(conversation.messages.len()));
+                let total_messages = conversation.messages.len();
+                let offset = offset.unwrap_or(0).min(total_messages);
+                conversation.messages.drain(..offset);
                 if let Some(limit) = limit {
                     conversation.messages.truncate(limit.max(1));
                 }
                 if !is_agent {
                     return Ok(ok(LiveState::of(&conversation).lift(json!(conversation))));
                 }
-                let page = ReadConversationTool::new(self.conversations.clone())
-                    .call(
-                        ctx.clone(),
-                        ReadConversationArgs { _id, offset, limit },
-                        Vec::new(),
-                    )
-                    .await?;
+                let model_output = Some(present_agent_page(&conversation, offset, total_messages));
                 Ok(ToolOutput {
-                    model_output: page.model_output,
+                    model_output,
                     ..ok(json!(Document::from(conversation)))
                 })
             }
@@ -1060,25 +1321,25 @@ impl Tool<BaseCtx> for ConversationsTool {
                 let limit = limit.unwrap_or(10).max(1);
                 let (conversations, next_cursor) = self
                     .conversations
-                    .list_conversations_by_user(caller, cursor.clone(), Some(limit))
+                    .list_conversations_by_user(caller, cursor, Some(limit))
                     .await?;
-                let result = self.render_conversations(conversations, is_agent).await?;
-                let model_output = if is_agent {
-                    let args = ListConversationsArgs {
-                        cursor: cursor.unwrap_or_default(),
-                        limit,
-                    };
-                    let listed = ListConversationsTool::new(self.conversations.clone())
-                        .call(ctx.clone(), args, Vec::new())
-                        .await?;
-                    permitted_rows(listed.model_output, &result)
-                } else {
-                    None
-                };
+                if !is_agent {
+                    return Ok(ToolOutput::new(Response::Ok {
+                        result: json!(conversations),
+                        next_cursor,
+                    }));
+                }
+                let permitted = self.filter_memory_sources(conversations).await?;
+                let model_output = Some(present_agent_summaries(
+                    &permitted,
+                    next_cursor.as_deref(),
+                    None,
+                ));
+                let docs: Vec<Document> = permitted.into_iter().map(Document::from).collect();
                 Ok(ToolOutput {
                     model_output,
                     ..ToolOutput::new(Response::Ok {
-                        result,
+                        result: json!(docs),
                         next_cursor,
                     })
                 })
@@ -1089,22 +1350,15 @@ impl Tool<BaseCtx> for ConversationsTool {
                     .conversations
                     .search_conversations(caller, query.clone(), Some(limit))
                     .await?;
-                let result = self.render_conversations(conversations, is_agent).await?;
-                let model_output = if is_agent {
-                    let found = SearchConversationsTool::new(self.conversations.clone())
-                        .call(
-                            ctx.clone(),
-                            SearchConversationsArgs { query, limit },
-                            Vec::new(),
-                        )
-                        .await?;
-                    permitted_rows(found.model_output, &result)
-                } else {
-                    None
-                };
+                if !is_agent {
+                    return Ok(ok(json!(conversations)));
+                }
+                let permitted = self.filter_memory_sources(conversations).await?;
+                let model_output = Some(present_agent_summaries(&permitted, None, Some(&query)));
+                let docs: Vec<Document> = permitted.into_iter().map(Document::from).collect();
                 Ok(ToolOutput {
                     model_output,
-                    ..ok(result)
+                    ..ok(json!(docs))
                 })
             }
         }

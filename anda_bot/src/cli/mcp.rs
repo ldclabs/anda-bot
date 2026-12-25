@@ -665,22 +665,19 @@ pub async fn run(
         } => {
             let visible = !hide;
             let done = format!("{} {tool} on {id}.", if visible { "Showed" } else { "Hid" });
-            if let Some(client) = live {
-                let change =
-                    json!({ "op": "set_tool_visible", "id": id, "tool": tool, "visible": visible });
-                report(json, &apply(client, change).await?, &done)?;
-            } else {
-                edit_offline(
-                    &daemon.home,
-                    McpFileEdit::SetToolVisible {
-                        id: &id,
-                        tool: &tool,
-                        visible,
-                    },
-                )
-                .await?;
-                report_offline(json, &done)?;
-            }
+            apply_or_edit_offline(
+                daemon,
+                live,
+                json,
+                json!({ "op": "set_tool_visible", "id": id, "tool": tool, "visible": visible }),
+                McpFileEdit::SetToolVisible {
+                    id: &id,
+                    tool: &tool,
+                    visible,
+                },
+                &done,
+            )
+            .await?;
         }
         McpSubcommand::Approval { id, approval, tool } => {
             let policy = approval.policy();
@@ -692,23 +689,19 @@ pub async fn run(
                 Some(policy) => format!("Approval for {target} is {}.", policy.as_str()),
                 None => format!("Cleared the approval policy of {target}."),
             };
-            if let Some(client) = live {
-                let change = json!({
-                    "op": "set_approval", "id": id, "tool": tool, "approval": policy,
-                });
-                report(json, &apply(client, change).await?, &done)?;
-            } else {
-                edit_offline(
-                    &daemon.home,
-                    McpFileEdit::SetApproval {
-                        id: &id,
-                        tool: tool.as_deref(),
-                        approval: policy,
-                    },
-                )
-                .await?;
-                report_offline(json, &done)?;
-            }
+            apply_or_edit_offline(
+                daemon,
+                live,
+                json,
+                json!({ "op": "set_approval", "id": id, "tool": tool, "approval": policy }),
+                McpFileEdit::SetApproval {
+                    id: &id,
+                    tool: tool.as_deref(),
+                    approval: policy,
+                },
+                &done,
+            )
+            .await?;
         }
         McpSubcommand::ExternalUsers { id, setting } => {
             let allowed = matches!(setting, Switch::On);
@@ -717,13 +710,15 @@ pub async fn run(
             } else {
                 format!("External IM users' runs may not call the tools of {id}.")
             };
-            if let Some(client) = live {
-                let change = json!({ "op": "set_external_users", "id": id, "allowed": allowed });
-                report(json, &apply(client, change).await?, &done)?;
-            } else {
-                edit_offline(&daemon.home, McpFileEdit::SetExternalUsers(&id, allowed)).await?;
-                report_offline(json, &done)?;
-            }
+            apply_or_edit_offline(
+                daemon,
+                live,
+                json,
+                json!({ "op": "set_external_users", "id": id, "allowed": allowed }),
+                McpFileEdit::SetExternalUsers(&id, allowed),
+                &done,
+            )
+            .await?;
         }
         McpSubcommand::Review { id, tools } => {
             let change = json!({ "op": "mark_reviewed", "id": id, "tools": tools });
@@ -1316,6 +1311,22 @@ async fn offline_secrets_in_use(
     Ok(secrets_in_use(&file.root(), []))
 }
 
+async fn apply_or_edit_offline(
+    daemon: &Daemon,
+    live: Option<&gateway::Client>,
+    json: bool,
+    change: Value,
+    offline_edit: McpFileEdit<'_>,
+    done: &str,
+) -> Result<(), BoxError> {
+    if let Some(client) = live {
+        report(json, &apply(client, change).await?, done)
+    } else {
+        edit_offline(&daemon.home, offline_edit).await?;
+        report_offline(json, done)
+    }
+}
+
 async fn set_enabled(
     daemon: &Daemon,
     live: Option<&gateway::Client>,
@@ -1324,13 +1335,15 @@ async fn set_enabled(
     enabled: bool,
 ) -> Result<(), BoxError> {
     let done = format!("{} {id}.", if enabled { "Enabled" } else { "Disabled" });
-    if let Some(client) = live {
-        let change = json!({ "op": "set_enabled", "id": id, "enabled": enabled });
-        report(json, &apply(client, change).await?, &done)
-    } else {
-        edit_offline(&daemon.home, McpFileEdit::SetEnabled(&id, enabled)).await?;
-        report_offline(json, &done)
-    }
+    apply_or_edit_offline(
+        daemon,
+        live,
+        json,
+        json!({ "op": "set_enabled", "id": id, "enabled": enabled }),
+        McpFileEdit::SetEnabled(&id, enabled),
+        &done,
+    )
+    .await
 }
 
 async fn apply(client: &gateway::Client, change: Value) -> Result<Value, BoxError> {

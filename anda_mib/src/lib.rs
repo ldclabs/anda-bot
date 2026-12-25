@@ -1,6 +1,6 @@
 //! Trusted, local-only MIB host. No production paths or normal Bot services are
 //! opened here. A request remains owned by the host if its HTTP waiter drops.
-use crate::engine::AndaBot;
+#![recursion_limit = "256"]
 use anda_brain::{
     agents::SELF_USER_ID,
     experiments::{CostStage, CostSummary, Experiment, ExperimentIdentity, MemoryMode, StageCost},
@@ -8,7 +8,7 @@ use anda_brain::{
     space::{AppState, ProcessingState},
     types::{FormationInput, InputContext, MaintenanceInput, MaintenanceScope, RecallInput},
 };
-use anda_core::{AgentOutput, BoxError, FunctionDefinition, Message};
+use anda_core::{AgentOutput, BoxError, CompletionRequest, FunctionDefinition, Message};
 use anda_db::{database::DBConfig, storage::StorageConfig};
 use anda_engine::{
     management::{BaseManagement, Visibility},
@@ -51,6 +51,22 @@ const MAX_ID_BYTES: usize = 256;
 const MAX_TASK_TOOLS: usize = 128;
 const DEFAULT_LIMIT_CHARS: usize = 32_000;
 const MAX_LIMIT_CHARS: u64 = 1_000_000;
+
+pub type RunnerManagedRequestFn = fn(
+    input: &Value,
+    memory: &str,
+    transient: &[Value],
+    tools: Vec<FunctionDefinition>,
+    now: &str,
+    max_output_tokens: usize,
+) -> CompletionRequest;
+
+#[derive(Clone)]
+pub struct MibHostDeps {
+    pub app_version: &'static str,
+    pub http_client: reqwest::Client,
+    pub runner_managed_request: RunnerManagedRequestFn,
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum Mode {
@@ -233,6 +249,8 @@ impl Run {
 }
 struct Host {
     app: AppState,
+    app_version: &'static str,
+    runner_managed_request: RunnerManagedRequestFn,
     models: Arc<Models>,
     identity: ExperimentIdentity,
     mode: Mode,
@@ -304,7 +322,51 @@ fn timestamp(time: Option<&str>) -> Result<u64, BoxError> {
     let Some(time) = time else {
         return Ok(0);
     };
-    crate::util::time::rfc3339_to_unix_ms(time)
+    rfc3339_to_unix_ms(time)
+}
+
+fn rfc3339_to_unix_ms(value: &str) -> Result<u64, BoxError> {
+    use jiff::{
+        SignedDuration, Timestamp, civil::DateTime, fmt::strtime::BrokenDownTime, tz::Offset,
+    };
+    let invalid = "expected an RFC 3339 timestamp";
+    let (whole, tail) = value.split_at_checked(19).ok_or(invalid)?;
+    if !whole.bytes().enumerate().all(|(index, byte)| match index {
+        4 | 7 => byte == b'-',
+        10 => matches!(byte, b'T' | b't' | b' '),
+        13 | 16 => byte == b':',
+        _ => byte.is_ascii_digit(),
+    }) {
+        return Err(invalid.into());
+    }
+    let (fraction, zone) = tail.split_at(tail.find(['+', '-', 'Z', 'z']).ok_or(invalid)?);
+    let offset = match zone.as_bytes() {
+        [b'Z' | b'z'] => Offset::UTC,
+        [b'+' | b'-', h1, h2, b':', _, _] if [*h1, *h2] <= *b"23" => {
+            BrokenDownTime::parse("%:z", zone)?
+                .offset()
+                .ok_or(invalid)?
+        }
+        _ => return Err(invalid.into()),
+    };
+    if !fraction.is_empty()
+        && !fraction
+            .strip_prefix('.')
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(invalid.into());
+    }
+    let civil: DateTime = value[..19 + fraction.len().min(10)].parse()?;
+    let ts = offset.to_timestamp(civil)?;
+    let ts = if whole.ends_with(":60") {
+        ts.checked_add(SignedDuration::from_secs(1))?
+    } else {
+        ts
+    };
+    if ts < Timestamp::UNIX_EPOCH {
+        return Err("timestamp before unix epoch".into());
+    }
+    Ok(ts.as_millisecond() as u64)
 }
 fn time_string(ms: u64) -> Result<String, BoxError> {
     anda_engine::rfc3339_datetime(ms).ok_or_else(|| "invalid business time".into())
@@ -325,7 +387,9 @@ fn observation_role(kind: &str) -> &'static str {
 }
 
 impl Host {
+    #[allow(clippy::too_many_arguments)]
     fn new(
+        deps: MibHostDeps,
         models: Arc<Models>,
         identity: ExperimentIdentity,
         mode: Mode,
@@ -347,19 +411,21 @@ impl Host {
                 managers: Default::default(),
                 visibility: Visibility::Protected,
             }),
-            crate::util::http_client::new_reqwest_client(),
+            deps.http_client,
             models.clone(),
             Arc::new(vec![]),
             "anda_bot".into(),
-            crate::config::APP_VERSION.into(),
+            deps.app_version.into(),
             0,
         );
         let business_prompt_digest = digest(
-            &AndaBot::runner_managed_request(&json!({}), "", &[], vec![], "", max_output)
+            &(deps.runner_managed_request)(&json!({}), "", &[], vec![], "", max_output)
                 .instructions,
         );
         Self {
             app,
+            app_version: deps.app_version,
+            runner_managed_request: deps.runner_managed_request,
             models,
             identity,
             mode,
@@ -396,7 +462,7 @@ impl Host {
             "protocol": protocol,
             "implementation": {
                 "name": if memory {"anda-brain"} else {"anda-bot-with-anda-brain"},
-                "version": crate::config::APP_VERSION,
+                "version": self.app_version,
                 "vendor": "ldclabs",
             },
             "identity": {
@@ -503,9 +569,11 @@ impl Host {
         let outcome = entry
             .result
             .get_or_init(|| async move {
-                match std::panic::AssertUnwindSafe(self.clone().dispatch_inner(req, input_bytes))
-                    .catch_unwind()
-                    .await
+                match std::panic::AssertUnwindSafe(Box::pin(
+                    self.clone().dispatch_inner(req, input_bytes),
+                ))
+                .catch_unwind()
+                .await
                 {
                     Ok(outcome) => outcome,
                     Err(_) => self.recover_panic(run_key, panicked).await,
@@ -1005,14 +1073,8 @@ impl Host {
             v.remove("task_id");
             v.remove("interaction_id");
         }
-        let request = AndaBot::runner_managed_request(
-            &input,
-            memory,
-            transient,
-            tools,
-            &now,
-            self.max_output,
-        );
+        let request =
+            (self.runner_managed_request)(&input, memory, transient, tools, &now, self.max_output);
         self.complete_business(run, request).await
     }
 
@@ -1281,7 +1343,7 @@ fn router(host: Arc<Host>) -> Router {
         .with_state(host)
 }
 
-async fn create_host(cmd: &MibCommand) -> Result<Arc<Host>, BoxError> {
+async fn create_host(cmd: &MibCommand, deps: MibHostDeps) -> Result<Arc<Host>, BoxError> {
     if !cmd.listen.ip().is_loopback() {
         return Err("MIB host must bind a loopback address".into());
     }
@@ -1301,10 +1363,7 @@ async fn create_host(cmd: &MibCommand) -> Result<Arc<Host>, BoxError> {
     }
     let mut public = serde_json::to_value(&cfg)?;
     public.as_object_mut().unwrap().remove("api_key");
-    let models = Models::from_configs(
-        std::slice::from_ref(&cfg),
-        crate::util::http_client::new_reqwest_client(),
-    );
+    let models = Models::from_configs(std::slice::from_ref(&cfg), deps.http_client.clone());
     models.set_model(
         models
             .get(&cfg.model)
@@ -1319,6 +1378,7 @@ async fn create_host(cmd: &MibCommand) -> Result<Arc<Host>, BoxError> {
         ),
     };
     Ok(Arc::new(Host::new(
+        deps,
         Arc::new(models),
         identity,
         cmd.memory_mode,
@@ -1329,8 +1389,8 @@ async fn create_host(cmd: &MibCommand) -> Result<Arc<Host>, BoxError> {
     )))
 }
 
-pub async fn serve(cmd: &MibCommand) -> Result<(), BoxError> {
-    let host = create_host(cmd).await?;
+pub async fn serve(cmd: &MibCommand, deps: MibHostDeps) -> Result<(), BoxError> {
+    let host = create_host(cmd, deps).await?;
     let listener = tokio::net::TcpListener::bind(cmd.listen).await?;
     eprintln!("MIB host listening on {}", listener.local_addr()?);
     let reaper_host = host.clone();

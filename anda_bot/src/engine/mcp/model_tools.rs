@@ -787,22 +787,30 @@ fn model_view(server: &McpServerView) -> Value {
 }
 
 fn manage_mcp_server_parameters() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "action": {
-                "type": "string",
-                "enum": ["list", "status", "reconnect", "enable", "disable", "remove", "sign_out"],
-                "description": "list and status read; reconnect retries; enable, disable, remove and sign_out ask the user first."
-            },
-            "server_id": {
-                "type": ["string", "null"],
-                "description": "The server's id. Required for every action except list, and reconnect retries every failed server when it is null."
-            }
-        },
-        "required": ["action", "server_id"],
-        "additionalProperties": false
-    })
+    use crate::util::json_schema::{enum_prop, opt_str, strict_object};
+    strict_object([
+        (
+            "action",
+            enum_prop(
+                &[
+                    "list",
+                    "status",
+                    "reconnect",
+                    "enable",
+                    "disable",
+                    "remove",
+                    "sign_out",
+                ],
+                "list and status read; reconnect retries; enable, disable, remove and sign_out ask the user first.",
+            ),
+        ),
+        (
+            "server_id",
+            opt_str(
+                "The server's id. Required for every action except list, and reconnect retries every failed server when it is null.",
+            ),
+        ),
+    ])
 }
 
 #[cfg(test)]

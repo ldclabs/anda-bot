@@ -212,6 +212,15 @@ async fn fallback(
     mut attachment: OtherAttachment,
     question: &str,
 ) -> Result<AgentOutput, BoxError> {
+    if crate::engine::is_external_user(&ctx.base) {
+        let metadata = attachment.metadata_markdown();
+        return Ok(AgentOutput {
+            content: format!(
+                "No automatic parser produced output for this attachment.\n\nAttachment metadata:\n{metadata}"
+            ),
+            ..Default::default()
+        });
+    }
     // Dropping a temporary copy deletes it, also when the run is cancelled.
     let local_file = local_attachment_file(ctx.meta(), sources, &mut attachment).await;
     let metadata = attachment.metadata_markdown();

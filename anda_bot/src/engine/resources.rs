@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anda_core::{BoxFut, ToolGroup, ToolGroupInfo, ToolInput, ToolProvider};
+use anda_core::{BoxFut, ToolGroupInfo, ToolInput, ToolProvider};
 use anda_engine::context::BaseCtx;
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
@@ -39,6 +39,7 @@ const SHARED_USERS_KEY: &str = "shared_users";
 pub(crate) struct SessionArtifacts {
     store: Arc<ResourceStore>,
     pending: Arc<RwLock<BTreeMap<u64, Resource>>>,
+    allowed_ids: Arc<RwLock<std::collections::BTreeSet<u64>>>,
 }
 
 impl SessionArtifacts {
@@ -46,7 +47,21 @@ impl SessionArtifacts {
         Self {
             store,
             pending: Arc::default(),
+            allowed_ids: Arc::default(),
         }
+    }
+
+    pub(crate) fn allow_resources(&self, resources: &[Resource]) {
+        let mut allowed = self.allowed_ids.write();
+        for resource in resources {
+            if resource._id > 0 {
+                allowed.insert(resource._id);
+            }
+        }
+    }
+
+    pub(crate) fn allows_resource_id(&self, id: u64) -> bool {
+        self.allowed_ids.read().contains(&id)
     }
 
     pub(crate) async fn record(
@@ -59,7 +74,11 @@ impl SessionArtifacts {
         }
         self.store.persist_in_place(caller, artifacts).await?;
         let mut pending = self.pending.write();
+        let mut allowed = self.allowed_ids.write();
         for artifact in artifacts {
+            if artifact._id > 0 {
+                allowed.insert(artifact._id);
+            }
             let blob = artifact.blob.take();
             pending.insert(artifact._id, artifact.clone());
             artifact.blob = blob;
@@ -99,27 +118,7 @@ where
 {
     type Args = T::Args;
     type Output = T::Output;
-    fn name(&self) -> String {
-        self.0.name()
-    }
-    fn description(&self) -> String {
-        self.0.description()
-    }
-    fn definition(&self) -> FunctionDefinition {
-        self.0.definition()
-    }
-    fn group(&self) -> Option<ToolGroupInfo> {
-        self.0.group()
-    }
-    fn effect(&self, args: &Json) -> ToolEffect {
-        self.0.effect(args)
-    }
-    fn supported_resource_tags(&self) -> Vec<String> {
-        self.0.supported_resource_tags()
-    }
-    async fn init(&self, ctx: BaseCtx) -> Result<(), BoxError> {
-        self.0.init(ctx).await
-    }
+    crate::util::tool_effect::delegate_tool_methods!(0);
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -134,33 +133,7 @@ where
 
 pub(crate) struct ArtifactProvider<T>(pub Arc<T>);
 impl<T: ToolProvider<BaseCtx>> ToolProvider<BaseCtx> for ArtifactProvider<T> {
-    fn name(&self) -> String {
-        self.0.name()
-    }
-    fn definitions(&self, names: Option<&[String]>) -> Vec<FunctionDefinition> {
-        self.0.definitions(names)
-    }
-    fn groups(&self) -> Vec<ToolGroup> {
-        self.0.groups()
-    }
-    fn contains_lowercase(&self, name: &str) -> bool {
-        self.0.contains_lowercase(name)
-    }
-    fn effect(&self, name: &str, args: &Json) -> ToolEffect {
-        self.0.effect(name, args)
-    }
-    fn supported_resource_tags(&self, name: &str) -> Vec<String> {
-        self.0.supported_resource_tags(name)
-    }
-    fn select_resources(&self, name: &str, resources: &mut Vec<Resource>) -> Vec<Resource> {
-        self.0.select_resources(name, resources)
-    }
-    fn init(&self, ctx: BaseCtx) -> BoxFut<'_, Result<(), BoxError>> {
-        self.0.init(ctx)
-    }
-    fn refresh(&self) -> BoxFut<'_, Result<(), BoxError>> {
-        self.0.refresh()
-    }
+    crate::util::tool_effect::delegate_tool_provider_methods!(0);
     fn call(
         &self,
         ctx: BaseCtx,
@@ -477,26 +450,26 @@ fn sanitize_file_name(name: &str) -> String {
 }
 
 fn resources_tool_parameters() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "type": {
-                "type": "string",
-                "enum": ["GetResource", "DownloadResource"],
-                "description": "Resource operation to perform. Use GetResource to load a persisted resource's details by _id; an agent gets them without the blob. Use DownloadResource to save the resource blob to a local file for further processing."
-            },
-            "_id": {
-                "type": "integer",
-                "description": "Resource ID to load. Use the _id from a message attachment resource."
-            },
-            "dir": {
-                "type": ["string", "null"],
-                "description": "Only for DownloadResource: directory to save the file into, inside a workspace or the system temp directory. A relative path starts at the current workspace. Defaults to the system temp directory."
-            }
-        },
-        "required": ["type", "_id", "dir"],
-        "additionalProperties": false
-    })
+    use crate::util::json_schema::{enum_prop, int_prop, opt_str, strict_object};
+    strict_object([
+        (
+            "type",
+            enum_prop(
+                &["GetResource", "DownloadResource"],
+                "Resource operation to perform. Use GetResource to load a persisted resource's details by _id; an agent gets them without the blob. Use DownloadResource to save the resource blob to a local file for further processing.",
+            ),
+        ),
+        (
+            "_id",
+            int_prop("Resource ID to load. Use the _id from a message attachment resource."),
+        ),
+        (
+            "dir",
+            opt_str(
+                "Only for DownloadResource: directory to save the file into, inside a workspace or the system temp directory. A relative path starts at the current workspace. Defaults to the system temp directory.",
+            ),
+        ),
+    ])
 }
 
 /// Whether `user` may read `resource`: its owner, a user it is shared with,
@@ -558,6 +531,9 @@ impl Tool<BaseCtx> for ResourceStore {
         args: Self::Args,
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
+        if super::is_external_user(&ctx) {
+            return Err("resources_api is unavailable to external IM users".into());
+        }
         match args {
             ResourcesToolArgs::GetResource { _id } => {
                 let mut resource = self.get_resource_for(_id, ctx.caller()).await?;

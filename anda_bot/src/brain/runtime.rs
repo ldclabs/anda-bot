@@ -1,8 +1,8 @@
-use anda_core::BoxError;
+use anda_core::{AgentOutput, BoxError, BoxPinFut, CompletionRequest, Json, ModelEffort};
 use anda_db::{database::DBConfig, storage::StorageConfig, unix_ms};
 use anda_engine::{
     management::{BaseManagement, Visibility},
-    model::Models,
+    model::{CompletionFeaturesDyn, Model, Models},
 };
 use axum::{Router, routing};
 use object_store::ObjectStore;
@@ -10,6 +10,87 @@ use std::sync::Arc;
 
 use crate::{config, daemon::DB_CACHE_MAX_BYTES, identity::Ed25519PubKey};
 use anda_brain::{agents::SELF_USER_ID, handler::*, space::AppState};
+
+/// Dynamic completer proxy that resolves the current primary model from
+/// `Arc<Models>` on every call. `anda_brain` snapshots `Models` when it loads a
+/// `Space` (wrapping the completer inside its own concurrency semaphore), so
+/// installing this proxy lets `RuntimeModels::reload_from_config` swap models
+/// and credentials live without restarting the daemon.
+struct LiveBrainCompleter(Arc<Models>);
+
+impl CompletionFeaturesDyn for LiveBrainCompleter {
+    fn model_name(&self) -> String {
+        self.0
+            .get_model()
+            .map(|m| m.model_name())
+            .unwrap_or_else(|| "unconfigured".into())
+    }
+
+    fn completion(&self, mut req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
+        let Some(model) = self.0.get_model() else {
+            return Box::pin(futures::future::ready(Err(
+                "No model configured for Brain".into()
+            )));
+        };
+        if model.max_output > 0 {
+            req.max_output_tokens = Some(
+                req.max_output_tokens
+                    .map_or(model.max_output, |tokens| tokens.min(model.max_output)),
+            );
+        }
+        model.completer.completion(req)
+    }
+
+    fn prune_unanswered_tool_calls(&self, history: &mut Vec<Json>, start: usize) {
+        if let Some(model) = self.0.get_model() {
+            model.completer.prune_unanswered_tool_calls(history, start);
+        }
+    }
+
+    fn prune_tool_interactions(&self, history: &mut Vec<Json>) {
+        if let Some(model) = self.0.get_model() {
+            model.completer.prune_tool_interactions(history);
+        }
+    }
+
+    fn prune_inline_media(&self, history: &mut Vec<Json>) {
+        if let Some(model) = self.0.get_model() {
+            model.completer.prune_inline_media(history);
+        }
+    }
+
+    fn prune_stale_tool_outputs(
+        &self,
+        history: &mut Vec<Json>,
+        keep_recent: usize,
+        min_bytes: usize,
+        retain: &mut dyn FnMut(String) -> Option<String>,
+    ) -> usize {
+        self.0.get_model().map_or(0, |model| {
+            model
+                .completer
+                .prune_stale_tool_outputs(history, keep_recent, min_bytes, retain)
+        })
+    }
+
+    fn supports_tool_additions(&self, effort: Option<ModelEffort>) -> bool {
+        self.0
+            .get_model()
+            .is_some_and(|model| model.completer.supports_tool_additions(effort))
+    }
+}
+
+fn live_brain_models(source: Arc<Models>) -> Arc<Models> {
+    let Some(initial) = source.get_model() else {
+        return source;
+    };
+    let proxy = Models::default();
+    let mut live = Model::new(Arc::new(LiveBrainCompleter(source)));
+    live.context_window = initial.context_window;
+    live.max_output = initial.max_output;
+    proxy.set_model(live);
+    Arc::new(proxy)
+}
 
 pub struct BrainConfig {
     pub managers: Vec<Ed25519PubKey>,
@@ -61,12 +142,13 @@ impl Brain {
             .first()
             .map(|k| k.id())
             .ok_or("At least one manager is required")?;
+        let app_models = live_brain_models(cfg.models);
         let mut app_state = AppState::new(
             object_store,
             Arc::new(db_config),
             management.clone(),
             cfg.http_client,
-            cfg.models,
+            app_models,
             Arc::new(cfg.managers.into_iter().map(|k| k.into()).collect()),
             config::APP_NAME.to_string(),
             config::APP_VERSION.to_string(),
@@ -490,5 +572,49 @@ mod tests {
         .map(|_| ())
         .unwrap_err();
         assert!(err.to_string().contains("At least one manager"));
+    }
+
+    #[tokio::test]
+    async fn live_brain_models_reflect_hot_reloaded_registry() {
+        struct NamedCompleter(&'static str);
+        impl CompletionFeaturesDyn for NamedCompleter {
+            fn model_name(&self) -> String {
+                self.0.into()
+            }
+            fn completion(&self, _: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
+                let tag = self.0.to_string();
+                Box::pin(futures::future::ready(Ok(AgentOutput {
+                    content: tag,
+                    ..Default::default()
+                })))
+            }
+        }
+
+        let source = Arc::new(Models::default());
+        source.set_model(Model::new(Arc::new(NamedCompleter("model-v1"))));
+        let snapshot = Models::from_clone(&live_brain_models(source.clone()));
+        assert_eq!(snapshot.get_model().unwrap().model_name(), "model-v1");
+        let out_v1 = snapshot
+            .get_model()
+            .unwrap()
+            .completer
+            .completion(CompletionRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(out_v1.content, "model-v1");
+
+        let next = Models::default();
+        next.set_model(Model::new(Arc::new(NamedCompleter("model-v2"))));
+        source.replace(&next);
+
+        assert_eq!(snapshot.get_model().unwrap().model_name(), "model-v2");
+        let out_v2 = snapshot
+            .get_model()
+            .unwrap()
+            .completer
+            .completion(CompletionRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(out_v2.content, "model-v2");
     }
 }

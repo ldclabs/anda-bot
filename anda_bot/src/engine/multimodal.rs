@@ -146,7 +146,11 @@ impl MediaUnderstandingAgent {
     }
 
     /// Reads from the configured workspaces plus those the caller registered.
+    /// Untrusted external IM senders receive no local filesystem roots.
     fn sources(&self, ctx: &AgentCtx) -> SourceLoader {
+        if super::is_external_user(&ctx.base) {
+            return SourceLoader::new(Vec::new(), self.public_url_policy);
+        }
         let mut workspaces = self.workspaces.clone();
         if let Some(grants) = &self.cli_workspaces {
             workspaces.extend(grants.paths_for(ctx.caller()));
@@ -157,6 +161,16 @@ impl MediaUnderstandingAgent {
     /// Loads a message attachment the caller owns, rejecting one that belongs
     /// to a different understanding agent so the model can retry the right one.
     async fn resource_by_id(&self, ctx: &AgentCtx, id: u64) -> Result<Resource, BoxError> {
+        if super::is_external_user(&ctx.base)
+            && !ctx
+                .base
+                .get_state::<super::resources::SessionArtifacts>()
+                .is_some_and(|session| session.allows_resource_id(id))
+        {
+            return Err(
+                "external users may only inspect attachments from the current conversation".into(),
+            );
+        }
         let store = self
             .resource_store
             .as_ref()

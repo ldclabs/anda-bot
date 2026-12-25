@@ -524,12 +524,11 @@ impl AgentHook for Session {
         };
         self.sender
             .send(ConversationInput {
-                cron_receipt: None,
                 command: PromptCommand::Plain { prompt },
                 resources: output.artifacts,
                 extra: ctx.meta().extra.clone(),
                 usage,
-                new_request: false,
+                ..Default::default()
             })
             .await
             .ok();
@@ -557,7 +556,6 @@ impl AgentHook for Session {
         Self::record_agent_artifacts(ctx, &mut output).await;
         self.sender
             .send(ConversationInput {
-                cron_receipt: None,
                 command: PromptCommand::Plain {
                     prompt: system_runtime_prompt(
                         "subagent turn completed",
@@ -569,7 +567,7 @@ impl AgentHook for Session {
                 resources: output.artifacts,
                 extra: ctx.meta().extra.clone(),
                 usage,
-                new_request: false,
+                ..Default::default()
             })
             .await
             .ok();
@@ -612,12 +610,11 @@ impl AgentHook for Session {
             subagent_final_output_prompt(&session_id, &output, last_progress_content.as_deref());
         self.sender
             .send(ConversationInput {
-                cron_receipt: None,
                 command: PromptCommand::Plain { prompt },
                 resources: output.artifacts,
                 extra: ctx.meta().extra.clone(),
                 usage,
-                new_request: false,
+                ..Default::default()
             })
             .await
             .ok();
@@ -686,7 +683,6 @@ impl ToolHook<ExecArgs, ExecOutput> for Session {
             .insert(shell_background_output_key(&task_id), output_json.clone());
         self.sender
             .send(ConversationInput {
-                cron_receipt: None,
                 command: PromptCommand::Plain {
                     prompt: system_runtime_prompt(
                         "background shell",
@@ -699,7 +695,7 @@ impl ToolHook<ExecArgs, ExecOutput> for Session {
                 usage: output.usage,
                 extra: ctx.meta().extra.clone(),
                 resources: output.artifacts,
-                new_request: false,
+                ..Default::default()
             })
             .await
             .ok();
@@ -731,12 +727,11 @@ impl ToolHook<ExecArgs, ExecOutput> for Session {
             background_shell_end_prompt(&task_id, &output_json, last_progress_output.as_deref());
         self.sender
             .send(ConversationInput {
-                cron_receipt: None,
                 command: PromptCommand::Plain { prompt },
                 usage: output.usage,
                 extra: ctx.meta().extra.clone(),
                 resources: output.artifacts,
-                new_request: false,
+                ..Default::default()
             })
             .await
             .ok();
@@ -765,6 +760,8 @@ pub struct BackgroundTaskInfo {
 #[derive(Default)]
 pub(super) struct ConversationInput {
     pub(super) cron_receipt: Option<crate::cron::AgentReceipt>,
+    pub(super) request_meta: Option<RequestMeta>,
+    pub(super) cron_workspace: Option<crate::cron::CronWorkspaceGrant>,
     pub(super) command: PromptCommand,
     pub(super) resources: Vec<Resource>,
     pub(super) extra: Map<String, Value>,

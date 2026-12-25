@@ -1,12 +1,150 @@
-//! Test-only checks for the strict schema subset shared with Engine tools.
+//! Declarative builders and assertions for the strict JSON Schema subset
+//! shared across model-facing tools and structured outputs (zero `oneOf`,
+//! `anyOf`, `allOf`, `default`, or numeric/length bounds; closed objects with
+//! every declared property listed in `required`).
 
-use serde_json::Value;
+use serde_json::{Map, Value, json};
+#[cfg(test)]
 use std::collections::BTreeSet;
 
+/// Builds a strict closed object schema (`additionalProperties: false`) whose
+/// `required` array automatically lists every declared property key in order.
+pub fn strict_object<'a>(fields: impl IntoIterator<Item = (&'a str, Value)>) -> Value {
+    build_object(false, None, fields)
+}
+
+/// Builds a nullable strict closed object schema (`"type": ["object", "null"]`).
+pub fn nullable_strict_object<'a>(
+    description: &str,
+    fields: impl IntoIterator<Item = (&'a str, Value)>,
+) -> Value {
+    build_object(true, Some(description), fields)
+}
+
+fn build_object<'a>(
+    nullable: bool,
+    description: Option<&str>,
+    fields: impl IntoIterator<Item = (&'a str, Value)>,
+) -> Value {
+    let mut props = Map::new();
+    let mut required = Vec::new();
+    for (name, schema) in fields {
+        required.push(Value::String(name.to_string()));
+        props.insert(name.to_string(), schema);
+    }
+    let mut obj = Map::new();
+    obj.insert(
+        "type".into(),
+        if nullable {
+            json!(["object", "null"])
+        } else {
+            json!("object")
+        },
+    );
+    if let Some(desc) = description {
+        obj.insert("description".into(), Value::String(desc.to_string()));
+    }
+    obj.insert("properties".into(), Value::Object(props));
+    obj.insert("required".into(), Value::Array(required));
+    obj.insert("additionalProperties".into(), Value::Bool(false));
+    Value::Object(obj)
+}
+
+fn typed_prop(ty: Value, description: &str) -> Value {
+    if description.is_empty() {
+        json!({ "type": ty })
+    } else {
+        json!({ "type": ty, "description": description })
+    }
+}
+
+pub fn str_prop(description: &str) -> Value {
+    typed_prop(json!("string"), description)
+}
+
+pub fn opt_str(description: &str) -> Value {
+    typed_prop(json!(["string", "null"]), description)
+}
+
+pub fn int_prop(description: &str) -> Value {
+    typed_prop(json!("integer"), description)
+}
+
+pub fn opt_int(description: &str) -> Value {
+    typed_prop(json!(["integer", "null"]), description)
+}
+
+pub fn int_or_str(description: &str) -> Value {
+    typed_prop(json!(["integer", "string"]), description)
+}
+
+pub fn opt_int_or_str(description: &str) -> Value {
+    typed_prop(json!(["integer", "string", "null"]), description)
+}
+
+pub fn opt_num(description: &str) -> Value {
+    typed_prop(json!(["number", "null"]), description)
+}
+
+pub fn bool_prop(description: &str) -> Value {
+    typed_prop(json!("boolean"), description)
+}
+
+pub fn opt_bool(description: &str) -> Value {
+    typed_prop(json!(["boolean", "null"]), description)
+}
+
+pub fn enum_prop(values: &[&str], description: &str) -> Value {
+    let mut obj = Map::new();
+    obj.insert("type".into(), json!("string"));
+    obj.insert("enum".into(), json!(values));
+    if !description.is_empty() {
+        obj.insert("description".into(), Value::String(description.to_string()));
+    }
+    Value::Object(obj)
+}
+
+pub fn opt_enum(values: &[&str], description: &str) -> Value {
+    let mut variants: Vec<Value> = values
+        .iter()
+        .map(|v| Value::String((*v).to_string()))
+        .collect();
+    variants.push(Value::Null);
+    let mut obj = Map::new();
+    obj.insert("type".into(), json!(["string", "null"]));
+    obj.insert("enum".into(), Value::Array(variants));
+    if !description.is_empty() {
+        obj.insert("description".into(), Value::String(description.to_string()));
+    }
+    Value::Object(obj)
+}
+
+pub fn arr_prop(items: Value, description: &str) -> Value {
+    let mut obj = Map::new();
+    obj.insert("type".into(), json!("array"));
+    if !description.is_empty() {
+        obj.insert("description".into(), Value::String(description.to_string()));
+    }
+    obj.insert("items".into(), items);
+    Value::Object(obj)
+}
+
+pub fn opt_arr(items: Value, description: &str) -> Value {
+    let mut obj = Map::new();
+    obj.insert("type".into(), json!(["array", "null"]));
+    if !description.is_empty() {
+        obj.insert("description".into(), Value::String(description.to_string()));
+    }
+    obj.insert("items".into(), items);
+    Value::Object(obj)
+}
+
+#[cfg(test)]
 pub fn assert_openai_strict_parameters(parameters: &Value) {
     assert_openai_strict_schema(parameters, "$parameters");
 }
 
+#[cfg(test)]
 fn assert_openai_strict_schema(schema: &Value, path: &str) {
     let Some(object) = schema.as_object() else {
         return;

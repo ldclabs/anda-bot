@@ -7,7 +7,11 @@ use anda_brain::types::InputContext;
 use anda_core::{BoxError, Message};
 use anda_engine::{memory::Conversation, rfc3339_datetime};
 use serde_json::Value;
-use std::{ops::Range, time::Duration};
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
+use tokio_util::sync::CancellationToken;
 
 use super::{AndaBot, memory_policy::MemoryPolicy};
 use crate::brain::{
@@ -19,6 +23,10 @@ use crate::engine::{is_action_message_value, system::mark_special_user_messages}
 /// one is refused, and with it everything the window holds.
 const MAX_SOURCE_MESSAGES: usize = 16;
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+/// Upper bound on waiting for one conversation's resubmitted windows to settle
+/// before moving on to the next backlog entry.
+const FORMATION_SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
+const FORMATION_SETTLE_POLL: Duration = Duration::from_secs(1);
 
 /// The next span of a conversation Brain can take as one source.
 struct FormationWindow {
@@ -141,8 +149,19 @@ impl AndaBot {
     /// Submits again what a finished session left out of memory: a window
     /// Brain rejected holds back everything after it in its conversation, and
     /// nothing retries it once the session is gone. Conversations go one at a
-    /// time, so new ones are not queued behind a long backlog.
+    /// time (with a bounded settlement wait) so new ones are not queued behind
+    /// a long backlog and an unanswered Brain model cannot leak the task.
     pub(super) async fn resubmit_rejected_formations(&self) {
+        let cancel = CancellationToken::new();
+        self.resubmit_rejected_formations_with(FORMATION_SETTLE_TIMEOUT, &cancel)
+            .await;
+    }
+
+    pub(super) async fn resubmit_rejected_formations_with(
+        &self,
+        settle_timeout: Duration,
+        cancel: &CancellationToken,
+    ) {
         let Some(journal) = self.inner.brain.journal() else {
             return;
         };
@@ -154,8 +173,14 @@ impl AndaBot {
             }
         };
         for row in rows {
+            if cancel.is_cancelled() {
+                break;
+            }
             let id = row.bot_conversation;
-            match self.resubmit_formation(&journal, row).await {
+            match self
+                .resubmit_formation(&journal, row, settle_timeout, cancel)
+                .await
+            {
                 Ok(0) => {}
                 Ok(messages) => {
                     log::info!(conversation = id; "resubmitted {messages} message(s) to memory")
@@ -171,6 +196,8 @@ impl AndaBot {
         &self,
         journal: &Journal,
         row: FormationSubmission,
+        settle_timeout: Duration,
+        cancel: &CancellationToken,
     ) -> Result<usize, BoxError> {
         let provenance = row.provenance.ok_or("the window has no provenance")?;
         let has_live_session = self.with_live_sessions(|sessions| {
@@ -216,8 +243,21 @@ impl AndaBot {
             )
             .await;
         result?;
+        let deadline = Instant::now() + settle_timeout;
         while !journal.formations_settled(conversation._id).await? {
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            let now = Instant::now();
+            if now >= deadline {
+                log::warn!(
+                    conversation = conversation._id;
+                    "timed out after {settle_timeout:?} waiting for resubmitted formation windows to settle; continuing"
+                );
+                break;
+            }
+            let wait = (deadline - now).min(FORMATION_SETTLE_POLL);
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(wait) => {}
+            }
         }
         Ok(reached.saturating_sub(range.start))
     }
@@ -430,10 +470,15 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].bot_conversation, conversation._id);
 
-        // It then waits for Brain, whose model never answers here.
-        let resubmit =
-            tokio::time::timeout(Duration::from_secs(5), bot.resubmit_rejected_formations());
-        assert!(resubmit.await.is_err());
+        // Resubmission splits and submits the windows, then respects its bounded
+        // settlement timeout instead of looping forever when Brain never answers.
+        let cancel = CancellationToken::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            bot.resubmit_rejected_formations_with(Duration::from_millis(50), &cancel),
+        )
+        .await
+        .expect("bounded settlement timeout must finish cleanly");
         for (start, end) in [(0, 16), (16, 32), (32, 40)] {
             let row: FormationSubmission = journal.read(&key(start)).await.unwrap().unwrap();
             assert_eq!((row.window_end, row.state), (end, FormationState::Accepted));

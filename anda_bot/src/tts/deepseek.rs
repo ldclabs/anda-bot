@@ -1,14 +1,17 @@
 use anda_core::BoxError;
 use futures::{SinkExt, StreamExt};
 use icu_properties::{CodePointSetData, props::UnifiedIdeograph};
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::header::ACCEPT;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{SpeechEvent, TTS_TIMEOUT, TtsProvider, pcm_frame_bytes, stream_pcm_response};
+use super::{
+    SpeechEvent, TTS_TIMEOUT, TtsProvider, ensure_pcm_content_type, pcm_frame_bytes,
+    stream_pcm_response,
+};
 use crate::{
     config,
     util::{http_client::check_http_response, wav},
@@ -318,16 +321,7 @@ impl TtsProvider for DeepSeekTtsProvider {
 
     async fn play(&self, text: &str, audio: mpsc::Sender<Vec<u8>>) -> Result<(), BoxError> {
         let response = self.request(text, "pcm").await?;
-        let mime = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .unwrap_or_default()
-            .trim();
-        if !mime.eq_ignore_ascii_case("audio/pcm") {
-            return Err("DeepSeek TTS expected audio/pcm".into());
-        }
+        ensure_pcm_content_type(&response, "DeepSeek TTS", true)?;
         stream_pcm_response(response, 24_000, audio, "DeepSeek TTS").await
     }
 

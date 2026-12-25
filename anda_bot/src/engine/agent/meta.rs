@@ -34,6 +34,20 @@ pub(super) fn conversation_extra_without_id(meta: &RequestMeta) -> Map<String, V
     extra
 }
 
+pub(super) fn build_conversation_extra(
+    meta: &RequestMeta,
+    policy: &super::memory_policy::MemoryPolicy,
+    inherited_sources: &[String],
+) -> Value {
+    let mut extra = conversation_extra_without_id(meta);
+    policy.persist(&mut extra);
+    extra.insert(
+        "memory_source_parents".into(),
+        serde_json::json!(inherited_sources),
+    );
+    Value::Object(extra)
+}
+
 pub(super) fn scoped_external_user_name_from_meta(meta: &RequestMeta) -> String {
     let source = request_meta_extra_as::<String>(meta, keys::SOURCE).unwrap_or_default();
     let sender = meta.user.as_deref().unwrap_or_default();

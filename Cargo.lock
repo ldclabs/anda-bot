@@ -144,6 +144,7 @@ dependencies = [
  "anda_engine",
  "anda_engine_server",
  "anda_kip",
+ "anda_mib",
  "anda_object_store",
  "anydoc",
  "async-trait",
@@ -510,6 +511,29 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.24",
+]
+
+[[package]]
+name = "anda_mib"
+version = "0.17.0"
+dependencies = [
+ "anda_brain",
+ "anda_core",
+ "anda_db",
+ "anda_engine",
+ "axum",
+ "clap",
+ "futures",
+ "ic_auth_types",
+ "jiff 1.1.1",
+ "object_store",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

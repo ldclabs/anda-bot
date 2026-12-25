@@ -129,7 +129,8 @@ struct Record {
 /// restart; we never re-enqueue that intent. A live duplicate joins the result.
 pub struct Submissions {
     directory: PathBuf,
-    active: tokio::sync::Mutex<HashMap<String, watch::Receiver<SubmissionReceipt>>>,
+    active: Mutex<HashMap<String, watch::Receiver<SubmissionReceipt>>>,
+    key_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     dir_ready: AtomicBool,
     pruned: AtomicBool,
 }
@@ -159,9 +160,21 @@ impl Submissions {
         Arc::new(Self {
             directory: home.join("desktop-submissions"),
             active: Default::default(),
+            key_locks: Default::default(),
             dir_ready: AtomicBool::new(false),
             pruned: AtomicBool::new(false),
         })
+    }
+
+    fn key_mutex(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.key_locks.lock();
+        if let Some(existing) = locks.get(key).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let mutex = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key.to_string(), Arc::downgrade(&mutex));
+        mutex
     }
 
     async fn prune_expired_receipts(&self) {
@@ -208,8 +221,9 @@ impl Submissions {
         id: &str,
     ) -> Result<Option<SubmissionReceipt>, String> {
         let key = key(caller, source, id)?;
-        let active = self.active.lock().await;
-        if let Some(receiver) = active.get(&key) {
+        let key_lock = self.key_mutex(&key);
+        let _guard = key_lock.lock().await;
+        if let Some(receiver) = self.active.lock().get(&key).cloned() {
             return Ok(Some(receiver.borrow().clone()));
         }
         Ok(self.record(&key).await?.map(|mut r| {
@@ -236,13 +250,14 @@ impl Submissions {
         let mut canonical = input.clone();
         canonical.sort_all_objects();
         let digest = hash(&serde_json::to_vec(&canonical).map_err(|e| e.to_string())?);
-        let mut active = self.active.lock().await;
+        let key_lock = self.key_mutex(&key);
+        let key_guard = key_lock.lock().await;
         let mut receiver = if let Some(record) = self.record(&key).await? {
             if record.digest != digest {
                 return Err("Submission identity already used with different input".into());
             }
-            if let Some(receiver) = active.get(&key) {
-                receiver.clone()
+            if let Some(receiver) = self.active.lock().get(&key).cloned() {
+                receiver
             } else {
                 let mut receipt = record.receipt;
                 if receipt.state == SubmissionState::Accepted {
@@ -269,7 +284,7 @@ impl Submissions {
             )
             .await?;
             let (sender, receiver) = watch::channel(receipt.clone());
-            active.insert(key.clone(), receiver.clone());
+            self.active.lock().insert(key.clone(), receiver.clone());
             let this = self.clone();
             tokio::spawn(async move {
                 // Independent of the transport task: a closed socket never
@@ -291,6 +306,8 @@ impl Submissions {
                         );
                     }
                 }
+                let done_lock = this.key_mutex(&key);
+                let _done_guard = done_lock.lock().await;
                 if this
                     .save(
                         &key,
@@ -310,11 +327,11 @@ impl Submissions {
                         Some("Could not persist submission result; do not replay".into());
                 }
                 sender.send_replace(receipt);
-                this.active.lock().await.remove(&key);
+                this.active.lock().remove(&key);
             });
             receiver
         };
-        drop(active);
+        drop(key_guard);
         loop {
             let receipt = receiver.borrow_and_update().clone();
             if receipt.state != SubmissionState::Accepted {

@@ -8,8 +8,11 @@
 
 use anda_core::{AgentContext, CompletionRequest, StateFeatures, ToolProvider};
 use anda_engine::{
-    context::{AgentCtx, BaseCtx, RequestCatalog},
-    extension::fs::SearchContentTool,
+    context::{
+        AgentCtx, BaseCtx, RequestCatalog, TOOLS_CALL_NAME, TOOLS_GROUPS_NAME, TOOLS_SEARCH_NAME,
+        TOOLS_SELECT_NAME,
+    },
+    extension::output::ReadOutputTool,
 };
 use std::sync::{
     Arc,
@@ -20,11 +23,10 @@ use super::{
     AndaBot, SHELL_SESSION_NAME, memory_policy::MemoryPolicy, session::SessionRequestMeta,
 };
 use crate::{
-    brain, cron,
-    engine::{
-        ActionsTool, CreateEventTriggerTool, ListMcpEventsTool, ManageEventTriggerTool,
-        ManageMcpServerTool, McpConnectTool, McpServerTool, SkillLibrary,
-    },
+    channel,
+    engine::{ActionsTool, McpResourcesTool, multimodal},
+    transcription::TranscriptionManager,
+    tts::TtsManager,
     util::request_meta::{keys, request_meta_extra_as},
 };
 
@@ -72,36 +74,39 @@ pub(crate) fn is_hidden_model_tool(lowercase_name: &str) -> bool {
     )
 }
 
-/// Owner-only tools that always refuse external IM users or mutate owner-only
-/// configuration. Hiding them from external-user catalogs avoids wasted calls
-/// and protects owner state.
-fn is_external_user_blocked_tool(lowercase_name: &str) -> bool {
-    brain::RuntimeTool::NAMES.contains(&lowercase_name)
-        || matches!(
-            lowercase_name,
-            SkillLibrary::NAME
-                | SearchContentTool::NAME
-                | cron::CreateCronTool::NAME
-                | cron::UpdateCronJobTool::NAME
-                | cron::ManageCronJobTool::NAME
-                | cron::ListCronJobsTool::NAME
-                | cron::ListCronRunsTool::NAME
-                | ListMcpEventsTool::NAME
-                | CreateEventTriggerTool::NAME
-                | ManageEventTriggerTool::NAME
-                | McpServerTool::NAME
-                | McpConnectTool::NAME
-                | ManageMcpServerTool::NAME
-        )
+/// Explicit allowlist of model tools callable during an untrusted external IM
+/// user turn. Everything owner-scoped (shell, local files, browser, private
+/// memory/conversations/bookmarks/resources, goal mode, cron, skills, and MCP
+/// server management) is excluded by default; `send_im_message` is further
+/// locked to the original route by `approve_im_send`, and `mcp_*` tools/resources
+/// are gated per server by `allow_external_users`.
+fn is_external_user_allowed_tool(lowercase_name: &str) -> bool {
+    matches!(
+        lowercase_name,
+        TOOLS_CALL_NAME
+            | TOOLS_SEARCH_NAME
+            | TOOLS_SELECT_NAME
+            | TOOLS_GROUPS_NAME
+            | ReadOutputTool::NAME
+            | channel::SendImMessageTool::NAME
+            | multimodal::IMAGE_UNDERSTANDING_AGENT_NAME
+            | multimodal::AUDIO_UNDERSTANDING_AGENT_NAME
+            | multimodal::VIDEO_UNDERSTANDING_AGENT_NAME
+            | multimodal::OTHER_UNDERSTANDING_AGENT_NAME
+            | TtsManager::NAME
+            | TranscriptionManager::NAME
+            | McpResourcesTool::NAME
+    ) || lowercase_name.starts_with("mcp_")
 }
 
-pub(super) fn is_external_user(ctx: &BaseCtx) -> bool {
-    // Either the live request or the session it joined: an IM thread can carry
-    // both the owner and external senders.
+pub(crate) fn is_external_user(ctx: &BaseCtx) -> bool {
+    // Inside a session, `SessionRequestMeta` reflects the active batch (which
+    // taints any mixed batch containing an external message, and restores owner
+    // scope on a pure owner turn). Outside a session, fall back to `ctx.meta()`.
+    if let Some(state) = ctx.get_state::<SessionRequestMeta>() {
+        return state.is_external_user();
+    }
     request_meta_extra_as::<bool>(ctx.meta(), keys::EXTERNAL_USER).unwrap_or(false)
-        || ctx
-            .get_state::<SessionRequestMeta>()
-            .is_some_and(|state| state.is_external_user())
 }
 
 /// Single source of truth for whether `name` is visible/callable to the model
@@ -115,7 +120,7 @@ pub(crate) fn is_model_tool_visible(ctx: &BaseCtx, name: &str) -> bool {
     if !MemoryPolicy::current(ctx).allows_tool(&lowercase) {
         return false;
     }
-    if is_external_user_blocked_tool(&lowercase) && is_external_user(ctx) {
+    if is_external_user(ctx) && !is_external_user_allowed_tool(&lowercase) {
         return false;
     }
     true
@@ -143,9 +148,21 @@ impl RequestCatalog for BotToolCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::agent::memory_policy::MemoryMode;
+    use crate::{
+        brain,
+        engine::{
+            BookmarksTool, ChromeBrowserTool, ConversationsTool, GoalTool, ListMcpEventsTool,
+            ManageMcpServerTool, ResourceStore, SkillLibrary, agent::memory_policy::MemoryMode,
+        },
+    };
     use anda_core::{AgentContext, RequestMeta};
-    use anda_engine::context::RequestToolCatalog;
+    use anda_engine::{
+        context::RequestToolCatalog,
+        extension::{
+            fs::{EditFileTool, ReadFileTool, SearchContentTool, WriteFileTool},
+            shell::ShellTool,
+        },
+    };
     use serde_json::json;
 
     #[test]
@@ -214,7 +231,25 @@ mod tests {
 
         assert!(!is_model_tool_visible(&ctx.base, SkillLibrary::NAME));
         assert!(!is_model_tool_visible(&ctx.base, "brain_attention"));
+        assert!(!is_model_tool_visible(&ctx.base, brain::Client::NAME));
+        assert!(!is_model_tool_visible(&ctx.base, GoalTool::NAME));
+        assert!(!is_model_tool_visible(&ctx.base, ShellTool::NAME));
+        assert!(!is_model_tool_visible(&ctx.base, SHELL_SESSION_NAME));
+        assert!(!is_model_tool_visible(&ctx.base, ReadFileTool::NAME));
+        assert!(!is_model_tool_visible(&ctx.base, WriteFileTool::NAME));
+        assert!(!is_model_tool_visible(&ctx.base, EditFileTool::NAME));
         assert!(!is_model_tool_visible(&ctx.base, SearchContentTool::NAME));
+        assert!(!is_model_tool_visible(&ctx.base, ConversationsTool::NAME));
+        assert!(!is_model_tool_visible(&ctx.base, BookmarksTool::NAME));
+        assert!(!is_model_tool_visible(&ctx.base, ResourceStore::NAME));
+        assert!(!is_model_tool_visible(
+            &ctx.base,
+            channel::ListImChannelsTool::NAME
+        ));
+        assert!(!is_model_tool_visible(
+            &ctx.base,
+            ChromeBrowserTool::TABS_NAME
+        ));
         assert!(!is_model_tool_visible(&ctx.base, ListMcpEventsTool::NAME));
         assert!(!is_model_tool_visible(&ctx.base, ManageMcpServerTool::NAME));
         for name in [
@@ -223,13 +258,26 @@ mod tests {
             "manage_cron_job",
             "list_cron_jobs",
             "list_cron_runs",
+            "code_exec",
+            "subagents_manager",
         ] {
             assert!(!is_model_tool_visible(&ctx.base, name), "{name}");
         }
-        assert!(is_model_tool_visible(&ctx.base, brain::Client::NAME));
+        for allowed in [
+            TOOLS_SEARCH_NAME,
+            TOOLS_SELECT_NAME,
+            TOOLS_CALL_NAME,
+            channel::SendImMessageTool::NAME,
+            multimodal::IMAGE_UNDERSTANDING_AGENT_NAME,
+            McpResourcesTool::NAME,
+            "mcp_docs_search",
+        ] {
+            assert!(is_model_tool_visible(&ctx.base, allowed), "{allowed}");
+        }
 
-        // Even if SessionRequestMeta is later overwritten without EXTERNAL_USER,
-        // an external-user session ctx.meta() keeps owner-only tools hidden.
+        // In a mixed group session, a pure owner turn clears EXTERNAL_USER in
+        // `SessionRequestMeta` and restores owner tools, while standalone
+        // contexts without `SessionRequestMeta` honor `ctx.meta()`.
         let owner = anda_core::Principal::anonymous();
         let engine = anda_engine::engine::EngineBuilder::new()
             .with_management(Arc::new(anda_engine::management::BaseManagement {
@@ -242,10 +290,24 @@ mod tests {
             .build("noop".to_string())
             .await
             .unwrap();
-        let ctx_with_ext = engine.ctx_with(owner, "noop", "noop", meta).unwrap().base;
-        ctx_with_ext.set_state(SessionRequestMeta::new(RequestMeta::default()));
-        assert!(!is_model_tool_visible(&ctx_with_ext, SkillLibrary::NAME));
-        assert!(!is_model_tool_visible(&ctx_with_ext, "brain_attention"));
+        let standalone_ext = engine
+            .ctx_with(owner, "noop", "noop", meta.clone())
+            .unwrap()
+            .base;
+        assert!(!is_model_tool_visible(&standalone_ext, SkillLibrary::NAME));
+        assert!(!is_model_tool_visible(&standalone_ext, GoalTool::NAME));
+
+        let mixed_session_ctx = engine.ctx_with(owner, "noop", "noop", meta).unwrap().base;
+        let live_meta = SessionRequestMeta::new(RequestMeta::default());
+        mixed_session_ctx.set_state(live_meta);
+        assert!(is_model_tool_visible(
+            &mixed_session_ctx,
+            SkillLibrary::NAME
+        ));
+        assert!(is_model_tool_visible(
+            &mixed_session_ctx,
+            brain::Client::NAME
+        ));
     }
 
     #[tokio::test]

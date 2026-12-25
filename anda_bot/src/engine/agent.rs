@@ -49,11 +49,12 @@ mod runner_managed;
 mod session;
 mod startup;
 
+pub(crate) use catalog::is_external_user;
 pub use session::{SessionRequestMeta, SessionState, SessionSummary};
 
 use instructions::available_tool_names;
 use meta::{
-    conversation_chat_history, conversation_extra_without_id, is_terminal_conversation_status,
+    build_conversation_extra, conversation_chat_history, is_terminal_conversation_status,
     request_meta_for_conversation, scoped_external_user_name_from_meta,
     should_continue_conversation,
 };
@@ -133,22 +134,20 @@ pub enum AndaBotToolArgs {
 }
 
 fn anda_bot_tool_parameters() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "type": {
-                "type": "string",
-                "enum": ["ListSessions", "GetSession", "ListSkills"],
-                "description": "The API operation to perform. Use ListSessions to list active sessions, GetSession to inspect one session, or ListSkills to list available skills."
-            },
-            "session_id": {
-                "type": ["string", "null"],
-                "description": "The active session id to inspect. Required for GetSession."
-            }
-        },
-        "required": ["type", "session_id"],
-        "additionalProperties": false
-    })
+    use crate::util::json_schema::{enum_prop, opt_str, strict_object};
+    strict_object([
+        (
+            "type",
+            enum_prop(
+                &["ListSessions", "GetSession", "ListSkills"],
+                "The API operation to perform. Use ListSessions to list active sessions, GetSession to inspect one session, or ListSkills to list available skills.",
+            ),
+        ),
+        (
+            "session_id",
+            opt_str("The active session id to inspect. Required for GetSession."),
+        ),
+    ])
 }
 
 /// Name of `anda_engine`'s `ShellSessionTool`, which has no `NAME` constant.
@@ -416,17 +415,7 @@ impl AndaBot {
 
         let conversation_id = Arc::new(AtomicU64::new(spec.conversation_id));
         let session_id = spec.sess_id.to_string();
-        let mut memory_source =
-            brain::product::source_identity(&spec.caller, spec.conversation_id, Some(&session_id));
-        memory_source.parents.extend(
-            ctx.base
-                .get_state::<memory_policy::InheritedMemorySources>()
-                .unwrap_or_default()
-                .0,
-        );
-        memory_source.parents.sort();
-        memory_source.parents.dedup();
-        ctx.base.set_state(memory_source);
+        install_session_source_identity(&ctx.base, &spec.caller, spec.conversation_id, &session_id);
         spec.request_meta
             .set_cron_workspace(ctx.base.get_state::<cron::CronWorkspaceGrant>());
         let session = Arc::new(Session {
@@ -869,25 +858,26 @@ impl AndaBot {
             session.finish_when_idle.store(true, Ordering::SeqCst);
         }
         let conversation_id = session.conversation_id.load(Ordering::SeqCst);
-        session
-            .request_meta
-            .set(request_meta_for_conversation(ctx.meta(), conversation_id));
-        session
-            .request_meta
-            .set_cron_workspace(ctx.base.get_state::<cron::CronWorkspaceGrant>());
+        input.request_meta = Some(request_meta_for_conversation(ctx.meta(), conversation_id));
+        input.cron_workspace = ctx.base.get_state::<cron::CronWorkspaceGrant>();
         let control = matches!(
             input.command,
             PromptCommand::Stop { .. } | PromptCommand::Cancel { .. }
         );
         // A user writing in chat answers any choice card the agent is
-        // waiting on; scheduled and event-triggered prompts are not the
-        // user's answer.
+        // waiting on; scheduled, event-triggered, and external-user prompts
+        // are not the owner's answer.
         let answers_choices = matches!(
             input.command,
             PromptCommand::Plain { .. } | PromptCommand::Steer { .. }
         ) && input.cron_receipt.is_none()
             && !input.extra.contains_key(keys::CRON_JOB_ID)
-            && !input.extra.contains_key(keys::MCP_TRIGGER_ID);
+            && !input.extra.contains_key(keys::MCP_TRIGGER_ID)
+            && input
+                .extra
+                .get(keys::EXTERNAL_USER)
+                .and_then(Value::as_bool)
+                != Some(true);
         if let Some(receipt) = &mut input.cron_receipt {
             session.bind_cron_receipt(receipt);
         }
@@ -978,26 +968,27 @@ impl AndaBot {
         now_ms: u64,
     ) -> UniqueVec<String> {
         let mut tools = UniqueVec::from(base_tools());
+        let external_user = catalog::is_external_user(ctx)
+            || request_meta_extra_as::<bool>(meta, keys::EXTERNAL_USER).unwrap_or(false);
         #[cfg(feature = "code-mode")]
-        if self.inner.code_mode.is_some()
+        if !external_user
+            && self.inner.code_mode.is_some()
             && available_tools.iter().any(|s| s == super::code_mode::EXEC)
         {
             tools.push(super::code_mode::EXEC.into());
         }
-        let external_user = catalog::is_external_user(ctx)
-            || request_meta_extra_as::<bool>(meta, keys::EXTERNAL_USER).unwrap_or(false);
         if !external_user {
             for name in super::project_fs::READ_ONLY_TOOLS {
                 if available_tools.iter().any(|s| s == name) {
                     tools.push(name.to_string());
                 }
             }
-        }
-        if plan::shown_for(meta) {
-            tools.push(UpdatePlanTool::NAME.to_string());
-        }
-        if self.inner.browser_manager.is_available(*ctx.caller(), meta) {
-            tools.extend(ChromeBrowserTool::NAMES.map(String::from));
+            if plan::shown_for(meta) {
+                tools.push(UpdatePlanTool::NAME.to_string());
+            }
+            if self.inner.browser_manager.is_available(*ctx.caller(), meta) {
+                tools.extend(ChromeBrowserTool::NAMES.map(String::from));
+            }
         }
         if request_meta_extra_as::<u64>(meta, keys::MCP_TRIGGER_ID).is_some() {
             // The event's entire automatic selection must pass the same gate.
@@ -1079,6 +1070,37 @@ impl AndaBot {
             !def.name.starts_with("mcp_") || super::mcp::fits_preload_budget(&mut remaining, def)
         });
         defs
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn build_initial_completion_request(
+        &self,
+        ctx: &AgentCtx,
+        meta: &RequestMeta,
+        instructions: String,
+        prompt: String,
+        content: Vec<ContentPart>,
+        chat_history: Vec<Message>,
+        available_tools: &[String],
+        extra_tools: Vec<String>,
+        now_ms: u64,
+    ) -> CompletionRequest {
+        let tools = self.initial_tools(&ctx.base, meta, available_tools, extra_tools, now_ms);
+        let req = CompletionRequest {
+            instructions,
+            prompt,
+            content,
+            chat_history,
+            tools: Self::preload_definitions(ctx, &tools).await,
+            tool_choice_required: false,
+            ..Default::default()
+        };
+        #[cfg(feature = "code-mode")]
+        let req = match &self.inner.code_mode {
+            Some(mode) => mode.initial_interfaces(&ctx.base, req),
+            None => req,
+        };
+        req
     }
 
     /// Installs the request's [`anda_engine::context::RequestToolCatalog`],
@@ -1317,6 +1339,7 @@ impl Agent<AgentCtx> for AndaBot {
             extra: ctx.meta().extra.clone(),
             usage: Usage::default(),
             new_request: true,
+            ..Default::default()
         };
         let current_conversation_id = if starts_fresh_from_source {
             None
@@ -1443,9 +1466,13 @@ impl Agent<AgentCtx> for AndaBot {
         if starts_fresh_from_source {
             current_conversation = None;
         }
+        let external_user = catalog::is_external_user(&ctx.base);
         let prompt = match command {
             PromptCommand::Plain { prompt } | PromptCommand::Steer { prompt } => prompt,
             PromptCommand::Goal { prompt } => {
+                if external_user {
+                    return Err("External users cannot activate goal mode".into());
+                }
                 initial_goal = Some(prompt.clone());
                 session_tools.push(GoalTool::NAME.to_string());
                 prompt
@@ -1458,8 +1485,9 @@ impl Agent<AgentCtx> for AndaBot {
                 return Err("/cancel requires an active conversation".into());
             }
             PromptCommand::Skill { skill, prompt } => {
-                if let Some((callable, directive)) =
-                    skill_command_directive(&self.inner.skill_library, &skill)
+                if !external_user
+                    && let Some((callable, directive)) =
+                        skill_command_directive(&self.inner.skill_library, &skill)
                 {
                     session_tools.extend(callable);
                     content.push(system_runtime_prompt("prompt command", directive).into());
@@ -1532,6 +1560,7 @@ impl Agent<AgentCtx> for AndaBot {
             }
 
             if !force_standalone_conversation
+                && !external_user
                 && policy.may_read()
                 && let Some(message) = self
                     .history_conversations_message(caller, current_conversation.as_ref(), now_ms)
@@ -1549,12 +1578,11 @@ impl Agent<AgentCtx> for AndaBot {
                 period: now_ms / 3600 / 1000,
                 created_at: now_ms,
                 updated_at: now_ms,
-                extra: Some({
-                    let mut extra = conversation_extra_without_id(ctx.meta());
-                    policy.persist(&mut extra);
-                    extra.insert("memory_source_parents".into(), json!(inherited_sources));
-                    json!(extra)
-                }),
+                extra: Some(build_conversation_extra(
+                    ctx.meta(),
+                    &policy,
+                    &inherited_sources,
+                )),
                 ..Default::default()
             };
 
@@ -1628,27 +1656,19 @@ impl Agent<AgentCtx> for AndaBot {
         // Attachments reach the model as references, so load the tools that
         // can inspect them instead of making the model discover them first.
         session_tools.extend(multimodal::media_agent_names_for(&resources));
-        let tools = self.initial_tools(
-            &ctx.base,
-            ctx.meta(),
-            &available_tools,
-            session_tools,
-            now_ms,
-        );
-        let req = CompletionRequest {
-            instructions,
-            prompt,
-            content,
-            chat_history,
-            tools: Self::preload_definitions(&ctx, &tools).await,
-            tool_choice_required: false,
-            ..Default::default()
-        };
-        #[cfg(feature = "code-mode")]
-        let req = match &self.inner.code_mode {
-            Some(mode) => mode.initial_interfaces(&ctx.base, req),
-            None => req,
-        };
+        let req = self
+            .build_initial_completion_request(
+                &ctx,
+                ctx.meta(),
+                instructions,
+                prompt,
+                content,
+                chat_history,
+                &available_tools,
+                session_tools,
+                now_ms,
+            )
+            .await;
 
         self.spawn_session_runner(
             ctx,
@@ -1667,6 +1687,24 @@ impl Agent<AgentCtx> for AndaBot {
             ..Default::default()
         })
     }
+}
+
+pub(super) fn install_session_source_identity(
+    ctx: &BaseCtx,
+    caller: &str,
+    conversation_id: u64,
+    session_id: &str,
+) -> anda_brain::product::SourceIdentity {
+    let mut source = brain::product::source_identity(caller, conversation_id, Some(session_id));
+    source.parents.extend(
+        ctx.get_state::<memory_policy::InheritedMemorySources>()
+            .unwrap_or_default()
+            .0,
+    );
+    source.parents.sort();
+    source.parents.dedup();
+    ctx.set_state(source.clone());
+    source
 }
 
 /// The memory mode a request asks for. The persisted policy is host-owned and

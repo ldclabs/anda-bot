@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use base64::{Engine, display::Base64Display, engine::general_purpose::STANDARD};
 use reqwest::multipart::Part;
 use serde::{Deserialize, Serialize, Serializer};
+#[cfg(test)]
 use serde_json::json;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -426,6 +427,16 @@ impl TranscriptionManager {
                 .find(is_audio_resource)
                 .ok_or_else(|| "no audio provided: pass resource_id or audio_base64".into());
         };
+        if crate::engine::is_external_user(ctx)
+            && !ctx
+                .get_state::<crate::engine::SessionArtifacts>()
+                .is_some_and(|session| session.allows_resource_id(id))
+        {
+            return Err(
+                "external users may only transcribe attachments from the current conversation"
+                    .into(),
+            );
+        }
         let store = self
             .resource_store
             .as_ref()
@@ -476,32 +487,34 @@ impl Tool<BaseCtx> for TranscriptionManager {
     }
 
     fn definition(&self) -> FunctionDefinition {
+        use crate::util::json_schema::{opt_int, opt_str, strict_object};
         FunctionDefinition {
             name: self.name(),
             description: self.description(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "provider": {
-                        "type": ["string", "null"],
-                        "description": "Optional transcription provider name. Omit to use the configured default provider."
-                    },
-                    "resource_id": {
-                        "type": ["integer", "null"],
-                        "description": "Resource _id of the audio attachment to transcribe."
-                    },
-                    "file_name": {
-                        "type": ["string", "null"],
-                        "description": "Audio file name with extension, used for format detection. Required with audio_base64; omit for attachments."
-                    },
-                    "audio_base64": {
-                        "type": ["string", "null"],
-                        "description": "Base64-encoded audio sent directly by a client. Omit when passing resource_id."
-                    }
-                },
-                "required": ["provider", "resource_id", "file_name", "audio_base64"],
-                "additionalProperties": false
-            }),
+            parameters: strict_object([
+                (
+                    "provider",
+                    opt_str(
+                        "Optional transcription provider name. Omit to use the configured default provider.",
+                    ),
+                ),
+                (
+                    "resource_id",
+                    opt_int("Resource _id of the audio attachment to transcribe."),
+                ),
+                (
+                    "file_name",
+                    opt_str(
+                        "Audio file name with extension, used for format detection. Required with audio_base64; omit for attachments.",
+                    ),
+                ),
+                (
+                    "audio_base64",
+                    opt_str(
+                        "Base64-encoded audio sent directly by a client. Omit when passing resource_id.",
+                    ),
+                ),
+            ]),
             strict: Some(true),
         }
     }

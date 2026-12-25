@@ -198,45 +198,40 @@ impl Tool<BaseCtx> for UpdatePlanTool {
 }
 
 fn update_plan_parameters() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "items": {
-                "type": ["array", "null"],
-                "description": "The whole plan in order, replacing the current one. Null keeps it.",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "content": {
-                            "type": "string",
-                            "description": "A short imperative step, about 7 words."
-                        },
-                        "status": {
-                            "type": "string",
-                            "enum": ["pending", "in_progress", "completed"]
-                        }
-                    },
-                    "required": ["content", "status"],
-                    "additionalProperties": false
-                }
-            },
-            "advance": {
-                "type": ["boolean", "null"],
-                "description": "True completes the step in progress and starts the next pending one."
-            },
-            "done": {
-                "type": ["array", "null"],
-                "description": "1-based steps to mark completed.",
-                "items": { "type": "integer" }
-            },
-            "start": {
-                "type": ["integer", "null"],
-                "description": "1-based step to start; any other step in progress goes back to pending."
-            }
-        },
-        "required": ["items", "advance", "done", "start"],
-        "additionalProperties": false
-    })
+    use crate::util::json_schema::{
+        enum_prop, int_prop, opt_arr, opt_bool, opt_int, str_prop, strict_object,
+    };
+    let step_item = strict_object([
+        (
+            "content",
+            str_prop("A short imperative step, about 7 words."),
+        ),
+        (
+            "status",
+            enum_prop(&["pending", "in_progress", "completed"], ""),
+        ),
+    ]);
+    strict_object([
+        (
+            "items",
+            opt_arr(
+                step_item,
+                "The whole plan in order, replacing the current one. Null keeps it.",
+            ),
+        ),
+        (
+            "advance",
+            opt_bool("True completes the step in progress and starts the next pending one."),
+        ),
+        (
+            "done",
+            opt_arr(int_prop(""), "1-based steps to mark completed."),
+        ),
+        (
+            "start",
+            opt_int("1-based step to start; any other step in progress goes back to pending."),
+        ),
+    ])
 }
 
 /// Applies `args` in order: `items`, `done`, `advance`, `start`.

@@ -23,10 +23,12 @@ use crate::engine::{
 };
 use crate::util::request_meta::keys;
 
-// The daemon's `state/changed` push only covers source bindings and
-// submissions, not message progress or approval cards inside a live
-// conversation, so polling keeps this pace even while the push is connected.
-const POLL_INTERVAL: Duration = Duration::from_millis(2000);
+// While WebSocket `state/changed` push is connected, every persisted message
+// step, plan update, approval card, and status transition triggers an immediate
+// delta fetch, so periodic polling is only a relaxed safety net. When WS is
+// disconnected, fall back to a 2s poll interval.
+const DISCONNECTED_POLL_INTERVAL: Duration = Duration::from_millis(2000);
+const CONNECTED_POLL_INTERVAL: Duration = Duration::from_secs(20);
 const PING_INTERVAL: Duration = Duration::from_secs(60);
 // Poll requests run in a background task. Timeouts also bound each outstanding
 // request so a stalled daemon does not prevent subsequent refreshes.
@@ -257,6 +259,7 @@ pub struct ChatSession {
     poll_requested: bool,
     revision: u64,
     state_invalidation: Option<CancellationToken>,
+    ws_connected: Arc<AtomicBool>,
     state_changed: Arc<AtomicBool>,
     state_notify: Arc<Notify>,
 }
@@ -290,6 +293,7 @@ impl ChatSession {
             poll_requested: false,
             revision: 0,
             state_invalidation: None,
+            ws_connected: Arc::new(AtomicBool::new(false)),
             state_changed: Arc::new(AtomicBool::new(false)),
             state_notify: Arc::new(Notify::new()),
         }
@@ -310,6 +314,7 @@ impl ChatSession {
         self.state_invalidation = Some(cancel.clone());
         let url = self.client.ws_url("/ws/engine/default");
         let token = self.client.auth_token().to_string();
+        let ws_connected = self.ws_connected.clone();
         let state_changed = self.state_changed.clone();
         let notify = self.state_notify.clone();
         tokio::spawn(async move {
@@ -335,6 +340,9 @@ impl ChatSession {
                 };
                 if let Ok((mut stream, _)) = connected {
                     backoff = Duration::from_secs(2);
+                    ws_connected.store(true, Ordering::Release);
+                    state_changed.store(true, Ordering::Release);
+                    notify.notify_one();
                     loop {
                         let next = tokio::select! {
                             _ = cancel.cancelled() => None,
@@ -351,6 +359,7 @@ impl ChatSession {
                             _ => break,
                         }
                     }
+                    ws_connected.store(false, Ordering::Release);
                 }
                 tokio::select! {
                     _ = cancel.cancelled() => break,
@@ -463,6 +472,7 @@ impl ChatSession {
         input.meta = Some(self.request_meta(conv_id));
 
         let client = self.client.clone();
+        let notify = self.state_notify.clone();
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
             let _ = tx.send(
@@ -471,6 +481,7 @@ impl ChatSession {
                     .await
                     .map_err(|err| err.to_string()),
             );
+            notify.notify_one();
         });
 
         self.sending = true;
@@ -595,7 +606,12 @@ impl ChatSession {
         if self.pending_poll.is_some() {
             return;
         }
-        let due = self.poll_requested || self.last_poll.elapsed() >= POLL_INTERVAL;
+        let poll_interval = if self.ws_connected.load(Ordering::Acquire) {
+            CONNECTED_POLL_INTERVAL
+        } else {
+            DISCONNECTED_POLL_INTERVAL
+        };
+        let due = self.poll_requested || self.last_poll.elapsed() >= poll_interval;
         let stored = self.conversation.as_ref();
         let fetch = self
             .conv_id
@@ -622,6 +638,7 @@ impl ChatSession {
             self.last_ping = Instant::now();
         }
         let client = self.client.clone();
+        let notify = self.state_notify.clone();
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
             // A slow keepalive must not delay fetching an approval card.
@@ -643,6 +660,7 @@ impl ChatSession {
                     None => Vec::new(),
                 };
                 let _ = tx.send(fetched);
+                notify.notify_one();
             };
             tokio::join!(keepalive, fetches);
         });

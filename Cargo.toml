@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["anda_bot"]
+members = ["anda_bot", "anda_mib"]
 
 [workspace.package]
 description = "🐼 Born of panda. Awakened as Anda. A copilot for your computer, powered by the ANDA Brain."
@@ -34,6 +34,7 @@ anda_db_utils = { version = "0.14" }
 anda_brain = { version = "0.15", features = ["autonomous"] }
 anda_kip = "0.16"
 anda_cognitive_nexus = "0.17"
+anda_mib = { path = "anda_mib" }
 anydoc = "0.2"
 base64 = "0.23"
 cpal = { version = "0.18" }
@@ -109,7 +110,7 @@ pymath = { version = "=0.2.0", default-features = false, features = [
 # pymath accepts any 0.x version, so `cargo update` gives it a newer copy and
 # `math.rs` stops compiling. Return it to RustPython's version afterwards:
 # cargo update -p malachite-bigint@<newer version> --precise 0.12.0
-malachite-bigint = "0.12.0"
+malachite-bigint = "=0.12.0"
 num-traits = "0.2"
 # Pulled in only to install a process-level CryptoProvider at startup. `aws_lc_rs`
 # is the sole crypto backend in the tree (reqwest's rustls and cose2's
@@ -195,19 +196,19 @@ panic = "unwind"
 # Keep size optimization for cold crates, but optimize CPU-hot runtime, DB,
 # search, serialization, and Python VM paths for speed.
 [profile.release.package.anda_bot]
-opt-level = 2
+opt-level = 3
 [profile.release.package.anda_db]
-opt-level = 2
+opt-level = 3
 [profile.release.package.anda_db_tfs]
-opt-level = 2
+opt-level = 3
 [profile.release.package.anda_cognitive_nexus]
-opt-level = 2
+opt-level = 3
 [profile.release.package.rustpython-vm]
-opt-level = 2
+opt-level = 3
 [profile.release.package.serde_json]
-opt-level = 2
+opt-level = 3
 [profile.release.package.wasmi]
-opt-level = 2
+opt-level = 3
 
 # Keep the existing profile name available for packaging scripts.
 [profile.code-mode-release]

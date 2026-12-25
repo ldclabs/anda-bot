@@ -50,7 +50,44 @@ pub enum EvaluationCommand {
 pub async fn run(command: &EvaluationCommand) -> Result<(), BoxError> {
     #[cfg(feature = "mib")]
     {
-        Box::pin(crate::mib::evaluator::run(command)).await
+        let converted = match command {
+            EvaluationCommand::Plan {
+                model_config,
+                api_key_env,
+                track,
+                repeats,
+                operation_seconds,
+                evaluation_seconds,
+                cases,
+                recall_context_tokens,
+                output,
+            } => anda_mib::evaluator::EvaluationCommand::Plan {
+                model_config: model_config.clone(),
+                api_key_env: api_key_env.clone(),
+                track: match track {
+                    EvaluationTrack::Memory => anda_mib::evaluator::EvaluationTrack::Memory,
+                    EvaluationTrack::Agent => anda_mib::evaluator::EvaluationTrack::Agent,
+                },
+                repeats: *repeats,
+                operation_seconds: *operation_seconds,
+                evaluation_seconds: *evaluation_seconds,
+                cases: cases.clone(),
+                recall_context_tokens: *recall_context_tokens,
+                output: output.clone(),
+            },
+            EvaluationCommand::Run { plan, output } => {
+                anda_mib::evaluator::EvaluationCommand::Run {
+                    plan: plan.clone(),
+                    output: output.clone(),
+                }
+            }
+            EvaluationCommand::Report { directory } => {
+                anda_mib::evaluator::EvaluationCommand::Report {
+                    directory: directory.clone(),
+                }
+            }
+        };
+        Box::pin(anda_mib::evaluator::run(&converted, crate::mib_host_deps())).await
     }
     #[cfg(not(feature = "mib"))]
     {

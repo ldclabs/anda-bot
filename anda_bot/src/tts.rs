@@ -5,7 +5,6 @@ use anda_core::{
 use anda_engine::context::BaseCtx;
 use ic_auth_types::Xid;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -55,6 +54,31 @@ pub enum SpeechEvent {
 pub(crate) fn pcm_frame_bytes(rate: u32, first: bool) -> usize {
     let ms = if first { 60 } else { 120 };
     (((rate as usize) * 2 * ms) / 1000).max(2) & !1
+}
+
+/// Validates the response `Content-Type` before streaming raw PCM frames so a
+/// JSON/text error payload from an upstream proxy is never played as noise.
+pub(crate) fn ensure_pcm_content_type(
+    response: &reqwest::Response,
+    service: &str,
+    require_audio_pcm: bool,
+) -> Result<(), BoxError> {
+    let mime = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if require_audio_pcm {
+        if mime != "audio/pcm" {
+            return Err(format!("{service} expected audio/pcm").into());
+        }
+    } else if mime.starts_with("text/") || mime == "application/json" {
+        return Err(format!("{service} returned unexpected content-type '{mime}'").into());
+    }
+    Ok(())
 }
 
 /// Reblock a streaming HTTP PCM response (mono 16-bit LE) into aligned frames
@@ -625,28 +649,25 @@ impl Tool<BaseCtx> for TtsManager {
     }
 
     fn definition(&self) -> FunctionDefinition {
+        use crate::util::json_schema::{opt_str, str_prop, strict_object};
         FunctionDefinition {
             name: self.name(),
             description: self.description(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "text": {
-                        "type": "string",
-                        "description": "Text to synthesize into speech."
-                    },
-                    "provider": {
-                        "type": ["string", "null"],
-                        "description": "Optional TTS provider name. Omit to use the configured default provider."
-                    },
-                    "artifact_name": {
-                        "type": ["string", "null"],
-                        "description": "Optional output artifact file name. Its extension is replaced with the actual audio format."
-                    }
-                },
-                "required": ["text", "provider", "artifact_name"],
-                "additionalProperties": false
-            }),
+            parameters: strict_object([
+                ("text", str_prop("Text to synthesize into speech.")),
+                (
+                    "provider",
+                    opt_str(
+                        "Optional TTS provider name. Omit to use the configured default provider.",
+                    ),
+                ),
+                (
+                    "artifact_name",
+                    opt_str(
+                        "Optional output artifact file name. Its extension is replaced with the actual audio format.",
+                    ),
+                ),
+            ]),
             strict: Some(true),
         }
     }

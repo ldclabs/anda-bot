@@ -80,6 +80,13 @@ impl AndaBot {
         // keep showing the previous session's plan.
         plan::record(&ctx.base, &mut conversation);
         let assistant = self.clone();
+        if let Some(artifacts) = ctx
+            .base
+            .get_state::<crate::engine::resources::SessionArtifacts>()
+        {
+            artifacts.allow_resources(&conversation.resources);
+            artifacts.allow_resources(&conversation.artifacts);
+        }
         tokio::spawn(async move {
             let mut cron_receipts = crate::cron::AgentReceipts::default();
             cron_receipts.push(cron_receipt);
@@ -121,6 +128,12 @@ impl AndaBot {
                     return;
                 }
             };
+            if let Some(artifacts) = ctx
+                .base
+                .get_state::<crate::engine::resources::SessionArtifacts>()
+            {
+                artifacts.allow_resources(&resources);
+            }
             req.content
                 .extend(multimodal::attachment_content(resources, inline));
             if req.effort.is_none()
@@ -647,22 +660,17 @@ impl SessionRunner {
             created_at: now_ms,
             updated_at: now_ms,
             extra: Some({
-                let mut extra = self.session.request_meta.get().extra;
-                extra.remove(keys::CONVERSATION);
-                extra.remove(keys::VOICE_REPLY);
-                extra.remove(keys::VOICE_STREAM);
-                self.session.memory_policy.persist(&mut extra);
-                extra.insert(
-                    "memory_source_parents".into(),
-                    json!(
-                        self.ctx
-                            .base
-                            .get_state::<super::memory_policy::InheritedMemorySources>()
-                            .unwrap_or_default()
-                            .0
-                    ),
-                );
-                json!(extra)
+                let parents = self
+                    .ctx
+                    .base
+                    .get_state::<super::memory_policy::InheritedMemorySources>()
+                    .unwrap_or_default()
+                    .0;
+                super::meta::build_conversation_extra(
+                    &self.session.request_meta.get(),
+                    &self.session.memory_policy,
+                    &parents,
+                )
             }),
             ..Default::default()
         };
@@ -754,21 +762,12 @@ impl SessionRunner {
         }
         self.session.request_meta.set_conversation(child_id);
         let session_id = self.session.id.to_string();
-        let mut source = crate::brain::product::source_identity(
+        let source = super::install_session_source_identity(
+            &self.ctx.base,
             &self.session.caller,
             child_id,
-            Some(&session_id),
+            &session_id,
         );
-        source.parents.extend(
-            self.ctx
-                .base
-                .get_state::<super::memory_policy::InheritedMemorySources>()
-                .unwrap_or_default()
-                .0,
-        );
-        source.parents.sort();
-        source.parents.dedup();
-        self.ctx.base.set_state(source.clone());
         runner.ctx().base.set_state(source);
         // runner 的 chat_history 作为模型对话历史的唯一真相源，UI 专用的 $action 卡片只保存在 conversation.messages 中。
         self.runner = runner;
@@ -829,6 +828,16 @@ impl SessionRunner {
 
         let meta = self.session.request_meta.get();
         use crate::util::request_meta::request_meta_extra_as;
+        let turn_external = request_meta_extra_as(&meta, keys::EXTERNAL_USER).unwrap_or(false);
+        let counterparty = if turn_external {
+            Some(super::meta::scoped_external_user_name_from_meta(&meta))
+        } else {
+            Some(self.session.caller.clone())
+        };
+        let mut formation_context = self.session.formation_context.clone();
+        if let Some(ctx_ref) = formation_context.as_mut() {
+            ctx_ref.counterparty = counterparty.clone();
+        }
         let provenance = crate::brain::FormationProvenance {
             policy_revision: Some(self.session.memory_policy.revision.clone()),
             version: 1,
@@ -841,12 +850,8 @@ impl SessionRunner {
             source: self.session.source_key.clone(),
             reply_target: request_meta_extra_as(&meta, keys::REPLY_TARGET),
             thread: request_meta_extra_as(&meta, keys::THREAD),
-            external_user: request_meta_extra_as(&meta, keys::EXTERNAL_USER).unwrap_or(false),
-            counterparty: self
-                .session
-                .formation_context
-                .as_ref()
-                .and_then(|c| c.counterparty.clone()),
+            external_user: turn_external,
+            counterparty,
             source_messages: Vec::new(),
             input_digest: None,
         };
@@ -857,7 +862,7 @@ impl SessionRunner {
                 start..saved,
                 now_ms,
                 &provenance,
-                &self.session.formation_context,
+                &formation_context,
             )
             .await;
         self.session
@@ -945,6 +950,102 @@ impl SessionRunner {
                     PromptCommand::Ping | PromptCommand::Invalid { .. }
                 )
         });
+        // Apply per-batch request metadata at the turn boundary rather than on
+        // enqueue so concurrent arrivals never clobber an in-flight turn. If
+        // any caller input in this batch is from an external IM sender, taint
+        // the entire batch as `external_user = true`; a pure owner batch
+        // restores owner scope and preloads base owner tools if needed.
+        let was_external = self.session.request_meta.is_external_user();
+        let batch_has_external = inputs.iter().any(|input| {
+            input.new_request
+                && (input
+                    .extra
+                    .get(keys::EXTERNAL_USER)
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                    || input
+                        .request_meta
+                        .as_ref()
+                        .and_then(|m| {
+                            crate::util::request_meta::request_meta_extra_as::<bool>(
+                                m,
+                                keys::EXTERNAL_USER,
+                            )
+                        })
+                        .unwrap_or(false))
+        });
+        if let Some((latest_meta, latest_grant)) = inputs
+            .iter()
+            .rev()
+            .filter(|input| {
+                input.new_request
+                    && !matches!(
+                        input.command,
+                        PromptCommand::Ping | PromptCommand::Invalid { .. }
+                    )
+            })
+            .find_map(|input| {
+                input
+                    .request_meta
+                    .as_ref()
+                    .map(|meta| (meta.clone(), input.cron_workspace.clone()))
+            })
+        {
+            let mut effective_meta =
+                super::meta::request_meta_for_conversation(&latest_meta, self.conversation._id);
+            if batch_has_external {
+                effective_meta.extra.insert(
+                    keys::EXTERNAL_USER.to_string(),
+                    serde_json::Value::Bool(true),
+                );
+                effective_meta.extra.remove(keys::APPROVAL_MODE);
+                if let Some(ext_input) = inputs.iter().rev().find(|input| {
+                    input
+                        .extra
+                        .get(keys::EXTERNAL_USER)
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                        || input
+                            .request_meta
+                            .as_ref()
+                            .and_then(|m| {
+                                crate::util::request_meta::request_meta_extra_as::<bool>(
+                                    m,
+                                    keys::EXTERNAL_USER,
+                                )
+                            })
+                            .unwrap_or(false)
+                }) {
+                    if let Some(ext_meta) = &ext_input.request_meta
+                        && ext_meta.user.is_some()
+                    {
+                        effective_meta.user = ext_meta.user.clone();
+                    }
+                    for key in [keys::SOURCE, keys::REPLY_TARGET, keys::THREAD] {
+                        if let Some(val) = ext_input.extra.get(key) {
+                            effective_meta.extra.insert(key.to_string(), val.clone());
+                        }
+                    }
+                }
+                self.session.request_meta.set_cron_workspace(None);
+            } else {
+                effective_meta.extra.remove(keys::EXTERNAL_USER);
+                self.session.request_meta.set_cron_workspace(latest_grant);
+            }
+            self.session.request_meta.set(effective_meta.clone());
+            if was_external && !batch_has_external {
+                let available = super::instructions::available_tool_names(&self.ctx).await;
+                let owner_tools = self.assistant.initial_tools(
+                    &self.ctx.base,
+                    &effective_meta,
+                    &available,
+                    Vec::new(),
+                    unix_ms(),
+                );
+                self.runner
+                    .add_tools(AndaBot::preload_definitions(&self.ctx, &owner_tools).await);
+            }
+        }
         // Only new user work resets the plan check; a keepalive does not
         // authorize another check of the same unfinished plan.
         if new_request {
@@ -1008,6 +1109,7 @@ impl SessionRunner {
                 mut extra,
                 usage,
                 new_request,
+                ..
             } = input;
             self.cron_receipts.push(cron_receipt);
             // A keepalive is not a new turn: it must not end the reply being spoken.
@@ -1055,7 +1157,15 @@ impl SessionRunner {
             let Some(prepared) = prepared else {
                 return Ok(true);
             };
-            let mut content = multimodal::attachment_content(prepared?, inline);
+            let prepared = prepared?;
+            if let Some(artifacts) = self
+                .ctx
+                .base
+                .get_state::<crate::engine::resources::SessionArtifacts>()
+            {
+                artifacts.allow_resources(&prepared);
+            }
+            let mut content = multimodal::attachment_content(prepared, inline);
             if !media_agents.is_empty() {
                 // Offer the tools that inspect these attachments, keeping what
                 // the model already discovered in this session.
@@ -1111,11 +1221,14 @@ impl SessionRunner {
                 PromptCommand::Goal { prompt } => {
                     prepend_prompt_content(&mut content, prompt.clone());
                     follow_up_batch.append(&mut content);
-                    goal::set_goal(&mut self.session.goal.write(), prompt);
+                    if !super::catalog::is_external_user(&self.ctx.base) {
+                        goal::set_goal(&mut self.session.goal.write(), prompt);
+                    }
                 }
                 PromptCommand::Skill { skill, prompt } => {
-                    if let Some((callable, directive)) =
-                        skill_command_directive(&self.assistant.inner.skill_library, &skill)
+                    if !super::catalog::is_external_user(&self.ctx.base)
+                        && let Some((callable, directive)) =
+                            skill_command_directive(&self.assistant.inner.skill_library, &skill)
                     {
                         // Load the skill's callable as a new session does.
                         if let Some(callable) = callable {
@@ -1556,9 +1669,11 @@ impl SessionRunner {
                     .filter(|message| !is_action_message_value(message))
                     .count();
                 if self.runner.chat_history().len() > persisted_non_action {
-                    let mut history = self.runner.chat_history().clone();
-                    mark_special_user_messages(&mut history);
-                    self.sync_conversation_messages_from_chat_history(history);
+                    let mut tail = self.runner.chat_history()[persisted_non_action..].to_vec();
+                    mark_special_user_messages(&mut tail);
+                    self.conversation
+                        .messages
+                        .extend(tail.into_iter().map(|message| json!(message)));
                 }
                 self.conversation.failed_reason = Some(failed_reason.clone());
                 self.conversation.status = ConversationStatus::Failed;
@@ -2173,12 +2288,9 @@ mod tests {
 
     fn input(command: PromptCommand) -> ConversationInput {
         ConversationInput {
-            cron_receipt: None,
             command,
-            resources: vec![],
-            extra: serde_json::Map::new(),
-            usage: Usage::default(),
             new_request: true,
+            ..Default::default()
         }
     }
 

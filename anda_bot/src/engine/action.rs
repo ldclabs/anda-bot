@@ -105,7 +105,10 @@ pub(crate) fn live_request_meta(ctx: &BaseCtx) -> RequestMeta {
 /// `None`. A run on MCP events never is, not even under a goal: the run (or
 /// the event data it reads) could start one itself.
 fn elevated_run_reason(ctx: &BaseCtx, meta: &RequestMeta) -> Option<&'static str> {
-    if meta.get_extra_as::<u64>(keys::MCP_TRIGGER_ID).is_some() {
+    if meta.get_extra_as::<u64>(keys::MCP_TRIGGER_ID).is_some()
+        || meta.get_extra_as::<bool>(keys::EXTERNAL_USER) == Some(true)
+        || super::agent::is_external_user(ctx)
+    {
         return None;
     }
     if meta.get_extra_as::<u64>(keys::CRON_JOB_ID).is_some() {
@@ -137,6 +140,16 @@ fn choice_unanswerable_reason(ctx: &BaseCtx, meta: &RequestMeta) -> Option<&'sta
             .is_some()
             .then_some("IM channel")
     })
+}
+
+/// Returns why nobody can answer an interactive approval card here (external
+/// sender, unattended run, or IM channel without action cards).
+fn unanswerable_approval_reason(ctx: &BaseCtx, meta: &RequestMeta) -> Option<&'static str> {
+    if super::is_external_user(ctx) {
+        Some("request from an external user")
+    } else {
+        choice_unanswerable_reason(ctx, meta)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -420,7 +433,7 @@ impl ActionSession {
                 self.shell_ledger.record_answer(seq, answer);
             }
         };
-        if let Some(reason) = unattended_run_reason(ctx, &meta) {
+        if let Some(reason) = unanswerable_approval_reason(ctx, &meta) {
             record_answer(UserAnswer::NoResponse);
             return Err(format!(
                 "this shell command needs the user's approval ({approval_reason}), which nobody \
@@ -1120,108 +1133,93 @@ impl Tool<BaseCtx> for AskUserChoiceTool {
 }
 
 fn actions_tool_parameters() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "type": {
-                "type": "string",
-                "enum": ["RespondAction"],
-                "description": "Action API operation."
-            },
-            "action_id": {
-                "type": "string",
-                "description": "The pending action id from the action card payload."
-            },
-            "approve": {
-                "type": ["boolean", "null"],
-                "description": "For shell approvals, true approves and false denies. Null for choice cards."
-            },
-            "choice_id": {
-                "type": ["string", "null"],
-                "description": "For choice cards, the selected choice id. Null for shell approvals."
-            },
-            "choice_text": {
-                "type": ["string", "null"],
-                "description": "For choice cards with an input field, the user-entered text. Null otherwise."
-            },
-            "remember": {
-                "type": ["boolean", "null"],
-                "description": "With approve true on an approval card that has a remember_label: true also stops asking for this from now on. Null otherwise."
-            }
-        },
-        "required": ["type", "action_id", "approve", "choice_id", "choice_text", "remember"],
-        "additionalProperties": false
-    })
+    use crate::util::json_schema::{enum_prop, opt_bool, opt_str, str_prop, strict_object};
+    strict_object([
+        (
+            "type",
+            enum_prop(&["RespondAction"], "Action API operation."),
+        ),
+        (
+            "action_id",
+            str_prop("The pending action id from the action card payload."),
+        ),
+        (
+            "approve",
+            opt_bool("For shell approvals, true approves and false denies. Null for choice cards."),
+        ),
+        (
+            "choice_id",
+            opt_str("For choice cards, the selected choice id. Null for shell approvals."),
+        ),
+        (
+            "choice_text",
+            opt_str("For choice cards with an input field, the user-entered text. Null otherwise."),
+        ),
+        (
+            "remember",
+            opt_bool(
+                "With approve true on an approval card that has a remember_label: true also stops asking for this from now on. Null otherwise.",
+            ),
+        ),
+    ])
 }
 
 fn user_choice_tool_parameters() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "title": {
-                "type": "string",
-                "description": "Short card title shown to the user."
-            },
-            "message": {
-                "type": ["string", "null"],
-                "description": "Optional short explanation shown above the choices."
-            },
-            "choices": {
-                "type": "array",
-                "description": "Provide 1 to 6 choices.",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "id": {
-                            "type": "string",
-                            "description": "Stable choice id."
-                        },
-                        "label": {
-                            "type": "string",
-                            "description": "Button label shown to the user."
-                        },
-                        "value": {
-                            "type": ["string", "null"],
-                            "description": "Optional value returned to the model. Defaults to label."
-                        },
-                        "description": {
-                            "type": ["string", "null"],
-                            "description": "Optional short helper text shown under the label."
-                        },
-                        "input": {
-                            "type": ["object", "null"],
-                            "description": "Input configuration when selecting this option should ask the user to type extra content. Use null for a plain button option.",
-                            "properties": {
-                                "placeholder": {
-                                    "type": ["string", "null"],
-                                    "description": "Optional placeholder shown in the text field."
-                                },
-                                "required": {
-                                    "type": "boolean",
-                                    "description": "Whether the user must type non-empty text before selecting this option."
-                                },
-                                "multiline": {
-                                    "type": "boolean",
-                                    "description": "Whether to show a multiline text area instead of a single-line input."
-                                }
-                            },
-                            "required": ["placeholder", "required", "multiline"],
-                            "additionalProperties": false
-                        }
-                    },
-                    "required": ["id", "label", "value", "description", "input"],
-                    "additionalProperties": false
-                },
-                "description": "The choices to show. Keep this list small and concrete. Set `input` when an option needs the user to fill in details before submitting."
-            },
-            "default_choice_id": {
-                "type": ["string", "null"],
-                "description": "Id of the choice you recommend. It is selected automatically when the user does not answer within a few minutes or cannot be asked (scheduled or unattended runs, IM chats). It cannot be a choice whose input is required. Use null only when continuing without the user's own decision would be unsafe or meaningless; the question then blocks until it expires."
-            }
-        },
-        "required": ["title", "message", "choices", "default_choice_id"],
-        "additionalProperties": false
-    })
+    use crate::util::json_schema::{
+        arr_prop, bool_prop, nullable_strict_object, opt_str, str_prop, strict_object,
+    };
+    let input_schema = nullable_strict_object(
+        "Input configuration when selecting this option should ask the user to type extra content. Use null for a plain button option.",
+        [
+            (
+                "placeholder",
+                opt_str("Optional placeholder shown in the text field."),
+            ),
+            (
+                "required",
+                bool_prop(
+                    "Whether the user must type non-empty text before selecting this option.",
+                ),
+            ),
+            (
+                "multiline",
+                bool_prop("Whether to show a multiline text area instead of a single-line input."),
+            ),
+        ],
+    );
+    let choice_item = strict_object([
+        ("id", str_prop("Stable choice id.")),
+        ("label", str_prop("Button label shown to the user.")),
+        (
+            "value",
+            opt_str("Optional value returned to the model. Defaults to label."),
+        ),
+        (
+            "description",
+            opt_str("Optional short helper text shown under the label."),
+        ),
+        ("input", input_schema),
+    ]);
+    strict_object([
+        ("title", str_prop("Short card title shown to the user.")),
+        (
+            "message",
+            opt_str("Optional short explanation shown above the choices."),
+        ),
+        (
+            "choices",
+            arr_prop(
+                choice_item,
+                "The choices to show. Keep this list small and concrete. Set `input` when an option needs the user to fill in details before submitting.",
+            ),
+        ),
+        (
+            "default_choice_id",
+            opt_str(
+                "Id of the choice you recommend. It is selected automatically when the user does not answer within a few minutes or cannot be asked (scheduled or unattended runs, IM chats). It cannot be a choice whose input is required. Use null only when continuing without the user's own decision would be unsafe or meaningless; the question then blocks until it expires.",
+            ),
+        ),
+    ])
 }
 
 fn next_action_id() -> String {
@@ -1264,7 +1262,7 @@ pub(crate) async fn require_mcp_approval(
         if mode == ApprovalMode::FullAccess {
             return Ok(());
         }
-        if let Some(reason) = unattended_run_reason(ctx, &meta) {
+        if let Some(reason) = unanswerable_approval_reason(ctx, &meta) {
             return Err(format!(
                 "{tool_name} needs the user's approval, which nobody can give in this {reason}"
             )
@@ -1333,20 +1331,12 @@ pub(crate) struct ApprovalScope {
 pub(crate) fn approval_scope(ctx: &BaseCtx) -> ApprovalScope {
     let meta = live_request_meta(ctx);
     let mode = ApprovalMode::from_ctx(ctx, &meta);
-    // Either the request or the session it joined: an IM thread can carry
-    // the owner and external users alike.
-    let external_user = [&meta, ctx.meta()]
-        .iter()
-        .any(|meta| meta.get_extra_as::<bool>(keys::EXTERNAL_USER) == Some(true));
-    let unanswerable = if external_user {
-        Some("request from an external user")
-    } else {
-        choice_unanswerable_reason(ctx, &meta).or_else(|| {
-            ctx.get_state::<ActionSession>()
-                .is_none()
-                .then_some("context without approval cards")
-        })
-    };
+    let external_user = super::agent::is_external_user(ctx);
+    let unanswerable = unanswerable_approval_reason(ctx, &meta).or_else(|| {
+        ctx.get_state::<ActionSession>()
+            .is_none()
+            .then_some("context without approval cards")
+    });
     ApprovalScope {
         mode,
         external_user,
@@ -1355,7 +1345,6 @@ pub(crate) fn approval_scope(ctx: &BaseCtx) -> ApprovalScope {
 }
 
 /// The same proactive-send gate applies to Python and direct model calls.
-#[cfg(feature = "code-mode")]
 pub(crate) async fn approve_im_send(
     ctx: &BaseCtx,
     channel: &str,
@@ -1756,6 +1745,48 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("nobody can give"), "{err}");
         assert!(event_rx.try_recv().is_err(), "no card was shown");
+
+        // IM channels (`reply_target`) cannot render approval cards either, so
+        // shell and MCP approvals fail immediately instead of hanging 10 minutes.
+        let im_ctx = anda_engine::engine::EngineBuilder::new().mock_ctx().base;
+        im_ctx.set_state(SessionRequestMeta::new(meta_with(&[(
+            "reply_target",
+            json!("chat_42"),
+        )])));
+        let (im_tx, mut im_rx) = mpsc::channel(4);
+        let im_session = ActionSession::new(
+            Arc::new(ActionRuntime::new()),
+            im_tx,
+            im_ctx.caller().to_text(),
+            "session_im".to_string(),
+            Arc::new(AtomicU64::new(2)),
+            Arc::new(Models::default()),
+            std::env::temp_dir(),
+        );
+        let err = im_session
+            .request_shell_approval(
+                &im_ctx,
+                CommandArgs {
+                    command: "rm -rf target".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("IM channel"), "{err}");
+        im_ctx.set_state(im_session);
+        let err = require_mcp_approval(
+            &im_ctx,
+            McpApprovalKind::Connect,
+            "add_mcp_server",
+            "Connect server".to_string(),
+            Vec::new(),
+            json!({}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("IM channel"), "{err}");
+        assert!(im_rx.try_recv().is_err(), "no card was shown on IM");
     }
 
     #[test]

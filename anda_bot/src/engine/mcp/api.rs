@@ -17,7 +17,7 @@ use axum::{
     Json,
     extract::{State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -34,13 +34,13 @@ use super::{
 use crate::{
     config::{McpApproval, McpSecretValues, McpServerOptions, McpServerSettings, McpSettings},
     cron::CronJobOrigin,
-    engine::memory_api::error,
+    engine::control_rpc::{
+        ControlReply as Reply, check_rpc_params_size, control_error as error, control_ok,
+        into_control_response as reply, unwrap_single_object_param, verify_owner_reply,
+    },
     runtime_admission::Admission,
     util::tool_response::ToolResponse,
 };
-
-/// Requests and their parameters are small; this bounds a hostile one.
-const MAX_PARAMS_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct McpApiState {
@@ -61,8 +61,6 @@ pub(crate) struct McpCall {
     #[serde(default)]
     pub params: Value,
 }
-
-type Reply = (StatusCode, ToolResponse);
 
 enum McpRequest {
     List,
@@ -467,18 +465,10 @@ impl McpApiState {
     }
 
     async fn dispatch(&self, method: &str, params: Value) -> Reply {
-        if serde_json::to_vec(&params).map_or(true, |bytes| bytes.len() > MAX_PARAMS_BYTES) {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                error("payload_too_large", "MCP requests are limited to 64 KiB."),
-            );
+        if let Err(rejected) = check_rpc_params_size(&params, "MCP") {
+            return rejected;
         }
-        // The apps' RPC transport sends parameters as a list.
-        let params = match params {
-            Value::Array(mut items) if items.len() == 1 && items[0].is_object() => items.remove(0),
-            params => params,
-        };
-        match McpRequest::parse(method, params) {
+        match McpRequest::parse(method, unwrap_single_object_param(params)) {
             Ok(request) => self.execute(request).await,
             Err(error) => (StatusCode::BAD_REQUEST, error),
         }
@@ -578,18 +568,13 @@ pub(crate) async fn mcp_route(
     headers: HeaderMap,
     body: Result<Json<McpCall>, JsonRejection>,
 ) -> Response {
-    if let Err((status, message)) = crate::engine::verify_owner(
+    if let Err(rejected) = verify_owner_reply(
         &state.app,
         &headers,
         state.owner,
         "Only the local owner may manage MCP servers",
     ) {
-        let code = if status == StatusCode::FORBIDDEN {
-            "forbidden"
-        } else {
-            "unauthorized"
-        };
-        return reply((status, error(code, message)));
+        return reply(rejected);
     }
     let Ok(Json(call)) = body else {
         return reply((
@@ -616,18 +601,8 @@ pub(crate) async fn mcp_route(
     reply(state.dispatch(&call.method, call.params).await)
 }
 
-fn reply((status, body): Reply) -> Response {
-    (status, Json(body)).into_response()
-}
-
 fn ok(result: impl Serialize) -> Reply {
-    (
-        StatusCode::OK,
-        ToolResponse::Ok {
-            result: json!(result),
-            next_cursor: None,
-        },
-    )
+    control_ok(result, None)
 }
 
 fn respond<T: Serialize>(result: Result<T, BoxError>) -> Reply {

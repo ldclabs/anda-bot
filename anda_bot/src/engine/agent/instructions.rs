@@ -199,6 +199,7 @@ impl AndaBot {
             log::warn!("{what} unavailable for a new session: {error}");
             serde_json::json!({"unavailable": "Memory could not be read when this session started."})
         };
+        let external = super::catalog::is_external_user(&ctx.base);
         let (self_knowledge, user_profile) = tokio::join!(
             async {
                 if policy.may_read() {
@@ -210,7 +211,9 @@ impl AndaBot {
                 }
             },
             async {
-                let profile = if policy.may_write() {
+                let profile = if external {
+                    Ok(serde_json::json!({}))
+                } else if policy.may_write() {
                     crate::util::boxed(self.inner.brain.user_info(user.to_string(), None)).await
                 } else if policy.may_read() {
                     crate::util::boxed(self.inner.brain.user_info_readonly(user.to_string())).await
@@ -257,11 +260,6 @@ impl AndaBot {
         // A new session starts from the memory attention raised since the
         // last one (MI §4): due commitments and fired watches. It is the
         // owner's memory, so an external sender never gets it.
-        let external = crate::util::request_meta::request_meta_extra_as::<bool>(
-            ctx.meta(),
-            crate::util::request_meta::keys::EXTERNAL_USER,
-        )
-        .unwrap_or(false);
         if memory_briefing
             && policy.may_read()
             && !external

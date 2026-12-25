@@ -97,6 +97,7 @@ pub(crate) struct CodeMode {
     digest_key: [u8; 48],
     libraries: Arc<Mutex<HashMap<String, Arc<Library>>>>,
     slots: Arc<Semaphore>,
+    standby: Arc<run::StandbyWorker>,
     effects: ToolEffects,
 }
 
@@ -138,6 +139,7 @@ impl CodeMode {
             digest_key,
             libraries: Default::default(),
             slots: Arc::new(Semaphore::new(worker_slots())),
+            standby: Arc::new(run::StandbyWorker::default()),
             effects: Arc::new(|_, _| ToolEffect::Undeclared),
         }
     }
@@ -209,7 +211,7 @@ impl CodeMode {
     fn library(&self, ctx: &BaseCtx) -> Result<Arc<Library>, Failure> {
         let binding = ctx.get_state::<Option<Binding>>().flatten().filter(|b| {
             *ctx.caller() == self.owner
-                && !request_meta_extra_as::<bool>(ctx.meta(), keys::EXTERNAL_USER).unwrap_or(false)
+                && !super::is_external_user(ctx)
                 && b.route == route(&live_request_meta(ctx))
         });
         binding.map(|b| b.library).ok_or_else(|| {

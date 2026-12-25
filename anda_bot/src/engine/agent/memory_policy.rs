@@ -20,27 +20,7 @@ impl<T> MemoryPolicyTool<T> {
 impl<T: anda_core::Tool<BaseCtx>> anda_core::Tool<BaseCtx> for MemoryPolicyTool<T> {
     type Args = T::Args;
     type Output = T::Output;
-    fn name(&self) -> String {
-        self.0.name()
-    }
-    fn description(&self) -> String {
-        self.0.description()
-    }
-    fn definition(&self) -> anda_core::FunctionDefinition {
-        self.0.definition()
-    }
-    fn group(&self) -> Option<anda_core::ToolGroupInfo> {
-        self.0.group()
-    }
-    fn effect(&self, args: &Value) -> anda_core::ToolEffect {
-        self.0.effect(args)
-    }
-    fn supported_resource_tags(&self) -> Vec<String> {
-        self.0.supported_resource_tags()
-    }
-    async fn init(&self, ctx: BaseCtx) -> Result<(), BoxError> {
-        self.0.init(ctx).await
-    }
+    crate::util::tool_effect::delegate_tool_methods!(0);
     async fn call(
         &self,
         ctx: BaseCtx,
@@ -63,27 +43,7 @@ impl<T> MemoryPolicyAgent<T> {
     }
 }
 impl<T: anda_core::Agent<AgentCtx>> anda_core::Agent<AgentCtx> for MemoryPolicyAgent<T> {
-    fn name(&self) -> String {
-        self.0.name()
-    }
-    fn description(&self) -> String {
-        self.0.description()
-    }
-    fn definition(&self) -> anda_core::FunctionDefinition {
-        self.0.definition()
-    }
-    fn group(&self) -> Option<anda_core::ToolGroupInfo> {
-        self.0.group()
-    }
-    fn supported_resource_tags(&self) -> Vec<String> {
-        self.0.supported_resource_tags()
-    }
-    fn tool_dependencies(&self) -> Vec<String> {
-        self.0.tool_dependencies()
-    }
-    async fn init(&self, ctx: AgentCtx) -> Result<(), BoxError> {
-        self.0.init(ctx).await
-    }
+    crate::util::tool_effect::delegate_agent_methods!(0);
     async fn run(
         &self,
         ctx: AgentCtx,
