@@ -452,7 +452,7 @@ env -u LIBRARY_PATH RUST_MIN_STACK=16777216 cargo test -p anda_bot memory_ -- --
 env -u LIBRARY_PATH RUST_MIN_STACK=16777216 cargo test -p anda_bot tui:: -- --nocapture
 env -u LIBRARY_PATH RUST_MIN_STACK=16777216 cargo test -p anda_bot external_user -- --nocapture
 env -u LIBRARY_PATH RUST_MIN_STACK=16777216 cargo test -p anda_bot wechat_thread -- --nocapture
-env -u LIBRARY_PATH RUST_MIN_STACK=16777216 cargo test -p anda_bot --features mib mib:: -- --nocapture
+env -u LIBRARY_PATH RUST_MIN_STACK=16777216 cargo test -p anda_mib -- --nocapture
 env -u LIBRARY_PATH RUST_MIN_STACK=16777216 cargo test -p anda_bot --features mib,learning brain:: -- --nocapture
 cargo clippy --all-targets --all-features -- -D warnings
 pnpm --dir chrome-extension check

@@ -118,7 +118,7 @@ model:
 anda models reload
 ```
 
-模型重载会更新智能体的服务商配置。Brain 保持启动时选定的模型，直到执行 `anda restart`。它优先选择带 `brain` 标签的模型，其次是 `memory`，最后回退到当前模型。`image`、`audio` 和 `video` 标签用于选择附件处理模型，只应赋予支持相应输入的模型。
+模型重载会同时更新智能体和 Brain 的模型。如果 Brain 新模型的上下文窗口比 Anda 启动时的小，还需要执行 `anda restart`，让 Brain 及时压缩过长的内容。Brain 优先选择带 `brain` 标签的模型，其次是 `memory`，最后回退到当前模型。`image`、`audio` 和 `video` 标签用于选择附件处理模型，只应赋予支持相应输入的模型。
 
 ## 日常使用
 
@@ -258,7 +258,7 @@ channels:
 
 用 `anda channel list` 查看已配置条目，修改后执行 `anda restart`。已配置的微信条目可以用 `anda channel init wechat` 完成扫码登录。
 
-`allowed_users` 校验平台发送者。可选的 `user` 将渠道绑定到通过 `anda user create <id>` 创建的 Anda 可信用户；省略时使用本地所有者身份。`allow_external_users: true` 允许其他发送者以不可信的 `$external_user` 身份交互，不会将他们视为所有者。回复保留原始渠道和线程/会话路由。配置方法与限制见[渠道和身份指南](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/channels.mdx)。
+`allowed_users` 校验平台发送者。可选的 `user` 将渠道绑定到通过 `anda user create <id>` 创建的 Anda 可信用户；省略时使用本地所有者身份。`allow_external_users: true` 允许其他发送者以不可信的 `$external_user` 身份交互，不会将他们视为所有者：他们可以聊天、发送语音和附件，但不能使用文件、shell 和浏览器，也读不到记忆和历史会话。回复保留原始渠道和线程/会话路由。配置方法与限制见[渠道和身份指南](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/channels.mdx)。
 
 ### 语音与附件
 

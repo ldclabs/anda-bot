@@ -33,9 +33,10 @@ struct ActivityIndex {
     native_id: String,
     #[serde(default)]
     order: Option<String>,
-    /// `Some(true)` once the formation window has reached a terminal state (or
-    /// has no native `brain_conversation` to poll), allowing future startup
-    /// scans to skip reading the journal file unless marked dirty in-process.
+    /// `Some(true)` once nothing changes the formation window any more, so that
+    /// a startup scan skips its journal file. A window without a native
+    /// conversation can still get one: the daemon may stop right after Brain
+    /// accepted it, before this row follows.
     #[serde(default)]
     terminal: Option<bool>,
 }
@@ -371,13 +372,11 @@ impl ActivityStore {
             .brain_conversation
             .map(|id| id.to_string())
             .unwrap_or_default();
-        let terminal = Some(
-            row.brain_conversation.is_none()
-                || matches!(
-                    row.state,
-                    FormationState::Completed | FormationState::Failed | FormationState::Suppressed
-                ),
-        );
+        let terminal = Some(match row.state {
+            FormationState::Completed | FormationState::Suppressed => true,
+            FormationState::Failed => row.brain_conversation.is_some(),
+            _ => false,
+        });
         // Ownership was verified when the row was first indexed; afterwards
         // only Brain's native id, terminal transition, a resubmission or a
         // legacy row without its order/terminal key changes it.
@@ -1164,6 +1163,43 @@ mod tests {
             fresh_journal.read_count(),
             0,
             "rejected_session_windows must use marker index without reading settled blobs"
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_picks_up_a_window_accepted_after_it_was_indexed() {
+        let (store, db, owner, id) = fixture().await;
+        let key = format!("formation/{id}/0");
+        let mut row = submission(id);
+        store.journal.write(&key, &row).await.unwrap();
+        store.reconcile().await.unwrap();
+
+        // Brain took the window, and the daemon stopped before the next scan.
+        row.brain_conversation = Some(77);
+        row.state = FormationState::Accepted;
+        store.journal.write(&key, &row).await.unwrap();
+        let restarted = ActivityStore::connect(
+            db,
+            store.conversations.clone(),
+            Journal::new(store.journal.object_store()),
+            store.client.clone(),
+        )
+        .await
+        .unwrap();
+        // The status request itself fails: this client has no Brain.
+        let _ = restarted.reconcile().await;
+        assert_eq!(
+            restarted.indexed(&key).await.unwrap().unwrap().native_id,
+            "77"
+        );
+        assert_eq!(
+            restarted
+                .page(owner, ActivityQuery::default())
+                .await
+                .unwrap()
+                .items
+                .len(),
+            1
         );
     }
 

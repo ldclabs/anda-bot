@@ -4,7 +4,7 @@ mod source;
 
 use anda_core::{
     Agent, AgentOutput, BoxError, CompletionFeatures, CompletionRequest, ContentPart,
-    FunctionDefinition, Resource, StateFeatures, ToolGroupInfo,
+    FunctionDefinition, Message, Resource, StateFeatures, ToolGroupInfo,
 };
 use anda_engine::{context::AgentCtx, model::Model};
 use serde::Deserialize;
@@ -454,6 +454,16 @@ pub fn attachment_content(
     content
 }
 
+/// The attachments that saved `messages` refer to; see [`attachment_content`].
+pub fn attached_resources(messages: &[serde_json::Value]) -> Vec<Resource> {
+    messages
+        .iter()
+        .filter_map(|message| Message::deserialize(message).ok())
+        .flat_map(|message| message.content)
+        .filter_map(|part| part.any_into("Resource").ok())
+        .collect()
+}
+
 /// Understanding agents a session should load up front so the model can
 /// inspect these attachments without discovering the tools first.
 pub fn media_agent_names_for(resources: &[Resource]) -> Vec<String> {
@@ -694,6 +704,18 @@ mod tests {
         assert_eq!(content[1], bytes);
         let second = content[2].clone().any_into::<Resource>("Resource").unwrap();
         assert_eq!(second._id, 2);
+
+        // A resumed conversation finds them in its saved messages.
+        let saved = json!(Message {
+            role: "user".to_string(),
+            content,
+            ..Default::default()
+        });
+        let ids: Vec<u64> = attached_resources(&[json!("not a message"), saved])
+            .iter()
+            .map(|resource| resource._id)
+            .collect();
+        assert_eq!(ids, [1, 2]);
     }
 
     #[test]

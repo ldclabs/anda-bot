@@ -54,6 +54,15 @@ users:
     pubkey: "OPS_ED25519_PUBLIC_KEY"
 ```
 
+## External Users
+
+Anda ignores senders who are not in `allowed_users`. Set `allow_external_users: true` on a channel entry to let them talk to it as `$external_user`, with limited permissions:
+
+- They can chat, send voice messages and attachments, and use the MCP servers you open to them with `anda mcp external-users <id> on`.
+- They cannot use files, the shell, the browser, skills, `/goal` or scheduled tasks, and they cannot read your memory or past conversations.
+
+When you and an external user write in the same thread, Anda answers in separate turns. A message that arrives during the other's turn waits until that turn ends, so neither side uses the other's permissions.
+
 ## Telegram Example
 
 ```yaml

@@ -38,7 +38,7 @@ Run `anda mib --model-config /absolute/path/model.json --api-key-env MIB_MODEL_A
 
 Detailed implementation, migration and evidence: [Brain MIB integration](https://github.com/ldclabs/anda-brain/blob/main/anda_brain/README.md#mib-integration). Brain resolves from crates.io. The root `Cargo.toml` lists the active source overrides for the shared stack.
 
-Validation: `env -u LIBRARY_PATH RUST_MIN_STACK=16777216 cargo test -p anda_bot --features mib mib::`. The ignored `serve_local_transport_fixture` test is an explicit local model fixture for HTTP pipeline verification, not an empirical benchmark or an improvement claim.
+Validation: `env -u LIBRARY_PATH RUST_MIN_STACK=16777216 cargo test -p anda_mib`. The ignored `serve_local_transport_fixture` test is an explicit local model fixture for HTTP pipeline verification, not an empirical benchmark or an improvement claim.
 
 ## Recall budgets and audit
 

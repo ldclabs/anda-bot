@@ -860,6 +860,7 @@ impl AndaBot {
         let conversation_id = session.conversation_id.load(Ordering::SeqCst);
         input.request_meta = Some(request_meta_for_conversation(ctx.meta(), conversation_id));
         input.cron_workspace = ctx.base.get_state::<cron::CronWorkspaceGrant>();
+        input.approval_revision = session.request_meta.approval_revision();
         let control = matches!(
             input.command,
             PromptCommand::Stop { .. } | PromptCommand::Cancel { .. }
@@ -3562,6 +3563,43 @@ mod tests {
             .await
             .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_after_an_approval_mode_change_brings_its_own_mode() {
+        use super::super::action::ApprovalMode;
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, bot) = build_bot_engine(dir.path().to_path_buf()).await;
+        let caller = test_caller();
+        let source = "desktop:later-message";
+        let conversation = engine
+            .agent_run(caller, input_for_source("first", source))
+            .await
+            .unwrap()
+            .conversation
+            .unwrap();
+        let session = bot
+            .active_sessions()
+            .into_iter()
+            .find(|session| session.source_key == source)
+            .unwrap();
+        assert!(
+            bot.set_approval_mode(caller, source, conversation, ApprovalMode::RequestApproval)
+                .await
+                .unwrap()
+        );
+        let mut next = input_for_source("next", source);
+        let full_access = json!("full_access");
+        let extra = &mut next.meta.as_mut().unwrap().extra;
+        extra.insert(keys::APPROVAL_MODE.into(), full_access.clone());
+        engine.agent_run(caller, next).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while session.request_meta.get().extra.get(keys::APPROVAL_MODE) != Some(&full_access) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the message's own approval mode applies");
     }
 
     #[tokio::test]

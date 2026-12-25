@@ -38,7 +38,7 @@ anda memory evaluate report ./memory-run
 
 详细实现、迁移说明和证据见 [Brain MIB 集成](https://github.com/ldclabs/anda-brain/blob/main/anda_brain/README.md#mib-integration)。Brain 来自 crates.io。共享依赖栈的本地来源由根目录 `Cargo.toml` 中启用的覆盖项指定。
 
-验证：`env -u LIBRARY_PATH RUST_MIN_STACK=16777216 cargo test -p anda_bot --features mib mib::`。被忽略的 `serve_local_transport_fixture` 测试是用于 HTTP 流水线验证、需显式运行的本地模型测试夹具，不是实测基准或改进声明。
+验证：`env -u LIBRARY_PATH RUST_MIN_STACK=16777216 cargo test -p anda_mib`。被忽略的 `serve_local_transport_fixture` 测试是用于 HTTP 流水线验证、需显式运行的本地模型测试夹具，不是实测基准或改进声明。
 
 ## Recall 预算与审计
 

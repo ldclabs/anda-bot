@@ -121,6 +121,10 @@ Channel code has security and routing implications. Preserve these invariants:
 - `ChannelRuntime` routes channel conversations by `(channel, reply_target,
   thread)`. Preserve `thread` when a platform has a conversation/thread/session
   identifier.
+- A session turn runs with the permissions of one party. The session runner never
+  batches the owner's inputs with an external user's (`hold_other_party` in
+  `engine/agent/runner.rs`), and the owner's request metadata applies again when
+  an external turn ends.
 - For WeChat, `session_id` is the safest available discussion-space marker in
   the current SDK boundary. Preserve it into `thread` and request metadata when
   maintaining family-mode or group-chat behavior.

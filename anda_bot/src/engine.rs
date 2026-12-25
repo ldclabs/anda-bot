@@ -190,6 +190,9 @@ struct AutoUpdateRouteState {
 pub(crate) struct RuntimeModels {
     models: Arc<Models>,
     brain_models: Arc<Models>,
+    /// Context window of the Brain model at startup. The loaded Brain keeps
+    /// compacting by it when a reload changes the model.
+    brain_window: usize,
     config_path: PathBuf,
     http_client: reqwest::Client,
     reload_lock: Arc<Mutex<()>>,
@@ -248,6 +251,9 @@ impl RuntimeModels {
     ) -> Self {
         Self {
             models,
+            brain_window: brain_models
+                .get_model()
+                .map_or(0, |model| model.context_window),
             brain_models,
             config_path,
             http_client,
@@ -306,6 +312,14 @@ impl RuntimeModels {
         self.brain_models.replace(&next_brain_models);
         if brain_was != brain_is {
             log::info!("Brain model reloaded from {brain_was:?} to {brain_is:?}");
+        }
+        if let Some(model) = self.brain_models.get_model()
+            && (1..self.brain_window).contains(&model.context_window)
+        {
+            log::warn!(
+                "Brain model {} has a smaller context window than the one anda started with; restart anda so that Brain compacts in time",
+                model.model_name()
+            );
         }
         Ok(self.current())
     }

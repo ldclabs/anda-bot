@@ -4,6 +4,20 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+### Changed
+
+- External IM users can chat, send voice messages and attachments, and use the MCP servers opened to them. Files, the shell, the browser, skills, `/goal`, scheduled tasks, memory and past conversations are for the owner only.
+- When the owner and an external user write in the same thread, Anda answers in separate turns, so neither side uses the other's permissions.
+- `anda models reload` also changes Brain's model. Restart Anda if the new model has a smaller context window.
+- WeChat sign-in tokens are kept under `~/.anda/credentials/channels`. Existing ones are moved there.
+- File tools no longer write to the skills directory. The agent edits the `SKILL.md` of a personal skill through `skills_api`, and other files through the shell.
+- Python Code Mode keeps a worker ready, so scripts start faster.
+
+### Fixed
+
+- Commands and MCP calls that need approval fail at once in IM chats, which cannot show approval cards, instead of waiting ten minutes.
+- Lark and Feishu webhooks are acknowledged before attachments are downloaded.
+
 ## [0.17.0] — 2026-12-24
 
 ### Upgrade notes

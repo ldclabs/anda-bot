@@ -54,6 +54,15 @@ users:
     pubkey: "OPS_ED25519_PUBLIC_KEY"
 ```
 
+## 外部用户
+
+Anda 默认忽略不在 `allowed_users` 中的发送者。在频道条目中设置 `allow_external_users: true` 后，他们可以以 `$external_user` 身份与 Anda 对话，但权限有限：
+
+- 可以聊天、发送语音和附件，以及使用你通过 `anda mcp external-users <id> on` 对他们开放的 MCP 服务。
+- 不能使用文件、shell、浏览器、技能、`/goal` 和定时任务，也读不到你的记忆和历史会话。
+
+你和外部用户在同一个线程里发言时，Anda 会分轮回答。一方的任务还在进行时，另一方的消息会等到这一轮结束后再处理，因此双方都不会用到对方的权限。
+
 ## Telegram 示例
 
 ```yaml

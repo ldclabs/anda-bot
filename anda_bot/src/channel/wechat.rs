@@ -351,7 +351,7 @@ impl Channel for WechatChannel {
             .workspace
             .path()
             .ok_or("WeChat channel workspace is not initialized")?;
-        let token_path = workspace.join("token.txt");
+        let (token_path, _) = wechat_token_paths(&workspace);
         if !options.force && self.saved_token().await.is_some() {
             return Ok(ChannelInitResult::unchanged(format!(
                 "WeChat token already exists at {}",

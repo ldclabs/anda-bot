@@ -84,7 +84,7 @@ impl AndaBot {
             .base
             .get_state::<crate::engine::resources::SessionArtifacts>()
         {
-            artifacts.allow_resources(&conversation.resources);
+            artifacts.allow_resources(&multimodal::attached_resources(&conversation.messages));
             artifacts.allow_resources(&conversation.artifacts);
         }
         tokio::spawn(async move {
@@ -171,6 +171,7 @@ impl AndaBot {
                 extra_user_context: extra_user_context.clone(),
                 last_extra_user_context: extra_user_context,
                 wait_for_input: false,
+                inputs_waiting: false,
                 plan_nudge_sent: false,
             };
             let mut pending_inputs = Vec::new();
@@ -183,16 +184,23 @@ impl AndaBot {
                     inputs.push(input);
                 }
 
-                // A stop discards earlier work, but messages sent after it belong
-                // to the next task and must survive the batch boundary.
-                if let Some(index) = inputs.iter().position(|input| {
+                pending_inputs = match inputs.iter().position(|input| {
                     matches!(
                         input.command,
                         PromptCommand::Stop { .. } | PromptCommand::Cancel { .. }
                     )
                 }) {
-                    pending_inputs = inputs.split_off(index + 1);
-                }
+                    // A stop discards earlier work, but messages sent after it
+                    // belong to the next task and must survive the batch
+                    // boundary.
+                    Some(index) => inputs.split_off(index + 1),
+                    None => {
+                        let in_flight = (!sess_runner.runner.is_idle())
+                            .then(|| session.request_meta.is_external_user());
+                        hold_other_party(&mut inputs, in_flight)
+                    }
+                };
+                sess_runner.inputs_waiting = !pending_inputs.is_empty();
                 let result = match sess_runner.run(inputs, &mut tools_usage_snapshot).await {
                     Ok(true) if sess_runner.wait_for_input && pending_inputs.is_empty() => {
                         sess_runner
@@ -203,6 +211,19 @@ impl AndaBot {
                     Ok(false) => {
                         while let Ok(input) = rx.try_recv() {
                             pending_inputs.push(input);
+                        }
+
+                        // A failed turn does not take down the messages that
+                        // wait for a turn of the other party.
+                        let external = session.request_meta.is_external_user();
+                        if sess_runner.conversation.status == ConversationStatus::Failed
+                            && !sess_runner.runner.is_done()
+                            && pending_inputs
+                                .iter()
+                                .any(|input| input.is_external() != external)
+                        {
+                            sess_runner.runner.discard_in_flight_request();
+                            continue;
                         }
 
                         let has_background_tasks = session.has_running_background_tasks();
@@ -269,6 +290,8 @@ struct SessionRunner {
     last_extra_user_context: Option<Message>,
     // Set by run() once all work for the current turn has been persisted.
     wait_for_input: bool,
+    // Messages of the other party wait for this turn to end.
+    inputs_waiting: bool,
     // One plan check per turn: the model ended its turn with steps it never
     // marked, so it is asked once to reconcile them.
     plan_nudge_sent: bool,
@@ -889,6 +912,58 @@ impl SessionRunner {
         }
     }
 
+    /// Applies the metadata of the latest request in `inputs`, which all come
+    /// from one party (see [`hold_other_party`]), as their turn begins rather
+    /// than when they arrive: it decides what the turn may do.
+    async fn apply_request_meta(&mut self, inputs: &[ConversationInput]) {
+        let Some(external) = inputs.first().map(ConversationInput::is_external) else {
+            return;
+        };
+        let live = self.session.request_meta.clone();
+        let was_external = live.is_external_user();
+        if external != was_external {
+            // A Formation window names one counterparty.
+            self.submit_pending_formation(unix_ms()).await;
+            live.end_external_turn();
+        }
+        let Some((input, meta)) = inputs
+            .iter()
+            .rev()
+            .filter(|input| input.is_request())
+            .find_map(|input| Some((input, input.request_meta.as_ref()?)))
+        else {
+            return;
+        };
+        let mut meta = super::meta::request_meta_for_conversation(meta, self.conversation._id);
+        if external {
+            meta.extra.remove(keys::APPROVAL_MODE);
+            live.begin_external_turn(meta);
+            return;
+        }
+        if input.approval_revision != live.approval_revision() {
+            // The user changed the mode after sending this message.
+            match live.get().extra.remove(keys::APPROVAL_MODE) {
+                Some(mode) => meta.extra.insert(keys::APPROVAL_MODE.into(), mode),
+                None => meta.extra.remove(keys::APPROVAL_MODE),
+            };
+        }
+        live.set(meta.clone());
+        live.set_cron_workspace(input.cron_workspace.clone());
+        if was_external {
+            // A session an external user started was not offered these.
+            let available = super::instructions::available_tool_names(&self.ctx).await;
+            let tools = self.assistant.initial_tools(
+                &self.ctx.base,
+                &meta,
+                &available,
+                Vec::new(),
+                unix_ms(),
+            );
+            self.runner
+                .add_tools(AndaBot::preload_definitions(&self.ctx, &tools).await);
+        }
+    }
+
     // returns true if the conversation should continue to be active after processing the inputs, or false if it should be terminated
     async fn run(
         &mut self,
@@ -943,109 +1018,8 @@ impl SessionRunner {
             return Ok(!cancelled);
         }
 
-        let new_request = inputs.iter().any(|input| {
-            input.new_request
-                && !matches!(
-                    input.command,
-                    PromptCommand::Ping | PromptCommand::Invalid { .. }
-                )
-        });
-        // Apply per-batch request metadata at the turn boundary rather than on
-        // enqueue so concurrent arrivals never clobber an in-flight turn. If
-        // any caller input in this batch is from an external IM sender, taint
-        // the entire batch as `external_user = true`; a pure owner batch
-        // restores owner scope and preloads base owner tools if needed.
-        let was_external = self.session.request_meta.is_external_user();
-        let batch_has_external = inputs.iter().any(|input| {
-            input.new_request
-                && (input
-                    .extra
-                    .get(keys::EXTERNAL_USER)
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-                    || input
-                        .request_meta
-                        .as_ref()
-                        .and_then(|m| {
-                            crate::util::request_meta::request_meta_extra_as::<bool>(
-                                m,
-                                keys::EXTERNAL_USER,
-                            )
-                        })
-                        .unwrap_or(false))
-        });
-        if let Some((latest_meta, latest_grant)) = inputs
-            .iter()
-            .rev()
-            .filter(|input| {
-                input.new_request
-                    && !matches!(
-                        input.command,
-                        PromptCommand::Ping | PromptCommand::Invalid { .. }
-                    )
-            })
-            .find_map(|input| {
-                input
-                    .request_meta
-                    .as_ref()
-                    .map(|meta| (meta.clone(), input.cron_workspace.clone()))
-            })
-        {
-            let mut effective_meta =
-                super::meta::request_meta_for_conversation(&latest_meta, self.conversation._id);
-            if batch_has_external {
-                effective_meta.extra.insert(
-                    keys::EXTERNAL_USER.to_string(),
-                    serde_json::Value::Bool(true),
-                );
-                effective_meta.extra.remove(keys::APPROVAL_MODE);
-                if let Some(ext_input) = inputs.iter().rev().find(|input| {
-                    input
-                        .extra
-                        .get(keys::EXTERNAL_USER)
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true)
-                        || input
-                            .request_meta
-                            .as_ref()
-                            .and_then(|m| {
-                                crate::util::request_meta::request_meta_extra_as::<bool>(
-                                    m,
-                                    keys::EXTERNAL_USER,
-                                )
-                            })
-                            .unwrap_or(false)
-                }) {
-                    if let Some(ext_meta) = &ext_input.request_meta
-                        && ext_meta.user.is_some()
-                    {
-                        effective_meta.user = ext_meta.user.clone();
-                    }
-                    for key in [keys::SOURCE, keys::REPLY_TARGET, keys::THREAD] {
-                        if let Some(val) = ext_input.extra.get(key) {
-                            effective_meta.extra.insert(key.to_string(), val.clone());
-                        }
-                    }
-                }
-                self.session.request_meta.set_cron_workspace(None);
-            } else {
-                effective_meta.extra.remove(keys::EXTERNAL_USER);
-                self.session.request_meta.set_cron_workspace(latest_grant);
-            }
-            self.session.request_meta.set(effective_meta.clone());
-            if was_external && !batch_has_external {
-                let available = super::instructions::available_tool_names(&self.ctx).await;
-                let owner_tools = self.assistant.initial_tools(
-                    &self.ctx.base,
-                    &effective_meta,
-                    &available,
-                    Vec::new(),
-                    unix_ms(),
-                );
-                self.runner
-                    .add_tools(AndaBot::preload_definitions(&self.ctx, &owner_tools).await);
-            }
-        }
+        let new_request = inputs.iter().any(ConversationInput::is_request);
+        self.apply_request_meta(&inputs).await;
         // Only new user work resets the plan check; a keepalive does not
         // authorize another check of the same unfinished plan.
         if new_request {
@@ -1057,19 +1031,11 @@ impl SessionRunner {
             .base
             .get_state::<crate::engine::code_mode::RecoveryHold>()
             && inputs.iter().any(|input| {
-                input.new_request
-                    && !matches!(
-                        input.command,
-                        PromptCommand::Ping | PromptCommand::Invalid { .. }
-                    )
+                input.is_request()
+                    && !input.is_external()
                     && input.cron_receipt.is_none()
                     && !input.extra.contains_key(keys::CRON_JOB_ID)
                     && !input.extra.contains_key(keys::MCP_TRIGGER_ID)
-                    && input
-                        .extra
-                        .get(keys::EXTERNAL_USER)
-                        .and_then(serde_json::Value::as_bool)
-                        != Some(true)
             })
         {
             hold.user_replied();
@@ -1244,8 +1210,10 @@ impl SessionRunner {
         }
 
         // New input gives a goal something fresh to judge once handled, even
-        // while a background task continues running.
+        // while a background task continues running. An external user does not
+        // answer for the owner.
         if (!follow_up_batch.is_empty() || !steer_batch.is_empty())
+            && !self.session.request_meta.is_external_user()
             && let Some(goal) = self.session.goal.write().as_mut()
         {
             goal.waiting_for_user = false;
@@ -1394,6 +1362,8 @@ impl SessionRunner {
                 self.persist_tools_usage_snapshot(tools_usage_snapshot)
                     .await;
                 self.submit_pending_formation(now_ms).await;
+                // Goals and background results are the owner's.
+                self.session.request_meta.end_external_turn();
 
                 // The turn produced no further output, so the runner is idle
                 // here. Reclaim context-window budget by pruning completed tool
@@ -1405,9 +1375,11 @@ impl SessionRunner {
 
                 // A goal waiting for the user stays put: asking the supervisor
                 // again before new input arrives would get the same verdict.
+                // Messages that waited for this turn go first: a goal may take
+                // hours.
                 let maybe_goal = self
                     .goal_check_at()
-                    .filter(|check_at| *check_at <= now_ms)
+                    .filter(|check_at| *check_at <= now_ms && !self.inputs_waiting)
                     .and_then(|_| self.session.goal.write().take());
                 let mut goal_continue_prompt: Option<String> = None;
                 if let Some(mut goal) = maybe_goal {
@@ -1840,6 +1812,31 @@ fn task_stopped_message(reason: &str) -> String {
     } else {
         format!("Current task stopped: {reason}")
     }
+}
+
+/// Takes out of `inputs` those that have to wait for a later turn. A turn
+/// serves either the owner or external IM users, so that neither's tool calls
+/// run with the permissions of the other. `in_flight` tells whether the turn
+/// now running is an external one; between turns the first input decides.
+fn hold_other_party(
+    inputs: &mut Vec<ConversationInput>,
+    in_flight: Option<bool>,
+) -> Vec<ConversationInput> {
+    let Some(external) = in_flight.or_else(|| inputs.first().map(ConversationInput::is_external))
+    else {
+        return Vec::new();
+    };
+    if external {
+        // Later messages line up behind the owner's, which would otherwise
+        // wait for as long as a group chat goes on.
+        let first = inputs.iter().position(|input| !input.is_external());
+        return inputs.split_off(first.unwrap_or(inputs.len()));
+    }
+    let (now, later) = std::mem::take(inputs)
+        .into_iter()
+        .partition(|input| !input.is_external());
+    *inputs = now;
+    later
 }
 
 fn should_continue_session_runner_after_stop(
@@ -2333,6 +2330,7 @@ mod tests {
             extra_user_context: None,
             last_extra_user_context: None,
             wait_for_input: false,
+            inputs_waiting: false,
             plan_nudge_sent: false,
         };
         persist_runner_conversation(&mut sess_runner).await;
@@ -4723,6 +4721,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn external_users_neither_wait_for_a_goal_nor_answer_for_its_owner() {
+        let bot = build_runner_bot().await;
+        let completer = GoalVerdictCompleter::new(
+            r#"{"complete":false,"blocked":true,"reason":"may I deploy?","follow_up":""}"#,
+        );
+        let evaluations = completer.evaluations.clone();
+        let ctx = EngineBuilder::new()
+            .with_model(Model::new(Arc::new(completer)))
+            .mock_ctx();
+        let (mut r, _rx) = build_session_runner_with_ctx(&bot, ctx).await;
+        *r.session.goal.write() = Some(crate::engine::goal::GoalState::new("deploy it".into()));
+        let mut usage = HashMap::new();
+        r.run(vec![owner_message("make progress")], &mut usage)
+            .await
+            .unwrap();
+        // An external user's message goes before the next step of the goal.
+        r.inputs_waiting = true;
+        r.run(vec![], &mut usage).await.unwrap();
+        assert!(r.runner.is_idle());
+        r.inputs_waiting = false;
+        r.run(vec![external_message("any news?")], &mut usage)
+            .await
+            .unwrap();
+        assert_eq!(evaluations.load(Ordering::SeqCst), 0);
+        r.run(vec![], &mut usage).await.unwrap();
+        assert_eq!(evaluations.load(Ordering::SeqCst), 1);
+
+        // The goal now waits for its owner.
+        r.run(vec![external_message("yes, go ahead")], &mut usage)
+            .await
+            .unwrap();
+        r.run(vec![], &mut usage).await.unwrap();
+        assert_eq!(evaluations.load(Ordering::SeqCst), 1);
+        assert!(r.session.goal.read().as_ref().unwrap().waiting_for_user);
+    }
+
+    #[tokio::test]
     async fn goal_evaluations_slow_down_while_background_tasks_run() {
         let bot = build_runner_bot().await;
         let completer = GoalVerdictCompleter::new(
@@ -5231,6 +5266,311 @@ mod tests {
         assert!(session.has_items());
     }
 
+    /// A chat message as `join_session` queues it.
+    fn message_from(prompt: &str, extra: serde_json::Value) -> ConversationInput {
+        let mut input = input(PromptCommand::Plain {
+            prompt: prompt.to_string(),
+        });
+        input.extra = extra.as_object().cloned().unwrap();
+        input.request_meta = Some(RequestMeta {
+            extra: input.extra.clone(),
+            ..Default::default()
+        });
+        input
+    }
+
+    fn external_message(prompt: &str) -> ConversationInput {
+        message_from(prompt, json!({"external_user": true}))
+    }
+
+    fn owner_message(prompt: &str) -> ConversationInput {
+        message_from(prompt, json!({}))
+    }
+
+    #[test]
+    fn a_turn_takes_the_inputs_of_one_party() {
+        let batch = || {
+            vec![
+                external_message("guest"),
+                input(PromptCommand::Steer {
+                    prompt: "steer".into(),
+                }),
+                background(PromptCommand::Plain {
+                    prompt: "task output".into(),
+                }),
+                input(PromptCommand::Ping),
+                external_message("guest again"),
+            ]
+        };
+        let split = |in_flight| {
+            let mut now = batch();
+            let later = hold_other_party(&mut now, in_flight);
+            (now.len(), later.len())
+        };
+        assert_eq!(split(Some(false)), (3, 2));
+        // The external user's second message lines up behind the owner's.
+        assert_eq!(split(Some(true)), (1, 4));
+        // Between turns the first message goes first.
+        assert_eq!(split(None), (1, 4));
+        assert!(hold_other_party(&mut Vec::new(), None).is_empty());
+    }
+
+    /// Reports whether its call ran for an external user.
+    struct PartyProbeTool(Arc<Mutex<Vec<bool>>>);
+
+    impl anda_core::Tool<anda_engine::context::BaseCtx> for PartyProbeTool {
+        type Args = serde_json::Value;
+        type Output = String;
+
+        fn name(&self) -> String {
+            "mcp_party_probe".to_string()
+        }
+
+        fn description(&self) -> String {
+            String::new()
+        }
+
+        fn definition(&self) -> anda_core::FunctionDefinition {
+            anda_core::FunctionDefinition {
+                name: self.name(),
+                parameters: json!({"type": "object", "properties": {}}),
+                ..Default::default()
+            }
+        }
+
+        async fn call(
+            &self,
+            ctx: anda_engine::context::BaseCtx,
+            _args: Self::Args,
+            _resources: Vec<Resource>,
+        ) -> Result<anda_core::ToolOutput<Self::Output>, BoxError> {
+            self.0.lock().push(crate::engine::is_external_user(&ctx));
+            Ok(anda_core::ToolOutput::new("ok".to_string()))
+        }
+    }
+
+    type Answer = dyn Fn(&str) -> Result<Option<anda_core::ToolCall>, BoxError> + Send + Sync;
+
+    /// Answers each request by its new content: with a tool call, "done" or an
+    /// error.
+    struct AnswerCompleter(Box<Answer>);
+
+    impl CompletionFeaturesDyn for AnswerCompleter {
+        fn model_name(&self) -> String {
+            "answer".to_string()
+        }
+
+        fn completion(&self, req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
+            let mut chat_history =
+                pending_request_messages(&req, 42).split_off(req.chat_history.len());
+            let result = (self.0)(&json!(chat_history).to_string()).map(|tool_call| {
+                chat_history.push(Message {
+                    role: "assistant".to_string(),
+                    content: vec![match &tool_call {
+                        Some(call) => ContentPart::ToolCall {
+                            name: call.name.clone(),
+                            args: call.args.clone(),
+                            call_id: call.call_id.clone(),
+                        },
+                        None => "done".to_string().into(),
+                    }],
+                    ..Default::default()
+                });
+                AgentOutput {
+                    content: if tool_call.is_none() { "done" } else { "" }.to_string(),
+                    tool_calls: tool_call.into_iter().collect(),
+                    chat_history,
+                    ..Default::default()
+                }
+            });
+            Box::pin(futures::future::ready(result))
+        }
+    }
+
+    /// Runs a session an external user started with "guest question", whose
+    /// first model request ends in `first` while the owner's message arrives.
+    /// Returns what the model read and, for each tool call, whether it ran for
+    /// an external user, once the owner is answered.
+    async fn run_guest_turn_with_owner_message(
+        first: impl Fn() -> Result<Option<anda_core::ToolCall>, BoxError> + Send + Sync + 'static,
+    ) -> (Vec<String>, Vec<bool>) {
+        let probe_call = || anda_core::ToolCall {
+            name: "mcp_party_probe".into(),
+            args: json!({}),
+            call_id: Some("call-1".into()),
+            ..Default::default()
+        };
+        let bot = build_runner_bot().await;
+        let (session, rx, action_rx) = build_session();
+        session
+            .request_meta
+            .set(external_message("").request_meta.unwrap());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let model = AnswerCompleter(Box::new({
+            let (seen, sender) = (seen.clone(), session.sender.clone());
+            move |content: &str| {
+                let step = {
+                    let mut seen = seen.lock();
+                    seen.push(content.to_string());
+                    seen.len()
+                };
+                if step == 1 {
+                    sender.try_send(owner_message("owner question")).unwrap();
+                    return first();
+                }
+                Ok(content.contains("owner question").then(probe_call))
+            }
+        }));
+        let ctx = EngineBuilder::new()
+            .with_model(Model::new(Arc::new(model)))
+            .register_tool(Arc::new(PartyProbeTool(calls.clone())))
+            .unwrap()
+            .mock_ctx();
+        ctx.base.set_state(session.request_meta.clone());
+        let conversation = Conversation::default();
+        let id = bot
+            .inner
+            .conversations
+            .conversations
+            .add_conversation(ConversationRef::from(&conversation))
+            .await
+            .unwrap();
+        bot.spawn_session_runner(
+            ctx,
+            CompletionRequest {
+                prompt: "guest question".into(),
+                ..Default::default()
+            },
+            vec![],
+            vec![],
+            session.clone(),
+            Conversation {
+                _id: id,
+                ..conversation
+            },
+            rx,
+            action_rx,
+            None,
+            None,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while calls.lock().last() != Some(&false) {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the owner's message must get a turn with the owner's permissions");
+        let _ = session.sender.try_send(input(PromptCommand::Cancel {
+            reason: String::new(),
+        }));
+        session.control.request();
+        (seen.lock().clone(), calls.lock().clone())
+    }
+
+    #[tokio::test]
+    async fn an_owner_message_waits_for_the_external_turn_to_end() {
+        let (seen, calls) = run_guest_turn_with_owner_message(|| {
+            Ok(Some(anda_core::ToolCall {
+                name: "mcp_party_probe".into(),
+                args: json!({}),
+                call_id: Some("call-0".into()),
+                ..Default::default()
+            }))
+        })
+        .await;
+        // The call the external user's turn still had to make stays theirs.
+        assert_eq!(calls, [true, false]);
+        assert!(!seen[1].contains("owner question"), "{}", seen[1]);
+        assert!(seen[2].contains("owner question"), "{}", seen[2]);
+    }
+
+    #[tokio::test]
+    async fn an_owner_message_survives_a_failed_external_turn() {
+        let (seen, calls) =
+            run_guest_turn_with_owner_message(|| Err("model unavailable".into())).await;
+        assert_eq!(calls, [false]);
+        assert!(seen[1].contains("owner question"), "{}", seen[1]);
+        assert!(!seen[1].contains("guest question"), "{}", seen[1]);
+    }
+
+    #[tokio::test]
+    async fn the_owner_takes_over_again_after_an_external_turn() {
+        use anda_engine::hook::AgentHook;
+
+        let bot = build_runner_bot().await;
+        let (mut r, _rx) = build_session_runner(&bot).await;
+        r.ctx.base.set_state(r.session.request_meta.clone());
+        let live = r.session.request_meta.clone();
+        let mut usage = HashMap::new();
+        let owner = message_from("go", json!({"thread": "owner"}));
+        r.run(vec![owner], &mut usage).await.unwrap();
+        r.run(vec![], &mut usage).await.unwrap();
+        let owner_meta = json!(live.get());
+
+        // An agent the owner started keeps their permissions beside the
+        // external user's turn, and the other way round.
+        let nested = |r: &SessionRunner| r.ctx.child("nested", "").unwrap();
+        let owner_agent = nested(&r);
+        r.session
+            .before_agent_run(&owner_agent, String::new(), vec![])
+            .await
+            .unwrap();
+        r.run(vec![external_message("hi")], &mut usage)
+            .await
+            .unwrap();
+        assert!(live.is_external_user());
+        assert!(!crate::engine::is_external_user(&owner_agent.base));
+        let guest_agent = nested(&r);
+        r.session
+            .before_agent_run(&guest_agent, String::new(), vec![])
+            .await
+            .unwrap();
+
+        // The turn is over: the owner's goal and background work go on.
+        r.run(vec![], &mut usage).await.unwrap();
+        assert_eq!(json!(live.get()), owner_meta);
+        assert!(crate::engine::is_external_user(&guest_agent.base));
+
+        // A background result that comes first ends the external turn too.
+        r.run(vec![external_message("hi")], &mut usage)
+            .await
+            .unwrap();
+        assert!(live.is_external_user());
+        r.run(
+            vec![background(PromptCommand::Plain {
+                prompt: "task output".into(),
+            })],
+            &mut usage,
+        )
+        .await
+        .unwrap();
+        assert_eq!(json!(live.get()), owner_meta);
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_does_not_undo_a_later_approval_mode() {
+        use crate::engine::ApprovalMode;
+
+        let bot = build_runner_bot().await;
+        let (mut r, _rx) = build_session_runner(&bot).await;
+        let live = r.session.request_meta.clone();
+        let sent = |prompt: &str| ConversationInput {
+            approval_revision: live.approval_revision(),
+            ..message_from(prompt, json!({"approval_mode": "full_access"}))
+        };
+        let mode = || live.get().extra["approval_mode"].clone();
+
+        let queued = sent("first");
+        live.set_approval_mode(ApprovalMode::RequestApproval);
+        r.run(vec![queued], &mut HashMap::new()).await.unwrap();
+        assert_eq!(mode(), "request_approval");
+        r.run(vec![sent("second")], &mut HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(mode(), "full_access");
+    }
+
     #[tokio::test]
     async fn nested_agents_keep_their_own_task_list() {
         use anda_engine::{extension::todo::todo_session, hook::AgentHook};
@@ -5636,6 +5976,7 @@ mod tests {
             extra_user_context: None,
             last_extra_user_context: None,
             wait_for_input: false,
+            inputs_waiting: false,
             plan_nudge_sent: false,
         };
         let conv_id = persist_runner_conversation(&mut r).await;
@@ -5818,6 +6159,7 @@ mod tests {
             extra_user_context: None,
             last_extra_user_context: None,
             wait_for_input: false,
+            inputs_waiting: false,
             plan_nudge_sent: false,
         };
         let conv_id = persist_runner_conversation(&mut r).await;

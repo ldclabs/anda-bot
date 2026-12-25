@@ -31,6 +31,7 @@ use std::{
 use crate::engine::{
     ActionSession, CompletionHook, goal, prompt::PromptCommand, system::system_runtime_prompt,
 };
+use crate::util::request_meta::{keys, request_meta_extra_as};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SessionSummary {
@@ -137,10 +138,17 @@ impl SessionControl {
     }
 }
 
+/// Metadata of the request a session is serving, shared with its tool calls
+/// and nested agents.
 #[derive(Clone)]
 pub struct SessionRequestMeta {
     meta: Arc<RwLock<RequestMeta>>,
-    approval_changes: tokio::sync::watch::Sender<()>,
+    /// The metadata of an external IM user while their turn runs. The owner's
+    /// stays in `meta` and applies again when that turn ends.
+    external: Arc<RwLock<Option<RequestMeta>>>,
+    /// Counts the changes made through [`Self::set_approval_mode`], and wakes
+    /// waiting approvals whenever the mode changes.
+    approval_changes: tokio::sync::watch::Sender<u64>,
     cron_workspace: Arc<RwLock<Option<crate::cron::CronWorkspaceGrant>>>,
 }
 
@@ -148,40 +156,75 @@ impl SessionRequestMeta {
     pub fn new(meta: RequestMeta) -> Self {
         Self {
             meta: Arc::new(RwLock::new(meta)),
-            approval_changes: tokio::sync::watch::channel(()).0,
+            external: Default::default(),
+            approval_changes: tokio::sync::watch::channel(0).0,
             cron_workspace: Default::default(),
         }
     }
 
     pub fn get(&self) -> RequestMeta {
+        if let Some(external) = self.external.read().as_ref() {
+            return external.clone();
+        }
         self.meta.read().clone()
     }
 
     pub(super) fn is_external_user(&self) -> bool {
-        use crate::util::request_meta::{keys, request_meta_extra_as};
-        request_meta_extra_as::<bool>(&self.meta.read(), keys::EXTERNAL_USER).unwrap_or(false)
+        self.external.read().is_some()
+            || request_meta_extra_as::<bool>(&self.meta.read(), keys::EXTERNAL_USER)
+                .unwrap_or(false)
+    }
+
+    pub(super) fn begin_external_turn(&self, meta: RequestMeta) {
+        *self.external.write() = Some(meta);
+    }
+
+    pub(super) fn end_external_turn(&self) {
+        *self.external.write() = None;
+    }
+
+    /// The handle for a nested agent started now. The agent keeps the
+    /// permissions of the turn that started it, which it can outlive.
+    fn for_nested_agent(&self) -> Self {
+        if self.is_external_user() {
+            return Self::new(self.get());
+        }
+        Self {
+            external: Default::default(),
+            ..self.clone()
+        }
     }
 
     pub(crate) fn set_approval_mode(&self, mode: crate::engine::action::ApprovalMode) {
         let value: Value = mode.as_str().into();
-        let previous = self.meta.write().extra.insert(
-            crate::util::request_meta::keys::APPROVAL_MODE.into(),
-            value.clone(),
-        );
-        if previous.as_ref() != Some(&value) {
-            self.approval_changes.send_replace(());
-        }
+        let previous = self
+            .meta
+            .write()
+            .extra
+            .insert(keys::APPROVAL_MODE.into(), value.clone());
+        self.approval_changes.send_if_modified(|revision| {
+            *revision += 1;
+            previous.as_ref() != Some(&value)
+        });
     }
 
-    pub(crate) fn approval_mode_updates(&self) -> tokio::sync::watch::Receiver<()> {
+    pub(super) fn approval_revision(&self) -> u64 {
+        *self.approval_changes.borrow()
+    }
+
+    pub(crate) fn approval_mode_updates(&self) -> tokio::sync::watch::Receiver<u64> {
         self.approval_changes.subscribe()
     }
 
     pub(super) fn set_conversation(&self, conversation: u64) {
-        self.meta.write().extra.insert(
-            crate::util::request_meta::keys::CONVERSATION.into(),
-            conversation.into(),
-        );
+        let key = keys::CONVERSATION;
+        self.meta
+            .write()
+            .extra
+            .insert(key.into(), conversation.into());
+        if let Some(external) = self.external.write().as_mut() {
+            external.extra.insert(key.into(), conversation.into());
+        }
     }
 
     pub(crate) fn cron_workspace(&self) -> Option<crate::cron::CronWorkspaceGrant> {
@@ -195,13 +238,13 @@ impl SessionRequestMeta {
     pub(super) fn set(&self, meta: RequestMeta) {
         let changed = {
             let mut current = self.meta.write();
-            let key = crate::util::request_meta::keys::APPROVAL_MODE;
+            let key = keys::APPROVAL_MODE;
             let changed = current.extra.get(key) != meta.extra.get(key);
             *current = meta;
             changed
         };
         if changed {
-            self.approval_changes.send_replace(());
+            self.approval_changes.send_modify(|_| ());
         }
     }
 }
@@ -456,6 +499,9 @@ impl AgentHook for Session {
         // the user follows, which the agent's compaction would otherwise hand
         // back to it as its own tasks.
         ctx.base.set_state(TodoSession::new());
+        if let Some(meta) = ctx.base.get_state::<SessionRequestMeta>() {
+            ctx.base.set_state(meta.for_nested_agent());
+        }
         Ok((prompt, resources))
     }
     async fn on_background_start(
@@ -762,12 +808,32 @@ pub(super) struct ConversationInput {
     pub(super) cron_receipt: Option<crate::cron::AgentReceipt>,
     pub(super) request_meta: Option<RequestMeta>,
     pub(super) cron_workspace: Option<crate::cron::CronWorkspaceGrant>,
+    /// [`SessionRequestMeta::approval_revision`] when the request was sent.
+    pub(super) approval_revision: u64,
     pub(super) command: PromptCommand,
     pub(super) resources: Vec<Resource>,
     pub(super) extra: Map<String, Value>,
     pub(super) usage: Usage,
     /// A request from the caller, as opposed to a background result.
     pub(super) new_request: bool,
+}
+
+impl ConversationInput {
+    /// Whether this is new work from the caller. A keepalive is not.
+    pub(super) fn is_request(&self) -> bool {
+        self.new_request
+            && !matches!(
+                self.command,
+                PromptCommand::Ping | PromptCommand::Invalid { .. }
+            )
+    }
+
+    /// Whether an external IM user wrote this. Anything else is the owner's,
+    /// including background results: external users cannot start such work.
+    pub(super) fn is_external(&self) -> bool {
+        self.is_request()
+            && self.extra.get(keys::EXTERNAL_USER).and_then(Value::as_bool) == Some(true)
+    }
 }
 
 #[cfg(test)]

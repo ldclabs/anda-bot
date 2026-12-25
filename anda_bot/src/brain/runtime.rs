@@ -26,19 +26,16 @@ impl CompletionFeaturesDyn for LiveBrainCompleter {
             .unwrap_or_else(|| "unconfigured".into())
     }
 
-    fn completion(&self, mut req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
-        let Some(model) = self.0.get_model() else {
-            return Box::pin(futures::future::ready(Err(
-                "No model configured for Brain".into()
-            )));
-        };
-        if model.max_output > 0 {
-            req.max_output_tokens = Some(
-                req.max_output_tokens
-                    .map_or(model.max_output, |tokens| tokens.min(model.max_output)),
-            );
-        }
-        model.completer.completion(req)
+    fn completion(&self, req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
+        let model = self.0.get_model();
+        Box::pin(async move {
+            // The model itself caps the output budget, and leaves one that
+            // Brain did not set unset.
+            model
+                .ok_or("No model configured for Brain")?
+                .completion(req)
+                .await
+        })
     }
 
     fn prune_unanswered_tool_calls(&self, history: &mut Vec<Json>, start: usize) {
@@ -86,8 +83,9 @@ fn live_brain_models(source: Arc<Models>) -> Arc<Models> {
     };
     let proxy = Models::default();
     let mut live = Model::new(Arc::new(LiveBrainCompleter(source)));
+    // Brain keeps this for its lifetime; `RuntimeModels` warns when a reload
+    // brings a smaller window.
     live.context_window = initial.context_window;
-    live.max_output = initial.max_output;
     proxy.set_model(live);
     Arc::new(proxy)
 }
@@ -304,6 +302,43 @@ mod tests {
         let model = models.get("test-model").expect("test model");
         models.set_model(model);
         Arc::new(models)
+    }
+
+    #[tokio::test]
+    async fn live_brain_model_leaves_an_unset_output_budget_unset() {
+        #[derive(Clone, Default)]
+        struct BudgetCompleter(Arc<parking_lot::Mutex<Vec<Option<usize>>>>);
+
+        impl CompletionFeaturesDyn for BudgetCompleter {
+            fn model_name(&self) -> String {
+                "budget".to_string()
+            }
+
+            fn completion(
+                &self,
+                req: CompletionRequest,
+            ) -> BoxPinFut<Result<AgentOutput, BoxError>> {
+                self.0.lock().push(req.max_output_tokens);
+                Box::pin(futures::future::ready(Ok(AgentOutput::default())))
+            }
+        }
+
+        let budgets = BudgetCompleter::default();
+        let mut model = Model::new(Arc::new(budgets.clone()));
+        model.max_output = 100;
+        let source = Models::default();
+        source.set_model(model);
+        let brain = live_brain_models(Arc::new(source)).get_model().unwrap();
+        for max_output_tokens in [None, Some(1_000)] {
+            brain
+                .completion(CompletionRequest {
+                    max_output_tokens,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(*budgets.0.lock(), [None, Some(100)]);
     }
 
     #[tokio::test]

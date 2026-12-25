@@ -4,11 +4,18 @@ use anda_core::{
     BoxError, ContentPart, Document, FunctionDefinition, Json, Message, Principal, RequestMeta,
     Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo, ToolOutput, ToolPresentation, Usage,
 };
-use anda_db::{collection::Collection, database::AndaDB, schema::Fv};
+use anda_db::{
+    collection::Collection,
+    database::AndaDB,
+    index::{collect_tokens, jieba_tokenizer},
+    schema::Fv,
+};
 use anda_engine::{
     context::BaseCtx,
     grapheme_safe_cutoff,
-    memory::{Conversation, ConversationStatus, Conversations},
+    memory::{
+        Conversation, ConversationStatus, Conversations, ReadConversationArgs, ReadConversationTool,
+    },
     rfc3339_datetime,
 };
 use parking_lot::RwLock;
@@ -804,8 +811,6 @@ fn ok(result: Value) -> ToolOutput<Response> {
 
 const MAX_AGENT_VIEW_BYTES: usize = 32 * 1024;
 const MAX_EXCERPT_BYTES: usize = 240;
-const MAX_LISTED_MESSAGE_BYTES: usize = 4 * 1024;
-const MAX_LISTED_TOOL_BYTES: usize = 512;
 
 fn message_body_text(value: &Value, max_tool_bytes: usize) -> String {
     let Ok(message) = Message::deserialize(value) else {
@@ -867,17 +872,14 @@ fn message_excerpt(value: &Value) -> Option<Value> {
     Some(json!({ "role": role, "excerpt": excerpt }))
 }
 
+/// The terms of a search query as the conversation index splits it, longest
+/// first.
 fn query_terms(query: &str) -> Vec<String> {
-    let mut terms: Vec<String> = query
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty() && !matches!(s.as_str(), "and" | "or" | "not"))
+    let mut terms: Vec<String> = collect_tokens(&mut jieba_tokenizer(), query, None)
+        .into_keys()
+        .filter(|term| !matches!(term.as_str(), "and" | "or" | "not"))
         .collect();
-    if terms.is_empty() && !query.trim().is_empty() {
-        terms.push(query.trim().to_lowercase());
-    }
     terms.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    terms.dedup();
     terms
 }
 
@@ -997,87 +999,6 @@ fn present_agent_summaries(
         text,
         media: Vec::new(),
     }
-}
-
-fn present_agent_page(
-    conversation: &Conversation,
-    offset: usize,
-    total_messages: usize,
-) -> ToolPresentation {
-    let budget = MAX_AGENT_VIEW_BYTES - 1024;
-    let format_entry = |msg: &Value, number: usize, body: String| {
-        let role = msg["role"].as_str().unwrap_or("unknown");
-        let time = msg["timestamp"]
-            .as_u64()
-            .and_then(rfc3339_datetime)
-            .map(|t| format!(" {t}"))
-            .unwrap_or_default();
-        format!("#{number} {role}{time}:\n{body}\n")
-    };
-    let (body_text, shown) = if let [msg] = conversation.messages.as_slice() {
-        (
-            format_entry(msg, offset, message_body_text(msg, usize::MAX)),
-            1,
-        )
-    } else {
-        let mut acc = String::new();
-        let mut count = 0usize;
-        for (i, msg) in conversation.messages.iter().enumerate() {
-            let number = offset + i;
-            let mut body = message_body_text(msg, MAX_LISTED_TOOL_BYTES);
-            if body.len() > MAX_LISTED_MESSAGE_BYTES {
-                body.truncate(grapheme_safe_cutoff(&body, MAX_LISTED_MESSAGE_BYTES));
-                body.push_str(&format!(
-                    "\n[message cut; read it alone with offset={number}, limit=1]"
-                ));
-            }
-            let entry = format_entry(msg, number, body);
-            if count > 0 && acc.len() + entry.len() > budget {
-                break;
-            }
-            acc.push_str(&entry);
-            count += 1;
-        }
-        (acc, count)
-    };
-    let end = offset + shown;
-    let mut text = format!(
-        "[conversation {} | {} | {shown} of {total_messages} messages]\n{body_text}",
-        conversation._id, conversation.status
-    );
-    if end < total_messages {
-        text.push_str(&format!("[more messages; pass offset={end}]"));
-    }
-    if text.len() > MAX_AGENT_VIEW_BYTES {
-        let suffix = "\n[message truncated]";
-        let cut = grapheme_safe_cutoff(&text, MAX_AGENT_VIEW_BYTES.saturating_sub(suffix.len()));
-        text.truncate(cut);
-        text.push_str(suffix);
-    }
-    ToolPresentation {
-        text,
-        media: Vec::new(),
-    }
-}
-
-/// The engine's summary of conversations, without those that memory policy
-/// left out of `documents`. The model reads this; scripts get the documents.
-#[cfg(test)]
-fn permitted_rows(view: Option<ToolPresentation>, documents: &Value) -> Option<ToolPresentation> {
-    let mut view = view?;
-    let permitted: HashSet<u64> = documents
-        .as_array()?
-        .iter()
-        .filter_map(|document| document["metadata"]["_id"].as_u64())
-        .collect();
-    let mut summary: Value = serde_json::from_str(&view.text).ok()?;
-    summary["conversations"].as_array_mut()?.retain(|row| {
-        row["_id"]
-            .as_u64()
-            .is_some_and(|id| permitted.contains(&id))
-    });
-    view.text = summary.to_string();
-    Some(view)
 }
 
 fn conversations_tool_parameters() -> Value {
@@ -1280,18 +1201,26 @@ impl Tool<BaseCtx> for ConversationsTool {
                 };
                 self.check_readable(&conversation, caller, is_agent).await?;
 
-                let total_messages = conversation.messages.len();
-                let offset = offset.unwrap_or(0).min(total_messages);
-                conversation.messages.drain(..offset);
+                let _id = conversation._id;
+                let offset = offset.unwrap_or(0);
+                conversation
+                    .messages
+                    .drain(..offset.min(conversation.messages.len()));
                 if let Some(limit) = limit {
                     conversation.messages.truncate(limit.max(1));
                 }
                 if !is_agent {
                     return Ok(ok(LiveState::of(&conversation).lift(json!(conversation))));
                 }
-                let model_output = Some(present_agent_page(&conversation, offset, total_messages));
+                let page = ReadConversationTool::new(self.conversations.clone())
+                    .call(
+                        ctx.clone(),
+                        ReadConversationArgs { _id, offset, limit },
+                        Vec::new(),
+                    )
+                    .await?;
                 Ok(ToolOutput {
-                    model_output,
+                    model_output: page.model_output,
                     ..ok(json!(Document::from(conversation)))
                 })
             }
@@ -2057,11 +1986,17 @@ mod tests {
             })
             .collect();
         messages[30]["content"][0]["text"] = json!("the narwhal launch moved to Friday");
+        messages[31]["content"][0]["text"] = json!("机器人已经接好,飞书那边的配置改到周五");
         let id = tool
             .conversations
             .add_conversation(ConversationRef::from(&Conversation {
                 user: *ctx.caller(),
                 messages,
+                artifacts: vec![Resource {
+                    _id: 77,
+                    name: "report.pdf".to_string(),
+                    ..Default::default()
+                }],
                 created_at: 1,
                 updated_at: 1,
                 ..Default::default()
@@ -2086,15 +2021,15 @@ mod tests {
         assert!(view.contains("moved to Friday"));
         // Scripts still get every message.
         assert_eq!(documents[0]["content"].as_array().unwrap().len(), 40);
-        // Memory policy filters the documents, and the summary follows them.
-        let hidden = permitted_rows(
-            Some(ToolPresentation {
-                text: view.clone(),
-                media: Vec::new(),
-            }),
-            &json!([]),
-        );
-        assert!(!hidden.unwrap().text.contains("narwhal"));
+        // A phrase without spaces is split as the index splits it.
+        let (view, _) = read(ConversationsToolArgs::SearchConversations {
+            query: "飞书机器人配置".to_string(),
+            limit: None,
+        })
+        .await;
+        let summary: Value = serde_json::from_str(&view).unwrap();
+        let found = &summary["conversations"][0];
+        assert_eq!(found["matches"][0]["message"], 31, "{view}");
 
         let (listed, _) = read(ConversationsToolArgs::ListPrevConversations {
             cursor: None,
@@ -2114,6 +2049,7 @@ mod tests {
         assert!(page.contains("pass offset=32"), "{page}");
         let (page, document) = read(get_conversation(id)).await;
         assert!(page.len() <= 32 * 1024 && page.contains("pass offset="));
+        assert!(page.contains("77") && page.contains("report.pdf"), "{page}");
         assert_eq!(document["content"].as_array().unwrap().len(), 40);
     }
 

@@ -118,7 +118,7 @@ After editing model settings:
 anda models reload
 ```
 
-Model reload updates the agent's providers. Brain keeps its startup model until `anda restart`. Its model selection prefers the `brain` label, then `memory`, then the active model. The `image`, `audio`, and `video` labels select attachment-processing models; label only models that support those inputs.
+Model reload updates the models of the agent and Brain. If Brain's new model has a smaller context window than the one Anda started with, also run `anda restart` so that Brain compacts long work in time. Brain prefers the `brain` label, then `memory`, then the active model. The `image`, `audio`, and `video` labels select attachment-processing models; label only models that support those inputs.
 
 ## Everyday use
 
@@ -258,7 +258,7 @@ channels:
 
 Run `anda channel list` to inspect configured entries, then `anda restart` after changes. A configured WeChat entry can use `anda channel init wechat` for QR login.
 
-`allowed_users` checks platform senders. An optional `user` binds a channel to an Anda trusted user created with `anda user create <id>`; when omitted, it uses the local owner. `allow_external_users: true` admits other senders as untrusted `$external_user`, without treating them as the owner. Replies retain the original channel and thread/session route. See [channels and identity](docsite/docs/runtime/channels.mdx) for setup and restrictions.
+`allowed_users` checks platform senders. An optional `user` binds a channel to an Anda trusted user created with `anda user create <id>`; when omitted, it uses the local owner. `allow_external_users: true` admits other senders as untrusted `$external_user`, without treating them as the owner: they can chat and send voice and attachments, but cannot reach files, the shell, the browser, memory or past conversations. Replies retain the original channel and thread/session route. See [channels and identity](docsite/docs/runtime/channels.mdx) for setup and restrictions.
 
 ### Voice and attachments
 

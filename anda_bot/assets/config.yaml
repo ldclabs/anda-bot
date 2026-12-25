@@ -300,8 +300,8 @@ channels: {}
 #     - id: personal
 #       # Optional. Bind this WeChat bot to a configured user id.
 #       user: alice
-#       # Optional. When empty, anda_bot will start QR login and save token.txt
-#       # in the channel workspace for later restarts.
+#       # Optional. When empty, run `anda channel init wechat` to sign in with a
+#       # QR code; the token is saved under ~/.anda/credentials/channels.
 #       bot_token: ""
 #       username: anda-wechat
 #       allowed_users:

@@ -100,9 +100,8 @@ fn is_external_user_allowed_tool(lowercase_name: &str) -> bool {
 }
 
 pub(crate) fn is_external_user(ctx: &BaseCtx) -> bool {
-    // Inside a session, `SessionRequestMeta` reflects the active batch (which
-    // taints any mixed batch containing an external message, and restores owner
-    // scope on a pure owner turn). Outside a session, fall back to `ctx.meta()`.
+    // Inside a session, `SessionRequestMeta` tells whose turn is running.
+    // Outside a session, fall back to `ctx.meta()`.
     if let Some(state) = ctx.get_state::<SessionRequestMeta>() {
         return state.is_external_user();
     }
