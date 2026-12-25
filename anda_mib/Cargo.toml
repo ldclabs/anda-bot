@@ -1,7 +1,7 @@
 [package]
 name = "anda_mib"
 publish = false
-version = "0.17.0"
+version = "0.17.1"
 description.workspace = true
 license.workspace = true
 repository.workspace = true

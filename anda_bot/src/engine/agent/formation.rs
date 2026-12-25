@@ -46,8 +46,7 @@ fn next_window(conversation: u64, saved: &[Value], range: Range<usize>) -> Forma
     };
     // The serialized array's brackets, then each message with its comma.
     let mut bytes = 2;
-    for index in start..end {
-        let value = &saved[index];
+    for (index, value) in saved.iter().enumerate().take(end).skip(start) {
         if is_action_message_value(value) {
             continue;
         }

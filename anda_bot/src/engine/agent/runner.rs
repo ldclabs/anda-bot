@@ -151,6 +151,7 @@ impl AndaBot {
             let runner = session_completion_runner(&ctx, req, reserve_chat_history);
 
             let mut tools_usage_snapshot: HashMap<String, Usage> = HashMap::new();
+            let owner_tools_loaded = !session.request_meta.is_external_user();
             let mut sess_runner = SessionRunner {
                 speech: assistant
                     .events()
@@ -168,6 +169,7 @@ impl AndaBot {
                 wait_for_input: false,
                 waiting: Vec::new(),
                 pending_formations: VecDeque::new(),
+                owner_tools_loaded,
                 plan_nudge_sent: false,
             };
             let mut pending_inputs = Vec::new();
@@ -180,12 +182,7 @@ impl AndaBot {
                     inputs.push(input);
                 }
 
-                pending_inputs = match inputs.iter().position(|input| {
-                    matches!(
-                        input.command,
-                        PromptCommand::Stop { .. } | PromptCommand::Cancel { .. }
-                    )
-                }) {
+                pending_inputs = match inputs.iter().position(is_session_control) {
                     // A stop discards earlier work, but messages sent after it
                     // belong to the next task and must survive the batch
                     // boundary.
@@ -294,6 +291,8 @@ struct SessionRunner {
     // A retry must keep the original turn boundary and counterparty even
     // after the next turn has started.
     pending_formations: VecDeque<PendingFormation>,
+    // Whether owner-scoped initial tools have been loaded into `runner`.
+    owner_tools_loaded: bool,
     // One plan check per turn: the model ended its turn with steps it never
     // marked, so it is asked once to reconcile them.
     plan_nudge_sent: bool,
@@ -310,8 +309,11 @@ impl SessionRunner {
         self.runner.discard_in_flight_request();
         if self.runner.is_done() {
             // A provider's failed_reason finalizes even an unbound runner and
-            // moves its history into the output. Reuse the saved messages as
-            // on startup, without replaying the failed request.
+            // moves its history into the output. Close any trailing unanswered
+            // tool calls first so saved message indices (and any already
+            // recorded formation boundaries) never shift backward onto the next
+            // party's turn.
+            close_unanswered_tail_tool_calls(&mut self.conversation.messages, unix_ms());
             let history = super::meta::conversation_chat_history(&self.conversation);
             let mut req = self.runner.req().clone();
             req.raw_history.clear();
@@ -540,6 +542,26 @@ impl SessionRunner {
         }
         merged.extend(next_chat);
         self.conversation.messages = merged;
+        self.clamp_formation_cursors();
+    }
+
+    fn clamp_formation_cursors(&mut self) {
+        let len = self.conversation.messages.len();
+        self.session
+            .submit_formation_at
+            .fetch_min(len as u64, Ordering::SeqCst);
+        let mut prev_end = self.session.submit_formation_at.load(Ordering::SeqCst) as usize;
+        for pending in &mut self.pending_formations {
+            pending.end = pending.end.min(len);
+        }
+        self.pending_formations.retain(|pending| {
+            if pending.end > prev_end {
+                prev_end = pending.end;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     async fn persist_tools_usage_snapshot(
@@ -1000,7 +1022,7 @@ impl SessionRunner {
             return;
         };
         scope.meta = super::meta::request_meta_for_conversation(&scope.meta, self.conversation._id);
-        if party == Party::External {
+        if party.is_external() {
             scope.meta.extra.remove(keys::APPROVAL_MODE);
         }
         if party == Party::Owner && input.approval_revision != live.approval_revision() {
@@ -1017,7 +1039,8 @@ impl SessionRunner {
         } else {
             live.begin_turn(scope);
         }
-        if previous == Party::External && party != Party::External {
+        if !self.owner_tools_loaded && !party.is_external() {
+            self.owner_tools_loaded = true;
             // A session an external user started was not offered these.
             let available = super::instructions::available_tool_names(&self.ctx).await;
             let tools = self.assistant.initial_tools(
@@ -1058,12 +1081,7 @@ impl SessionRunner {
             self.session.active_at.store(unix_ms(), Ordering::SeqCst);
         }
 
-        if let Some(index) = inputs.iter().position(|input| {
-            matches!(
-                input.command,
-                PromptCommand::Stop { .. } | PromptCommand::Cancel { .. }
-            )
-        }) {
+        if let Some(index) = inputs.iter().position(is_session_control) {
             for input in &inputs[..=index] {
                 self.runner.accumulate(&input.usage);
             }
@@ -1252,10 +1270,12 @@ impl SessionRunner {
                         self.conversation._id
                     );
                 }
-                PromptCommand::Stop { .. } | PromptCommand::Cancel { .. } => unreachable!(),
-                PromptCommand::New { .. } | PromptCommand::Side { .. } => {
+                PromptCommand::Stop { .. }
+                | PromptCommand::Cancel { .. }
+                | PromptCommand::New { .. }
+                | PromptCommand::Side { .. } => {
                     log::warn!(
-                        "Received unexpected /new or /side command in session {}, conversation {}. Both are handled in the agent run() method and should not reach the session runner. Ignoring.",
+                        "Ignoring unexpected session control command in session {}, conversation {}.",
                         self.session.id,
                         self.conversation._id
                     );
@@ -1271,7 +1291,15 @@ impl SessionRunner {
                 PromptCommand::Goal { prompt } => {
                     prepend_prompt_content(&mut content, prompt.clone());
                     follow_up_batch.append(&mut content);
-                    if !super::catalog::is_external_user(&self.ctx.base) {
+                    if !super::catalog::is_external_user(&self.ctx.base)
+                        && (party == Party::Owner
+                            || self
+                                .session
+                                .goal
+                                .read()
+                                .as_ref()
+                                .is_none_or(|goal| goal.party() == party))
+                    {
                         let scope = self.session.request_meta.run_scope();
                         goal::set_goal(&mut self.session.goal.write(), prompt, scope);
                     }
@@ -1890,6 +1918,52 @@ fn is_context_length_error(err: &BoxError) -> bool {
     false
 }
 
+fn is_session_control(input: &ConversationInput) -> bool {
+    !input.party().is_external()
+        && matches!(
+            input.command,
+            PromptCommand::Stop { .. } | PromptCommand::Cancel { .. }
+        )
+}
+
+fn close_unanswered_tail_tool_calls(messages: &mut Vec<serde_json::Value>, now_ms: u64) {
+    let Some(last) = messages
+        .iter()
+        .rev()
+        .find(|message| !is_action_message_value(message))
+    else {
+        return;
+    };
+    let Ok(assistant) = serde_json::from_value::<Message>(last.clone()) else {
+        return;
+    };
+    if !matches!(assistant.role.as_str(), "assistant" | "model") {
+        return;
+    };
+    let outputs: Vec<ContentPart> = assistant
+        .content
+        .into_iter()
+        .filter_map(|part| match part {
+            ContentPart::ToolCall { name, call_id, .. } => Some(ContentPart::ToolOutput {
+                name,
+                output: json!({ "error": "tool call discarded" }),
+                is_error: Some(true),
+                call_id,
+                remote_id: None,
+            }),
+            _ => None,
+        })
+        .collect();
+    if !outputs.is_empty() {
+        messages.push(json!(Message {
+            role: "tool".to_string(),
+            content: outputs,
+            timestamp: Some(now_ms),
+            ..Default::default()
+        }));
+    }
+}
+
 fn cancel_reason(reason: &str) -> String {
     if reason.trim().is_empty() {
         "conversation cancelled".to_string()
@@ -2424,6 +2498,7 @@ mod tests {
             wait_for_input: false,
             waiting: Vec::new(),
             pending_formations: VecDeque::new(),
+            owner_tools_loaded: true,
             plan_nudge_sent: false,
         };
         persist_runner_conversation(&mut sess_runner).await;
@@ -4900,7 +4975,7 @@ mod tests {
             .await
             .unwrap();
         // An external user's message goes before the next step of the goal.
-        r.waiting = vec![Party::External];
+        r.waiting = vec![Party::External(0)];
         r.run(vec![], &mut usage).await.unwrap();
         assert!(r.runner.is_idle());
         r.waiting.clear();
@@ -5486,7 +5561,7 @@ mod tests {
         };
         assert_eq!(split(Some(Party::Owner)), (3, 5));
         // The external user's second message lines up behind the owner's.
-        assert_eq!(split(Some(Party::External)), (1, 7));
+        assert_eq!(split(Some(Party::External(0))), (1, 7));
         // Between turns the first message goes first.
         assert_eq!(split(None), (1, 7));
         assert!(hold_other_party(&mut Vec::new(), None).is_empty());
@@ -5688,7 +5763,7 @@ mod tests {
             (
                 external,
                 owner("full_access"),
-                [(Party::External, on_risk), (Party::Owner, full)],
+                [(Party::External(0), on_risk), (Party::Owner, full)],
             ),
             (
                 events.clone(),
@@ -6377,6 +6452,7 @@ mod tests {
             wait_for_input: false,
             waiting: Vec::new(),
             pending_formations: VecDeque::new(),
+            owner_tools_loaded: true,
             plan_nudge_sent: false,
         };
         let conv_id = persist_runner_conversation(&mut r).await;
@@ -6561,6 +6637,7 @@ mod tests {
             wait_for_input: false,
             waiting: Vec::new(),
             pending_formations: VecDeque::new(),
+            owner_tools_loaded: true,
             plan_nudge_sent: false,
         };
         let conv_id = persist_runner_conversation(&mut r).await;
@@ -6643,5 +6720,196 @@ mod tests {
         let serialized = serde_json::to_string(messages).unwrap();
         assert!(serialized.contains("call_17764503825274662124"));
         assert!(serialized.contains("call_17764503825274662361"));
+    }
+
+    #[tokio::test]
+    async fn distinct_external_senders_run_in_separate_turns_with_separate_formation_attribution() {
+        let recorded = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let app = axum::Router::new().route(
+            "/v1/anda_bot/formation",
+            axum::routing::post({
+                let recorded = recorded.clone();
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    recorded.lock().push(body);
+                    async { axum::Json(json!({"result": AgentOutput::default()})) }
+                }
+            }),
+        );
+        let brain_url = format!(
+            "{}/v1/anda_bot",
+            crate::test_support::spawn_http_mock(app).await
+        );
+        let bot = build_runner_bot_with_brain(brain_url).await;
+        let model = AnswerCompleter(Box::new(|_| {
+            Ok(AgentOutput {
+                content: "reply".into(),
+                ..Default::default()
+            })
+        }));
+        let ctx = EngineBuilder::new()
+            .with_model(Model::new(Arc::new(model)))
+            .mock_ctx();
+        let (mut r, _rx) = build_session_runner_with_ctx(&bot, ctx).await;
+        r.ctx.base.set_state(r.session.request_meta.clone());
+
+        let ext_from = |sender: &str, prompt: &str| {
+            let extra = json!({
+                "source": "wechat:group",
+                "thread": "room-1",
+                "external_user": true,
+            });
+            let mut input = message_from(prompt, extra);
+            input.scope.as_mut().unwrap().meta.user = Some(sender.to_string());
+            input
+        };
+        let alice = ext_from("wxid_alice", "hello from alice");
+        let bob = ext_from("wxid_bob", "hello from bob");
+        assert_ne!(alice.party(), bob.party());
+
+        // hold_other_party keeps Alice and Bob in separate turns.
+        let mut batch = vec![alice, bob];
+        let held = hold_other_party(&mut batch, None);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(held.len(), 1);
+
+        let mut usage = HashMap::new();
+        r.run(batch, &mut usage).await.unwrap();
+        // Bob starts straight after Alice without an idle Ok(None) step in between.
+        r.run(held, &mut usage).await.unwrap();
+        r.run(vec![], &mut usage).await.unwrap();
+
+        let forms = recorded.lock().clone();
+        assert_eq!(forms.len(), 2, "{forms:?}");
+        assert_eq!(
+            forms[0]["context"]["counterparty"],
+            "$external_user:\"wechat:group/room-1/wxid_alice\""
+        );
+        assert!(
+            forms[0]["messages"]
+                .to_string()
+                .contains("hello from alice")
+        );
+        assert!(!forms[0]["messages"].to_string().contains("hello from bob"));
+        assert_eq!(
+            forms[1]["context"]["counterparty"],
+            "$external_user:\"wechat:group/room-1/wxid_bob\""
+        );
+        assert!(forms[1]["messages"].to_string().contains("hello from bob"));
+    }
+
+    #[tokio::test]
+    async fn resume_after_terminal_tool_failure_preserves_formation_boundaries_and_clamps_shrunk_history()
+     {
+        let recorded = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let fail_brain = Arc::new(AtomicBool::new(true));
+        let app = axum::Router::new().route(
+            "/v1/anda_bot/formation",
+            axum::routing::post({
+                let (recorded, fail_brain) = (recorded.clone(), fail_brain.clone());
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    if fail_brain.load(Ordering::SeqCst) {
+                        return futures::future::ready((
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            axum::Json(json!({"error": "down"})),
+                        ));
+                    }
+                    recorded.lock().push(body);
+                    futures::future::ready((
+                        axum::http::StatusCode::OK,
+                        axum::Json(json!({"result": AgentOutput::default()})),
+                    ))
+                }
+            }),
+        );
+        let brain_url = format!(
+            "{}/v1/anda_bot",
+            crate::test_support::spawn_http_mock(app).await
+        );
+        let bot = build_runner_bot_with_brain(brain_url).await;
+        let step = Arc::new(AtomicU64::new(0));
+        let model = AnswerCompleter(Box::new({
+            let step = step.clone();
+            move |_| match step.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(probe_call("ext-call-1")),
+                1 => Ok(AgentOutput {
+                    failed_reason: Some("upstream content filter".into()),
+                    ..Default::default()
+                }),
+                _ => Ok(AgentOutput {
+                    content: "owner answer".into(),
+                    ..Default::default()
+                }),
+            }
+        }));
+        let ctx = EngineBuilder::new()
+            .with_model(Model::new(Arc::new(model)))
+            .register_tool(Arc::new(SimpleEchoTool("mcp_party_probe")))
+            .unwrap()
+            .mock_ctx();
+        let (mut r, _rx) = build_session_runner_with_ctx(&bot, ctx).await;
+        r.ctx.base.set_state(r.session.request_meta.clone());
+
+        let mut ext = message_from(
+            "guest tool request",
+            json!({"source": "wechat:group", "external_user": true}),
+        );
+        ext.scope.as_mut().unwrap().meta.user = Some("guest1".into());
+
+        let mut usage = HashMap::new();
+        // Step 0 emits ToolCall("mcp_party_probe").
+        assert!(r.run(vec![ext], &mut usage).await.unwrap());
+        // Step 1 executes the tool and fails with failed_reason while Brain is down,
+        // leaving a PendingFormation on the external user's messages.
+        assert!(!r.run(vec![], &mut usage).await.unwrap());
+        assert_eq!(r.pending_formations.len(), 1);
+
+        // Resume for the waiting owner turn: trailing unanswered ToolCall is closed
+        // instead of stripped, so the owner's prompt cannot land inside the external
+        // user's PendingFormation span.
+        r.resume_after_failure(&mut usage);
+        fail_brain.store(false, Ordering::SeqCst);
+        r.session.formation_backoff_until.store(0, Ordering::SeqCst);
+
+        assert!(
+            r.run(vec![owner_message("private owner question")], &mut usage)
+                .await
+                .unwrap()
+        );
+        assert!(r.run(vec![], &mut usage).await.unwrap());
+
+        let forms = recorded.lock().clone();
+        assert_eq!(forms.len(), 2, "{forms:?}");
+        assert_eq!(
+            forms[0]["context"]["counterparty"],
+            "$external_user:\"wechat:group/guest1\""
+        );
+        assert!(
+            !forms[0]["messages"]
+                .to_string()
+                .contains("private owner question"),
+            "owner prompt leaked into external formation window: {}",
+            forms[0]
+        );
+        assert_eq!(forms[1]["context"]["counterparty"], "caller");
+        assert!(
+            forms[1]["messages"]
+                .to_string()
+                .contains("private owner question"),
+            "owner prompt missing from owner formation window: {}",
+            forms[1]
+        );
+
+        // Also verify clamp_formation_cursors prevents out-of-bounds if history ever shrinks.
+        r.pending_formations.push_back(PendingFormation {
+            end: r.conversation.messages.len() + 5,
+            submitted_at: unix_ms(),
+            provenance: r.formation_provenance(),
+        });
+        r.clamp_formation_cursors();
+        assert!(
+            r.pending_formations
+                .iter()
+                .all(|p| p.end <= r.conversation.messages.len())
+        );
     }
 }

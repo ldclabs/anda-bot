@@ -872,10 +872,11 @@ impl AndaBot {
             cron_workspace: ctx.base.get_state::<cron::CronWorkspaceGrant>(),
         });
         input.approval_revision = session.request_meta.approval_revision();
-        let control = matches!(
-            input.command,
-            PromptCommand::Stop { .. } | PromptCommand::Cancel { .. }
-        );
+        let control = !input.party().is_external()
+            && matches!(
+                input.command,
+                PromptCommand::Stop { .. } | PromptCommand::Cancel { .. }
+            );
         // A user writing in chat answers any choice card the agent is
         // waiting on; scheduled, event-triggered, and external-user prompts
         // are not the owner's answer.
@@ -1249,6 +1250,21 @@ impl Agent<AgentCtx> for AndaBot {
         };
         if let PromptCommand::Invalid { reason } = &command {
             return Err(reason.clone().into());
+        }
+        if request_meta_extra_as::<bool>(ctx.meta(), keys::EXTERNAL_USER).unwrap_or(false) {
+            match &command {
+                PromptCommand::Goal { .. } => {
+                    return Err("External users cannot activate goal mode".into());
+                }
+                PromptCommand::Stop { .. }
+                | PromptCommand::Cancel { .. }
+                | PromptCommand::New { .. }
+                | PromptCommand::Steer { .. }
+                | PromptCommand::Side { .. } => {
+                    return Err("External users cannot control active sessions".into());
+                }
+                _ => {}
+            }
         }
         let _permit = self.admit(&ctx, &command)?;
 
@@ -3632,6 +3648,30 @@ mod tests {
             .agent_run(caller, input_for_source("/cancel abort", "cli:cancel"))
             .await;
         assert!(cancelled.is_ok());
+
+        // External users in a shared thread cannot /stop, /cancel, /new, or /steer the owner's session.
+        engine
+            .agent_run(
+                caller,
+                input_for_source("owner active work", "wechat:shared"),
+            )
+            .await
+            .unwrap();
+        for cmd in ["/stop", "/cancel", "/new", "/steer redirect", "/side peek"] {
+            let mut ext_input = input_for_source(cmd, "wechat:shared");
+            ext_input
+                .meta
+                .as_mut()
+                .unwrap()
+                .extra
+                .insert(keys::EXTERNAL_USER.to_string(), json!(true));
+            let err = engine.agent_run(caller, ext_input).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("External users cannot control active sessions"),
+                "unexpected error for {cmd}: {err}"
+            );
+        }
 
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }

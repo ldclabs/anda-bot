@@ -143,8 +143,8 @@ impl SessionControl {
 pub(crate) enum Party {
     #[default]
     Owner,
-    /// External IM users.
-    External,
+    /// One external IM sender (`0` when unattributed).
+    External(u64),
     /// The runs of one cron job.
     CronJob(u64),
     /// The runs of one MCP event automation.
@@ -152,9 +152,13 @@ pub(crate) enum Party {
 }
 
 impl Party {
+    pub(crate) fn is_external(self) -> bool {
+        matches!(self, Self::External(_))
+    }
+
     fn of(meta: &RequestMeta) -> Self {
         if request_meta_extra_as::<bool>(meta, keys::EXTERNAL_USER).unwrap_or(false) {
-            Self::External
+            Self::External(external_party_id(meta))
         } else if let Some(id) = request_meta_extra_as(meta, keys::MCP_TRIGGER_ID) {
             Self::McpTrigger(id)
         } else if let Some(id) = request_meta_extra_as(meta, keys::CRON_JOB_ID) {
@@ -163,6 +167,48 @@ impl Party {
             Self::Owner
         }
     }
+}
+
+fn external_party_id(meta: &RequestMeta) -> u64 {
+    let has_sender = meta
+        .user
+        .as_deref()
+        .is_some_and(|user| !user.trim().is_empty());
+    let has_route = [keys::SOURCE, keys::REPLY_TARGET, keys::THREAD]
+        .into_iter()
+        .any(|key| {
+            request_meta_extra_as::<String>(meta, key).is_some_and(|value| !value.trim().is_empty())
+        });
+    if !has_sender && !has_route {
+        return 0;
+    }
+    use sha2::{Digest, Sha256};
+    let scoped = super::meta::scoped_external_user_name_from_meta(meta);
+    let digest = Sha256::digest(scoped.as_bytes());
+    let id = u64::from_le_bytes(digest[..8].try_into().expect("8-byte slice"));
+    if id == 0 { 1 } else { id }
+}
+
+fn strip_non_owner_scope(meta: &RequestMeta) -> RequestMeta {
+    let mut base = meta.clone();
+    if Party::of(meta).is_external() {
+        base.user = None;
+    }
+    for key in [
+        keys::EXTERNAL_USER,
+        keys::APPROVAL_MODE,
+        keys::CRON_JOB_ID,
+        keys::CRON_RUN_ID,
+        keys::CRON_JOB_NAME,
+        keys::CRON_JOB_KIND,
+        keys::MCP_TRIGGER_ID,
+        keys::MCP_TRIGGER_RUN_ID,
+        keys::MCP_TRIGGER_NAME,
+        keys::MCP_TRIGGER_SERVER_ID,
+    ] {
+        base.extra.remove(key);
+    }
+    base
 }
 
 /// The request metadata a turn runs with.
@@ -193,10 +239,25 @@ pub struct SessionRequestMeta {
 
 impl SessionRequestMeta {
     pub fn new(meta: RequestMeta) -> Self {
-        Self::with_scope(RunScope {
-            meta,
-            cron_workspace: None,
-        })
+        if Party::of(&meta) == Party::Owner {
+            Self::with_scope(RunScope {
+                meta,
+                cron_workspace: None,
+            })
+        } else {
+            let base = RunScope {
+                meta: strip_non_owner_scope(&meta),
+                cron_workspace: None,
+            };
+            Self {
+                base: Arc::new(RwLock::new(base)),
+                turn: Arc::new(RwLock::new(Some(RunScope {
+                    meta,
+                    cron_workspace: None,
+                }))),
+                approval_changes: tokio::sync::watch::channel(0).0,
+            }
+        }
     }
 
     fn with_scope(scope: RunScope) -> Self {
@@ -223,7 +284,7 @@ impl SessionRequestMeta {
     }
 
     pub(super) fn is_external_user(&self) -> bool {
-        self.party() == Party::External
+        self.party().is_external()
     }
 
     /// What work started now has to run with when it goes on in a later turn,
@@ -289,10 +350,34 @@ impl SessionRequestMeta {
     }
 
     pub(crate) fn set_cron_workspace(&self, grant: Option<crate::cron::CronWorkspaceGrant>) {
-        self.base.write().cron_workspace = grant;
+        if let Some(turn) = self.turn.write().as_mut() {
+            turn.cron_workspace = grant;
+        } else {
+            self.base.write().cron_workspace = grant;
+        }
     }
 
     pub(super) fn set(&self, meta: RequestMeta) {
+        if Party::of(&meta) != Party::Owner {
+            let mut base = strip_non_owner_scope(&meta);
+            if let Some(mode) = self
+                .base
+                .read()
+                .meta
+                .extra
+                .get(keys::APPROVAL_MODE)
+                .cloned()
+            {
+                base.extra.insert(keys::APPROVAL_MODE.into(), mode);
+            }
+            self.base.write().meta = base;
+            *self.turn.write() = Some(RunScope {
+                meta,
+                cron_workspace: None,
+            });
+            return;
+        }
+        *self.turn.write() = None;
         let changed = {
             let current = &mut self.base.write().meta;
             let key = keys::APPROVAL_MODE;
@@ -1342,5 +1427,53 @@ mod tests {
             PromptCommand::Plain { prompt } => assert!(prompt.contains("shell final")),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn non_owner_opening_meta_lives_in_turn_and_restores_owner_base_on_end_turn() {
+        use anda_core::Principal;
+        use serde_json::json;
+
+        let mut cron_meta = RequestMeta::default();
+        cron_meta
+            .extra
+            .insert(keys::SOURCE.into(), json!("wechat:team"));
+        cron_meta.extra.insert(keys::CRON_JOB_ID.into(), json!(7));
+        let state = SessionRequestMeta::new(cron_meta);
+        state.set_cron_workspace(Some(crate::cron::CronWorkspaceGrant {
+            caller: Principal::management_canister(),
+            path: std::env::temp_dir(),
+        }));
+        assert_eq!(state.party(), Party::CronJob(7));
+        assert!(state.cron_workspace().is_some());
+
+        // Ending the opening cron turn leaves a clean Owner base without cron elevation.
+        state.end_turn();
+        assert_eq!(state.party(), Party::Owner);
+        assert!(state.cron_workspace().is_none());
+        assert!(!state.get().extra.contains_key(keys::CRON_JOB_ID));
+        assert_eq!(
+            state.get().extra.get(keys::SOURCE),
+            Some(&json!("wechat:team"))
+        );
+
+        // Distinct external senders in the same group chat map to distinct External parties.
+        let ext = |sender: &str| {
+            let mut m = RequestMeta {
+                user: Some(sender.to_string()),
+                ..Default::default()
+            };
+            m.extra.insert(keys::SOURCE.into(), json!("wechat:team"));
+            m.extra.insert(keys::THREAD.into(), json!("room-1"));
+            m.extra.insert(keys::EXTERNAL_USER.into(), json!(true));
+            m
+        };
+        let alice = SessionRequestMeta::new(ext("alice"));
+        let bob = SessionRequestMeta::new(ext("bob"));
+        assert!(alice.is_external_user());
+        assert_ne!(alice.party(), bob.party());
+        alice.end_turn();
+        assert_eq!(alice.party(), Party::Owner);
+        assert_eq!(alice.get().user, None);
     }
 }

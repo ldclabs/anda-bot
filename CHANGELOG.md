@@ -4,11 +4,19 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+## [0.17.1] — 2026-12-25
+
+### Added
+
+- `anda memory backfill` lists conversations whose past memory formation was refused, without calling a model, and `anda memory backfill run` (`--conversation`, `--limit` or `--all`) submits them on demand.
+
 ### Changed
 
-- External IM users can chat, send voice messages and attachments, and use the MCP servers opened to them. Files, the shell, the browser, skills, `/goal`, scheduled tasks, memory and past conversations are for the owner only.
-- When the owner and an external user write in the same thread, Anda answers in separate turns, so neither side uses the other's permissions.
-- Cron jobs and MCP event automations that report into an existing chat also run in turns of their own. A job no longer gives the owner's current turn full access, and a message from the owner no longer gives an event run the owner's approval mode.
+- Bumped `anda_bot`, Anda Desktop, and the Chrome extension to `0.17.1`.
+- Starting Anda no longer resubmits refused past memory formations in the background, avoiding unexpected model token use at startup.
+- External IM users can chat, send voice messages and attachments, and use the MCP servers opened to them. Files, the shell, the browser, skills, `/goal`, scheduled tasks, memory and past conversations are for the owner only, and external users cannot `/stop`, `/cancel`, `/new`, `/steer` or `/side` an active session.
+- When the owner and external users write in the same thread, Anda answers each sender in a separate turn with separate memory attribution, so no sender uses another's permissions or identity.
+- Cron jobs and MCP event automations that report into an existing chat also run in turns of their own. A job no longer gives the owner's current turn full access, a message from the owner no longer gives an event run the owner's approval mode, and neither can replace another party's active `/goal`.
 - `anda models reload` also changes Brain's model. Restart Anda if the new model has a smaller context window.
 - WeChat sign-in tokens are kept under `~/.anda/credentials/channels`. Existing ones are moved there.
 - File tools no longer write to the skills directory. The agent edits the `SKILL.md` of a personal skill through `skills_api`, and other files through the shell.
@@ -20,6 +28,8 @@ All notable changes to Anda Bot.
 - Commands and MCP calls that need approval fail at once in IM chats, which cannot show approval cards, instead of waiting ten minutes.
 - Lark and Feishu webhooks are acknowledged before attachments are downloaded.
 - A cron job in a chat reports its own answer, and finishes even while the owner's background task or goal goes on there.
+- Chats opened by an external user, a cron job or an MCP event automation return to the owner's session scope when that turn ends.
+- Recovering from a failed tool turn keeps long-term memory boundaries aligned with later turns, including after a conversation is compacted.
 
 ## [0.17.0] — 2026-12-24
 

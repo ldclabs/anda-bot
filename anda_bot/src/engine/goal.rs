@@ -220,10 +220,16 @@ impl Tool<BaseCtx> for GoalTool {
             .get_state::<SessionRequestMeta>()
             .and_then(|meta| meta.run_scope());
         let party = scope_party(scope.as_ref());
-        if matches!(party, Party::McpTrigger(_))
+        if party != Party::Owner
             && (state.goal.read().as_ref()).is_some_and(|goal| goal.party() != party)
         {
-            return Err("an MCP event run cannot change a goal it did not start".into());
+            let kind = match party {
+                Party::CronJob(_) => "a scheduled cron job",
+                Party::McpTrigger(_) => "an MCP event run",
+                Party::External(_) => "an external user",
+                Party::Owner => unreachable!(),
+            };
+            return Err(format!("{kind} cannot change a goal it did not start").into());
         }
 
         let result = state.activate(
@@ -1029,6 +1035,30 @@ mod tests {
 
         goal_slot.write().take();
         set().await.unwrap();
+        assert_eq!(
+            goal_slot.read().as_ref().unwrap().party(),
+            Party::McpTrigger(3)
+        );
+
+        // A scheduled cron job reporting into the session cannot hijack another party's goal either.
+        let mut cron_meta = anda_core::RequestMeta::default();
+        cron_meta.extra.insert(
+            crate::util::request_meta::keys::CRON_JOB_ID.into(),
+            json!(7),
+        );
+        ctx.base.set_state(SessionRequestMeta::new(cron_meta));
+        let err = tool
+            .call(
+                ctx.base.clone(),
+                GoalToolArgs {
+                    objective: "cron takeover".to_string(),
+                    reason: None,
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("did not start"));
         assert_eq!(
             goal_slot.read().as_ref().unwrap().party(),
             Party::McpTrigger(3)
