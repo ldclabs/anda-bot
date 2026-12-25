@@ -241,23 +241,21 @@ impl Journal {
     }
     pub async fn write<T: Serialize>(&self, key: &str, value: &T) -> Result<(), BoxError> {
         let bytes = serde_json::to_vec(value)?;
+        self.prepare_rejected_marker(key, &bytes).await?;
         self.store
-            .put(
-                &Path::from(format!("bot-brain/v1/{key}")),
-                bytes.clone().into(),
-            )
+            .put(&Path::from(format!("bot-brain/v1/{key}")), bytes.into())
             .await?;
-        self.sync_rejected_marker(key, &bytes).await;
         self.mark_changed(key);
         Ok(())
     }
     pub async fn create<T: Serialize>(&self, key: &str, value: &T) -> Result<bool, BoxError> {
         let bytes = serde_json::to_vec(value)?;
+        self.prepare_rejected_marker(key, &bytes).await?;
         match self
             .store
             .put_opts(
                 &Path::from(format!("bot-brain/v1/{key}")),
-                bytes.clone().into(),
+                bytes.into(),
                 PutOptions {
                     mode: PutMode::Create,
                     ..Default::default()
@@ -266,7 +264,6 @@ impl Journal {
             .await
         {
             Ok(_) => {
-                self.sync_rejected_marker(key, &bytes).await;
                 self.mark_changed(key);
                 Ok(true)
             }
@@ -278,18 +275,17 @@ impl Journal {
         }
     }
 
-    async fn sync_rejected_marker(&self, key: &str, bytes: &[u8]) {
-        let Some(suffix) = key.strip_prefix("formation/") else {
-            return;
-        };
-        let marker = Path::from(format!("bot-brain/v1/rejected/{suffix}"));
-        let is_rejected = serde_json::from_slice::<FormationSubmission>(bytes)
-            .is_ok_and(|row| row.is_splittable_rejected());
-        if is_rejected {
-            let _ = self.store.put(&marker, Vec::<u8>::new().into()).await;
-        } else {
-            let _ = self.store.delete(&marker).await;
+    // Publish the marker first. Recovery verifies and removes stale markers,
+    // but cannot discover a missing one after the initial scan.
+    async fn prepare_rejected_marker(&self, key: &str, bytes: &[u8]) -> Result<(), BoxError> {
+        if let Some(suffix) = key.strip_prefix("formation/")
+            && serde_json::from_slice::<FormationSubmission>(bytes)
+                .is_ok_and(|row| row.is_splittable_rejected())
+        {
+            let marker = Path::from(format!("bot-brain/v1/rejected/{suffix}"));
+            self.store.put(&marker, Vec::<u8>::new().into()).await?;
         }
+        Ok(())
     }
     fn mark_changed(&self, key: &str) {
         if ["formation/", "recall/", "changes/"]
@@ -339,10 +335,10 @@ impl Journal {
                 if suffix == "_initialized" {
                     continue;
                 }
-                match self
-                    .read::<FormationSubmission>(&format!("formation/{suffix}"))
-                    .await?
-                {
+                let key = format!("formation/{suffix}");
+                let lock = self.formation_lock(&key);
+                let _guard = lock.lock().await;
+                match self.read::<FormationSubmission>(&key).await? {
                     Some(row) if row.is_splittable_rejected() => found.push(row),
                     _ => {
                         let _ = self.store.delete(&entry.location).await;
@@ -358,9 +354,9 @@ impl Journal {
                     "bot-brain/v1/rejected/{}/{}",
                     row.bot_conversation, row.window_start
                 ));
-                let _ = self.store.put(&marker, Vec::<u8>::new().into()).await;
+                self.store.put(&marker, Vec::<u8>::new().into()).await?;
             }
-            let _ = self.store.put(&sentinel, Vec::<u8>::new().into()).await;
+            self.store.put(&sentinel, Vec::<u8>::new().into()).await?;
             all
         };
         rows.sort_by_key(|row| (row.bot_conversation, row.window_start));
@@ -764,6 +760,59 @@ mod tests {
             receipt_ref: None,
             attempt: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn failed_marker_writes_leave_the_recovery_index_retryable() {
+        let home = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(home.path()).unwrap());
+        let journal = Journal::new(store.clone());
+        let key = "formation/42/0";
+        let mut row = submission();
+        row.state = FormationState::Failed;
+        row.failure_stage = Some(FormationFailure::SubmissionRejected);
+        row.provenance = Some(
+            serde_json::from_value(json!({
+                "version": 1, "session": "chat", "caller": "owner", "source": "test",
+                "external_user": false, "source_messages": []
+            }))
+            .unwrap(),
+        );
+
+        // A file in place of the marker directory makes only that write fail.
+        let blocker = Path::from("bot-brain/v1/rejected/42");
+        store.put(&blocker, Vec::<u8>::new().into()).await.unwrap();
+        assert!(journal.write(key, &row).await.is_err());
+        assert!(
+            journal
+                .read::<FormationSubmission>(key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // A legacy row must still be found after a failed initial scan.
+        store
+            .put(
+                &Path::from("bot-brain/v1/formation/42/0"),
+                serde_json::to_vec(&row).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        assert!(journal.rejected_session_windows().await.is_err());
+        store.delete(&blocker).await.unwrap();
+        assert_eq!(journal.rejected_session_windows().await.unwrap().len(), 1);
+        let restarted = Journal::new(store);
+        assert_eq!(restarted.rejected_session_windows().await.unwrap().len(), 1);
+        restarted.write(key, &submission()).await.unwrap();
+        assert!(
+            restarted
+                .rejected_session_windows()
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

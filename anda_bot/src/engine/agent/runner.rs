@@ -12,7 +12,7 @@ use anda_engine::{
 };
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     sync::{Arc, atomic::Ordering},
 };
@@ -148,12 +148,7 @@ impl AndaBot {
                 req.effort = Some(voice_effort);
             }
             super::catalog::defer_shell_session(&ctx, &mut req);
-            let mut runner = ctx.clone().completion_iter(req, vec![]).unbound();
-            runner.set_transient_inline_data(true);
-            configure_session_compaction(&mut runner);
-            if !reserve_chat_history.is_empty() {
-                runner = runner.reserve_chat_history(reserve_chat_history);
-            }
+            let runner = session_completion_runner(&ctx, req, reserve_chat_history);
 
             let mut tools_usage_snapshot: HashMap<String, Usage> = HashMap::new();
             let mut sess_runner = SessionRunner {
@@ -172,6 +167,7 @@ impl AndaBot {
                 last_extra_user_context: extra_user_context,
                 wait_for_input: false,
                 waiting: Vec::new(),
+                pending_formations: VecDeque::new(),
                 plan_nudge_sent: false,
             };
             let mut pending_inputs = Vec::new();
@@ -216,14 +212,16 @@ impl AndaBot {
                             pending_inputs.push(input);
                         }
 
-                        // A failed turn does not take down the messages that
-                        // wait for a turn of the other party.
+                        // Work of other parties survives a failed turn, but
+                        // not cancellation of the session itself.
                         let party = session.request_meta.party();
                         if sess_runner.conversation.status == ConversationStatus::Failed
-                            && !sess_runner.runner.is_done()
-                            && pending_inputs.iter().any(|input| input.party() != party)
+                            && !sess_runner.ctx.cancellation_token().is_cancelled()
+                            && (pending_inputs.iter().any(|input| input.party() != party)
+                                || session.has_running_background_tasks()
+                                || session.goal.read().is_some())
                         {
-                            sess_runner.runner.discard_in_flight_request();
+                            sess_runner.resume_after_failure(&mut tools_usage_snapshot);
                             continue;
                         }
 
@@ -293,12 +291,37 @@ struct SessionRunner {
     wait_for_input: bool,
     // The parties of the inputs that wait for this turn to end.
     waiting: Vec<Party>,
+    // A retry must keep the original turn boundary and counterparty even
+    // after the next turn has started.
+    pending_formations: VecDeque<PendingFormation>,
     // One plan check per turn: the model ended its turn with steps it never
     // marked, so it is asked once to reconcile them.
     plan_nudge_sent: bool,
 }
 
+struct PendingFormation {
+    end: usize,
+    submitted_at: u64,
+    provenance: crate::brain::FormationProvenance,
+}
+
 impl SessionRunner {
+    fn resume_after_failure(&mut self, tools_usage_snapshot: &mut HashMap<String, Usage>) {
+        self.runner.discard_in_flight_request();
+        if self.runner.is_done() {
+            // A provider's failed_reason finalizes even an unbound runner and
+            // moves its history into the output. Reuse the saved messages as
+            // on startup, without replaying the failed request.
+            let history = super::meta::conversation_chat_history(&self.conversation);
+            let mut req = self.runner.req().clone();
+            req.raw_history.clear();
+            req.chat_history = history.clone();
+            self.runner = session_completion_runner(&self.ctx, req, history);
+            self.runner.accumulate(&self.conversation.usage);
+            tools_usage_snapshot.clear();
+        }
+    }
+
     async fn wait_for_work(
         &mut self,
         rx: &mut tokio::sync::mpsc::Receiver<ConversationInput>,
@@ -373,8 +396,9 @@ impl SessionRunner {
 
     /// Unix ms from which the active goal is due for an evaluation, if any is.
     fn goal_check_at(&self) -> Option<u64> {
-        let background_tasks = self.session.has_running_background_tasks();
-        let check_at = (self.session.goal.read().as_ref())?.next_check_at(background_tasks)?;
+        let slot = self.session.goal.read();
+        let goal = slot.as_ref()?;
+        let check_at = goal.next_check_at(self.session.has_background_task_of(goal.party()))?;
         Some(check_at.max(self.session.goal_check_backoff_until.load(Ordering::SeqCst)))
     }
 
@@ -395,14 +419,15 @@ impl SessionRunner {
 
     /// Reports the cron jobs and MCP event runs that have nothing left to do
     /// here: no background task, no result on its way to the model, no goal.
-    fn finish_cron_receipts(&mut self) {
+    fn finish_cron_receipts(&mut self, incoming: Option<Party>) {
         let session = &self.session;
         if session.has_pending_inputs() {
             return;
         }
         let goal = session.goal.read().as_ref().map(|goal| goal.party());
         self.cron_receipts.finish(|run| {
-            goal != Some(run)
+            incoming != Some(run)
+                && goal != Some(run)
                 && !self.waiting.contains(&run)
                 && !session.has_background_task_of(run)
         });
@@ -776,6 +801,10 @@ impl SessionRunner {
         self.submit_pending_formation(now_ms).await;
 
         self.session.submit_formation_at.store(0, Ordering::SeqCst);
+        self.pending_formations.clear();
+        self.session
+            .formation_backoff_until
+            .store(0, Ordering::SeqCst);
         self.conversation = child_conversation;
         self.session
             .conversation_id
@@ -852,19 +881,73 @@ impl SessionRunner {
     ///
     /// Callers persist the conversation first; see
     /// [`AndaBot::submit_formation_windows`].
-    async fn submit_pending_formation(&self, now_ms: u64) {
+    async fn submit_pending_formation(&mut self, now_ms: u64) {
         let saved = self.conversation.messages.len();
-        let start = self.session.submit_formation_at.load(Ordering::SeqCst) as usize;
+        let mut start = self.session.submit_formation_at.load(Ordering::SeqCst) as usize;
         if !self.session.memory_policy.may_write() {
             self.session
                 .submit_formation_at
                 .store(saved as u64, Ordering::SeqCst);
             return;
         }
-        if now_ms < self.session.formation_backoff_until.load(Ordering::SeqCst) || start >= saved {
+        if start >= saved {
             return;
         }
+        if self
+            .pending_formations
+            .back()
+            .is_none_or(|pending| pending.end < saved)
+        {
+            self.pending_formations.push_back(PendingFormation {
+                end: saved,
+                submitted_at: now_ms,
+                provenance: self.formation_provenance(),
+            });
+        }
+        if now_ms < self.session.formation_backoff_until.load(Ordering::SeqCst) {
+            return;
+        }
+        while let Some(pending) = self.pending_formations.front() {
+            let mut context = self.session.formation_context.clone();
+            if let Some(ctx) = context.as_mut() {
+                ctx.counterparty
+                    .clone_from(&pending.provenance.counterparty);
+            }
+            let (reached, result) = self
+                .assistant
+                .submit_formation_windows(
+                    &self.conversation,
+                    start..pending.end,
+                    pending.submitted_at,
+                    &pending.provenance,
+                    &context,
+                )
+                .await;
+            self.session
+                .submit_formation_at
+                .store(reached as u64, Ordering::SeqCst);
+            if let Err(err) = result {
+                self.session.formation_backoff_until.store(
+                    unix_ms().saturating_add(FORMATION_RETRY_BACKOFF_MS),
+                    Ordering::SeqCst,
+                );
+                log::error!(
+                    "Failed to send formation for session {}, conversation {}, error: {:?}",
+                    self.session.id,
+                    self.conversation._id,
+                    err
+                );
+                return;
+            }
+            self.pending_formations.pop_front();
+            start = reached;
+        }
+        self.session
+            .formation_backoff_until
+            .store(0, Ordering::SeqCst);
+    }
 
+    fn formation_provenance(&self) -> crate::brain::FormationProvenance {
         let meta = self.session.request_meta.get();
         use crate::util::request_meta::request_meta_extra_as;
         let turn_external = request_meta_extra_as(&meta, keys::EXTERNAL_USER).unwrap_or(false);
@@ -873,11 +956,7 @@ impl SessionRunner {
         } else {
             Some(self.session.caller.clone())
         };
-        let mut formation_context = self.session.formation_context.clone();
-        if let Some(ctx_ref) = formation_context.as_mut() {
-            ctx_ref.counterparty = counterparty.clone();
-        }
-        let provenance = crate::brain::FormationProvenance {
+        crate::brain::FormationProvenance {
             policy_revision: Some(self.session.memory_policy.revision.clone()),
             version: 1,
             caller: self.session.caller.clone(),
@@ -893,38 +972,6 @@ impl SessionRunner {
             counterparty,
             source_messages: Vec::new(),
             input_digest: None,
-        };
-        let (reached, result) = self
-            .assistant
-            .submit_formation_windows(
-                &self.conversation,
-                start..saved,
-                now_ms,
-                &provenance,
-                &formation_context,
-            )
-            .await;
-        self.session
-            .submit_formation_at
-            .store(reached as u64, Ordering::SeqCst);
-        match result {
-            Ok(()) => self
-                .session
-                .formation_backoff_until
-                .store(0, Ordering::SeqCst),
-            Err(err) => {
-                // Keep the offset so the window is retried after the backoff.
-                self.session.formation_backoff_until.store(
-                    unix_ms().saturating_add(FORMATION_RETRY_BACKOFF_MS),
-                    Ordering::SeqCst,
-                );
-                log::error!(
-                    "Failed to send formation for session {}, conversation {}, error: {:?}",
-                    self.session.id,
-                    self.conversation._id,
-                    err
-                );
-            }
         }
     }
 
@@ -1039,6 +1086,17 @@ impl SessionRunner {
             return Ok(!cancelled);
         }
 
+        // An unbound runner can go straight from the last answer to a new
+        // batch without returning Ok(None) in between.
+        if self.runner.is_idle()
+            && let Some(input) = inputs.first()
+        {
+            self.finish_cron_receipts(Some(input.party()));
+            if input.party() != self.session.request_meta.party() {
+                self.persist_tools_usage_snapshot(tools_usage_snapshot)
+                    .await;
+            }
+        }
         let new_request = inputs.iter().any(ConversationInput::is_request);
         self.apply_request_meta(&inputs).await;
         let party = self.session.request_meta.party();
@@ -1091,12 +1149,19 @@ impl SessionRunner {
                 cron_receipt,
                 command,
                 resources,
-                mut extra,
+                extra,
                 usage,
                 new_request,
                 ..
             } = input;
             self.cron_receipts.push(party, cron_receipt);
+            // Background callbacks inherit the session's original BaseCtx.
+            // Tell the model about the same run whose scope we just restored.
+            let mut extra = if new_request {
+                extra
+            } else {
+                self.session.request_meta.get().extra
+            };
             // A keepalive is not a new turn: it must not end the reply being spoken.
             if new_request
                 && !matches!(command, PromptCommand::Ping | PromptCommand::Invalid { .. })
@@ -1478,7 +1543,7 @@ impl SessionRunner {
                 }
 
                 let now_ms = unix_ms();
-                self.finish_cron_receipts();
+                self.finish_cron_receipts(None);
                 let has_background_tasks = self.session.has_running_background_tasks();
                 let is_idle = self.runner.is_idle() && self.waiting.is_empty();
                 if is_idle {
@@ -1566,10 +1631,11 @@ impl SessionRunner {
                 self.conversation.updated_at = now_ms;
                 self.conversation.failed_reason = res.failed_reason.take();
                 if self.conversation.status == ConversationStatus::Failed {
-                    self.session.stop_background_tasks();
-                    *self.session.goal.write() = None;
-                    for event in self.session.actions.cancel_pending() {
-                        apply_action_event_to_conversation(&mut self.conversation, event);
+                    self.session.stop_failed_turn(party);
+                    if party == Party::Owner {
+                        for event in self.session.actions.cancel_pending() {
+                            self.apply_action_event(event);
+                        }
                     }
                 }
                 self.persist_conversation_state().await?;
@@ -1590,7 +1656,7 @@ impl SessionRunner {
                 if failed {
                     self.cron_receipts.finish(|run| run == party);
                 } else if is_done && self.runner.is_idle() {
-                    self.finish_cron_receipts();
+                    self.finish_cron_receipts(None);
                 }
 
                 if terminal {
@@ -1638,13 +1704,14 @@ impl SessionRunner {
                 self.persist_tools_usage_snapshot(tools_usage_snapshot)
                     .await;
 
-                *self.session.goal.write() = None;
-                self.session.stop_background_tasks();
+                self.session.stop_failed_turn(party);
                 while let Ok(event) = self.action_rx.try_recv() {
                     self.apply_action_event(event);
                 }
-                for event in self.session.actions.cancel_pending() {
-                    self.apply_action_event(event);
+                if party == Party::Owner {
+                    for event in self.session.actions.cancel_pending() {
+                        self.apply_action_event(event);
+                    }
                 }
                 self.collect_artifacts();
                 // Keep the work done before the failure in the saved record,
@@ -1779,6 +1846,17 @@ fn prepend_prompt_content(content: &mut Vec<ContentPart>, prompt: String) {
         return;
     }
     content.insert(0, prompt.into());
+}
+
+fn session_completion_runner(
+    ctx: &AgentCtx,
+    req: CompletionRequest,
+    history: Vec<Message>,
+) -> CompletionRunner {
+    let mut runner = ctx.clone().completion_iter(req, vec![]).unbound();
+    runner.set_transient_inline_data(true);
+    configure_session_compaction(&mut runner);
+    runner.reserve_chat_history(history)
 }
 
 /// Fold large, older tool results only in model requests. The host history
@@ -2345,6 +2423,7 @@ mod tests {
             last_extra_user_context: None,
             wait_for_input: false,
             waiting: Vec::new(),
+            pending_formations: VecDeque::new(),
             plan_nudge_sent: false,
         };
         persist_runner_conversation(&mut sess_runner).await;
@@ -3635,6 +3714,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_event_turn_leaves_owner_work_running() {
+        let bot = build_runner_bot().await;
+        let (mut r, _rx) = build_session_runner_with_ctx(&bot, generic_model_error_ctx()).await;
+        let event = message_from("event", json!({"mcp_trigger_id": 3}));
+        let session = r.session.clone();
+        goal::set_goal(&mut session.goal.write(), "owner objective".into(), None);
+        session
+            .background_tasks
+            .write()
+            .insert("owner".into(), Default::default());
+        session.background_tasks.write().insert(
+            "event".into(),
+            BackgroundTaskInfo {
+                scope: event.scope.clone(),
+                ..Default::default()
+            },
+        );
+        assert!(!r.run(vec![event], &mut HashMap::new()).await.unwrap());
+        assert!(session.has_background_task_of(Party::Owner));
+        assert!(!session.has_background_task_of(Party::McpTrigger(3)));
+        assert_eq!(session.goal.read().as_ref().unwrap().party(), Party::Owner);
+    }
+
+    #[tokio::test]
     async fn session_runner_skill_and_steer_inputs_are_handled() {
         let bot = build_runner_bot().await;
         let (mut sess_runner, _rx) = build_session_runner(&bot).await;
@@ -4572,6 +4675,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn formation_retry_keeps_the_original_counterparty_and_window() {
+        use axum::{Json, Router, routing};
+        let requests = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let app = Router::new().route(
+            "/formation",
+            routing::post({
+                let requests = requests.clone();
+                move |Json(body): Json<serde_json::Value>| {
+                    let mut requests = requests.lock();
+                    requests.push(body);
+                    let failed = requests.len() == 1;
+                    async move {
+                        Json(json!({"result": AgentOutput {
+                            failed_reason: failed.then(|| "try later".into()),
+                            ..Default::default()
+                        }}))
+                    }
+                }
+            }),
+        );
+        let bot =
+            build_runner_bot_with_brain(crate::test_support::spawn_http_mock(app).await).await;
+        let ctx = recording_usage_ctx_with_input_tokens(Arc::default(), 10);
+        let (mut r, _rx) = build_session_runner_with_ctx(&bot, ctx).await;
+        let mut usage = HashMap::new();
+        r.run(vec![external_message("guest")], &mut usage)
+            .await
+            .unwrap();
+        r.run(vec![], &mut usage).await.unwrap();
+        assert!(r.session.formation_backoff_until.load(Ordering::SeqCst) > 0);
+        assert_eq!(r.session.request_meta.party(), Party::Owner);
+        r.run(vec![owner_message("owner")], &mut usage)
+            .await
+            .unwrap();
+        r.run(vec![], &mut usage).await.unwrap();
+        r.session.formation_backoff_until.store(0, Ordering::SeqCst);
+        r.submit_pending_formation(unix_ms()).await;
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0], requests[1]);
+        assert_ne!(requests[1]["context"]["counterparty"], "caller");
+        assert_eq!(requests[2]["context"]["counterparty"], "caller");
+        assert!(!requests[2]["messages"].to_string().contains("guest"));
+    }
+
+    #[tokio::test]
     async fn formation_submits_saved_messages_and_advances_the_watermark() {
         let bot = build_runner_bot_with_brain(spawn_runner_brain_mock().await).await;
         let (mut r, _rx) = build_session_runner(&bot).await;
@@ -4826,6 +4975,14 @@ mod tests {
 
         // The build ends: there is something to judge again.
         r.session.background_tasks.write().clear();
+        // A different party's long-lived process does not delay the goal.
+        r.session.background_tasks.write().insert(
+            "other".into(),
+            BackgroundTaskInfo {
+                scope: message_from("job", json!({"cron_job_id": 7})).scope,
+                ..Default::default()
+            },
+        );
         assert!(r.idle_wait_duration().is_zero());
         r.run(vec![], &mut snapshot).await.unwrap();
         assert_eq!(evaluations.load(Ordering::SeqCst), 4);
@@ -5381,7 +5538,7 @@ mod tests {
         }
     }
 
-    type Answer = dyn Fn(&str) -> Result<Option<anda_core::ToolCall>, BoxError> + Send + Sync;
+    type Answer = dyn Fn(&str) -> Result<AgentOutput, BoxError> + Send + Sync;
 
     /// Answers each request by its new content: with a tool call, "done" or an
     /// error.
@@ -5395,35 +5552,37 @@ mod tests {
         fn completion(&self, req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
             let mut chat_history =
                 pending_request_messages(&req, 42).split_off(req.chat_history.len());
-            let result = (self.0)(&json!(chat_history).to_string()).map(|tool_call| {
+            let result = (self.0)(&json!(chat_history).to_string()).map(|mut output| {
+                if output.failed_reason.is_some() {
+                    return output;
+                }
                 chat_history.push(Message {
                     role: "assistant".to_string(),
-                    content: vec![match &tool_call {
+                    content: vec![match output.tool_calls.first() {
                         Some(call) => ContentPart::ToolCall {
                             name: call.name.clone(),
                             args: call.args.clone(),
                             call_id: call.call_id.clone(),
                         },
-                        None => "done".to_string().into(),
+                        None => output.content.clone().into(),
                     }],
                     ..Default::default()
                 });
-                AgentOutput {
-                    content: if tool_call.is_none() { "done" } else { "" }.to_string(),
-                    tool_calls: tool_call.into_iter().collect(),
-                    chat_history,
-                    ..Default::default()
-                }
+                output.chat_history = chat_history;
+                output
             });
             Box::pin(futures::future::ready(result))
         }
     }
 
-    fn probe_call(call_id: &str) -> anda_core::ToolCall {
-        anda_core::ToolCall {
-            name: "mcp_party_probe".into(),
-            args: json!({}),
-            call_id: Some(call_id.into()),
+    fn probe_call(call_id: &str) -> AgentOutput {
+        AgentOutput {
+            tool_calls: vec![anda_core::ToolCall {
+                name: "mcp_party_probe".into(),
+                args: json!({}),
+                call_id: Some(call_id.into()),
+                ..Default::default()
+            }],
             ..Default::default()
         }
     }
@@ -5435,7 +5594,7 @@ mod tests {
     async fn run_two_party_session(
         first: serde_json::Value,
         second: serde_json::Value,
-        answer: impl Fn() -> Result<Option<anda_core::ToolCall>, BoxError> + Send + Sync + 'static,
+        answer: impl Fn() -> Result<AgentOutput, BoxError> + Send + Sync + 'static,
     ) -> (Vec<String>, Vec<(Party, ApprovalMode)>) {
         let bot = build_runner_bot().await;
         let (session, rx, action_rx) = build_session();
@@ -5458,9 +5617,11 @@ mod tests {
                     sender.try_send(message).unwrap();
                     return answer();
                 }
-                Ok(content
-                    .contains("second request")
-                    .then(|| probe_call("call-1")))
+                Ok(if content.contains("second request") {
+                    probe_call("call-1")
+                } else {
+                    AgentOutput::default()
+                })
             }
         }));
         let ctx = EngineBuilder::new()
@@ -5497,6 +5658,7 @@ mod tests {
         );
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while calls.lock().last().map(|(party, _)| *party) != Some(last) {
+                assert!(!session.sender.is_closed(), "queued message was dropped");
                 tokio::time::sleep(std::time::Duration::from_millis(2)).await;
             }
         })
@@ -5546,7 +5708,7 @@ mod tests {
             ),
         ] {
             let (seen, calls) =
-                run_two_party_session(first, second, || Ok(Some(probe_call("call-0")))).await;
+                run_two_party_session(first, second, || Ok(probe_call("call-0"))).await;
             assert_eq!(calls, expected);
             assert!(!seen[1].contains("second request"), "{}", seen[1]);
             assert!(seen[2].contains("second request"), "{}", seen[2]);
@@ -5566,12 +5728,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_owner_message_survives_a_terminal_failure_of_an_event_run() {
+        let (seen, calls) = run_two_party_session(json!({"mcp_trigger_id": 3}), json!({}), || {
+            Ok(AgentOutput {
+                failed_reason: Some("provider failure".into()),
+                ..Default::default()
+            })
+        })
+        .await;
+        assert_eq!(calls, [(Party::Owner, ApprovalMode::OnRisk)]);
+        assert!(seen[1].contains("second request"));
+        assert!(!seen[1].contains("first request"));
+    }
+
+    #[tokio::test]
+    async fn a_job_reports_before_the_waiting_owner_turn_finishes() {
+        let bot = build_runner_bot().await;
+        let model = AnswerCompleter(Box::new(|content| {
+            if content.contains("scheduled") {
+                Ok(AgentOutput {
+                    content: "job result".into(),
+                    ..Default::default()
+                })
+            } else {
+                Ok(probe_call("owner-call"))
+            }
+        }));
+        let ctx = EngineBuilder::new()
+            .with_model(Model::new(Arc::new(model)))
+            .mock_ctx();
+        let (mut r, _rx) = build_session_runner_with_ctx(&bot, ctx).await;
+        let (submission, mut completion) = crate::cron::AgentSubmission::new();
+        let job = ConversationInput {
+            cron_receipt: submission.take(),
+            ..message_from("scheduled", json!({"cron_job_id": 7}))
+        };
+        let mut usage = HashMap::new();
+        r.run(vec![job], &mut usage).await.unwrap();
+        // The next batch arrives before the runner gets an empty step.
+        r.run(vec![owner_message("hi")], &mut usage).await.unwrap();
+        assert!(!r.runner.is_idle());
+        assert_eq!(
+            completion.try_recv().unwrap().result.as_deref(),
+            Some("job result")
+        );
+    }
+
+    #[tokio::test]
     async fn a_scheduled_job_gets_its_own_background_results_and_answer() {
         use anda_engine::extension::shell::{ExecArgs, ExecOutput};
         use anda_engine::hook::{BackgroundHandle, ToolHook};
 
         let bot = build_runner_bot().await;
-        let model = AnswerCompleter(Box::new(|_| Ok(None)));
+        let model = AnswerCompleter(Box::new(|_| {
+            Ok(AgentOutput {
+                content: "done".into(),
+                ..Default::default()
+            })
+        }));
         let ctx = EngineBuilder::new()
             .with_model(Model::new(Arc::new(model)))
             .mock_ctx();
@@ -5619,6 +5833,10 @@ mod tests {
         r.waiting.clear();
         r.run(vec![result], &mut usage).await.unwrap();
         assert_eq!(live.party(), Party::CronJob(7));
+        assert_eq!(
+            r.last_extra_user_context,
+            system_extra_user_context(&live.get().extra)
+        );
         // The owner's dev server does not keep the job open.
         session
             .background_tasks
@@ -6158,6 +6376,7 @@ mod tests {
             last_extra_user_context: None,
             wait_for_input: false,
             waiting: Vec::new(),
+            pending_formations: VecDeque::new(),
             plan_nudge_sent: false,
         };
         let conv_id = persist_runner_conversation(&mut r).await;
@@ -6341,6 +6560,7 @@ mod tests {
             last_extra_user_context: None,
             wait_for_input: false,
             waiting: Vec::new(),
+            pending_formations: VecDeque::new(),
             plan_nudge_sent: false,
         };
         let conv_id = persist_runner_conversation(&mut r).await;

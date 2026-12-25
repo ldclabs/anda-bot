@@ -443,14 +443,28 @@ impl Session {
     }
 
     pub(super) fn stop_background_tasks(&self) {
+        self.stop_background_tasks_for(None);
+    }
+
+    /// A model failure ends only the failing party's work. Explicit session
+    /// stops still cancel everything.
+    pub(super) fn stop_failed_turn(&self, party: Party) {
+        self.goal.write().take_if(|goal| goal.party() == party);
+        self.stop_background_tasks_for(Some(party));
+    }
+
+    fn stop_background_tasks_for(&self, party: Option<Party>) {
         let mut progress_outputs = self.background_progress_outputs.write();
         for (task_id, task) in self.background_tasks.write().iter_mut() {
+            if party.is_some_and(|party| scope_party(task.scope.as_ref()) != party) {
+                continue;
+            }
             task.stopped = true;
             progress_outputs.remove(&subagent_background_output_key(task_id));
             progress_outputs.remove(&shell_background_output_key(task_id));
-        }
-        for handle in self.background_controls.handles() {
-            handle.stop();
+            if let Some(handle) = self.background_controls.get(task_id) {
+                handle.stop();
+            }
         }
     }
 
@@ -648,7 +662,6 @@ impl AgentHook for Session {
                 scope: self.background_scope(&session_id),
                 command: PromptCommand::Plain { prompt },
                 resources: output.artifacts,
-                extra: ctx.meta().extra.clone(),
                 usage,
                 ..Default::default()
             })
@@ -688,7 +701,6 @@ impl AgentHook for Session {
                     ),
                 },
                 resources: output.artifacts,
-                extra: ctx.meta().extra.clone(),
                 usage,
                 ..Default::default()
             })
@@ -736,7 +748,6 @@ impl AgentHook for Session {
                 scope: self.background_scope(&session_id),
                 command: PromptCommand::Plain { prompt },
                 resources: output.artifacts,
-                extra: ctx.meta().extra.clone(),
                 usage,
                 ..Default::default()
             })
@@ -794,7 +805,7 @@ impl ToolHook<ExecArgs, ExecOutput> for Session {
 
     async fn on_background_progress(
         &self,
-        ctx: &BaseCtx,
+        _ctx: &BaseCtx,
         task_id: String,
         output: ToolOutput<ExecOutput>,
     ) {
@@ -819,7 +830,6 @@ impl ToolHook<ExecArgs, ExecOutput> for Session {
                     ),
                 },
                 usage: output.usage,
-                extra: ctx.meta().extra.clone(),
                 resources: output.artifacts,
                 ..Default::default()
             })
@@ -829,7 +839,7 @@ impl ToolHook<ExecArgs, ExecOutput> for Session {
 
     async fn on_background_end(
         &self,
-        ctx: &BaseCtx,
+        _ctx: &BaseCtx,
         task_id: String,
         output: ToolOutput<ExecOutput>,
     ) {
@@ -856,7 +866,6 @@ impl ToolHook<ExecArgs, ExecOutput> for Session {
                 scope: self.background_scope(&task_id),
                 command: PromptCommand::Plain { prompt },
                 usage: output.usage,
-                extra: ctx.meta().extra.clone(),
                 resources: output.artifacts,
                 ..Default::default()
             })

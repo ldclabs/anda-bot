@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["anda_bot", "anda_mib"]
+default-members = ["anda_bot"]
 
 [workspace.package]
 description = "🐼 Born of panda. Awakened as Anda. A copilot for your computer, powered by the ANDA Brain."
