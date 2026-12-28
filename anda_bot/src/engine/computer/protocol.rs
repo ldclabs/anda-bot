@@ -478,6 +478,7 @@ impl ActionOp {
                 | Self::TypeRef
                 | Self::PressKey
                 | Self::Hotkey
+                | Self::Scroll
         )
     }
 

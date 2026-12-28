@@ -444,7 +444,8 @@ export class DaemonClient extends EventEmitter {
       return
     }
     if (typeof message.method === 'string' && message.method.startsWith('computer/')) {
-      this.emit('computer-request', { ...message, connectionId })
+      if (this.appTransport && this.view.computerUse && typeof message.id === 'number')
+        this.emit('computer-request', { ...message, connectionId })
       return
     }
     if (message.method || typeof message.id !== 'number') return
@@ -529,7 +530,7 @@ export class DaemonClient extends EventEmitter {
     await this.store.save()
     try {
       if (submission.receipt) {
-        const computerGrant = this.computerGrantProvider?.()
+        const computerGrant = this.view.computerUse ? this.computerGrantProvider?.() : undefined
         const submitParams: AppSubmit = computerGrant
           ? { requestId: submission.id, input, computerGrant }
           : { requestId: submission.id, input }
@@ -895,6 +896,8 @@ export class DaemonClient extends EventEmitter {
     clearInterval(this.heartbeat)
     const ws = this.socket
     this.socket = null
+    if (this.view.computerUse) this.emit('computer-disconnected')
+    this.view.computerUse = false
     this.browserSessions.clear()
     ws?.close()
     this.failPending(new Error('WebSocket disconnected'))

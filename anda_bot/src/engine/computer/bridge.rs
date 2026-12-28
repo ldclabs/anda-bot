@@ -43,7 +43,11 @@ const LEASE_PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LeasePromptRequest {
+    #[serde(skip)]
+    pub connection_id: Option<u64>,
     pub request_id: String,
+    pub planner: String,
+    pub grounding_model: Option<String>,
     pub goal: String,
     pub target: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,6 +161,9 @@ impl ComputerBridge {
         sender: mpsc::Sender<ComputerWsCommand>,
         args: ComputerRegisterArgs,
     ) -> Result<(), String> {
+        if !self.leases.is_enabled() || args.capabilities.protocol_version != 1 {
+            return Err("Computer Use v1 is unavailable".into());
+        }
         if caller != self.leases.owner() {
             return Err("Only the local owner may register a Desktop Computer Use helper".into());
         }
@@ -199,7 +206,8 @@ impl ComputerBridge {
         notification: ComputerStoppedNotification,
     ) {
         if let Some(lease_id) = notification.lease_id {
-            self.leases.release_lease(&lease_id, notification.reason);
+            self.leases
+                .release_from_connection(connection_id, &lease_id, notification.reason);
         } else {
             self.leases
                 .revoke_by_connection(connection_id, notification.reason);
@@ -241,13 +249,16 @@ impl ComputerBridge {
     ) -> Result<(u64, mpsc::Sender<ComputerWsCommand>), String> {
         let conns = self.connections.read();
         // Do not guess across multiple callers; pick the active owner Desktop connection.
-        conns
-            .values()
-            .find(|c| c.caller == caller)
-            .map(|c| (c.connection_id, c.sender.clone()))
-            .ok_or_else(|| {
-                "Anda Desktop with Computer Use helper is not connected on /ws/app/v1.".into()
-            })
+        let mut matches = conns.values().filter(|c| c.caller == caller);
+        let conn = matches
+            .next()
+            .ok_or("Anda Desktop with Computer Use helper is not connected on /ws/app/v1.")?;
+        if matches.next().is_some() {
+            return Err(
+                "Multiple Desktop connections, select a window in the originating chat".into(),
+            );
+        }
+        Ok((conn.connection_id, conn.sender.clone()))
     }
 
     fn connection_by_id(
@@ -275,6 +286,14 @@ impl ComputerBridge {
         timeout: Duration,
     ) -> Result<Value, String> {
         let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::SeqCst);
+        // Dropping a cancelled call must not leave the response slot behind.
+        struct PendingGuard<'a>(&'a ComputerBridge, u64);
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.pending.lock().remove(&self.1);
+            }
+        }
+        let _pending = PendingGuard(self, rpc_id);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().insert(
             rpc_id,
@@ -283,29 +302,25 @@ impl ComputerBridge {
                 reply: tx,
             },
         );
-        if sender
-            .send(ComputerWsCommand {
-                rpc_id,
-                method: method.to_string(),
-                params,
-            })
-            .await
-            .is_err()
-        {
-            self.pending.lock().remove(&rpc_id);
-            return Err("Desktop connection closed before command dispatch".into());
-        }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err("Desktop connection closed while awaiting response".into()),
-            Err(_) => {
-                self.pending.lock().remove(&rpc_id);
-                Err(format!(
-                    "Computer RPC `{method}` timed out after {}s",
-                    timeout.as_secs()
-                ))
-            }
-        }
+        tokio::time::timeout(timeout, async {
+            sender
+                .send(ComputerWsCommand {
+                    rpc_id,
+                    method: method.to_string(),
+                    params,
+                })
+                .await
+                .map_err(|_| "Desktop connection closed before command dispatch")?;
+            rx.await
+                .map_err(|_| "Desktop connection closed while awaiting response")?
+        })
+        .await
+        .map_err(|_| {
+            format!(
+                "Computer RPC `{method}` timed out after {}s",
+                timeout.as_secs()
+            )
+        })?
     }
 }
 
@@ -344,18 +359,24 @@ impl ComputerDriver for ComputerBridge {
         caller: Principal,
         req: LeasePromptRequest,
     ) -> Result<(u64, ComputerGrantSubmit), String> {
-        let (connection_id, sender) = self.owner_connection(caller)?;
+        let (connection_id, sender) = match req.connection_id {
+            Some(id) => (id, self.connection_by_id(id, caller)?),
+            None => self.owner_connection(caller)?,
+        };
+        let mut params = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+        params["emergencyHotkey"] = json!(self.leases.config().safety.emergency_hotkey);
         let value = self
             .call_connection(
                 connection_id,
                 sender,
                 "computer/request_lease",
-                serde_json::to_value(&req).map_err(|e| e.to_string())?,
+                params,
                 LEASE_PROMPT_TIMEOUT,
             )
             .await?;
         let grant: ComputerGrantSubmit =
             serde_json::from_value(value).map_err(|e| format!("Invalid lease grant reply: {e}"))?;
+        self.connection_by_id(connection_id, caller)?;
         Ok((connection_id, grant))
     }
 
@@ -366,12 +387,15 @@ impl ComputerDriver for ComputerBridge {
     ) -> Result<ObservationPayload, String> {
         lease.check_active()?;
         let sender = self.connection_by_id(lease.ws_connection_id, lease.owner)?;
+        let mut params = serde_json::to_value(&cmd).map_err(|e| e.to_string())?;
+        params["expiresAtMs"] = json!(lease.expires_at_ms);
+        params["emergencyHotkey"] = json!(self.leases.config().safety.emergency_hotkey);
         let value = self
             .call_connection(
                 lease.ws_connection_id,
                 sender,
                 "computer/observe",
-                serde_json::to_value(&cmd).map_err(|e| e.to_string())?,
+                params,
                 DEFAULT_RPC_TIMEOUT,
             )
             .await?;
@@ -381,7 +405,10 @@ impl ComputerDriver for ComputerBridge {
     async fn apply(&self, lease: &ComputerLease, cmd: ApplyCommand) -> Result<StepReceipt, String> {
         lease.check_active()?;
         let sender = self.connection_by_id(lease.ws_connection_id, lease.owner)?;
-        let timeout = Duration::from_millis(cmd.settle_timeout_ms.saturating_add(15_000));
+        let timeout = Duration::from_millis(
+            cmd.settle_timeout_ms
+                .saturating_add(self.leases.config().limits.action_timeout_ms),
+        );
         match self
             .call_connection(
                 lease.ws_connection_id,
@@ -475,18 +502,11 @@ impl SandboxDriver {
             );
         }
         // Only permit loopback or unix-bridged endpoints so credentials cannot leak over WAN.
-        let lower = raw.to_ascii_lowercase();
-        let ok = lower.starts_with("ws://127.0.0.1:")
-            || lower.starts_with("ws://localhost:")
-            || lower.starts_with("ws://[::1]:")
-            || lower.starts_with("wss://127.0.0.1:")
-            || lower.starts_with("wss://localhost:");
-        if !ok {
-            return Err(format!(
-                "Sandbox endpoint '{raw}' must bind to loopback (ws://127.0.0.1:<port> or ws://localhost:<port>)."
-            ));
+        let url = reqwest::Url::parse(raw).map_err(|_| "Invalid sandbox WebSocket URL")?;
+        if !matches!(url.scheme(), "ws" | "wss") || !super::lease::is_loopback_url(&url) {
+            return Err("Sandbox WebSocket endpoint must be on loopback".into());
         }
-        Ok(raw.to_string())
+        Ok(url.to_string())
     }
 
     async fn rpc(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
@@ -617,7 +637,8 @@ impl ComputerDriver for SandboxDriver {
         let win_val = self
             .rpc("list_windows", json!({}), Duration::from_secs(10))
             .await?;
-        let windows = serde_json::from_value(win_val).unwrap_or_default();
+        let windows = serde_json::from_value(win_val)
+            .map_err(|err| format!("Invalid sandbox window list: {err}"))?;
         Ok((
             0,
             ComputerGrantSubmit {

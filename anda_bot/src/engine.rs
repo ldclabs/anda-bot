@@ -149,7 +149,7 @@ pub struct EngineConfig {
     pub tts: config::TtsConfig,
     pub transcription: config::TranscriptionConfig,
     pub computer_use: config::ComputerUseConfig,
-    pub model_provider_bases: Vec<(String, String)>,
+    pub local_computer_models: Arc<Models>,
     pub https_proxy: Option<String>,
     /// The daemon's outbound client (model providers, TTS, transcription, `https_call`).
     pub http_client: reqwest::Client,
@@ -192,6 +192,7 @@ struct AutoUpdateRouteState {
 
 #[derive(Clone)]
 pub(crate) struct RuntimeModels {
+    local_computer_models: Arc<Models>,
     models: Arc<Models>,
     brain_models: Arc<Models>,
     /// Context window of the Brain model at startup. The loaded Brain keeps
@@ -255,6 +256,7 @@ impl RuntimeModels {
     ) -> Self {
         Self {
             models,
+            local_computer_models: Arc::default(),
             brain_window: brain_models
                 .get_model()
                 .map_or(0, |model| model.context_window),
@@ -312,6 +314,8 @@ impl RuntimeModels {
 
         let primary = |models: &Models| models.get_model().map(|model| model.model_name());
         let (brain_was, brain_is) = (primary(&self.brain_models), primary(&next_brain_models));
+        self.local_computer_models
+            .replace(&computer::local_models(&config)?);
         self.models.replace(&next_models);
         self.brain_models.replace(&next_brain_models);
         if brain_was != brain_is {
@@ -543,6 +547,7 @@ impl Engines {
         );
 
         runtime_models.chatgpt = cfg.chatgpt.clone();
+        runtime_models.local_computer_models = cfg.local_computer_models.clone();
 
         let my_principal = cfg.id_key.id();
 
@@ -887,7 +892,7 @@ impl Engines {
             cfg.computer_use.clone(),
             cfg.models.clone(),
             cfg.home_dir.clone(),
-            cfg.model_provider_bases.clone(),
+            cfg.local_computer_models.clone(),
         );
         let computer_bridge = computer_runtime.bridge.clone();
         engine_builder = engine_builder.register_tool(record_artifacts(Arc::new(

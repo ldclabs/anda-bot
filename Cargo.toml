@@ -150,13 +150,12 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 # Pin patches to explicit revs so builds stay reproducible even without the
 # lockfile; bump the rev when upstream main moves.
 [patch.crates-io]
-# The Brain, Engine and DB stack is published on crates.io. The commented
-# lines patch the shared stack from sibling checkouts for development; keep one
-# DB/KIP/Core type identity (verify with `cargo metadata`).
+# ToolMediaWindow is newer than the published Engine 0.22.1. Pin the stack
+# together until its next release to keep a single Core and Engine identity.
 # anda_brain = { path = "../anda-brain/anda_brain" }
-anda_core = { path = "../anda/anda_core" }
-anda_engine = { path = "../anda/anda_engine" }
-anda_engine_server = { path = "../anda/anda_engine_server" }
+anda_core = { git = "https://github.com/ldclabs/anda.git", rev = "3912593d105a074c3c1a05da1fa261bf299d2cb5" }
+anda_engine = { git = "https://github.com/ldclabs/anda.git", rev = "3912593d105a074c3c1a05da1fa261bf299d2cb5" }
+anda_engine_server = { git = "https://github.com/ldclabs/anda.git", rev = "3912593d105a074c3c1a05da1fa261bf299d2cb5" }
 # anda_cognitive_nexus = { path = "../anda-db/rs/anda_cognitive_nexus" }
 # anda_db = { path = "../anda-db/rs/anda_db" }
 # anda_db_schema = { path = "../anda-db/rs/anda_db_schema" }

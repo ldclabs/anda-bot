@@ -81,7 +81,7 @@ fn make_runtime(cfg: ComputerUseConfig, models: Arc<Models>) -> ComputerRuntime 
         cfg,
         models,
         tmp.keep(),
-        Vec::new(),
+        Arc::default(),
     )
 }
 
@@ -113,6 +113,7 @@ fn all_five_computer_tools_pass_strict_openai_schema_and_effect_checks() {
     let lease = runtime
         .leases()
         .activate_lease(
+            ic_auth_types::Xid::new().to_string(),
             1,
             "s1".into(),
             "r1".into(),
@@ -140,7 +141,6 @@ fn all_five_computer_tools_pass_strict_openai_schema_and_effect_checks() {
         may_write_profiles: false,
         stop_before_commit: true,
         inputs: HashMap::new(),
-        provider_bases: Vec::new(),
         step_count: Default::default(),
         consecutive_no_effect: Default::default(),
         halted_unknown: Default::default(),
@@ -585,6 +585,7 @@ async fn end_to_end_subagent_writes_cjk_value_ref_with_zero_screenshots_and_bloc
     let lease = runtime
         .leases()
         .activate_lease(
+            ic_auth_types::Xid::new().to_string(),
             1,
             "chat:1".into(),
             "req:1".into(),
@@ -682,7 +683,6 @@ async fn end_to_end_subagent_writes_cjk_value_ref_with_zero_screenshots_and_bloc
         may_write_profiles: false,
         stop_before_commit: true,
         inputs,
-        provider_bases: Vec::new(),
         cancel: CancellationToken::new(),
     })
     .await
@@ -717,6 +717,7 @@ async fn randomized_1000_iteration_fault_injection_guarantees_no_double_write_or
         let lease = runtime
             .leases()
             .activate_lease(
+                ic_auth_types::Xid::new().to_string(),
                 iter + 1,
                 format!("sess_{iter}"),
                 format!("req_{iter}"),
@@ -782,7 +783,6 @@ async fn randomized_1000_iteration_fault_injection_guarantees_no_double_write_or
                     may_write_profiles: false,
                     stop_before_commit: true,
                     inputs: HashMap::from([("d".into(), draft.clone())]),
-                    provider_bases: Vec::new(),
                     step_count: Default::default(),
                     consecutive_no_effect: Default::default(),
                     halted_unknown: Default::default(),
@@ -929,6 +929,7 @@ async fn randomized_1000_iteration_fault_injection_guarantees_no_double_write_or
                 // Fault 4: Concurrent second host writer is rejected while first lease is active,
                 // and WS disconnect immediately revokes the lease so further writes fail.
                 let conflict = runtime.leases().activate_lease(
+                    ic_auth_types::Xid::new().to_string(),
                     iter + 2000,
                     "other_sess".into(),
                     "other_req".into(),
@@ -992,6 +993,7 @@ async fn computer_bridge_disconnect_revokes_leases_and_fails_in_flight_rpcs() {
 
     let lease = leases
         .activate_lease(
+            ic_auth_types::Xid::new().to_string(),
             7,
             "s1".into(),
             "r1".into(),
@@ -1047,4 +1049,362 @@ async fn computer_bridge_disconnect_revokes_leases_and_fails_in_flight_rpcs() {
     let receipt = apply_task.await.unwrap();
     assert_eq!(receipt.state, ReceiptState::Unknown);
     assert!(!lease.is_active());
+}
+
+fn calls(name: &str, args: Vec<serde_json::Value>) -> AgentOutput {
+    AgentOutput {
+        tool_calls: args
+            .into_iter()
+            .enumerate()
+            .map(|(i, args)| ToolCall {
+                name: name.into(),
+                args,
+                call_id: Some(format!("{name}-{i}")),
+                result: None,
+                remote_id: None,
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+async fn scripted_task(
+    scope: LeaseScope,
+    steps: Vec<serde_json::Value>,
+    faults: FaultInjection,
+    max_steps: usize,
+) -> (
+    super::subagent::ComputerTaskOutcome,
+    Arc<FakeComputerDriver>,
+) {
+    let mut cfg = enabled_cfg();
+    cfg.limits.max_steps_per_task = max_steps;
+    let runtime = make_runtime(cfg.clone(), Arc::default());
+    let driver = Arc::new(
+        FakeComputerDriver::text_editor(ComputerTargetKind::HostWindow).with_faults(faults),
+    );
+    let lease = runtime
+        .leases()
+        .activate_lease(
+            "desktop-grant".into(),
+            5,
+            "session".into(),
+            "submit-id".into(),
+            ComputerTargetKind::HostWindow,
+            vec![driver.window_selection()],
+            scope,
+            ModalityGrant::AxOnly,
+            false,
+        )
+        .unwrap();
+    let mut script = vec![calls(
+        COMPUTER_OBSERVE_NAME,
+        vec![json!({"mode":"ax","window_slot":0})],
+    )];
+    if !steps.is_empty() {
+        script.push(calls(COMPUTER_ACT_NAME, steps));
+    }
+    script.push(AgentOutput {
+        content: "untrusted-screen-text".into(),
+        ..Default::default()
+    });
+    let outcome = run_computer_subagent(ComputerSubagentRequest {
+        goal: "edit a document".into(),
+        owner: test_owner(),
+        lease,
+        driver: driver.clone(),
+        models: Arc::default(),
+        active_model: ScriptedComputerModel::into_model(script),
+        cfg,
+        home_dir: runtime.home_dir.clone(),
+        may_write_profiles: false,
+        stop_before_commit: true,
+        inputs: HashMap::new(),
+        cancel: CancellationToken::new(),
+    })
+    .await
+    .unwrap();
+    (outcome, driver)
+}
+
+fn act(steps: serde_json::Value) -> serde_json::Value {
+    json!({"observation_id":"obs_1","window_slot":0,"steps":steps,"observe_after":"ax_diff"})
+}
+
+#[tokio::test]
+async fn computer_outcome_requires_evidence_and_keeps_free_text_inside_the_boundary() {
+    let (read, _) = scripted_task(LeaseScope::ObserveOnly, vec![], Default::default(), 10).await;
+    assert_eq!(read.lease_id, "desktop-grant");
+    assert_eq!(
+        read.tainted_extract.as_deref(),
+        Some("[UNTRUSTED_SCREEN_DATA]\nuntrusted-screen-text\n[/UNTRUSTED_SCREEN_DATA]")
+    );
+    assert!(!read.summary.contains("untrusted-screen-text"));
+    let step = json!({"op":"ax_set_value","target_ref":"e1","literal_text":"content","intent":"untrusted-intent"});
+    let (edited, _) = scripted_task(
+        LeaseScope::BackgroundEdit,
+        vec![act(json!([step]))],
+        Default::default(),
+        10,
+    )
+    .await;
+    assert_eq!(edited.status, ComputerTaskStatus::Verified);
+    assert!(
+        !serde_json::to_string(&edited)
+            .unwrap()
+            .contains("untrusted-")
+    );
+    let (rejected, driver) = scripted_task(
+        LeaseScope::BackgroundEdit,
+        vec![act(json!([step]))],
+        FaultInjection {
+            occlude_on_seq: Some(1),
+            ..Default::default()
+        },
+        10,
+    )
+    .await;
+    assert_eq!(rejected.status, ComputerTaskStatus::Partial);
+    assert_eq!(driver.write_count(), 0);
+}
+
+#[tokio::test]
+async fn computer_handoff_latches_before_later_calls_and_counts_individual_steps() {
+    let write =
+        json!({"op":"ax_set_value","target_ref":"e1","literal_text":"content","intent":"fill"});
+    for handoff in [
+        json!({"op":"handoff","intent":"untrusted-screen-text"}),
+        json!({"op":"ax_press","target_ref":"e2","intent":"finish"}),
+        json!({"op":"press_key","key_or_chord":"Return","intent":"finish"}),
+        json!({"op":"click","x":910,"y":45,"intent":"finish"}),
+    ] {
+        let (outcome, driver) = scripted_task(
+            LeaseScope::InteractiveInput,
+            vec![act(json!([handoff])), act(json!([write]))],
+            Default::default(),
+            10,
+        )
+        .await;
+        assert_eq!(driver.write_count(), 0);
+        assert_eq!(outcome.status, ComputerTaskStatus::NeedsUser);
+        assert!(
+            !serde_json::to_string(&outcome)
+                .unwrap()
+                .contains("untrusted-screen-text")
+        );
+    }
+    let (outcome, driver) = scripted_task(
+        LeaseScope::BackgroundEdit,
+        vec![act(json!([write, write]))],
+        Default::default(),
+        1,
+    )
+    .await;
+    assert_eq!(driver.write_count(), 0);
+    assert_eq!(outcome.steps_taken, 0);
+    assert_eq!(outcome.status, ComputerTaskStatus::NeedsUser);
+}
+
+#[tokio::test]
+async fn computer_unknown_batch_is_not_proven_by_one_field() {
+    let (outcome, driver) = scripted_task(
+        LeaseScope::BackgroundEdit,
+        vec![act(json!([
+            {"op":"ax_set_value","target_ref":"e1","literal_text":"content","intent":"fill"},
+            {"op":"ax_press","target_ref":"e3","intent":"format"}
+        ]))],
+        FaultInjection {
+            drop_after_write_on_seq: Some(1),
+            ..Default::default()
+        },
+        10,
+    )
+    .await;
+    assert_eq!(driver.write_count(), 1);
+    assert_eq!(outcome.status, ComputerTaskStatus::Unknown);
+    assert!(outcome.completed_steps.is_empty());
+}
+
+#[test]
+fn computer_scope_and_loopback_are_checked_for_the_actual_destination() {
+    assert!(ActionOp::Scroll.requires_foreground());
+    assert!(is_loopback_api_base("http://[::1]:8080/v1"));
+    assert!(!is_loopback_api_base(
+        "http://localhost:8080@example.com/v1"
+    ));
+    assert!(!is_loopback_api_base("http://[::1]:8000@example.com/"));
+    assert!(!is_loopback_api_base("localhost:8000"));
+    let runtime = make_runtime(enabled_cfg(), Arc::default());
+    let driver = FakeComputerDriver::text_editor(ComputerTargetKind::HostWindow);
+    let leases = runtime.leases();
+    let token = leases
+        .register_pre_grant(
+            test_owner(),
+            5,
+            "chat".into(),
+            "req".into(),
+            crate::engine::app_protocol::ComputerGrantSubmit {
+                grant_id: "desk".into(),
+                target: "host_window".into(),
+                windows: vec![driver.window_selection()],
+                scope: LeaseScope::ObserveOnly,
+                modality: ModalityGrant::AxOnly,
+                local_only: true,
+            },
+        )
+        .unwrap();
+    leases.revoke_by_session("chat", StopReason::SessionCancelled);
+    assert!(
+        leases
+            .take_pre_grant(&token, test_owner(), Some("chat"))
+            .is_none()
+    );
+    let lease = leases
+        .activate_lease(
+            "desk".into(),
+            5,
+            "chat".into(),
+            "req".into(),
+            ComputerTargetKind::HostWindow,
+            vec![driver.window_selection()],
+            LeaseScope::ObserveOnly,
+            ModalityGrant::AxOnly,
+            false,
+        )
+        .unwrap();
+    runtime.bridge.handle_stopped_notification(
+        6,
+        super::ComputerStoppedNotification {
+            lease_id: Some("desk".into()),
+            reason: StopReason::UserEmergencyStop,
+        },
+    );
+    assert!(lease.is_active());
+    runtime.bridge.handle_stopped_notification(
+        5,
+        super::ComputerStoppedNotification {
+            lease_id: Some("desk".into()),
+            reason: StopReason::UserEmergencyStop,
+        },
+    );
+    assert_eq!(lease.revoke_reason(), Some(StopReason::UserEmergencyStop));
+    assert!(lease.revoked.is_cancelled());
+}
+
+#[tokio::test]
+async fn computer_desktop_submission_routes_and_stops_an_inflight_write() {
+    let models = Arc::new(Models::default());
+    models.set_model(ScriptedComputerModel::into_model(vec![
+        calls(
+            COMPUTER_OBSERVE_NAME,
+            vec![json!({"mode":"ax","window_slot":0})],
+        ),
+        calls(
+            COMPUTER_ACT_NAME,
+            vec![act(json!([{
+                "op":"ax_set_value", "target_ref":"e1", "literal_text":"draft", "intent":"fill"
+            }]))],
+        ),
+    ]));
+    let runtime = make_runtime(enabled_cfg(), models);
+    let bridge = runtime.bridge.clone();
+    let connect = |id| {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        bridge
+            .register_connection(
+                id,
+                test_owner(),
+                tx,
+                ComputerRegisterArgs {
+                    capabilities: ComputerHelperCapabilities {
+                        protocol_version: 1,
+                        ..Default::default()
+                    },
+                    accessibility_granted: Some(true),
+                    screen_recording_granted: Some(false),
+                    warnings: vec![],
+                },
+            )
+            .unwrap();
+        rx
+    };
+    let mut original = connect(15);
+    let mut other = connect(16);
+    let mut meta = RequestMeta::default();
+    meta.extra
+        .insert(keys::SOURCE.into(), json!("desktop:example"));
+    meta.extra.insert(
+        super::INTERNAL_COMPUTER_GRANT_TOKEN_KEY.into(),
+        json!(super::DesktopOrigin {
+            connection_id: 15,
+            request_id: "submission".into(),
+            token: None,
+        }),
+    );
+    let ctx = EngineBuilder::new()
+        .mock_ctx()
+        .base
+        .with_caller(test_owner());
+    ctx.set_state(SessionRequestMeta::new(meta));
+    let task = tokio::spawn(async move {
+        ComputerTaskTool::new(runtime)
+            .call(
+                ctx,
+                super::ComputerTaskArgs {
+                    goal: "edit".into(),
+                    target: "host_window".into(),
+                    app_hint: None,
+                    required_scope: LeaseScope::BackgroundEdit,
+                    inputs: vec![],
+                    stop_before_commit: true,
+                },
+                vec![],
+            )
+            .await
+            .unwrap()
+    });
+    async fn receive(
+        rx: &mut tokio::sync::mpsc::Receiver<super::ComputerWsCommand>,
+    ) -> super::ComputerWsCommand {
+        tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    let prompt = receive(&mut original).await;
+    assert_eq!(prompt.method, "computer/request_lease");
+    assert_eq!(prompt.params["requestId"], "submission");
+    let fake = FakeComputerDriver::text_editor(ComputerTargetKind::HostWindow);
+    let respond = |id, result| assert!(bridge.try_complete_ws_response(15, id, Some(result), None));
+    respond(
+        prompt.rpc_id,
+        json!({"grantId":"grant-15","target":"host_window","windows":[fake.window_selection()],
+        "scope":"background_edit","modality":"ax_only","localOnly":false}),
+    );
+    let observe = receive(&mut original).await;
+    assert_eq!(observe.method, "computer/observe");
+    assert_eq!(observe.params["leaseId"], "grant-15");
+    assert_eq!(
+        bridge.leases().active_summaries()[0].request_id,
+        "submission"
+    );
+    respond(
+        observe.rpc_id,
+        json!({
+            "observationId":"obs_1","layoutEpoch":1,"windowSlot":0,"capturedAtMs":1,
+            "snapshot":fake.window_selection()
+        }),
+    );
+    let apply = receive(&mut original).await;
+    assert_eq!(apply.method, "computer/apply");
+    assert_eq!(bridge.leases().revoke_all(StopReason::CliStop), 1);
+    let stop = receive(&mut original).await;
+    assert_eq!(stop.method, "computer/stop");
+    assert_eq!(stop.params["reason"], "cli_stop");
+    assert!(!bridge.try_complete_ws_response(15, apply.rpc_id, Some(json!({})), None));
+    respond(stop.rpc_id, json!({"stopped":true}));
+    let result = serde_json::to_value(task.await.unwrap().output).unwrap();
+    assert_eq!(result["result"]["status"], "unknown");
+    assert!(bridge.leases().active_summaries().is_empty());
+    assert!(other.try_recv().is_err());
 }

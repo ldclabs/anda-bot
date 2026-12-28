@@ -91,7 +91,7 @@ pub async fn run(
                 && let Ok(live) = query_daemon_status(client, "doctor").await
             {
                 report["live"] = live
-                    .get("data")
+                    .get("result")
                     .and_then(|d| d.get("sandbox"))
                     .cloned()
                     .unwrap_or(Json::Null);
@@ -119,6 +119,13 @@ pub async fn run(
 async fn query_daemon_status(client: &GatewayClient, action: &str) -> Result<Json, BoxError> {
     let input = ToolInput::new(COMPUTER_API_NAME.to_string(), json!({ "action": action }));
     let output = client.tool_call::<Json, Json>(&input).await?;
+    if let Some(message) = output
+        .output
+        .pointer("/error/message")
+        .and_then(Json::as_str)
+    {
+        return Err(message.to_owned().into());
+    }
     Ok(output.output)
 }
 

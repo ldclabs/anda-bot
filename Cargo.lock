@@ -282,6 +282,7 @@ dependencies = [
 [[package]]
 name = "anda_core"
 version = "0.19.0"
+source = "git+https://github.com/ldclabs/anda.git?rev=3912593d105a074c3c1a05da1fa261bf299d2cb5#3912593d105a074c3c1a05da1fa261bf299d2cb5"
 dependencies = [
  "anda_db_schema",
  "bytes",
@@ -423,6 +424,7 @@ dependencies = [
 [[package]]
 name = "anda_engine"
 version = "0.22.1"
+source = "git+https://github.com/ldclabs/anda.git?rev=3912593d105a074c3c1a05da1fa261bf299d2cb5#3912593d105a074c3c1a05da1fa261bf299d2cb5"
 dependencies = [
  "anda_cognitive_nexus",
  "anda_core",
@@ -474,6 +476,7 @@ dependencies = [
 [[package]]
 name = "anda_engine_server"
 version = "0.22.0"
+source = "git+https://github.com/ldclabs/anda.git?rev=3912593d105a074c3c1a05da1fa261bf299d2cb5#3912593d105a074c3c1a05da1fa261bf299d2cb5"
 dependencies = [
  "anda_core",
  "anda_engine",

@@ -75,6 +75,7 @@ const HOST_TERMINAL_APPS: &[&str] = &[
 /// High-risk external-effect / destructive keywords on button/menu/dialog labels or intents.
 const HIGH_RISK_KEYWORDS: &[&str] = &[
     "send",
+    "save",
     "submit",
     "publish",
     "post",
@@ -97,6 +98,7 @@ const HIGH_RISK_KEYWORDS: &[&str] = &[
     "upload",
     "share",
     "发送",
+    "保存",
     "提交",
     "发布",
     "支付",
@@ -237,8 +239,22 @@ pub fn evaluate_action_risk(
         .as_deref()
         .and_then(|r| snapshot.find_node(r));
 
-    if let Some(node) = node
-        && (node.is_password || node.role.to_ascii_lowercase().contains("password"))
+    let keyboard = matches!(
+        step.op,
+        ActionOp::TypeRef | ActionOp::PressKey | ActionOp::Hotkey
+    );
+    let focused = snapshot
+        .focused_ref
+        .as_deref()
+        .and_then(|r| snapshot.find_node(r));
+    let hit = |bbox: [u16; 4]| {
+        matches!((step.x, step.y), (Some(x), Some(y))
+        if (bbox[0]..=bbox[2]).contains(&x) && (bbox[1]..=bbox[3]).contains(&y))
+    };
+    let sensitive = |n: &UiNode| n.is_password || n.role.to_ascii_lowercase().contains("password");
+    if node.is_some_and(sensitive)
+        || (keyboard && focused.is_some_and(sensitive))
+        || snapshot.nodes.iter().any(|n| sensitive(n) && hit(n.bbox))
     {
         return ActionRiskVerdict::Deny {
             reason: "Password and secret input fields must always be entered directly by the user."
@@ -264,15 +280,25 @@ pub fn evaluate_action_risk(
             | ActionOp::PressKey
             | ActionOp::Hotkey
     );
-    let combined_text = build_risk_haystack(step, node);
+    let mut combined_text = build_risk_haystack(step, node);
+    if is_trigger_op {
+        for n in snapshot
+            .nodes
+            .iter()
+            .filter(|n| hit(n.bbox) && n.actions.iter().any(|a| a == "press"))
+        {
+            combined_text.push(' ');
+            combined_text.push_str(&n.name.to_ascii_lowercase());
+        }
+    }
     let hits_commit_keyword = is_trigger_op
         && HIGH_RISK_KEYWORDS
             .iter()
             .any(|kw| contains_risk_keyword(&combined_text, kw));
 
-    let is_shortcut_send_or_save = step.op == ActionOp::Hotkey
+    let is_shortcut_send_or_save = matches!(step.op, ActionOp::Hotkey | ActionOp::PressKey)
         && step.key_or_chord.as_deref().is_some_and(|chord| {
-            let lower = chord.to_ascii_lowercase();
+            let lower = chord.trim().to_ascii_lowercase();
             lower.contains("return")
                 || lower.contains("enter")
                 || lower.ends_with("+s")
@@ -282,10 +308,7 @@ pub fn evaluate_action_risk(
 
     if stop_before_commit && (hits_commit_keyword || is_shortcut_send_or_save) {
         return ActionRiskVerdict::ForceHandoff {
-            reason: format!(
-                "Task has stop_before_commit=true; hand off final commit/send/save step ({}) to the user.",
-                step.intent
-            ),
+            reason: "Complete the final send, save or commit step manually.".into(),
         };
     }
 
@@ -293,6 +316,12 @@ pub fn evaluate_action_risk(
         return ActionRiskVerdict::Allow;
     }
 
+    // Foreground typing is sent to the actual focused control.
+    let node = if step.op == ActionOp::TypeRef {
+        focused.or(node)
+    } else {
+        node
+    };
     // Overwriting non-empty content in a text field requires confirmation.
     if matches!(step.op, ActionOp::AxSetValue | ActionOp::TypeRef)
         && let Some(node) = node

@@ -24,7 +24,7 @@ function escapeHtml(text: string): string {
 export class ComputerHud {
   private overlay: BrowserWindow | null = null
 
-  show(bounds: HudBounds, appName: string, stepLabel: string): void {
+  show(bounds: HudBounds, appName: string, stepLabel: string, hotkey: string): void {
     const x = Math.round(bounds.x) - 4
     const y = Math.round(bounds.y) - 34
     const width = Math.max(240, Math.round(bounds.width) + 8)
@@ -66,7 +66,7 @@ export class ComputerHud {
         <strong>Anda</strong>
         <span>${escapeHtml(appName)}</span>
         <span style="opacity:0.75;">· ${escapeHtml(stepLabel.slice(0, 64))}</span>
-        <span style="opacity:0.6;font-size:11px;margin-left:6px;">⌘⇧Esc Stop</span>
+        <span style="opacity:0.6;font-size:11px;margin-left:6px;">${escapeHtml(hotkey)} Stop</span>
       </div>
       <div style="position:fixed;left:2px;right:2px;top:32px;bottom:2px;border:2px solid rgba(56,189,248,0.85);border-radius:10px;box-sizing:border-box;pointer-events:none;"></div>
     </body></html>`
@@ -75,6 +75,10 @@ export class ComputerHud {
     if (!this.overlay.isVisible()) {
       this.overlay.showInactive()
     }
+  }
+
+  windowId(): string | undefined {
+    return this.overlay?.getMediaSourceId().split(':')[1]
   }
 
   hide(): void {

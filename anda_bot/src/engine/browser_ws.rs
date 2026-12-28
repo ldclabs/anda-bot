@@ -702,24 +702,8 @@ async fn handle_app_submit(params: Value, connection: &Arc<WsConnection>) -> Res
     } else {
         serde_json::to_value(&args.input).map_err(|e| e.to_string())?
     };
-    if let Some(grant) = args.computer_grant.take() {
-        let token = connection
-            .state
-            .computer_bridge
-            .leases()
-            .register_pre_grant(
-                connection.caller,
-                connection.id,
-                source.clone(),
-                args.request_id.clone(),
-                grant,
-            )?;
-        let meta = args.input.meta.get_or_insert_with(Default::default);
-        meta.extra.insert(
-            super::computer::INTERNAL_COMPUTER_GRANT_TOKEN_KEY.to_string(),
-            json!(token),
-        );
-    }
+    let session_id = source.clone();
+    let request_id = args.request_id.clone();
     let caller = connection.caller.to_string();
     let run = connection.clone();
     let receipt = connection
@@ -731,6 +715,40 @@ async fn handle_app_submit(params: Value, connection: &Arc<WsConnection>) -> Res
             args.request_id,
             &digest_payload,
             async move {
+                // Only a fresh submission may replace a grant. Receipt replays must
+                // neither re-authorize nor cancel the already running task.
+                let leases = run.state.computer_bridge.leases();
+                if leases.is_enabled() || args.computer_grant.is_some() {
+                    leases.revoke_by_session(
+                        &session_id,
+                        super::computer::StopReason::SessionCancelled,
+                    );
+                    let token = args
+                        .computer_grant
+                        .map(|grant| {
+                            leases.register_pre_grant(
+                                run.caller,
+                                run.id,
+                                session_id,
+                                request_id.clone(),
+                                grant,
+                            )
+                        })
+                        .transpose()?;
+                    let origin = super::computer::DesktopOrigin {
+                        connection_id: run.id,
+                        request_id,
+                        token,
+                    };
+                    args.input
+                        .meta
+                        .get_or_insert_with(Default::default)
+                        .extra
+                        .insert(
+                            super::computer::INTERNAL_COMPUTER_GRANT_TOKEN_KEY.to_string(),
+                            json!(origin),
+                        );
+                }
                 let result = crate::util::boxed(run_agent(&run, args.input)).await;
                 run.state.events.changed(&run.caller.to_string());
                 result

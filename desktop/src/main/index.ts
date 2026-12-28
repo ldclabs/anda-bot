@@ -800,6 +800,9 @@ async function setup(): Promise<void> {
     (leaseId, reason) => daemon.computerNotifyStopped(leaseId, reason)
   )
   daemon.setComputerGrantProvider(() => computer.consumeStagedGrant())
+  daemon.on('computer-disconnected', () => {
+    void computer.onDaemonDisconnected().catch(() => {})
+  })
   handleFrom('anda:computer', (sender, request) => {
     if (sender.panel && request?.action === 'prepare_grant')
       throw new Error('Untrusted IPC sender')

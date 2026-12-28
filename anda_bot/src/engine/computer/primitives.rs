@@ -59,7 +59,6 @@ pub struct SubagentRunState {
     pub may_write_profiles: bool,
     pub stop_before_commit: bool,
     pub inputs: HashMap<String, String>,
-    pub provider_bases: Vec<(String, String)>,
     pub step_count: AtomicUsize,
     pub consecutive_no_effect: AtomicUsize,
     pub halted_unknown: AtomicBool,
@@ -70,9 +69,17 @@ pub struct SubagentRunState {
 }
 
 impl SubagentRunState {
-    pub fn record_completed(&self, intent: String, evidence: VerificationEvidence) {
-        self.completed_steps.lock().push(intent);
-        *self.last_evidence.lock() = Some(evidence);
+    pub fn record_completed(&self, op: ActionOp, evidence: VerificationEvidence) {
+        // Intent and driver detail strings can contain arbitrary screen text.
+        self.completed_steps
+            .lock()
+            .push(json!(op).as_str().unwrap_or_default().to_owned());
+        *self.last_evidence.lock() = Some(match evidence {
+            VerificationEvidence::StateChanged { .. } => VerificationEvidence::StateChanged {
+                detail: "Control state changed".into(),
+            },
+            other => other,
+        });
     }
 
     pub fn persist_app_profile_observation(&self, app_id: &str, ax_sparse: bool) {
@@ -208,11 +215,12 @@ impl Tool<BaseCtx> for ComputerObserveTool {
                 .lease
                 .check_active()
                 .map_err(|e| -> BoxError { e.into() })?;
-            let window_id = state
-                .lease
-                .window_for_slot(args.window_slot)
-                .map(|w| w.window_id.clone())
-                .unwrap_or_default();
+            let window_id = match state.lease.window_for_slot(args.window_slot) {
+                Ok(w) => w.window_id.clone(),
+                Err(_) if state.lease.target == crate::config::ComputerTargetKind::Sandbox
+                    && state.lease.allowed_windows.is_empty() && args.window_slot == 0 => String::new(),
+                Err(err) => return Ok(err_output("invalid_window", err)),
+            };
 
             if matches!(args.mode, ObserveMode::Hybrid | ObserveMode::Zoom)
                 && !state.lease.permits_vision()
@@ -265,7 +273,9 @@ impl Tool<BaseCtx> for ComputerObserveTool {
                 Ok(obs) => obs,
                 Err(err) => return Ok(err_output("observe_failed", err)),
             };
-            obs.snapshot.sanitize_in_place();
+            if let Err(err) = state.lease.validate_observation(&mut obs, args.window_slot) {
+                return Ok(err_output("invalid_observation", err));
+            }
             let ax_sparse = obs.snapshot.is_ax_sparse();
             state.persist_app_profile_observation(&obs.snapshot.app_id, ax_sparse);
             state.lease.record_observation(obs.clone());
@@ -455,7 +465,6 @@ impl Tool<BaseCtx> for ComputerLocateTool {
                 &args.target_desc,
                 args.refine_zoom,
                 hint_region,
-                &state.provider_bases,
             )
             .await
             {
@@ -677,6 +686,10 @@ impl Tool<BaseCtx> for ComputerActTool {
                 ));
             }
 
+            if state.handoff_reason.lock().is_some() {
+                return Ok(err_output("handed_off", "No further input is permitted after handoff."));
+            }
+            *state.last_status.lock() = "partial".into();
             if args.steps.is_empty() || args.steps.len() > COMPUTER_MAX_MICRO_STEPS {
                 return Ok(err_output(
                     "invalid_arguments",
@@ -684,17 +697,9 @@ impl Tool<BaseCtx> for ComputerActTool {
                 ));
             }
 
-            let step_num = state.step_count.fetch_add(1, Ordering::SeqCst) + 1;
-            if step_num > state.cfg.limits.max_steps_per_task {
-                return Ok(err_output(
-                    "step_budget_exceeded",
-                    format!(
-                        "Reached max_steps_per_task ({}). Summarize verified progress and hand off.",
-                        state.cfg.limits.max_steps_per_task
-                    ),
-                ));
+            if args.observe_after == ObserveAfterMode::Hybrid && !state.lease.permits_vision() {
+                return Ok(err_output("lease_modality_denied", "Visual post-action observation is not granted."));
             }
-
             let Some(obs) = state.lease.get_observation(&args.observation_id) else {
                 return Ok(err_output(
                     "stale_observation",
@@ -712,7 +717,7 @@ impl Tool<BaseCtx> for ComputerActTool {
             }
 
             if args.steps.len() == 1 && args.steps[0].op == ActionOp::Handoff {
-                let reason = args.steps[0].intent.clone();
+                let reason = "Continue the task manually in the leased window.".to_string();
                 *state.handoff_reason.lock() = Some(reason.clone());
                 *state.last_status.lock() = "needs_user".into();
                 return Ok(ok_output(
@@ -727,6 +732,20 @@ impl Tool<BaseCtx> for ComputerActTool {
                 ));
             }
 
+            if !state.lease.permits_edit() {
+                return Ok(err_output("lease_validation_failed", "This lease only permits observation."));
+            }
+            if args.steps.iter().any(|s| s.op == ActionOp::Handoff) {
+                return Ok(err_output("invalid_arguments", "Handoff must be a separate step."));
+            }
+            if state.step_count.load(Ordering::SeqCst).saturating_add(args.steps.len()) > state.cfg.limits.max_steps_per_task {
+                *state.handoff_reason.lock() = Some("Computer Use step limit reached.".into());
+                return Ok(err_output("step_budget_exceeded", "Step limit reached. Hand off to the user."));
+            }
+            if args.frame_id.is_some() && obs.frame_id != args.frame_id {
+                return Ok(err_output("stale_frame", "Frame does not match the observation."));
+            }
+
             struct PendingConfirm {
                 risk_reason: String,
                 value_preview: Option<String>,
@@ -739,6 +758,10 @@ impl Tool<BaseCtx> for ComputerActTool {
             let mut confirm_needed: Option<PendingConfirm> = None;
 
             for input in &args.steps {
+                if input.x.is_some() != input.y.is_some() || input.to_x.is_some() != input.to_y.is_some()
+                    || input.to_x.is_some_and(|x| x > 1000) || input.to_y.is_some_and(|y| y > 1000) {
+                    return Ok(err_output("coordinate_out_of_bounds", "Expected paired coordinates in 0..=1000."));
+                }
                 if let (Some(x), Some(y)) = (input.x, input.y) {
                     if x > 1000 || y > 1000 {
                         return Ok(err_output(
@@ -752,7 +775,7 @@ impl Tool<BaseCtx> for ComputerActTool {
                         return Ok(err_output("invalid_frame_transform", err));
                     }
                 }
-                if input.x.is_some() && args.frame_id.is_some() && obs.frame_id != args.frame_id {
+                if input.x.is_some() && obs.frame_id != args.frame_id {
                     return Ok(err_output(
                         "stale_frame",
                         "frame_id does not match the referenced observation's frame_id.",
@@ -799,10 +822,19 @@ impl Tool<BaseCtx> for ComputerActTool {
                     intent: input.intent.clone(),
                 };
 
+                let mut risk_step = step.clone();
+                if let Some(ocr) = obs.ocr_nodes.iter().find(|n| {
+                    Some(n.r.as_str()) == step.target_ref.as_deref()
+                        || matches!((step.x, step.y), (Some(x), Some(y))
+                            if (n.bbox[0]..=n.bbox[2]).contains(&x) && (n.bbox[1]..=n.bbox[3]).contains(&y))
+                }) {
+                    risk_step.intent.push(' ');
+                    risk_step.intent.push_str(&ocr.text);
+                }
                 match evaluate_action_risk(
                     state.lease.target,
                     &obs.snapshot,
-                    &step,
+                    &risk_step,
                     state.stop_before_commit,
                     &state.cfg.safety,
                 ) {
@@ -825,6 +857,9 @@ impl Tool<BaseCtx> for ComputerActTool {
                         ));
                     }
                     ActionRiskVerdict::RequireConfirm { reason } => {
+                        if args.steps.len() != 1 {
+                            return Ok(err_output("confirmation_required", "Run each high-impact step separately for confirmation."));
+                        }
                         let bbox = step
                             .target_ref
                             .as_deref()
@@ -891,13 +926,14 @@ impl Tool<BaseCtx> for ComputerActTool {
                     target_x: tx,
                     target_y: ty,
                     target_bbox: tbbox,
-                    expires_at_ms: unix_ms().saturating_add(120_000),
+                    expires_at_ms: unix_ms().saturating_add(120_000).min(state.lease.expires_at_ms),
                 };
+                let expires_at_ms = confirm_cmd.expires_at_ms;
                 match state.driver.confirm(&state.lease, confirm_cmd).await {
                     Ok(ConfirmDecision::Approved {
                         confirmed_layout_epoch,
                     }) => {
-                        if confirmed_layout_epoch != obs.layout_epoch {
+                        if confirmed_layout_epoch != obs.layout_epoch || unix_ms() >= expires_at_ms {
                             return Ok(err_output(
                                 "stale_confirmation",
                                 "The target window changed while waiting for confirmation; discarded stale action. Re-observe first.",
@@ -906,7 +942,7 @@ impl Tool<BaseCtx> for ComputerActTool {
                         effective_layout_epoch = confirmed_layout_epoch;
                     }
                     Ok(ConfirmDecision::Denied { reason }) => {
-                        *state.handoff_reason.lock() = Some(format!("User denied action: {reason}"));
+                        *state.handoff_reason.lock() = Some("User declined the action.".into());
                         *state.last_status.lock() = "stopped".into();
                         return Ok(err_output(
                             "user_denied",
@@ -914,6 +950,7 @@ impl Tool<BaseCtx> for ComputerActTool {
                         ));
                     }
                     Ok(ConfirmDecision::Expired) => {
+                        *state.handoff_reason.lock() = Some("Confirmation expired.".into());
                         return Ok(err_output(
                             "confirmation_expired",
                             "Confirmation timed out.",
@@ -945,6 +982,9 @@ impl Tool<BaseCtx> for ComputerActTool {
                 return Ok(err_output("lease_validation_failed", err));
             }
 
+            state.step_count.fetch_add(resolved_steps.len(), Ordering::SeqCst);
+            // Cancellation or disconnect can drop this future before a receipt arrives.
+            state.halted_unknown.store(true, Ordering::SeqCst);
             let receipt = match state.driver.apply(&state.lease, apply_cmd).await {
                 Ok(receipt) => receipt,
                 Err(err) => StepReceipt {
@@ -963,10 +1003,11 @@ impl Tool<BaseCtx> for ComputerActTool {
 
             handle_step_receipt(
                 &state,
-                &obs.snapshot.app_id,
+                &obs.snapshot,
                 args.window_slot,
                 &window_id,
                 &resolved_steps,
+                seq,
                 receipt,
             )
             .await
@@ -977,18 +1018,60 @@ impl Tool<BaseCtx> for ComputerActTool {
 
 async fn handle_step_receipt(
     state: &Arc<SubagentRunState>,
-    app_id: &str,
+    snapshot: &super::protocol::UiSnapshot,
     window_slot: usize,
     window_id: &str,
     steps: &[ActionStep],
+    seq: u64,
     mut receipt: StepReceipt,
 ) -> Result<ToolOutput<Response>, BoxError> {
-    if let Some(latest) = &receipt.latest_observation {
-        let mut sanitized = latest.clone();
-        sanitized.snapshot.sanitize_in_place();
-        state.lease.record_observation(sanitized);
+    let app_id = &snapshot.app_id;
+    state.lease.invalidate_observations();
+    let valid = receipt.lease_id == state.lease.lease_id
+        && receipt.epoch == state.lease.epoch
+        && receipt.seq == seq
+        && receipt.executed_steps <= steps.len();
+    let incomplete = match receipt.state {
+        ReceiptState::Verified => {
+            receipt.executed_steps != steps.len()
+                || receipt.aborted_at.is_some()
+                || matches!(
+                    receipt.evidence,
+                    VerificationEvidence::Unverified { .. }
+                        | VerificationEvidence::ValueReadback { matched: false, .. }
+                )
+        }
+        ReceiptState::Rejected => receipt.executed_steps != 0,
+        _ => false,
+    };
+    if !valid || incomplete {
+        receipt.state = ReceiptState::Unknown;
+        receipt.latest_observation = None;
+        receipt.message = "Incomplete or inconsistent action receipt".into();
+    }
+    if let Some(latest) = &mut receipt.latest_observation {
+        if state
+            .lease
+            .validate_observation(latest, window_slot)
+            .is_ok()
+        {
+            state.lease.record_observation(latest.clone());
+        } else {
+            receipt.latest_observation = None;
+            receipt.state = ReceiptState::Unknown;
+        }
     }
 
+    if receipt.state == ReceiptState::Dispatched
+        && steps
+            .iter()
+            .any(|s| matches!(s.op, ActionOp::AxSetValue | ActionOp::TypeRef))
+    {
+        receipt.state = ReceiptState::Unknown;
+    }
+    state
+        .halted_unknown
+        .store(receipt.state == ReceiptState::Unknown, Ordering::SeqCst);
     match receipt.state {
         ReceiptState::Verified => {
             state.consecutive_no_effect.store(0, Ordering::SeqCst);
@@ -996,7 +1079,7 @@ async fn handle_step_receipt(
                 state.persist_app_profile_bg_write(app_id, true);
             }
             for step in steps.iter().take(receipt.executed_steps) {
-                state.record_completed(step.intent.clone(), receipt.evidence.clone());
+                state.record_completed(step.op, receipt.evidence.clone());
             }
             *state.last_status.lock() = "verified".into();
         }
@@ -1008,7 +1091,7 @@ async fn handle_step_receipt(
                 receipt.reject_code,
                 Some(RejectCode::HumanInterrupt | RejectCode::EmergencyStop)
             ) {
-                *state.handoff_reason.lock() = Some(receipt.message.clone());
+                *state.handoff_reason.lock() = Some("Desktop input was interrupted.".into());
                 *state.last_status.lock() = "stopped".into();
             }
         }
@@ -1022,14 +1105,15 @@ async fn handle_step_receipt(
             }
         }
         ReceiptState::Unknown => {
-            state.halted_unknown.store(true, Ordering::SeqCst);
-            if let Some(reconciled) =
-                try_reconcile_unknown_write(state, window_slot, window_id, steps).await
+            if valid
+                && let Some(reconciled) =
+                    try_reconcile_unknown_write(state, snapshot, window_slot, window_id, steps, seq)
+                        .await
             {
                 receipt = reconciled;
                 state.halted_unknown.store(false, Ordering::SeqCst);
                 for step in steps {
-                    state.record_completed(step.intent.clone(), receipt.evidence.clone());
+                    state.record_completed(step.op, receipt.evidence.clone());
                 }
                 *state.last_status.lock() = "verified".into();
             } else {
@@ -1084,22 +1168,28 @@ async fn handle_step_receipt(
 
 async fn try_reconcile_unknown_write(
     state: &Arc<SubagentRunState>,
+    snapshot: &super::protocol::UiSnapshot,
     window_slot: usize,
     window_id: &str,
     steps: &[ActionStep],
+    seq: u64,
 ) -> Option<StepReceipt> {
-    let write_step = steps
-        .iter()
-        .rev()
-        .find(|s| matches!(s.op, ActionOp::AxSetValue | ActionOp::TypeRef))?;
+    // A matching field cannot prove that another action in a batch succeeded.
+    let [write_step] = steps else {
+        return None;
+    };
+    if write_step.op != ActionOp::AxSetValue {
+        return None;
+    }
     let expected = write_step.value.as_deref()?;
     let target_ref = write_step.target_ref.as_deref()?;
+    let original = snapshot.find_node(target_ref)?;
 
     if state.lease.check_active().is_err() {
         return None;
     }
 
-    let obs = state
+    let mut obs = state
         .driver
         .observe(
             &state.lease,
@@ -1117,14 +1207,25 @@ async fn try_reconcile_unknown_write(
         )
         .await
         .ok()?;
+    state
+        .lease
+        .validate_observation(&mut obs, window_slot)
+        .ok()?;
     state.lease.record_observation(obs.clone());
 
     let node = obs.snapshot.find_node(target_ref)?;
-    if node.value.as_deref() == Some(expected) {
+    // AX references are observation-local traversal indices.
+    if !node.is_password
+        && node.role == original.role
+        && node.name == original.name
+        && node.bbox == original.bbox
+        && node.value_len == expected.chars().count()
+        && node.value.as_deref() == Some(expected)
+    {
         return Some(StepReceipt {
             lease_id: state.lease.lease_id.clone(),
             epoch: state.lease.epoch,
-            seq: 0,
+            seq,
             state: ReceiptState::Verified,
             executed_steps: steps.len(),
             aborted_at: None,

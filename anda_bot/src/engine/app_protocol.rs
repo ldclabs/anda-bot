@@ -47,10 +47,11 @@ pub struct ComputerWindowSelection {
     pub title: String,
     pub pid: u32,
     #[serde(default)]
+    #[cfg_attr(test, ts(type = "number"))]
     pub process_start_ms: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum LeaseScope {

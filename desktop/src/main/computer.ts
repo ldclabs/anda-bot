@@ -15,7 +15,7 @@
 import { app, dialog, globalShortcut, powerMonitor, shell, type BrowserWindow } from 'electron'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createInterface } from 'node:readline'
-import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type {
@@ -44,6 +44,7 @@ interface WalRecord {
   argsDigest: string
   state: 'dispatched' | 'verified' | 'rejected' | 'unknown'
   rejectCode?: string
+  executedSteps?: number
   updatedAt: number
 }
 
@@ -54,6 +55,15 @@ interface HelperPending {
 }
 
 interface LeaseMeta {
+  confirmation?: {
+    observationId: string
+    layoutEpoch: number
+    digest: string
+    expiresAt: number
+    approved: boolean
+  }
+  expiresAtMs: number
+  hotkey: string
   leaseId: string
   windows: ComputerWindowSelection[]
   scope: LeaseScope
@@ -78,6 +88,8 @@ export class ComputerService {
   private hud = new ComputerHud()
   private walDir: string
   private shortcutRegistered = false
+  private leaseTimer?: NodeJS.Timeout
+  private generation = 0
 
   constructor(
     private readonly home: string,
@@ -123,9 +135,7 @@ export class ComputerService {
   }
 
   async onDaemonDisconnected(): Promise<void> {
-    if (this.activeLease) {
-      await this.stopHelperLocally('connection_closed')
-    }
+    await this.stopHelperLocally('connection_closed')
   }
 
   async registerPayload(): Promise<Record<string, unknown> | null> {
@@ -149,7 +159,12 @@ export class ComputerService {
       case 'list_windows':
         return this.listPickableWindows()
       case 'prepare_grant': {
-        if (!Array.isArray(request.windows) || request.windows.length === 0 || request.windows.length > 3)
+        if (request.target !== 'host_window') throw new Error('Virtual display unavailable')
+        if (
+          !Array.isArray(request.windows) ||
+          request.windows.length === 0 ||
+          request.windows.length > 3
+        )
           throw new Error('Select 1 to 3 windows for a Computer Use lease.')
         this.stagedGrant = {
           grantId: randomUUID(),
@@ -197,8 +212,16 @@ export class ComputerService {
       case 'computer/confirm':
         return this.handleConfirm(params)
       case 'computer/stop':
-        await this.stopHelperLocally(String(params.reason || 'user_completed'))
-        return { stopped: true }
+        if (!params.leaseId) return { stopped: false }
+        if (params.leaseId === this.activeLease?.leaseId) {
+          await this.stopHelperLocally(String(params.reason || 'user_completed'), true)
+          return { stopped: true }
+        }
+        if (params.leaseId === this.lastConsumedGrant?.grantId) {
+          this.lastConsumedGrant = null
+          return { stopped: true }
+        }
+        return { stopped: false }
       default:
         throw new Error(`Unsupported computer daemon RPC: ${method}`)
     }
@@ -264,11 +287,14 @@ export class ComputerService {
 
   async emergencyStop(reason: string): Promise<void> {
     const leaseId = this.activeLease?.leaseId ?? null
-    await this.stopHelperLocally(reason)
+    const stopped = this.stopHelperLocally(reason)
     this.notifyDaemonStopped(leaseId, reason)
+    await stopped
   }
 
   dispose(): void {
+    this.generation++
+    clearTimeout(this.leaseTimer)
     this.unregisterEmergencyShortcut()
     this.hud.hide()
     if (this.helper) {
@@ -280,29 +306,45 @@ export class ComputerService {
   // MARK: - Lease Prompt, Observe, Apply (with 24h WAL), Confirm
 
   private async promptLeaseGrant(params: Record<string, unknown>): Promise<ComputerGrantSubmit> {
+    if (params.target !== 'host_window') throw new Error('Virtual display unavailable')
+    if (this.activeLease) throw new Error('A desktop lease is already active')
+    const generation = ++this.generation
     const windows = await this.listPickableWindows()
     if (windows.length === 0)
       throw new Error('No eligible application windows found to lease for Computer Use.')
     const appHint = typeof params.appHint === 'string' ? params.appHint.toLowerCase() : ''
+    const hotkey = String(params.emergencyHotkey || EMERGENCY_HOTKEY)
     const goal = String(params.goal || 'Operate window')
+    const models = [...new Set([params.planner, params.groundingModel].filter(Boolean))].join(', ')
     const scope = (params.requiredScope as LeaseScope) || 'background_edit'
     const modality = (params.requestedModality as ModalityGrant) || 'ax_ocr_and_vision'
 
     // Sort matching app_hint window first so the user can approve in one click.
     const sorted = [...windows].sort((a, b) => {
-      const am = appHint && (a.appName.toLowerCase().includes(appHint) || a.appId.toLowerCase().includes(appHint)) ? 0 : 1
-      const bm = appHint && (b.appName.toLowerCase().includes(appHint) || b.appId.toLowerCase().includes(appHint)) ? 0 : 1
+      const am =
+        appHint &&
+        (a.appName.toLowerCase().includes(appHint) || a.appId.toLowerCase().includes(appHint))
+          ? 0
+          : 1
+      const bm =
+        appHint &&
+        (b.appName.toLowerCase().includes(appHint) || b.appId.toLowerCase().includes(appHint))
+          ? 0
+          : 1
       return am - bm
     })
     const top = sorted.slice(0, 4)
-    const buttons = ['Deny', ...top.map((w) => `${w.appName}${w.title ? ` — ${w.title.slice(0, 36)}` : ''}`)]
+    const buttons = [
+      'Deny',
+      ...top.map((w) => `${w.appName}${w.title ? ` — ${w.title.slice(0, 36)}` : ''}`)
+    ]
     const parent = this.mainWindow()
     const choice = await (parent
       ? dialog.showMessageBox(parent, {
           type: 'question',
           title: 'Anda Computer Use — Select Window',
           message: `Allow Anda to operate a window?`,
-          detail: `Goal: ${goal}\nScope: ${scope}\nModality: ${modality}\nPress ${EMERGENCY_HOTKEY} anytime to stop immediately.`,
+          detail: `Goal: ${goal}\nScope: ${scope}\nModality: ${modality}\nModels: ${models}\nPress ${hotkey} anytime to stop immediately.`,
           buttons,
           defaultId: 0,
           cancelId: 0
@@ -311,11 +353,13 @@ export class ComputerService {
           type: 'question',
           title: 'Anda Computer Use — Select Window',
           message: `Allow Anda to operate a window?`,
-          detail: `Goal: ${goal}\nScope: ${scope}\nModality: ${modality}`,
+          detail: `Goal: ${goal}\nScope: ${scope}\nModality: ${modality}\nModels: ${models}`,
           buttons,
           defaultId: 0,
           cancelId: 0
         }))
+    if (generation !== this.generation || this.activeLease)
+      throw new Error('Window request cancelled')
     if (choice.response === 0) throw new Error('User declined Computer Use window lease.')
     const picked = top[choice.response - 1]
     const grant: ComputerGrantSubmit = {
@@ -335,29 +379,59 @@ export class ComputerService {
       modality,
       localOnly: false
     }
-    this.activateLocalLease(grant.grantId, grant.windows, scope, modality, picked.bounds)
+    // The daemon checks policy and acquires exclusivity before its first observation.
+    this.lastConsumedGrant = grant
     return grant
   }
 
-  private async handleObserve(params: Record<string, unknown>): Promise<unknown> {
-    const leaseId = String(params.leaseId || '')
-    if (!this.activeLease && leaseId && this.lastConsumedGrant) {
-      const g = this.lastConsumedGrant
-      this.activateLocalLease(leaseId, g.windows, g.scope, g.modality)
-      this.lastConsumedGrant = null
+  private leasedWindow(params: Record<string, unknown>): ComputerWindowSelection {
+    const lease = this.activeLease
+    const slot = Number(params.windowSlot)
+    const win = lease?.windows[slot]
+    if (
+      !lease ||
+      lease.leaseId !== params.leaseId ||
+      Date.now() >= lease.expiresAtMs ||
+      !win ||
+      win.windowId !== params.windowId
+    ) {
+      throw new Error('Missing, expired or mismatched Computer Use lease')
     }
-    const slot = Number(params.windowSlot || 0)
-    const win = this.activeLease?.windows[slot]
-    const windowId = String(params.windowId || win?.windowId || '')
-    const result = await this.callHelper(
-      'observe',
-      {
-        ...params,
-        windowId
-      },
-      20_000
+    return win
+  }
+
+  private async handleObserve(params: Record<string, unknown>): Promise<unknown> {
+    const grant = this.lastConsumedGrant
+    if (!this.activeLease && grant && params.leaseId === grant.grantId) {
+      const expiresAtMs = Number(params.expiresAtMs)
+      if (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= Date.now())
+        throw new Error('Expired lease')
+      this.lastConsumedGrant = null
+      this.activateLocalLease(
+        grant,
+        expiresAtMs,
+        String(params.emergencyHotkey || EMERGENCY_HOTKEY)
+      )
+    }
+    const win = this.leasedWindow(params)
+    const modality = this.activeLease!.modality
+    if (
+      ((params.mode === 'hybrid' || params.mode === 'zoom') && modality !== 'ax_ocr_and_vision') ||
+      (params.mode === 'ocr' && modality === 'ax_only')
     )
-    const transform = (result as { transform?: { windowOriginX: number; windowOriginY: number; windowWidth: number; windowHeight: number } })?.transform
+      throw new Error('Observation not granted')
+    const result = await this.callHelper('observe', { ...params, window: win }, 20_000)
+    this.leasedWindow(params)
+    const transform = (
+      result as {
+        transform?: {
+          windowOriginX: number
+          windowOriginY: number
+          windowWidth: number
+          windowHeight: number
+        }
+      }
+    )?.transform
     if (transform && this.activeLease) {
       this.activeLease.bounds = {
         x: transform.windowOriginX,
@@ -365,19 +439,25 @@ export class ComputerService {
         width: transform.windowWidth,
         height: transform.windowHeight
       }
-      this.hud.show(this.activeLease.bounds, this.activeLeaseView?.appName || 'Window', 'Observing...')
+      this.hud.show(this.activeLease.bounds, win.appName, 'Observing...', this.activeLease.hotkey)
     }
     return result
   }
 
   private async handleApply(params: Record<string, unknown>): Promise<unknown> {
     const leaseId = String(params.leaseId || '')
-    const epoch = Number(params.epoch || 1)
-    const seq = Number(params.seq || 0)
+    const epoch = Number(params.epoch)
+    const seq = Number(params.seq)
     const argsDigest = String(params.argsDigest || '')
-    const slot = Number(params.windowSlot || 0)
-    const win = this.activeLease?.windows[slot]
-    const windowId = String(params.windowId || win?.windowId || '')
+    if (
+      !/^[a-zA-Z0-9_-]{1,128}$/.test(leaseId) ||
+      !Number.isSafeInteger(epoch) ||
+      epoch < 1 ||
+      !Number.isSafeInteger(seq) ||
+      seq < 1 ||
+      !argsDigest
+    )
+      throw new Error('Invalid receipt identity')
 
     // WAL deduplication check before dispatching to the OS helper.
     const existing = await this.readWal(leaseId, epoch, seq)
@@ -400,14 +480,44 @@ export class ComputerService {
         epoch,
         seq,
         state: existing.state === 'dispatched' ? 'unknown' : existing.state,
-        executedSteps: existing.state === 'verified' ? 1 : 0,
+        executedSteps: existing.executedSteps ?? 0,
         rejectCode: existing.rejectCode,
         message: `Replayed WAL status (${existing.state}) without re-injecting OS input`,
         evidence: { kind: 'unverified', reason: 'wal_replay' }
       }
     }
 
-    // Write durable intent BEFORE forwarding to native helper (fail closed if WAL fails!).
+    const win = this.leasedWindow(params)
+    const lease = this.activeLease!
+    const steps = Array.isArray(params.steps)
+      ? (params.steps as Array<{ intent?: string; op?: string }>)
+      : []
+    const foreground = steps.some(
+      (s) => !['ax_set_value', 'ax_press', 'ax_select'].includes(s.op ?? '')
+    )
+    if (
+      !steps.length ||
+      steps.length > 3 ||
+      lease.scope === 'observe_only' ||
+      ((foreground || params.allowForeground) && lease.scope !== 'interactive_input') ||
+      (params.observeAfter === 'hybrid' && lease.modality !== 'ax_ocr_and_vision')
+    ) {
+      throw new Error('Action not granted')
+    }
+    const confirmation = lease.confirmation
+    if (confirmation) {
+      if (
+        !confirmation.approved ||
+        confirmation.digest !== argsDigest ||
+        confirmation.layoutEpoch !== params.layoutEpoch ||
+        confirmation.observationId !== params.observationId ||
+        Date.now() >= confirmation.expiresAt
+      ) {
+        throw new Error('Action does not match the confirmed observation')
+      }
+      delete lease.confirmation
+    }
+    // Exclusive create makes concurrent duplicate requests fail before dispatch.
     await this.writeWal({
       leaseId,
       epoch,
@@ -417,26 +527,24 @@ export class ComputerService {
       updatedAt: Date.now()
     })
 
-    const steps = Array.isArray(params.steps) ? (params.steps as Array<{ intent?: string }>) : []
+    this.leasedWindow(params)
     const stepLabel = steps[0]?.intent || 'Executing step'
     if (this.activeLeaseView) {
       this.activeLeaseView = { ...this.activeLeaseView, currentStep: stepLabel }
       this.emitState(this.state())
     }
     if (this.activeLease?.bounds) {
-      this.hud.show(this.activeLease.bounds, this.activeLeaseView?.appName || 'Window', stepLabel)
+      this.hud.show(this.activeLease.bounds, win.appName, stepLabel, lease.hotkey)
     }
 
     try {
       const receipt = (await this.callHelper(
         'apply',
-        { ...params, windowId },
+        { ...params, window: win, hudWindowId: this.hud.windowId() },
         Number(params.settleTimeoutMs || 1500) + 15_000
-      )) as { state?: string; rejectCode?: string }
+      )) as { state?: string; rejectCode?: string; executedSteps?: number }
       const stateVal =
-        receipt?.state === 'verified' || receipt?.state === 'rejected'
-          ? receipt.state
-          : 'unknown'
+        receipt?.state === 'verified' || receipt?.state === 'rejected' ? receipt.state : 'unknown'
       await this.writeWal({
         leaseId,
         epoch,
@@ -444,6 +552,7 @@ export class ComputerService {
         argsDigest,
         state: stateVal,
         rejectCode: receipt?.rejectCode,
+        executedSteps: receipt?.executedSteps,
         updatedAt: Date.now()
       })
       return receipt
@@ -471,12 +580,26 @@ export class ComputerService {
   }
 
   private async handleConfirm(params: Record<string, unknown>): Promise<unknown> {
-    // Pause synthetic input while user reviews the confirmation prompt.
-    await this.callHelper('stop', {}, 2_000).catch(() => {})
+    // Actions are serialized. A helper stop here would destroy the observation being approved.
+    this.leasedWindow(params)
+    const expired = () =>
+      !Number.isSafeInteger(params.expiresAtMs) || Date.now() >= Number(params.expiresAtMs)
+    if (expired()) return { decision: 'expired' }
     const intent = String(params.intent || 'Perform action')
     const riskReason = String(params.riskReason || 'High-impact action')
-    const preview = typeof params.valuePreview === 'string' ? `\nPreview: ${params.valuePreview}` : ''
-    const layoutEpoch = Number(params.layoutEpoch || 1)
+    const preview =
+      typeof params.valuePreview === 'string' ? `\nPreview: ${params.valuePreview}` : ''
+    const layoutEpoch = Number(params.layoutEpoch)
+    const confirmation = {
+      observationId: String(params.observationId || ''),
+      layoutEpoch,
+      digest: String(params.argsDigest || ''),
+      expiresAt: Number(params.expiresAtMs),
+      approved: false
+    }
+    if (!confirmation.observationId || !confirmation.digest || !Number.isSafeInteger(layoutEpoch))
+      throw new Error('Invalid confirmation identity')
+    this.activeLease!.confirmation = confirmation
     const parent = this.mainWindow()
     const choice = await (parent
       ? dialog.showMessageBox(parent, {
@@ -497,20 +620,33 @@ export class ComputerService {
           defaultId: 0,
           cancelId: 0
         }))
+    this.leasedWindow(params)
+    if (expired()) return { decision: 'expired' }
     if (choice.response === 1) {
+      confirmation.approved = true
       return { decision: 'approved', confirmed_layout_epoch: layoutEpoch }
     }
     return { decision: 'denied', reason: 'User declined confirmation prompt' }
   }
 
   private activateLocalLease(
-    leaseId: string,
-    windows: ComputerWindowSelection[],
-    scope: LeaseScope,
-    modality: ModalityGrant,
-    bounds?: { x: number; y: number; width: number; height: number }
+    grant: ComputerGrantSubmit,
+    expiresAtMs: number,
+    hotkey: string
   ): void {
-    this.activeLease = { leaseId, windows, scope, modality, bounds }
+    const { grantId: leaseId, windows, scope, modality } = grant
+    this.registerEmergencyShortcut(hotkey)
+    if (!this.shortcutRegistered && scope !== 'observe_only') {
+      throw new Error(
+        'Emergency shortcut unavailable. Choose another hotkey before allowing input.'
+      )
+    }
+    this.activeLease = { leaseId, windows, scope, modality, expiresAtMs, hotkey }
+    this.leaseTimer = setTimeout(
+      () => void this.emergencyStop('lease_expired'),
+      expiresAtMs - Date.now()
+    )
+    this.leaseTimer.unref()
     this.activeLeaseView = {
       leaseId,
       appName: windows[0]?.appName || 'Window',
@@ -518,26 +654,33 @@ export class ComputerService {
       scope,
       modality
     }
-    this.registerEmergencyShortcut()
-    if (bounds) this.hud.show(bounds, this.activeLeaseView.appName, 'Lease active')
     this.emitState(this.state())
   }
 
-  private async stopHelperLocally(_reason: string): Promise<void> {
+  private async stopHelperLocally(reason: string, activeOnly = false): Promise<void> {
+    this.generation++
+    clearTimeout(this.leaseTimer)
+    // A new submission can already have a grant when the previous lease ends.
+    if (!activeOnly) {
+      this.lastConsumedGrant = null
+      this.stagedGrant = null
+    }
     this.unregisterEmergencyShortcut()
     this.hud.hide()
     this.activeLease = null
     this.activeLeaseView = null
     if (this.helper) {
-      await this.callHelper('stop', {}, 2_000).catch(() => {})
+      // Never queue an emergency stop behind a blocking native operation.
+      if (reason !== 'user_completed') this.helper.kill()
+      else await this.callHelper('stop', {}, 2_000).catch(() => {})
     }
     this.emitState(this.state())
   }
 
-  private registerEmergencyShortcut(): void {
+  private registerEmergencyShortcut(hotkey: string): void {
     if (this.shortcutRegistered) return
     try {
-      this.shortcutRegistered = globalShortcut.register(EMERGENCY_HOTKEY, () => {
+      this.shortcutRegistered = globalShortcut.register(hotkey, () => {
         void this.emergencyStop('user_emergency_stop')
       })
     } catch {
@@ -548,7 +691,7 @@ export class ComputerService {
   private unregisterEmergencyShortcut(): void {
     if (!this.shortcutRegistered) return
     try {
-      globalShortcut.unregister(EMERGENCY_HOTKEY)
+      globalShortcut.unregister(this.activeLease?.hotkey ?? EMERGENCY_HOTKEY)
     } catch {
       // ignore
     }
@@ -585,6 +728,8 @@ export class ComputerService {
     if (this.helper && !this.helper.killed && this.helper.exitCode === null) return this.helper
     const path = await this.resolveHelperPath()
     if (!path) throw new Error('Signed anda-computer-helper binary is not installed.')
+    // Another request may have started the helper during path resolution.
+    if (this.helper && !this.helper.killed && this.helper.exitCode === null) return this.helper
     const command = path.endsWith('.py') ? 'python3' : path
     const args = path.endsWith('.py')
       ? [path, '--stdio-rpc', '--parent-pid', String(process.pid)]
@@ -613,19 +758,33 @@ export class ComputerService {
       else pending.resolve(msg.result)
     })
 
-    child.on('exit', () => {
+    const closed = () => {
+      if (this.helper !== child) return
       this.helper = null
+      this.helperReady = false
       for (const [id, pending] of this.helperPending) {
         this.helperPending.delete(id)
         clearTimeout(pending.timer)
         pending.reject(new Error('Computer helper exited unexpectedly'))
       }
-    })
+      if (this.activeLease) void this.emergencyStop('connection_closed')
+    }
+    child.on('exit', closed)
+    child.on('error', closed)
+    child.stdin.on('error', closed)
+    child.stderr.resume()
     return child
   }
 
-  private async callHelper(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown> {
+  private async callHelper(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number
+  ): Promise<unknown> {
+    const generation = this.generation
     const child = await this.ensureHelper()
+    if (generation !== this.generation && (method === 'apply' || method === 'observe'))
+      throw new Error('Desktop task was stopped')
     const id = ++this.helperSeq
     const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'
     if (Buffer.byteLength(payload) > MAX_FRAME_BYTES) {
@@ -657,15 +816,23 @@ export class ComputerService {
   private async readWal(leaseId: string, epoch: number, seq: number): Promise<WalRecord | null> {
     try {
       const raw = await readFile(this.walPath(leaseId, epoch, seq), 'utf8')
-      return JSON.parse(raw) as WalRecord
-    } catch {
-      return null
+      const record = JSON.parse(raw) as WalRecord
+      if (record?.leaseId !== leaseId || record.epoch !== epoch || record.seq !== seq)
+        throw new Error('Receipt identity mismatch')
+      return record
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw error
     }
   }
 
   private async writeWal(record: WalRecord): Promise<void> {
     await mkdir(this.walDir, { recursive: true })
-    await writeFile(this.walPath(record.leaseId, record.epoch, record.seq), JSON.stringify(record))
+    const file = this.walPath(record.leaseId, record.epoch, record.seq)
+    const intent = record.state === 'dispatched'
+    const dest = intent ? file : `${file}.${randomUUID()}.tmp`
+    await writeFile(dest, JSON.stringify(record), { flag: 'wx', flush: true, mode: 0o600 })
+    if (!intent) await rename(dest, file)
   }
 
   private async pruneExpiredWal(): Promise<void> {
@@ -676,9 +843,9 @@ export class ComputerService {
       const full = join(this.walDir, file)
       try {
         const rec = JSON.parse(await readFile(full, 'utf8')) as Partial<WalRecord>
-        if (!rec.updatedAt || rec.updatedAt < cutoff) await rm(full, { force: true })
+        if (rec.updatedAt && rec.updatedAt < cutoff) await rm(full, { force: true })
       } catch {
-        await rm(full, { force: true }).catch(() => {})
+        // An unreadable intent is still evidence of a possible dispatch.
       }
     }
   }

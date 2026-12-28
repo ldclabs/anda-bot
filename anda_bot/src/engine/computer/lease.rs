@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -38,7 +38,6 @@ pub struct PreApprovedGrant {
     pub caller: Principal,
     pub ws_connection_id: u64,
     pub source: String,
-    #[allow(dead_code)]
     pub request_id: String,
     pub grant: ComputerGrantSubmit,
     pub created_at_ms: u64,
@@ -60,7 +59,7 @@ pub struct ComputerLease {
     pub expires_at_ms: u64,
     pub epoch: u64,
     next_seq: AtomicU64,
-    revoked: AtomicBool,
+    pub revoked: tokio_util::sync::CancellationToken,
     revoke_reason: Mutex<Option<StopReason>>,
     /// Serializes mutating actions inside one lease so concurrent tool calls can never interleave.
     action_lock: AsyncMutex<()>,
@@ -71,6 +70,7 @@ pub struct ComputerLease {
 impl ComputerLease {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        lease_id: String,
         daemon_instance_id: String,
         ws_connection_id: u64,
         owner: Principal,
@@ -85,7 +85,7 @@ impl ComputerLease {
     ) -> Self {
         let now = unix_ms();
         Self {
-            lease_id: Xid::new().to_string(),
+            lease_id,
             daemon_instance_id,
             ws_connection_id,
             owner,
@@ -96,10 +96,10 @@ impl ComputerLease {
             scope,
             modality,
             local_only,
-            expires_at_ms: now.saturating_add(ttl_secs.max(10).saturating_mul(1000)),
+            expires_at_ms: now.saturating_add(ttl_secs.saturating_mul(1000)),
             epoch: 1,
             next_seq: AtomicU64::new(1),
-            revoked: AtomicBool::new(false),
+            revoked: tokio_util::sync::CancellationToken::new(),
             revoke_reason: Mutex::new(None),
             action_lock: AsyncMutex::new(()),
             observations: RwLock::new(HashMap::new()),
@@ -107,11 +107,11 @@ impl ComputerLease {
     }
 
     pub fn is_active(&self) -> bool {
-        !self.revoked.load(Ordering::SeqCst) && unix_ms() < self.expires_at_ms
+        !self.revoked.is_cancelled() && unix_ms() < self.expires_at_ms
     }
 
     pub fn check_active(&self) -> Result<(), String> {
-        if self.revoked.load(Ordering::SeqCst) {
+        if self.revoked.is_cancelled() {
             let reason = *self.revoke_reason.lock();
             return Err(format!(
                 "Computer lease {} has been revoked ({:?}).",
@@ -126,9 +126,8 @@ impl ComputerLease {
     }
 
     pub fn revoke(&self, reason: StopReason) {
-        if !self.revoked.swap(true, Ordering::SeqCst) {
-            *self.revoke_reason.lock() = Some(reason);
-        }
+        self.revoke_reason.lock().get_or_insert(reason);
+        self.revoked.cancel();
         self.observations.write().clear();
     }
 
@@ -148,6 +147,49 @@ impl ComputerLease {
         self.allowed_windows
             .get(slot)
             .ok_or_else(|| format!("window_slot {slot} is outside this lease's allowed windows"))
+    }
+
+    pub fn invalidate_observations(&self) {
+        self.observations.write().clear();
+    }
+
+    pub fn has_observations(&self) -> bool {
+        !self.observations.read().is_empty()
+    }
+
+    /// Check every observation path, including grounding, post-action and reconciliation.
+    pub fn validate_observation(
+        &self,
+        obs: &mut ObservationPayload,
+        slot: usize,
+    ) -> Result<(), String> {
+        self.check_active()?;
+        if obs.window_slot != slot {
+            return Err("Observation has a different window slot".into());
+        }
+        if self.target != ComputerTargetKind::Sandbox || !self.allowed_windows.is_empty() {
+            let win = self.window_for_slot(slot)?;
+            if win.window_id != obs.snapshot.window_id
+                || win.pid != obs.snapshot.pid
+                || win.app_id != obs.snapshot.app_id
+            {
+                return Err("Observation does not belong to the leased window".into());
+            }
+        } else if slot != 0 {
+            return Err("Only the primary sandbox window is available".into());
+        }
+        if (!self.permits_vision() && obs.image_base64.is_some())
+            || (!self.permits_local_ocr() && !obs.ocr_nodes.is_empty())
+        {
+            return Err("Observation exceeds the granted modality".into());
+        }
+        obs.snapshot.sanitize_in_place();
+        if let Some(diff) = &mut obs.diff {
+            for node in diff.added.iter_mut().chain(&mut diff.changed) {
+                node.sanitize_in_place();
+            }
+        }
+        Ok(())
     }
 
     pub fn record_observation(&self, obs: ObservationPayload) {
@@ -203,18 +245,14 @@ impl ComputerLease {
 
 /// Validates whether a configured model endpoint is strictly loopback when `local_only` is set.
 pub fn is_loopback_api_base(api_base: &str) -> bool {
-    let trimmed = api_base.trim().to_ascii_lowercase();
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(&trimmed);
-    let host = without_scheme.split(['/', '?']).next().unwrap_or_default();
-    if let Some(bracketed) = host.strip_prefix('[') {
-        bracketed.starts_with("::1]")
-    } else {
-        let hostname = host.split(':').next().unwrap_or_default();
-        matches!(hostname, "localhost" | "127.0.0.1" | "::1")
-    }
+    reqwest::Url::parse(api_base.trim())
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && is_loopback_url(&url))
+}
+
+pub(super) fn is_loopback_url(url: &reqwest::Url) -> bool {
+    url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
 /// Evaluates whether the calling `BaseCtx` is permitted to acquire a Computer Use lease for `target`.
@@ -416,9 +454,7 @@ impl ComputerLeaseManager {
         if entry.caller != caller {
             return None;
         }
-        if let Some(src) = source
-            && entry.source != src
-        {
+        if source != Some(entry.source.as_str()) {
             return None;
         }
         if unix_ms().saturating_sub(entry.created_at_ms) > 5 * 60 * 1000 {
@@ -431,6 +467,7 @@ impl ComputerLeaseManager {
     #[allow(clippy::too_many_arguments)]
     pub fn activate_lease(
         &self,
+        lease_id: String,
         ws_connection_id: u64,
         session_id: String,
         request_id: String,
@@ -441,8 +478,24 @@ impl ComputerLeaseManager {
         local_only: bool,
     ) -> Result<Arc<ComputerLease>, String> {
         let cfg = self.cfg.read().clone();
-        if windows.is_empty() && target != ComputerTargetKind::Sandbox {
-            return Err("At least one target window must be selected for host Computer Use".into());
+        if lease_id.is_empty()
+            || lease_id.len() > 128
+            || !lease_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("Invalid Computer Use grant ID".into());
+        }
+        if target != ComputerTargetKind::Sandbox && !(1..=3).contains(&windows.len()) {
+            return Err("Select between 1 and 3 host windows".into());
+        }
+        if target == ComputerTargetKind::VirtualDisplay && scope == LeaseScope::InteractiveInput {
+            return Err("Virtual displays cannot use the host keyboard or pointer".into());
+        }
+        if cfg.perception.default_mode == crate::config::PerceptionPreference::AxOnly
+            && modality != ModalityGrant::AxOnly
+        {
+            return Err("Computer Use is configured for AX only".into());
         }
         for win in &windows {
             if let TargetPolicyVerdict::Forbidden(reason) =
@@ -455,22 +508,24 @@ impl ComputerLeaseManager {
         let mut active = self.active_leases.write();
         active.retain(|_, lease| lease.is_active());
 
-        // Only one active write lease is permitted on the local host desktop at a time.
-        if target != ComputerTargetKind::Sandbox && scope != LeaseScope::ObserveOnly {
+        if active.contains_key(&lease_id) {
+            return Err("Computer Use lease already active".into());
+        }
+        // Desktop manages a single HUD, helper observation cache and emergency shortcut.
+        if target != ComputerTargetKind::Sandbox {
             let conflict = active.values().any(|existing| {
-                existing.target != ComputerTargetKind::Sandbox
-                    && existing.scope != LeaseScope::ObserveOnly
-                    && existing.is_active()
+                existing.target != ComputerTargetKind::Sandbox && existing.is_active()
             });
             if conflict {
                 return Err(
-                    "Another Computer Use write task is already active on this desktop. Wait for it to finish or stop it first."
+                    "Another Computer Use task is already active on this desktop. Wait for it to finish or stop it first."
                         .into(),
                 );
             }
         }
 
         let lease = Arc::new(ComputerLease::new(
+            lease_id,
             self.daemon_instance_id.clone(),
             ws_connection_id,
             self.owner,
@@ -493,6 +548,16 @@ impl ComputerLeaseManager {
         }
     }
 
+    pub fn release_from_connection(&self, connection_id: u64, lease_id: &str, reason: StopReason) {
+        let mut active = self.active_leases.write();
+        if let Some(lease) = active.get(lease_id)
+            && lease.ws_connection_id == connection_id
+        {
+            lease.revoke(reason);
+            active.remove(lease_id);
+        }
+    }
+
     pub fn revoke_by_connection(&self, ws_connection_id: u64, reason: StopReason) -> usize {
         self.pre_grants
             .lock()
@@ -511,8 +576,8 @@ impl ComputerLeaseManager {
         count
     }
 
-    #[allow(dead_code)]
     pub fn revoke_by_session(&self, session_id: &str, reason: StopReason) -> usize {
+        self.pre_grants.lock().retain(|_, g| g.source != session_id);
         let mut active = self.active_leases.write();
         let mut count = 0usize;
         active.retain(|_, lease| {
@@ -597,7 +662,9 @@ pub fn validate_apply_against_lease(
     if !lease.permits_edit() {
         return Err("Current lease is observe_only; edit actions are forbidden".into());
     }
-    if cmd.allow_foreground && !lease.permits_foreground() {
+    if (cmd.allow_foreground || cmd.steps.iter().any(|s| s.op.requires_foreground()))
+        && !lease.permits_foreground()
+    {
         return Err(
             "Foreground input requires an interactive_input lease; current lease is background_edit."
                 .into(),

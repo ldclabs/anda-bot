@@ -109,7 +109,12 @@ describe('ComputerService WAL & lease lifecycle', () => {
         })
       )
 
-      const svc = new ComputerService(home, () => null, () => {}, () => {})
+      const svc = new ComputerService(
+        home,
+        () => null,
+        () => {},
+        () => {}
+      )
       // Allow async startup pruning to flush.
       await new Promise((r) => setTimeout(r, 50))
       const remaining = await readdir(walDir)
@@ -123,7 +128,12 @@ describe('ComputerService WAL & lease lifecycle', () => {
   test('stages and consumes composer grants once and rejects invalid window counts', async () => {
     const home = await mkdtemp(join(tmpdir(), 'anda-computer-grant-'))
     try {
-      const svc = new ComputerService(home, () => null, () => {}, () => {})
+      const svc = new ComputerService(
+        home,
+        () => null,
+        () => {},
+        () => {}
+      )
       await expect(
         svc.handleUiRequest({
           action: 'prepare_grant',
@@ -160,6 +170,167 @@ describe('ComputerService WAL & lease lifecycle', () => {
       svc.dispose()
     } finally {
       await rm(home, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('Desktop Computer Use authorization', () => {
+  const win = {
+    windowId: '42',
+    appId: 'com.apple.textedit',
+    appName: 'TextEdit',
+    title: 'Document',
+    pid: 99,
+    processStartMs: 123
+  }
+
+  async function setup(scope: 'observe_only' | 'background_edit' = 'background_edit') {
+    const home = await mkdtemp(join(tmpdir(), 'anda-computer-active-'))
+    const stopped = vi.fn()
+    const service = new ComputerService(
+      home,
+      () => null,
+      () => {},
+      stopped
+    )
+    const helper = vi.fn(async (op: string, params: Record<string, unknown>) => {
+      if (op === 'list_windows') return [win]
+      if (op === 'apply') return { state: 'verified', executedSteps: 1 }
+      return { observationId: 'obs_1', window: params.window }
+    })
+    vi.spyOn(service as unknown as { callHelper: typeof helper }, 'callHelper').mockImplementation(
+      helper
+    )
+    const { dialog } = await import('electron')
+    vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({ response: 1, checkboxChecked: false })
+    const grant = (await service.handleDaemonRequest('computer/request_lease', {
+      target: 'host_window',
+      requiredScope: scope,
+      requestedModality: 'ax_only'
+    })) as { grantId: string }
+    const params = {
+      windowSlot: 0,
+      windowId: '42',
+      leaseId: grant.grantId,
+      expiresAtMs: Date.now() + 30_000,
+      mode: 'ax'
+    }
+    const action = {
+      ...params,
+      epoch: 1,
+      seq: 1,
+      argsDigest: 'digest',
+      observationId: 'obs_1',
+      steps: [{ op: 'ax_set_value', value: 'private-draft' }]
+    }
+    const dispose = async () => {
+      service.dispose()
+      await rm(home, { recursive: true, force: true })
+    }
+    return { service, stopped, helper, params, action, dispose, home }
+  }
+
+  test('keeps one grant ID through confirmation and invalidates all new input on stop', async () => {
+    const { service, stopped, helper, params, action, dispose } = await setup()
+    try {
+      await service.handleDaemonRequest('computer/observe', params)
+      expect(service.state().activeLease?.leaseId).toBe(params.leaseId)
+      const { dialog } = await import('electron')
+      vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({
+        response: 1,
+        checkboxChecked: false
+      })
+      await expect(
+        service.handleDaemonRequest('computer/confirm', { ...action, layoutEpoch: 7 })
+      ).resolves.toEqual({ decision: 'approved', confirmed_layout_epoch: 7 })
+      expect(helper.mock.calls.map(([op]) => op)).toEqual(['list_windows', 'observe'])
+      await expect(
+        service.handleDaemonRequest('computer/apply', { ...action, layoutEpoch: 8 })
+      ).rejects.toThrow(/confirmed observation/)
+      await expect(
+        service.handleDaemonRequest('computer/apply', {
+          ...action,
+          layoutEpoch: 7,
+          argsDigest: 'changed'
+        })
+      ).rejects.toThrow(/confirmed observation/)
+      await service.handleDaemonRequest('computer/stop', { leaseId: 'old-lease' })
+      expect(service.state().activeLease?.leaseId).toBe(params.leaseId)
+      await service.emergencyStop('user_emergency_stop')
+      expect(stopped).toHaveBeenCalledWith(params.leaseId, 'user_emergency_stop')
+      await expect(service.handleDaemonRequest('computer/apply', action)).rejects.toThrow(/lease/)
+      await expect(service.handleDaemonRequest('computer/observe', params)).rejects.toThrow(/lease/)
+      expect(helper.mock.calls.some(([op]) => op === 'apply')).toBe(false)
+    } finally {
+      await dispose()
+    }
+  })
+
+  test('checks slot, window, scope and modality before accessing the native helper', async () => {
+    const { service, helper, params, action, dispose } = await setup('observe_only')
+    try {
+      await service.handleDaemonRequest('computer/observe', params)
+      for (const invalid of [
+        { windowSlot: 2 },
+        { windowId: '43' },
+        { leaseId: 'other' },
+        { mode: 'hybrid' },
+        { mode: 'ocr' }
+      ]) {
+        await expect(
+          service.handleDaemonRequest('computer/observe', { ...params, ...invalid })
+        ).rejects.toThrow()
+      }
+      await expect(service.handleDaemonRequest('computer/apply', action)).rejects.toThrow(
+        /not granted/
+      )
+      expect(helper.mock.calls.map(([op]) => op)).toEqual(['list_windows', 'observe'])
+      await service.onDaemonDisconnected()
+      expect(service.state().activeLease).toBeNull()
+    } finally {
+      await dispose()
+    }
+  })
+
+  test('stopping the previous task leaves a new submission grant intact', async () => {
+    const { service, params, dispose } = await setup()
+    try {
+      await service.handleDaemonRequest('computer/observe', params)
+      await service.handleUiRequest({
+        action: 'prepare_grant',
+        target: 'host_window',
+        windows: [win],
+        scope: 'observe_only',
+        modality: 'ax_only'
+      })
+      const next = service.consumeStagedGrant()!
+      await service.handleDaemonRequest('computer/stop', {
+        leaseId: params.leaseId,
+        reason: 'session_cancelled'
+      })
+      await service.handleDaemonRequest('computer/observe', { ...params, leaseId: next.grantId })
+      expect(service.state().activeLease?.leaseId).toBe(next.grantId)
+    } finally {
+      await dispose()
+    }
+  })
+
+  test('dispatches concurrent duplicates at most once and never retries an unreadable receipt', async () => {
+    const { service, helper, params, action, dispose, home } = await setup()
+    try {
+      await service.handleDaemonRequest('computer/observe', params)
+      await Promise.allSettled(
+        [1, 2].map(() => service.handleDaemonRequest('computer/apply', action))
+      )
+      expect(helper.mock.calls.filter(([op]) => op === 'apply')).toHaveLength(1)
+      const path = join(home, 'computer-receipts', params.leaseId + '-1-1.json')
+      const { readFile } = await import('node:fs/promises')
+      expect(await readFile(path, 'utf8')).not.toContain('private-draft')
+      await writeFile(path, '{')
+      await expect(service.handleDaemonRequest('computer/apply', action)).rejects.toThrow()
+      expect(helper.mock.calls.filter(([op]) => op === 'apply')).toHaveLength(1)
+    } finally {
+      await dispose()
     }
   })
 })

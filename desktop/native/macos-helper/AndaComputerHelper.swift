@@ -2,8 +2,7 @@
 //
 // Security & Lifecycle Contract:
 // - Never acts as a general-purpose standalone CLI: requires `--stdio-rpc --parent-pid <pid>`
-//   from a non-TTY inherited pipe (spawned by Anda Desktop Main) or `--guest-ws` inside an
-//   isolated macOS Virtualization VM.
+//   from a non-TTY inherited pipe spawned by Anda Desktop Main.
 // - Watches parent PID exit via `DispatchSource.makeProcessSource` and immediately releases
 //   all held synthetic modifier keys / mouse buttons (`ActiveInputState.releaseAll()`).
 // - Tags all synthetic CGEvents with `kCGEventSourceUserData = 0x414E4441` and monitors
@@ -16,6 +15,7 @@ import ApplicationServices
 import CoreGraphics
 import ImageIO
 import ScreenCaptureKit
+import Security
 import UniformTypeIdentifiers
 import Vision
 
@@ -133,14 +133,19 @@ final class HumanInterruptMonitor: @unchecked Sendable {
     private var runLoopSource: CFRunLoopSource?
     private var tapThread: Thread?
 
-    func setMonitoring(_ enabled: Bool) {
+    @discardableResult
+    func setMonitoring(_ enabled: Bool) -> Bool {
         lock.lock()
         active = enabled
         anchorPoint = enabled ? (CGEvent(source: nil)?.location) : nil
         if enabled && tap == nil {
             startTapLocked()
         }
+        if enabled, let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+        let ready = !enabled || tap.map { CGEvent.tapIsEnabled(tap: $0) } == true
+        if !ready { active = false }
         lock.unlock()
+        return ready
     }
 
     private func startTapLocked() {
@@ -210,16 +215,16 @@ struct HelperError: Error {
 }
 
 struct CachedObservation {
-    let observationId: String
+    let leaseId: String
     let frameId: String?
     let layoutEpoch: UInt64
     let windowId: CGWindowID
     let pid: pid_t
     let windowBounds: CGRect
-    let backingScale: Double
+    let root: AXUIElement?
+    let nodes: [[String: Any]]
     let axElements: [String: AXUIElement]
-    let fullImage: CGImage?
-    let dHash: UInt64
+    let dHash: UInt64?
 }
 
 final class HelperEngine: @unchecked Sendable {
@@ -245,6 +250,8 @@ final class HelperEngine: @unchecked Sendable {
             HumanInterruptMonitor.shared.setMonitoring(false)
             lock.lock()
             observations.removeAll()
+            lastSeqByLease.removeAll()
+            receiptsByKey.removeAll()
             lock.unlock()
             return .success(["stopped": true])
         default:
@@ -348,7 +355,8 @@ final class HelperEngine: @unchecked Sendable {
     }
 
     private func observeWindow(params: [String: Any]) -> Result<Any, HelperError> {
-        guard let windowIdStr = params["windowId"] as? String,
+        guard let leaseId = params["leaseId"] as? String,
+              let windowIdStr = params["windowId"] as? String,
               let windowId = UInt32(windowIdStr) else {
             return .failure(HelperError(message: "observe requires numeric windowId"))
         }
@@ -360,19 +368,21 @@ final class HelperEngine: @unchecked Sendable {
         guard let info = findWindowInfo(windowId: windowId) else {
             return .failure(HelperError(message: "Target window \(windowId) no longer exists"))
         }
+        guard matchesSelection(params, info.pid, info.appId, windowId) else {
+            return .failure(HelperError(message: "Leased window or process changed"))
+        }
         if FORBIDDEN_BUNDLES.contains(info.appId) {
             return .failure(HelperError(message: "Target application \(info.appId) is forbidden"))
         }
 
         // Collect AX tree with pre/post bounds consistency check to prevent torn frames.
-        let (nodes, axMap, focusedRef, modalOpen, passwordRects) = collectAxTree(
+        let (nodes, axMap, focusedRef, modalOpen, passwordRects, root) = collectAxTree(
             pid: info.pid,
             targetWindowBounds: info.bounds,
             targetTitle: info.title
         )
 
         let scale = backingScaleForRect(info.bounds)
-        var capturedImage: CGImage?
         var ocrNodes: [[String: Any]] = []
         var imageBase64: String?
         var imageMime: String?
@@ -380,12 +390,13 @@ final class HelperEngine: @unchecked Sendable {
         var effectiveZoom: [Int] = [0, 0, 1000, 1000]
         var encodedWidth = Int(info.bounds.width * scale)
         var encodedHeight = Int(info.bounds.height * scale)
-        var dHash: UInt64 = 0
+        var dHash: UInt64?
 
         if mode == "ocr" || mode == "hybrid" || mode == "zoom" {
             if let rawImg = captureSingleWindow(windowId: windowId) {
-                let masked = maskPasswordRects(in: rawImg, windowBounds: info.bounds, passwordRects: passwordRects)
-                capturedImage = masked
+                guard let masked = maskPasswordRects(in: rawImg, windowBounds: info.bounds, passwordRects: passwordRects) else {
+                    return .failure(HelperError(message: "Could not redact secure fields"))
+                }
                 dHash = computeDHash(masked)
                 if mode == "ocr" || mode == "hybrid" {
                     ocrNodes = runLocalVisionOcr(image: masked)
@@ -412,6 +423,10 @@ final class HelperEngine: @unchecked Sendable {
             }
         }
 
+        guard let after = findWindowInfo(windowId: windowId), after.pid == info.pid,
+              after.bounds == info.bounds, after.title == info.title else {
+            return .failure(HelperError(message: "Window changed while observing; observe again"))
+        }
         lock.lock()
         obsCounter += 1
         let obsId = "obs_\(obsCounter)"
@@ -423,15 +438,15 @@ final class HelperEngine: @unchecked Sendable {
             observations.removeAll()
         }
         observations[obsId] = CachedObservation(
-            observationId: obsId,
+            leaseId: leaseId,
             frameId: frameId,
             layoutEpoch: currentEpoch,
             windowId: windowId,
             pid: info.pid,
             windowBounds: info.bounds,
-            backingScale: scale,
+            root: root,
+            nodes: nodes,
             axElements: axMap,
-            fullImage: capturedImage,
             dHash: dHash
         )
         lock.unlock()
@@ -483,7 +498,7 @@ final class HelperEngine: @unchecked Sendable {
         }
         let allowForeground = (params["allowForeground"] as? Bool) ?? false
         let allowClipboardPaste = (params["allowClipboardPaste"] as? Bool) ?? false
-        let windowSlot = (params["windowSlot"] as? Int) ?? 0
+        let hudId = (params["hudWindowId"] as? String).flatMap(UInt32.init)
         let receiptKey = "\(leaseId):\(epoch):\(seq)"
         let seqKey = "\(leaseId):\(epoch)"
 
@@ -500,20 +515,36 @@ final class HelperEngine: @unchecked Sendable {
             lock.unlock()
             return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "sequence_mismatch", message: "Expected seq \(expectedSeq), got \(seq)"))
         }
-        guard let cached = observations[obsId] else {
+        lastSeqByLease[seqKey] = seq
+        guard let cached = observations[obsId], cached.leaseId == leaseId,
+              cached.frameId == params["frameId"] as? String else {
             lock.unlock()
             return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "stale_target", message: "Observation expired"))
         }
-        if cached.layoutEpoch != expectedLayoutEpoch {
+        if cached.layoutEpoch != expectedLayoutEpoch || cached.layoutEpoch != layoutEpoch {
             lock.unlock()
             return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "stale_target", message: "layout_epoch changed before dispatch"))
         }
-        lastSeqByLease[seqKey] = seq
+        // Consume this generation, including on a partial or failed batch.
+        layoutEpoch += 1
+        observations.removeAll()
         lock.unlock()
 
+        guard let live = findWindowInfo(windowId: cached.windowId), live.pid == cached.pid,
+              live.bounds == cached.windowBounds,
+              matchesSelection(params, live.pid, live.appId, cached.windowId),
+              !FORBIDDEN_BUNDLES.contains(live.appId) else {
+            return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "stale_target", message: "Window changed since observation"))
+        }
+        let (current, _, _, _, _, root) = collectAxTree(pid: live.pid, targetWindowBounds: live.bounds, targetTitle: live.title)
+        guard let root, let original = cached.root, CFEqual(root, original),
+              NSArray(array: cached.nodes).isEqual(to: current) else {
+            return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "stale_target", message: "Window controls changed; observe again"))
+        }
+
         ActiveInputState.shared.resetInterrupt()
-        if allowForeground {
-            HumanInterruptMonitor.shared.setMonitoring(true)
+        if allowForeground && !HumanInterruptMonitor.shared.setMonitoring(true) {
+            return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "privilege_boundary", message: "Unable to monitor physical input"))
         }
         defer {
             HumanInterruptMonitor.shared.setMonitoring(false)
@@ -521,7 +552,8 @@ final class HelperEngine: @unchecked Sendable {
         }
 
         var executed = 0
-        var evidence: [String: Any] = ["kind": "state_changed", "detail": "applied"]
+        var evidence: [String: Any] = ["kind": "unverified", "reason": "Input dispatched without readback"]
+        var verified = true
 
         for (idx, step) in steps.enumerated() {
             if ActiveInputState.shared.isInterrupted() {
@@ -532,42 +564,52 @@ final class HelperEngine: @unchecked Sendable {
             let value = step["value"] as? String
             let valueIsSecret = (step["valueIsSecret"] as? Bool) ?? false
 
+            guard let now = findWindowInfo(windowId: cached.windowId), now.pid == cached.pid, now.bounds == live.bounds else {
+                return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "stale_target", message: "Window moved or closed", executed: executed, abortedAt: idx))
+            }
+            if op != "ax_set_value" { verified = false }
+            if ["type_ref", "press_key", "hotkey"].contains(op) && !keyboardTargetIsCurrent(cached, targetRef) {
+                return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "focus_lost", message: "Leased window does not have keyboard focus", executed: executed, abortedAt: idx))
+            }
             switch op {
             case "ax_set_value":
-                guard let ref = targetRef, let elem = cached.axElements[ref], let text = value else {
+                guard let ref = targetRef, let elem = cached.axElements[ref], let text = value,
+                      !isSecureField(elem), !valueIsSecret, belongsToWindow(elem, root) else {
                     return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "stale_target", message: "AX control not found for ax_set_value", executed: executed, abortedAt: idx))
                 }
                 let err = AXUIElementSetAttributeValue(elem, kAXValueAttribute as CFString, text as CFTypeRef)
                 if err != .success {
-                    return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "unsupported_background_action", message: "AXSetValue failed with code \(err.rawValue)", executed: executed, abortedAt: idx))
+                    return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: err == .cannotComplete ? "stale_target" : "unsupported_background_action", message: "AXSetValue failed with code \(err.rawValue)", executed: executed, abortedAt: idx, uncertain: err == .cannotComplete))
                 }
                 var readbackRef: CFTypeRef?
-                AXUIElementCopyAttributeValue(elem, kAXValueAttribute as CFString, &readbackRef)
-                let actual = (readbackRef as? String) ?? ""
-                let matched = (actual == text)
+                guard AXUIElementCopyAttributeValue(elem, kAXValueAttribute as CFString, &readbackRef) == .success,
+                      let actual = readbackRef as? String, actual.utf8.elementsEqual(text.utf8) else {
+                    return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "stale_target", message: "AX readback failed or differed", executed: executed + 1, abortedAt: idx))
+                }
                 evidence = [
                     "kind": "value_readback",
-                    "matched": matched,
-                    "actual_len": actual.count,
-                    "expected_len": text.count,
+                    "matched": true,
+                    "actual_len": actual.unicodeScalars.count,
+                    "expected_len": text.unicodeScalars.count,
                 ]
                 executed += 1
 
             case "ax_press":
-                guard let ref = targetRef, let elem = cached.axElements[ref] else {
+                guard let ref = targetRef, let elem = cached.axElements[ref], belongsToWindow(elem, root), !isSecureField(elem) else {
                     return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "stale_target", message: "AX control not found for ax_press", executed: executed, abortedAt: idx))
                 }
                 let err = AXUIElementPerformAction(elem, kAXPressAction as CFString)
                 if err != .success {
-                    return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "unsupported_background_action", message: "AXPress failed with code \(err.rawValue)", executed: executed, abortedAt: idx))
+                    return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: err == .cannotComplete ? "stale_target" : "unsupported_background_action", message: "AXPress failed with code \(err.rawValue)", executed: executed, abortedAt: idx, uncertain: err == .cannotComplete))
                 }
                 executed += 1
 
-            case "click", "double_click", "right_click", "hover":
+            case "click", "double_click", "right_click", "hover", "scroll":
                 guard allowForeground else {
                     return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "policy_denied", message: "Foreground input not granted", executed: executed, abortedAt: idx))
                 }
-                guard let nx = step["x"] as? Int, let ny = step["y"] as? Int,
+                let center = op == "scroll" ? 500 : nil
+                guard let nx = (step["x"] as? Int) ?? center, let ny = (step["y"] as? Int) ?? center,
                       nx >= 0, nx <= 1000, ny >= 0, ny <= 1000 else {
                     return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "stale_frame", message: "Missing or out-of-bounds coordinates", executed: executed, abortedAt: idx))
                 }
@@ -575,10 +617,21 @@ final class HelperEngine: @unchecked Sendable {
                     x: cached.windowBounds.origin.x + cached.windowBounds.width * (Double(nx) / 1000.0),
                     y: cached.windowBounds.origin.y + cached.windowBounds.height * (Double(ny) / 1000.0)
                 )
-                if !verifyTopmostWindowAt(point: pt, expectedWindowId: cached.windowId) {
+                if !verifyTopmostWindowAt(point: pt, cached: cached, hudId: hudId) {
                     return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "occluded_by_window", message: "Target point is occluded by another window", executed: executed, abortedAt: idx))
                 }
-                performMouseAction(op: op, point: pt)
+                if op == "scroll" {
+                    let dy = Int32(clamping: (step["scrollDy"] as? Int) ?? 0)
+                    let dx = Int32(clamping: (step["scrollDx"] as? Int) ?? 0)
+                    guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else {
+                        return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "policy_denied", message: "Cannot create scroll event", executed: executed, abortedAt: idx))
+                    }
+                    ev.location = pt
+                    ev.setIntegerValueField(.eventSourceUserData, value: ANDA_EVENT_MAGIC)
+                    ev.post(tap: .cghidEventTap)
+                } else {
+                    performMouseAction(op: op, point: pt)
+                }
                 executed += 1
 
             case "type_ref":
@@ -586,11 +639,11 @@ final class HelperEngine: @unchecked Sendable {
                     return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "policy_denied", message: "Foreground typing not granted or missing text", executed: executed, abortedAt: idx))
                 }
                 if text.utf16.count <= 64 && !text.contains("\n") {
-                    injectUnicodeString(text)
+                    injectUnicodeString(text, cached: cached, targetRef: targetRef)
                 } else if allowClipboardPaste && !valueIsSecret {
                     guardedClipboardPaste(text)
                 } else {
-                    injectUnicodeString(text)
+                    injectUnicodeString(text, cached: cached, targetRef: targetRef)
                 }
                 executed += 1
 
@@ -598,15 +651,8 @@ final class HelperEngine: @unchecked Sendable {
                 guard allowForeground, let chord = step["keyOrChord"] as? String else {
                     return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "policy_denied", message: "Foreground key input not granted", executed: executed, abortedAt: idx))
                 }
-                injectKeyChord(chord)
-                executed += 1
-
-            case "scroll":
-                let dy = Int32((step["scrollDy"] as? Int) ?? 0)
-                let dx = Int32((step["scrollDx"] as? Int) ?? 0)
-                if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
-                    ev.setIntegerValueField(.eventSourceUserData, value: ANDA_EVENT_MAGIC)
-                    ev.post(tap: .cghidEventTap)
+                guard injectKeyChord(chord) else {
+                    return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "policy_denied", message: "Unsupported shortcut", executed: executed, abortedAt: idx))
                 }
                 executed += 1
 
@@ -615,24 +661,44 @@ final class HelperEngine: @unchecked Sendable {
             }
         }
 
-        lock.lock()
-        layoutEpoch += 1
-        let newEpoch = layoutEpoch
-        lock.unlock()
-
-        let receipt: [String: Any] = [
+        if ActiveInputState.shared.isInterrupted() {
+            return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "human_interrupt", message: "Input interrupted", executed: executed, abortedAt: max(0, executed - 1)))
+        }
+        if !verified {
+            evidence = ["kind": "unverified", "reason": "Input dispatched without readback"]
+        }
+        var receipt: [String: Any] = [
             "leaseId": leaseId,
             "epoch": epoch,
             "seq": seq,
-            "state": "verified",
+            "state": verified ? "verified" : "dispatched",
             "executedSteps": executed,
-            "message": "Verified at layout_epoch \(newEpoch)",
+            "message": verified ? "Value readback matched" : "Input dispatched; observe again",
             "evidence": evidence,
         ]
         lock.lock()
         receiptsByKey[receiptKey] = (argsDigest, receipt)
         lock.unlock()
-        _ = windowSlot
+
+        // Keep media out of the replay ledger. A change is useful for planning,
+        // but only a matching value readback above verifies a write.
+        if let mode = params["observeAfter"] as? String, mode != "none" {
+            var request = params
+            request["mode"] = mode == "hybrid" ? "hybrid" : "ax"
+            if case .success(let result) = observeWindow(params: request),
+               var observation = result as? [String: Any],
+               let id = observation["observationId"] as? String, let latest = observations[id] {
+                let delta: Int
+                if let before = cached.dHash, let after = latest.dHash {
+                    delta = (before ^ after).nonzeroBitCount * 1000 / 64
+                } else {
+                    delta = 0
+                }
+                observation["visualDeltaPermille"] = delta
+                observation["effectDetected"] = delta > 15 || !NSArray(array: cached.nodes).isEqual(to: latest.nodes)
+                receipt["latestObservation"] = observation
+            }
+        }
         return .success(receipt)
     }
 
@@ -643,13 +709,14 @@ final class HelperEngine: @unchecked Sendable {
         code: String,
         message: String,
         executed: Int = 0,
-        abortedAt: Int = 0
+        abortedAt: Int = 0,
+        uncertain: Bool = false
     ) -> [String: Any] {
         [
             "leaseId": leaseId,
             "epoch": epoch,
             "seq": seq,
-            "state": "rejected",
+            "state": (uncertain || executed > 0) ? "unknown" : "rejected",
             "executedSteps": executed,
             "abortedAt": abortedAt,
             "rejectCode": code,
@@ -660,18 +727,55 @@ final class HelperEngine: @unchecked Sendable {
 
     // MARK: - Live WindowServer Z-Order Occlusion Hit-Test
 
-    private func verifyTopmostWindowAt(point: CGPoint, expectedWindowId: CGWindowID) -> Bool {
+    private func matchesSelection(_ params: [String: Any], _ pid: pid_t, _ appId: String, _ windowId: CGWindowID) -> Bool {
+        guard let win = params["window"] as? [String: Any],
+              win["windowId"] as? String == String(windowId),
+              win["pid"] as? Int32 == pid, win["appId"] as? String == appId,
+              let launch = NSRunningApplication(processIdentifier: pid)?.launchDate else { return false }
+        return win["processStartMs"] as? UInt64 == UInt64(launch.timeIntervalSince1970 * 1000)
+    }
+
+    private func isSecureField(_ element: AXUIElement) -> Bool {
+        axStringAttr(element, kAXSubroleAttribute) == "AXSecureTextField" ||
+        axStringAttr(element, kAXRoleAttribute) == "AXSecureTextField"
+    }
+
+    private func belongsToWindow(_ element: AXUIElement, _ window: AXUIElement) -> Bool {
+        if CFEqual(element, window) { return true }
+        var parent: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &parent) == .success
+            && CFEqual(parent, window)
+    }
+
+    private func keyboardTargetIsCurrent(_ cached: CachedObservation, _ targetRef: String?) -> Bool {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == cached.pid,
+              let root = cached.root else { return false }
+        let app = AXUIElementCreateApplication(cached.pid)
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return false }
+        let element = focused as! AXUIElement
+        if let targetRef {
+            guard let target = cached.axElements[targetRef], CFEqual(target, element) else { return false }
+        }
+        return belongsToWindow(element, root) && !isSecureField(element)
+    }
+
+    private func verifyTopmostWindowAt(point: CGPoint, cached: CachedObservation, hudId: CGWindowID?) -> Bool {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return false
         }
         for entry in list {
-            let layer = entry[kCGWindowLayer as String] as? Int ?? 0
-            if layer != 0 { continue }
             guard let wid = entry[kCGWindowNumber as String] as? UInt32,
                   let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { continue }
             if rect.contains(point) {
-                return wid == expectedWindowId
+                if wid == hudId && entry[kCGWindowOwnerPID as String] as? Int32 == getppid() { continue }
+                guard wid == cached.windowId, let root = cached.root else { return false }
+                var hit: AXUIElement?
+                guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
+                      let hit else { return false }
+                return belongsToWindow(hit, root) && !isSecureField(hit)
             }
         }
         return false
@@ -683,30 +787,24 @@ final class HelperEngine: @unchecked Sendable {
         pid: pid_t,
         targetWindowBounds: CGRect,
         targetTitle: String
-    ) -> ([[String: Any]], [String: AXUIElement], String?, Bool, [CGRect]) {
+    ) -> ([[String: Any]], [String: AXUIElement], String?, Bool, [CGRect], AXUIElement?) {
         let appElem = AXUIElementCreateApplication(pid)
         var windowsRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &windowsRef) == .success,
               let windows = windowsRef as? [AXUIElement], !windows.isEmpty else {
-            return ([], [:], nil, false, [])
+            return ([], [:], nil, false, [], nil)
         }
 
         // Match target window deterministically by bounds + title.
-        var rootWindow = windows[0]
-        var bestDist = Double.greatestFiniteMagnitude
-        for win in windows {
-            if let rect = axElementFrame(win) {
-                let d = abs(rect.origin.x - targetWindowBounds.origin.x) + abs(rect.origin.y - targetWindowBounds.origin.y)
-                    + abs(rect.width - targetWindowBounds.width) + abs(rect.height - targetWindowBounds.height)
-                if d < bestDist {
-                    bestDist = d
-                    rootWindow = win
-                }
-            }
-            if let t = axStringAttr(win, kAXTitleAttribute), !targetTitle.isEmpty, t == targetTitle, bestDist < 12.0 {
-                rootWindow = win
-                break
-            }
+        let matches = windows.filter { win in
+            guard let rect = axElementFrame(win) else { return false }
+            return abs(rect.minX - targetWindowBounds.minX) < 2 && abs(rect.minY - targetWindowBounds.minY) < 2
+                && abs(rect.width - targetWindowBounds.width) < 2 && abs(rect.height - targetWindowBounds.height) < 2
+        }
+        let candidates = matches.count <= 1 || targetTitle.isEmpty ? matches
+            : matches.filter { axStringAttr($0, kAXTitleAttribute) == targetTitle }
+        guard candidates.count == 1, let rootWindow = candidates.first else {
+            return ([], [:], nil, false, [], nil)
         }
 
         var nodes: [[String: Any]] = []
@@ -768,7 +866,7 @@ final class HelperEngine: @unchecked Sendable {
                     "r": r,
                     "role": mapAxRole(rawRole, isPassword: isPassword),
                     "name": String(title.prefix(120)),
-                    "valueLen": isPassword ? 0 : (rawVal?.count ?? 0),
+                    "valueLen": isPassword ? 0 : (rawVal?.unicodeScalars.count ?? 0),
                     "isPassword": isPassword,
                     "states": states,
                     "bbox": bbox,
@@ -794,7 +892,7 @@ final class HelperEngine: @unchecked Sendable {
         }
 
         visit(rootWindow, depth: 0)
-        return (nodes, axMap, focusedRef, modalOpen, passwordRects)
+        return (nodes, axMap, focusedRef, modalOpen, passwordRects, rootWindow)
     }
 
     // MARK: - Single-Window ScreenCaptureKit + Local Vision OCR + Image Ops
@@ -814,6 +912,7 @@ final class HelperEngine: @unchecked Sendable {
                 cfg.width = max(1, Int(target.frame.width * CGFloat(scale)))
                 cfg.height = max(1, Int(target.frame.height * CGFloat(scale)))
                 cfg.showsCursor = false
+                cfg.ignoreShadowsSingleWindow = true
                 captured = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
             } catch {
                 captured = nil
@@ -852,9 +951,9 @@ final class HelperEngine: @unchecked Sendable {
         return results
     }
 
-    private func maskPasswordRects(in image: CGImage, windowBounds: CGRect, passwordRects: [CGRect]) -> CGImage {
-        guard !passwordRects.isEmpty,
-              let ctx = CGContext(
+    private func maskPasswordRects(in image: CGImage, windowBounds: CGRect, passwordRects: [CGRect]) -> CGImage? {
+        if passwordRects.isEmpty { return image }
+        guard let ctx = CGContext(
                   data: nil,
                   width: image.width,
                   height: image.height,
@@ -862,7 +961,7 @@ final class HelperEngine: @unchecked Sendable {
                   bytesPerRow: 0,
                   space: CGColorSpaceCreateDeviceRGB(),
                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              ) else { return image }
+              ) else { return nil }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
         let sx = Double(image.width) / max(1.0, windowBounds.width)
@@ -875,7 +974,7 @@ final class HelperEngine: @unchecked Sendable {
             let flippedY = Double(image.height) - ryTop - rh
             ctx.fill(CGRect(x: rx, y: flippedY, width: rw, height: rh))
         }
-        return ctx.makeImage() ?? image
+        return ctx.makeImage()
     }
 
     private func resizeImage(_ image: CGImage, maxEdge: Int) -> CGImage {
@@ -979,12 +1078,17 @@ final class HelperEngine: @unchecked Sendable {
         }
     }
 
-    private func injectUnicodeString(_ text: String) {
+    private func injectUnicodeString(_ text: String, cached: CachedObservation, targetRef: String?) {
         let utf16 = Array(text.utf16)
         var offset = 0
         while offset < utf16.count {
             if ActiveInputState.shared.isInterrupted() { return }
-            let end = min(offset + 16, utf16.count)
+            guard keyboardTargetIsCurrent(cached, targetRef) else {
+                ActiveInputState.shared.markInterrupted()
+                return
+            }
+            var end = min(offset + 16, utf16.count)
+            if end < utf16.count && (0xD800...0xDBFF).contains(utf16[end-1]) { end -= 1 }
             var slice = Array(utf16[offset..<end])
             if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
                let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
@@ -1016,7 +1120,8 @@ final class HelperEngine: @unchecked Sendable {
         }
     }
 
-    private func injectKeyChord(_ chord: String) {
+    @discardableResult
+    private func injectKeyChord(_ chord: String) -> Bool {
         let parts = chord.split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
         var flags: CGEventFlags = []
         var keyCode: CGKeyCode?
@@ -1031,10 +1136,11 @@ final class HelperEngine: @unchecked Sendable {
             case "shift":
                 flags.insert(.maskShift)
             default:
-                keyCode = ansiKeyCode(part)
+                guard keyCode == nil, let code = ansiKeyCode(part) else { return false }
+                keyCode = code
             }
         }
-        guard let code = keyCode else { return }
+        guard let code = keyCode, !ActiveInputState.shared.isInterrupted() else { return false }
         if let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
            let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
             down.flags = flags
@@ -1045,7 +1151,9 @@ final class HelperEngine: @unchecked Sendable {
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
             ActiveInputState.shared.trackKeyUp(code)
+            return true
         }
+        return false
     }
 }
 
@@ -1143,7 +1251,46 @@ if let idx = args.firstIndex(of: "--parent-pid"), idx + 1 < args.count {
     parentPid = pid_t(Int32(args[idx + 1]) ?? 0)
 }
 
-guard stdioMode && parentPid > 1 && isatty(STDIN_FILENO) == 0 else {
+// A release helper accepts only an Anda parent signed by the same Developer ID
+// team. Ad-hoc builds still require the companion executable in the same bundle
+// or the project's Electron executable for local development.
+func validDesktopParent(_ pid: pid_t) -> Bool {
+    guard pid > 1, pid == getppid() else { return false }
+
+    var ownCode: SecCode?
+    var ownStatic: SecStaticCode?
+    var info: CFDictionary?
+    let flags = SecCSFlags(rawValue: 0)
+    guard SecCodeCopySelf(flags, &ownCode) == errSecSuccess, let ownCode,
+          SecCodeCopyStaticCode(ownCode, flags, &ownStatic) == errSecSuccess, let ownStatic,
+          SecCodeCopySigningInformation(ownStatic, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+          let signing = info as? [String: Any] else { return false }
+
+    if let team = signing[kSecCodeInfoTeamIdentifier as String] as? String {
+        let rule = "identifier \"org.ldclabs.anda.desktop\" and anchor apple generic and certificate leaf[subject.OU] = \"\(team)\""
+        var requirement: SecRequirement?
+        var parent: SecCode?
+        let attributes = [kSecGuestAttributePid as String: pid] as CFDictionary
+        guard SecRequirementCreateWithString(rule as CFString, flags, &requirement) == errSecSuccess,
+              let requirement, SecCodeCopyGuestWithAttributes(nil, attributes, flags, &parent) == errSecSuccess,
+              let parent else { return false }
+        return SecCodeCheckValidity(parent, flags, requirement) == errSecSuccess
+    }
+    // A parent may start the helper before AppKit registers the application.
+    var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+    guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
+    let parentURL = URL(fileURLWithFileSystemRepresentation: path, isDirectory: false, relativeTo: nil)
+        .resolvingSymlinksInPath()
+    let root = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    if root.lastPathComponent == "Contents" {
+        return parentURL.path == root.appendingPathComponent("MacOS/Anda").path
+    }
+    let electron = root.appendingPathComponent("node_modules/electron/dist/Electron.app/Contents/MacOS/Electron")
+    return parentURL.path == electron.resolvingSymlinksInPath().path
+}
+
+guard stdioMode && isatty(STDIN_FILENO) == 0 && validDesktopParent(parentPid) else {
     fputs("anda-computer-helper refuses standalone CLI/TTY invocation. Launch via Anda Desktop inherited pipe.\n", stderr)
     exit(2)
 }
@@ -1156,6 +1303,15 @@ parentSource.setEventHandler {
     exit(0)
 }
 parentSource.resume()
+
+// SIGTERM from Desktop bypasses the serial RPC queue on stop or screen lock.
+signal(SIGTERM, SIG_IGN)
+let stopSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInteractive))
+stopSource.setEventHandler {
+    ActiveInputState.shared.markInterrupted()
+    exit(0)
+}
+stopSource.resume()
 
 let engine = HelperEngine()
 let stdoutHandle = FileHandle.standardOutput

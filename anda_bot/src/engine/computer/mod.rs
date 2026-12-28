@@ -29,7 +29,6 @@ use anda_core::{
 use anda_engine::{context::BaseCtx, model::Models};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio_util::sync::CancellationToken;
 
 pub use bridge::{
     ComputerBridge, ComputerDriver, ComputerRegisterArgs, ComputerStoppedNotification,
@@ -53,6 +52,14 @@ use crate::{
         tool_response::{ToolError, ToolResponse as Response},
     },
 };
+
+/// Ephemeral binding for a local desktop submission. Never persisted in conversation metadata.
+#[derive(serde::Serialize, Deserialize)]
+pub(crate) struct DesktopOrigin {
+    pub connection_id: u64,
+    pub request_id: String,
+    pub token: Option<String>,
+}
 
 pub const COMPUTER_GROUP_ID: &str = "computer";
 pub const COMPUTER_TASK_NAME: &str = "computer_task";
@@ -100,6 +107,34 @@ fn computer_group() -> ToolGroupInfo {
     }
 }
 
+/// A local-only lease uses dedicated clients, so a shared model name, a proxy or
+/// a redirect cannot route a frame to a remote provider.
+pub(crate) fn local_models(cfg: &crate::config::Config) -> Result<Models, BoxError> {
+    if !cfg.computer_use.enabled {
+        return Ok(Models::default());
+    }
+    let providers: Vec<_> = cfg
+        .model
+        .providers_with_env_api_keys()
+        .into_iter()
+        .filter(|p| {
+            !p.disabled
+                && matches!(p.auth, crate::config::ModelAuth::ApiKey)
+                && is_loopback_api_base(&p.api_base)
+        })
+        .map(|p| p.engine_config())
+        .collect();
+    if providers.is_empty() {
+        return Ok(Models::default());
+    }
+    let client = crate::util::http_client::build_http_client(None, |builder| {
+        builder
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+    })?;
+    Ok(Models::from_configs(&providers, client))
+}
+
 /// Shared runtime wired into `Engines` and `/ws/app/v1`.
 #[derive(Clone)]
 pub struct ComputerRuntime {
@@ -107,7 +142,7 @@ pub struct ComputerRuntime {
     pub sandbox: Arc<SandboxDriver>,
     pub models: Arc<Models>,
     pub home_dir: PathBuf,
-    pub provider_bases: Arc<Vec<(String, String)>>,
+    pub local_models: Arc<Models>,
 }
 
 impl ComputerRuntime {
@@ -117,7 +152,7 @@ impl ComputerRuntime {
         cfg: ComputerUseConfig,
         models: Arc<Models>,
         home_dir: PathBuf,
-        provider_bases: Vec<(String, String)>,
+        local_models: Arc<Models>,
     ) -> Self {
         let sandbox = Arc::new(SandboxDriver::new(cfg.sandbox.clone()));
         let leases = Arc::new(ComputerLeaseManager::new(daemon_instance_id, owner, cfg));
@@ -127,7 +162,7 @@ impl ComputerRuntime {
             sandbox,
             models,
             home_dir,
-            provider_bases: Arc::new(provider_bases),
+            local_models,
         }
     }
 
@@ -146,6 +181,29 @@ impl ComputerRuntime {
                 self.bridge.clone()
             }
         }
+    }
+}
+
+// A cancelled tool future may be dropped before it can await normal cleanup.
+struct LeaseCleanup {
+    leases: Arc<ComputerLeaseManager>,
+    driver: Arc<dyn ComputerDriver>,
+    lease: Arc<lease::ComputerLease>,
+    stopped: bool,
+}
+
+impl Drop for LeaseCleanup {
+    fn drop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        let driver = self.driver.clone();
+        let lease = self.lease.clone();
+        self.leases
+            .release_lease(&lease.lease_id, StopReason::SessionCancelled);
+        tokio::spawn(async move {
+            let _ = driver.stop(&lease, StopReason::SessionCancelled).await;
+        });
     }
 }
 
@@ -306,7 +364,21 @@ impl Tool<BaseCtx> for ComputerTaskTool {
                 .unwrap_or_else(|| ctx.meta().clone());
             let source = request_meta_extra_as::<String>(&live_meta, keys::SOURCE);
             let session_id = source.clone().unwrap_or_else(|| "local".to_string());
-            let request_id = ic_auth_types::Xid::new().to_string();
+            let origin = request_meta_extra_as::<DesktopOrigin>(
+                &live_meta,
+                INTERNAL_COMPUTER_GRANT_TOKEN_KEY,
+            );
+            let request_id = origin
+                .as_ref()
+                .map(|o| o.request_id.clone())
+                .unwrap_or_else(|| ic_auth_types::Xid::new().to_string());
+            let models = Models::from_clone(&this.runtime.models);
+            let Some(mut active_model) = models.get_model() else {
+                return Ok(err_output(
+                    "no_active_model",
+                    "No active LLM model is loaded.",
+                ));
+            };
 
             let driver = this.driver(target);
             let requested_modality = match cfg.perception.default_mode {
@@ -314,84 +386,85 @@ impl Tool<BaseCtx> for ComputerTaskTool {
                 crate::config::PerceptionPreference::Auto => ModalityGrant::AxOcrAndVision,
             };
 
-            let pre_grant =
-                request_meta_extra_as::<String>(&live_meta, INTERNAL_COMPUTER_GRANT_TOKEN_KEY)
-                    .and_then(|token| {
-                        leases.take_pre_grant(&token, *ctx.caller(), source.as_deref())
-                    });
+            let pre_grant = origin.as_ref().and_then(|o| {
+                let pre =
+                    leases.take_pre_grant(o.token.as_deref()?, *ctx.caller(), source.as_deref())?;
+                (pre.request_id == o.request_id && pre.ws_connection_id == o.connection_id)
+                    .then_some(pre)
+            });
 
-            let (ws_conn_id, windows, granted_scope, granted_modality, local_only) =
-                if let Some(pre) = pre_grant {
-                    (
-                        pre.ws_connection_id,
-                        pre.grant.windows,
-                        pre.grant.scope,
-                        pre.grant.modality,
-                        pre.grant.local_only,
-                    )
-                } else {
-                    let prompt_req = LeasePromptRequest {
-                        request_id: request_id.clone(),
-                        goal: args.goal.clone(),
-                        target: target.as_str().to_string(),
-                        app_hint: args.app_hint.clone(),
-                        required_scope: args.required_scope,
-                        requested_modality,
-                        input_keys: args.inputs.iter().map(|e| e.key.clone()).collect(),
-                        stop_before_commit: args.stop_before_commit,
-                    };
-                    match driver.request_lease(*ctx.caller(), prompt_req).await {
-                        Ok((conn_id, grant)) => (
-                            conn_id,
-                            grant.windows,
-                            grant.scope,
-                            grant.modality,
-                            grant.local_only,
-                        ),
-                        Err(err) => return Ok(err_output("lease_denied", err)),
-                    }
+            let (ws_conn_id, grant) = if let Some(pre) = pre_grant {
+                (pre.ws_connection_id, pre.grant)
+            } else {
+                let prompt_req = LeasePromptRequest {
+                    connection_id: origin.as_ref().map(|o| o.connection_id),
+                    request_id: request_id.clone(),
+                    planner: active_model.model_name(),
+                    grounding_model: (requested_modality == ModalityGrant::AxOcrAndVision)
+                        .then(|| {
+                            grounding::resolve_grounding_model(&models, &cfg)
+                                .ok()
+                                .map(|m| m.model_name())
+                        })
+                        .flatten(),
+                    goal: args.goal.clone(),
+                    target: target.as_str().to_string(),
+                    app_hint: args.app_hint.clone(),
+                    required_scope: args.required_scope,
+                    requested_modality,
+                    input_keys: args.inputs.iter().map(|e| e.key.clone()).collect(),
+                    stop_before_commit: args.stop_before_commit,
                 };
+                match driver.request_lease(*ctx.caller(), prompt_req).await {
+                    Ok(grant) => grant,
+                    Err(err) => return Ok(err_output("lease_denied", err)),
+                }
+            };
 
+            if grant.target != target.as_str() {
+                return Ok(err_output(
+                    "lease_denied",
+                    "Grant does not match requested target",
+                ));
+            }
+            // A wider composer grant cannot elevate a read-only task.
+            let scope = std::cmp::min(grant.scope, args.required_scope);
             let lease = match leases.activate_lease(
+                grant.grant_id,
                 ws_conn_id,
                 session_id,
                 request_id,
                 target,
-                windows,
-                granted_scope,
-                granted_modality,
-                local_only,
+                grant.windows,
+                scope,
+                grant.modality,
+                grant.local_only,
             ) {
                 Ok(lease) => lease,
                 Err(err) => return Ok(err_output("lease_activation_failed", err)),
             };
 
-            let active_model = match this.runtime.models.get_model() {
-                Some(model) => {
-                    if local_only {
-                        let name = model.model_name();
-                        let is_local = this
-                            .runtime
-                            .provider_bases
-                            .iter()
-                            .find(|(m, _)| m == &name)
-                            .is_some_and(|(_, base)| is_loopback_api_base(base));
-                        if !is_local {
-                            leases.release_lease(&lease.lease_id, StopReason::PolicyViolation);
-                            return Ok(err_output(
-                                "local_only_violation",
-                                format!(
-                                    "Lease requires local_only inference, but active model '{name}' is not a loopback endpoint."
-                                ),
-                            ));
-                        }
-                    }
-                    model
-                }
-                None => {
-                    leases.release_lease(&lease.lease_id, StopReason::PolicyViolation);
-                    return Ok(err_output("no_active_model", "No active LLM model is loaded."));
-                }
+            // Pin both planning and grounding for the duration of this lease.
+            let mut cleanup = LeaseCleanup {
+                leases: leases.clone(),
+                driver: driver.clone(),
+                lease: lease.clone(),
+                stopped: false,
+            };
+            let models = if lease.local_only {
+                let local = Models::from_clone(&this.runtime.local_models);
+                let name = active_model.model_name();
+                let Some(planner) = local.get(&name).filter(|m| m.model_name() == name) else {
+                    return Ok(err_output(
+                        "local_only_violation",
+                        "Local-only lease requires a loopback planner.",
+                    ));
+                };
+                active_model = planner;
+                local.set_model(active_model.clone());
+                local
+            } else {
+                models
             };
 
             let inputs: HashMap<String, String> = args
@@ -401,27 +474,28 @@ impl Tool<BaseCtx> for ComputerTaskTool {
                 .collect();
 
             let may_write_profiles = MemoryPolicy::current(&ctx).may_write();
-            let cancel = CancellationToken::new();
+            let cancel = ctx.cancellation_token();
 
             let outcome = subagent::run_computer_subagent(subagent::ComputerSubagentRequest {
                 goal: args.goal,
                 owner: leases.owner(),
                 lease: lease.clone(),
                 driver: driver.clone(),
-                models: this.runtime.models.clone(),
+                models: Arc::new(models),
                 active_model,
                 cfg,
                 home_dir: this.runtime.home_dir.clone(),
                 may_write_profiles,
                 stop_before_commit: args.stop_before_commit,
                 inputs,
-                provider_bases: (*this.runtime.provider_bases).clone(),
                 cancel,
             })
             .await;
 
-            let _ = driver.stop(&lease, StopReason::UserCompleted).await;
-            leases.release_lease(&lease.lease_id, StopReason::UserCompleted);
+            let reason = lease.revoke_reason().unwrap_or(StopReason::UserCompleted);
+            leases.release_lease(&lease.lease_id, reason);
+            let _ = driver.stop(&lease, reason).await;
+            cleanup.stopped = true;
 
             match outcome {
                 Ok(outcome) => Ok(ok_output(
@@ -498,13 +572,15 @@ impl Tool<BaseCtx> for ComputerStatusTool {
         let runtime = self.runtime.clone();
         crate::util::boxed(async move {
             let leases = runtime.leases();
-            if crate::engine::agent::is_external_user(&ctx) || *ctx.caller() != leases.owner() {
-                return Ok(err_output(
-                    "permission_denied",
-                    "Only the local owner may inspect Computer Use status.",
-                ));
-            }
             let cfg = leases.config();
+            if let Err(err) = check_party_and_scope_permission(
+                &ctx,
+                leases.owner(),
+                ComputerTargetKind::HostWindow,
+                &cfg,
+            ) {
+                return Ok(err_output("permission_denied", err));
+            }
             match args.action.as_str() {
                 "active_lease" => Ok(ok_output(
                     json!({

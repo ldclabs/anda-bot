@@ -15,7 +15,7 @@ The Rust binary, `anda`, runs a local daemon with an embedded [Anda Brain](https
 - **Carry context across conversations.** Brain organizes useful preferences, people, projects, and decisions into a knowledge graph. The Memory workspace lets you inspect sources, correct records, stop using them, or preview their deletion.
 - **Work on extended tasks.** The agent can maintain a plan, delegate to subagents, compact context, and continue toward an explicit goal. The bundled `auto-research` skill records progress and verification in the workspace so another run can resume the work.
 - **Work inside a project.** Anda Desktop brings together chat, file previews, Git diffs and commits, recoverable worktrees, interactive terminals, and an embedded browser. The terminal client works from your current directory.
-- **Operate native apps safely (opt-in Computer Use).** Enable `computer_use.enabled: true` in `config.yaml` to grant window-scoped native app automation inside a privilege-isolated subagent with a signed Desktop helper, local owner leases, `Cmd+Shift+Esc` / `Ctrl+Shift+Esc` instant stop, and readback verification. Run `anda computer doctor` to check OS permissions; unattended `/goal` and `cron` GUI runs are restricted to isolated sandbox targets only.
+- **Operate a selected window with Computer Use (opt-in).** Set `computer_use.enabled: true`, restart the daemon, open Anda Desktop and run `anda computer doctor`. The owner chooses a window locally. macOS supports accessibility editing with value readback, Windows supports limited foreground input, and Linux currently provides diagnostics. Use `anda computer stop` or the configured emergency shortcut to stop. Unattended GUI tasks require a separately configured isolated guest.
 - **Connect tools and services.** Manage local and remote MCP servers, OAuth connections, tool permissions, resources, and imports from other apps. Other agents can also access Anda's memory through its own MCP endpoint.
 - **Automate recurring work.** Schedule agent prompts or shell commands, inspect their run history, or react to events from MCP servers that support event subscriptions.
 - **Use different interfaces.** Connect Telegram, WeChat, Discord, or Lark/Feishu; inspect image, audio, and video attachments with configured models; enable transcription and speech output separately.
@@ -333,7 +333,7 @@ cargo build --locked -p anda_bot --bin anda
 cargo run --locked -p anda_bot --bin anda --
 ```
 
-Cargo resolves Brain, DB, KIP, Core and Engine from crates.io using the versions in `Cargo.lock`. To build without the Python worker, pass `--no-default-features`. Optional `learning` and `mib` features are independent: the former enables the configured learning integration, while the latter adds an isolated [MIB evaluation host](docs/mib-integration.md). Neither is required for ordinary memory, and compiling them does not enable automatic learning.
+Cargo resolves Brain, DB and KIP from crates.io. Core, Engine and Engine Server share the Git revision pinned in `Cargo.toml` for the inline media window. To build without the Python worker, pass `--no-default-features`. Optional `learning` and `mib` features are independent: the former enables the configured learning integration, while the latter adds an isolated [MIB evaluation host](docs/mib-integration.md). Neither is required for ordinary memory, and compiling them does not enable automatic learning.
 
 JavaScript projects use the root pnpm workspace. CI uses Node.js 24 and pnpm 11.7.0.
 

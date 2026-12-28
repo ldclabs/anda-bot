@@ -15,7 +15,7 @@ Rust 可执行程序 `anda` 运行本地后台服务，并内嵌 [Anda Brain](ht
 - **跨对话延续上下文。** Brain 将有用的偏好、人物、项目和决策整理为知识图谱。记忆工作区支持查看来源、更正记录、停止使用，以及预览删除范围。
 - **持续处理复杂任务。** 智能体可以维护计划、分派子任务、压缩上下文，并围绕明确目标继续工作。内置的 `auto-research` 技能将进度和验证结果保存在工作区，后续运行可以据此接手。
 - **在项目中工作。** Anda 桌面端集成聊天、文件预览、Git 差异与提交、可恢复的工作树、交互终端和内置浏览器。终端客户端可以从当前目录开始工作。
-- **按窗口安全操作原生应用（可选 Computer Use）。** 在 `config.yaml` 中显式设置 `computer_use.enabled: true` 后，可通过随桌面端签名的原生执行器与权限隔离的 Computer Use 子代理按窗口操作应用，支持本地所有者租约、回读核验与 `Cmd+Shift+Esc` / `Ctrl+Shift+Esc` 物理急停。运行 `anda computer doctor` 检查系统权限；`/goal` 与 `cron` 无人值守桌面操作仅允许在独立沙箱靶端运行。
+- **按窗口操作原生应用（可选 Computer Use）。** 设置 `computer_use.enabled: true`，重启守护进程，打开 Anda 桌面端并运行 `anda computer doctor`。由本机所有者选择窗口。macOS 支持辅助功能编辑和回读核验，Windows 支持有限的前台输入，Linux 目前只提供诊断。可用 `anda computer stop` 或配置的急停快捷键停止操作。无人值守任务需要另行配置隔离的来宾环境。
 - **连接工具和服务。** 管理本地与远程 MCP 服务、OAuth 登录、工具权限、资源，以及从其他应用导入的配置。其他智能体也可以通过 Anda 自身的 MCP 接口使用它的记忆。
 - **自动处理周期性工作。** 定时运行智能体提示词或 shell 命令、查看执行历史，也可以响应支持事件订阅的 MCP 服务。
 - **选择合适的交互入口。** 接入 Telegram、微信、Discord、Lark/飞书；通过已配置的模型理解图片、音频和视频附件；单独启用语音转写和语音输出。
@@ -333,7 +333,7 @@ cargo build --locked -p anda_bot --bin anda
 cargo run --locked -p anda_bot --bin anda --
 ```
 
-Cargo 根据 `Cargo.lock` 从 crates.io 获取 Brain、DB、KIP、Core 和 Engine。源码构建时可传入 `--no-default-features` 以排除 Python 工作进程。可选的 `learning` 和 `mib` 特性互相独立：前者提供需要配置的学习集成，后者增加隔离的 [MIB 评测宿主](docs/mib-integration_cn.md)。日常记忆不需要它们，编译这些特性也不会自动开启学习。
+Cargo 从 crates.io 获取 Brain、DB 和 KIP。为支持内联媒体滑窗，Core、Engine 和 Engine Server 使用 `Cargo.toml` 中固定的同一个 Git 提交。源码构建时可传入 `--no-default-features` 以排除 Python 工作进程。可选的 `learning` 和 `mib` 特性互相独立：前者提供需要配置的学习集成，后者增加隔离的 [MIB 评测宿主](docs/mib-integration_cn.md)。日常记忆不需要它们，编译这些特性也不会自动开启学习。
 
 JavaScript 子项目由根目录的 pnpm workspace 管理。CI 使用 Node.js 24 和 pnpm 11.7.0。
 

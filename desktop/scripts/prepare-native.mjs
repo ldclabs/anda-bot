@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { chmod, copyFile, mkdir, readdir, stat } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 
 const desktopRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -42,8 +42,7 @@ async function prepareComputerHelper() {
     if ((await mtimeMs(out)) >= (await mtimeMs(src)) && (await mtimeMs(src)) > 0) {
       return
     }
-    const target =
-      process.arch === 'x64' ? 'x86_64-apple-macosx14.0' : 'arm64-apple-macosx14.0'
+    const target = process.arch === 'x64' ? 'x86_64-apple-macosx14.0' : 'arm64-apple-macosx14.0'
     try {
       execFileSync(
         'swiftc',
@@ -60,6 +59,8 @@ async function prepareComputerHelper() {
           '-framework',
           'Vision',
           '-framework',
+          'Security',
+          '-framework',
           'CoreGraphics',
           '-framework',
           'ImageIO',
@@ -73,6 +74,8 @@ async function prepareComputerHelper() {
       )
       await chmod(out, 0o755)
     } catch (error) {
+      await rm(out, { force: true })
+      if (process.env.npm_lifecycle_event === 'build') throw error
       console.warn(
         `[prepare-native] Skipping macOS computer helper build (${error instanceof Error ? error.message : String(error)})`
       )
@@ -89,11 +92,25 @@ async function prepareComputerHelper() {
     )
     const out = join(outDir, 'anda-computer-helper.exe')
     try {
-      execFileSync('cargo', ['build', '--release', '--manifest-path', manifest], {
-        stdio: 'inherit'
-      })
+      execFileSync(
+        'cargo',
+        [
+          'build',
+          '--release',
+          '--locked',
+          '--manifest-path',
+          manifest,
+          '--target-dir',
+          join(dirname(manifest), 'target')
+        ],
+        {
+          stdio: 'inherit'
+        }
+      )
       await copyFile(built, out)
     } catch (error) {
+      await rm(out, { force: true })
+      if (process.env.npm_lifecycle_event === 'build') throw error
       console.warn(
         `[prepare-native] Skipping Windows computer helper build (${error instanceof Error ? error.message : String(error)})`
       )

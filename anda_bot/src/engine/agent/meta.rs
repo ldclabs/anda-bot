@@ -31,6 +31,7 @@ pub(super) fn conversation_extra_without_id(meta: &RequestMeta) -> Map<String, V
     extra.remove(keys::CONVERSATION);
     extra.remove(keys::VOICE_REPLY);
     extra.remove(keys::VOICE_STREAM);
+    extra.remove(crate::engine::computer::INTERNAL_COMPUTER_GRANT_TOKEN_KEY);
     extra
 }
 
@@ -70,7 +71,8 @@ pub(super) fn scoped_external_user_name_from_meta(meta: &RequestMeta) -> String 
 /// `approval_mode` would pin it to the approval policy of a client that is no
 /// longer connected. `finish_when_idle` belongs only to a one-shot request and
 /// must not make a recovered interactive session close itself.
-const TRANSIENT_REQUEST_EXTRA_KEYS: [&str; 12] = [
+const TRANSIENT_REQUEST_EXTRA_KEYS: [&str; 13] = [
+    crate::engine::computer::INTERNAL_COMPUTER_GRANT_TOKEN_KEY,
     keys::VOICE_REPLY,
     keys::VOICE_STREAM,
     keys::CRON_JOB_ID,
@@ -421,6 +423,10 @@ mod tests {
         let mut extra = serde_json::Map::new();
         extra.insert("conversation".to_string(), 9.into());
         extra.insert(keys::VOICE_STREAM.into(), "temporary".into());
+        extra.insert(
+            crate::engine::computer::INTERNAL_COMPUTER_GRANT_TOKEN_KEY.into(),
+            "once".into(),
+        );
         extra.insert("source".to_string(), "cli".into());
         let meta = RequestMeta {
             extra,
@@ -430,6 +436,7 @@ mod tests {
         let stripped = conversation_extra_without_id(&meta);
         assert!(!stripped.contains_key("conversation"));
         assert!(!stripped.contains_key(keys::VOICE_STREAM));
+        assert!(!stripped.contains_key(crate::engine::computer::INTERNAL_COMPUTER_GRANT_TOKEN_KEY));
         assert!(stripped.contains_key("source"));
     }
 

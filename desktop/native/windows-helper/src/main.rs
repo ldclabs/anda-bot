@@ -2,13 +2,13 @@
 //!
 //! Security & Lifecycle Contract:
 //! - Refuses standalone TTY invocation; expects `--stdio-rpc --parent-pid <pid>` from Anda Desktop.
-//! - Runs Per-Monitor DPI Aware v2, enforces UIPI boundaries (pauses on elevated/UAC windows),
-//!   watches parent process handle (`WaitForSingleObject`) to release pressed synthetic inputs on exit,
+//! - Runs Per-Monitor DPI Aware v2, checks the foreground process and window,
+//!   watches the parent process handle to stop on exit,
 //!   and checks `WindowFromPoint` Z-order occlusion right before `SendInput` (`dwExtraInfo = 0x414E4441`).
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -38,7 +38,7 @@ fn main() {
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(0);
 
-    if !stdio_mode || parent_pid <= 1 {
+    if !stdio_mode || parent_pid <= 1 || io::stdin().is_terminal() {
         eprintln!("anda-computer-helper refuses standalone invocation; launch via Anda Desktop.");
         std::process::exit(2);
     }
@@ -67,19 +67,19 @@ fn main() {
 
         let reply = match handle_rpc(&mut state, method, &params, &interrupted) {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(message) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": message } }),
+            Err(message) => {
+                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": message } })
+            }
         };
         let _ = writeln!(stdout, "{reply}");
         let _ = stdout.flush();
     }
-
-    #[cfg(windows)]
-    platform::release_all_inputs();
 }
 
 #[derive(Default)]
 struct HelperState {
     obs_counter: u64,
+    observation: Option<Value>,
     layout_epoch: u64,
     last_seq: HashMap<String, u64>,
     receipts: HashMap<String, (String, Value)>,
@@ -98,17 +98,17 @@ fn handle_rpc(
                 "platform": "windows",
                 "arch": std::env::consts::ARCH,
                 "helperVersion": "0.17.1",
-                "axTree": true,
-                "backgroundAxWrite": true,
-                "localOcr": true,
-                "singleWindowCapture": true,
+                "axTree": false,
+                "backgroundAxWrite": false,
+                "localOcr": false,
+                "singleWindowCapture": false,
                 "foregroundInput": true,
-                "interruptibleInput": true,
+                "interruptibleInput": false,
                 "virtualDisplay": false,
                 "sandboxGuest": false
             },
-            "accessibilityGranted": true,
-            "screenRecordingGranted": true
+            "accessibilityGranted": false,
+            "screenRecordingGranted": false
         })),
         "list_windows" => {
             #[cfg(windows)]
@@ -145,13 +145,25 @@ fn handle_rpc(
 
             if let Some((saved_digest, receipt)) = state.receipts.get(&key) {
                 if saved_digest != args_digest {
-                    return Ok(reject(lease_id, epoch, seq, "sequence_mismatch", "args_digest mismatch"));
+                    return Ok(reject(
+                        lease_id,
+                        epoch,
+                        seq,
+                        "sequence_mismatch",
+                        "args_digest mismatch",
+                    ));
                 }
                 return Ok(receipt.clone());
             }
             let expected = state.last_seq.get(&seq_key).copied().unwrap_or(0) + 1;
             if seq != expected {
-                return Ok(reject(lease_id, epoch, seq, "sequence_mismatch", "out-of-order seq"));
+                return Ok(reject(
+                    lease_id,
+                    epoch,
+                    seq,
+                    "sequence_mismatch",
+                    "out-of-order seq",
+                ));
             }
             state.last_seq.insert(seq_key, seq);
             interrupted.store(false, Ordering::SeqCst);
@@ -159,7 +171,9 @@ fn handle_rpc(
             #[cfg(windows)]
             {
                 let receipt = platform::apply_steps(state, params, interrupted);
-                state.receipts.insert(key, (args_digest.to_string(), receipt.clone()));
+                state
+                    .receipts
+                    .insert(key, (args_digest.to_string(), receipt.clone()));
                 Ok(receipt)
             }
             #[cfg(not(windows))]
@@ -170,8 +184,9 @@ fn handle_rpc(
         }
         "stop" => {
             interrupted.store(true, Ordering::SeqCst);
-            #[cfg(windows)]
-            platform::release_all_inputs();
+            state.last_seq.clear();
+            state.receipts.clear();
+            state.observation = None;
             Ok(json!({ "stopped": true }))
         }
         other => Err(format!("Unknown Windows helper method: {other}")),
@@ -197,9 +212,10 @@ mod platform {
     use super::*;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, POINT, RECT};
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::System::Threading::{
-        INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -211,10 +227,12 @@ mod platform {
         MOUSEINPUT, SendInput,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+        EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        WindowFromPoint,
     };
+    use windows_sys::core::BOOL;
 
     pub fn init_dpi_and_parent_watchdog(parent_pid: u32, interrupted: Arc<AtomicBool>) {
         unsafe {
@@ -227,30 +245,50 @@ mod platform {
                 CloseHandle(handle);
             }
             interrupted.store(true, Ordering::SeqCst);
-            release_all_inputs();
             std::process::exit(0);
         });
     }
 
-    pub fn release_all_inputs() {
-        // Release common modifier keys safely tagged with ANDA_EVENT_MAGIC.
-        for vk in [0x10u16, 0x11, 0x12, 0x5B] {
-            let input = INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk,
-                        wScan: 0,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: ANDA_EVENT_MAGIC,
-                    },
-                },
-            };
-            unsafe {
-                SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    // A title can change and is not a process identity. Bind HWND to the executable
+    // and process start time at selection, observation and input.
+    fn identity(hwnd: HWND) -> Option<(u32, String, u64)> {
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return None;
             }
+            let mut path = vec![0u16; 32768];
+            let mut len = path.len() as u32;
+            let [mut start, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+            let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) != 0
+                && GetProcessTimes(process, &mut start, &mut exit, &mut kernel, &mut user) != 0;
+            CloseHandle(process);
+            if !ok {
+                return None;
+            }
+            let path = String::from_utf16_lossy(&path[..len as usize]);
+            let exe = std::path::Path::new(&path)
+                .file_name()?
+                .to_str()?
+                .to_ascii_lowercase();
+            if FORBIDDEN_EXES.contains(&exe.as_str()) {
+                return None;
+            }
+            let ticks = (u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime);
+            Some((pid, path, (ticks / 10000).checked_sub(11644473600000)?))
         }
+    }
+
+    fn matches_selection(hwnd: HWND, params: &Value) -> bool {
+        let win = &params["window"];
+        identity(hwnd).is_some_and(|(pid, exe, start)| {
+            win["pid"] == pid
+                && win["appId"] == exe
+                && win["processStartMs"] == start
+                && win["windowId"] == params["windowId"]
+        })
     }
 
     pub fn list_pickable_windows() -> Vec<Value> {
@@ -280,20 +318,17 @@ mod platform {
                 {
                     return 1;
                 }
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(hwnd, &mut pid);
-                let app_id = format!("pid:{pid}");
-                if FORBIDDEN_EXES.iter().any(|ex| title.to_ascii_lowercase().contains(ex)) {
+                let Some((pid, app_id, start)) = identity(hwnd) else {
                     return 1;
-                }
+                };
                 let out = &mut *(lparam as *mut Vec<Value>);
                 out.push(json!({
                     "windowId": (hwnd as isize).to_string(),
                     "appId": app_id,
-                    "appName": title.clone(),
+                    "appName": std::path::Path::new(&app_id).file_name().unwrap_or_default().to_string_lossy(),
                     "title": title,
                     "pid": pid,
-                    "processStartMs": 0,
+                    "processStartMs": start,
                 }));
                 1
             }
@@ -324,20 +359,32 @@ mod platform {
         let scale = f64::from(dpi) / 96.0;
         let width = f64::from((rect.right - rect.left).max(1));
         let height = f64::from((rect.bottom - rect.top).max(1));
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if !matches_selection(hwnd, params) {
+            return Err("Window identity changed".into());
+        }
+        let obs_id = format!("obs_{}", state.obs_counter);
+        state.observation = Some(json!([
+            params["leaseId"],
+            params["windowId"],
+            obs_id,
+            state.layout_epoch,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom
+        ]));
 
         Ok(json!({
             "observationId": format!("obs_{}", state.obs_counter),
             "layoutEpoch": state.layout_epoch,
             "windowSlot": params["windowSlot"].as_u64().unwrap_or(0),
-            "capturedAtMs": 0,
+            "capturedAtMs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
             "snapshot": {
                 "windowId": wid.to_string(),
-                "appId": format!("pid:{pid}"),
-                "appName": "WindowsApp",
-                "title": "",
-                "pid": pid,
+                "appId": params["window"]["appId"],
+                "appName": params["window"]["appName"],
+                "title": params["window"]["title"],
+                "pid": params["window"]["pid"],
                 "modalOpen": false,
                 "nodes": []
             },
@@ -353,7 +400,7 @@ mod platform {
                 "imageHeightPx": height as u32
             },
             "visualDeltaPermille": 0,
-            "effectDetected": true
+            "effectDetected": false
         }))
     }
 
@@ -377,11 +424,42 @@ mod platform {
             return reject(lease_id, epoch, seq, "stale_target", "HWND disappeared");
         }
 
+        let key = json!([
+            lease_id,
+            params["windowId"],
+            params["observationId"],
+            params["layoutEpoch"],
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom
+        ]);
+        if state.observation.take().as_ref() != Some(&key) || !matches_selection(hwnd, params) {
+            return reject(
+                lease_id,
+                epoch,
+                seq,
+                "stale_target",
+                "Window or observation changed",
+            );
+        }
         let steps = params["steps"].as_array().cloned().unwrap_or_default();
         let mut executed = 0usize;
         for step in &steps {
+            let failed = |code, msg, uncertain| {
+                let mut receipt = reject(lease_id, epoch, seq, code, msg);
+                if uncertain || executed > 0 {
+                    receipt["state"] = json!("unknown");
+                    receipt["executedSteps"] = json!(executed);
+                    receipt["abortedAt"] = json!(executed);
+                }
+                receipt
+            };
+            if !matches_selection(hwnd, params) {
+                return failed("stale_target", "Window or process changed", false);
+            }
             if interrupted.load(Ordering::SeqCst) {
-                return reject(lease_id, epoch, seq, "human_interrupt", "Interrupted");
+                return failed("human_interrupt", "Interrupted", false);
             }
             let op = step["op"].as_str().unwrap_or("");
             match op {
@@ -389,40 +467,39 @@ mod platform {
                     let nx = step["x"].as_i64().unwrap_or(-1);
                     let ny = step["y"].as_i64().unwrap_or(-1);
                     if !(0..=1000).contains(&nx) || !(0..=1000).contains(&ny) {
-                        return reject(lease_id, epoch, seq, "stale_frame", "Out-of-bounds point");
+                        return failed("stale_frame", "Out-of-bounds point", false);
                     }
                     let px = rect.left + (((rect.right - rect.left) as i64 * nx) / 1000) as i32;
                     let py = rect.top + (((rect.bottom - rect.top) as i64 * ny) / 1000) as i32;
-                    let hit = unsafe { WindowFromPoint(POINT { x: px, y: py }) };
-                    if hit != hwnd {
-                        return reject(
-                            lease_id,
-                            epoch,
-                            seq,
-                            "occluded_by_window",
-                            "Target point occluded by overlapping window or UAC",
-                        );
-                    }
-                    send_mouse_click(px, py, op == "right_click");
-                    executed += 1;
-                }
-                "type_ref" if allow_foreground => {
-                    if let Some(text) = step["value"].as_str() {
-                        for code_unit in text.encode_utf16() {
-                            send_unicode_unit(code_unit);
+                    let count = if op == "double_click" { 2 } else { 1 };
+                    for i in 0..count {
+                        let hit = unsafe { WindowFromPoint(POINT { x: px, y: py }) };
+                        if hit != hwnd && unsafe { GetAncestor(hit, GA_ROOT) } != hwnd {
+                            return failed("occluded_by_window", "Target is occluded", i > 0);
+                        }
+                        if !send_mouse_click(px, py, op == "right_click") {
+                            return failed("privilege_boundary", "Mouse input incomplete", true);
                         }
                     }
                     executed += 1;
                 }
-                _ => {
-                    return reject(
-                        lease_id,
-                        epoch,
-                        seq,
-                        "policy_denied",
-                        "Unsupported or unauthorized op",
-                    );
+                "type_ref" if allow_foreground => {
+                    let Some(text) = step["value"].as_str() else {
+                        return failed("policy_denied", "Missing input text", false);
+                    };
+                    for (i, unit) in text.encode_utf16().enumerate() {
+                        if unsafe { GetForegroundWindow() } != hwnd
+                            || interrupted.load(Ordering::SeqCst)
+                        {
+                            return failed("focus_lost", "Keyboard focus changed", i > 0);
+                        }
+                        if !send_unicode_unit(unit) {
+                            return failed("privilege_boundary", "Keyboard input incomplete", true);
+                        }
+                    }
+                    executed += 1;
                 }
+                _ => return failed("policy_denied", "Unsupported or unauthorized op", false),
             }
         }
         state.layout_epoch += 1;
@@ -430,14 +507,14 @@ mod platform {
             "leaseId": lease_id,
             "epoch": epoch,
             "seq": seq,
-            "state": "verified",
+            "state": "dispatched",
             "executedSteps": executed,
-            "message": "Verified",
-            "evidence": { "kind": "state_changed", "detail": "applied" }
+            "message": "Input dispatched without UI readback",
+            "evidence": { "kind": "unverified", "reason": "No UI readback" }
         })
     }
 
-    fn send_mouse_click(px: i32, py: i32, right: bool) {
+    fn send_mouse_click(px: i32, py: i32, right: bool) -> bool {
         unsafe {
             let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
             let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -458,7 +535,9 @@ mod platform {
                             dx: ax,
                             dy: ay,
                             mouseData: 0,
-                            dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                            dwFlags: MOUSEEVENTF_MOVE
+                                | MOUSEEVENTF_ABSOLUTE
+                                | MOUSEEVENTF_VIRTUALDESK,
                             time: 0,
                             dwExtraInfo: ANDA_EVENT_MAGIC,
                         },
@@ -491,11 +570,15 @@ mod platform {
                     },
                 },
             ];
-            SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            ) == inputs.len() as u32
         }
     }
 
-    fn send_unicode_unit(unit: u16) {
+    fn send_unicode_unit(unit: u16) -> bool {
         let inputs = [
             INPUT {
                 r#type: INPUT_KEYBOARD,
@@ -523,7 +606,11 @@ mod platform {
             },
         ];
         unsafe {
-            SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            ) == inputs.len() as u32
         }
     }
 }

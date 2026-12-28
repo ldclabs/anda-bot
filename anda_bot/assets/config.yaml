@@ -31,7 +31,7 @@ log_level: warn
 #   default_target: host_window         # host_window | virtual_display | sandbox
 #   grounding_model_label: grounding    # falls back to image -> active
 #   perception:
-#     default_mode: auto                # auto (AX -> local OCR -> WebP -> 1:1 Zoom) | ax_only
+#     default_mode: auto                # auto (AX, local OCR, window image, zoom) | ax_only
 #     max_image_edge: 1280
 #     keep_recent_frames: 2
 #     evict_stride: 4
@@ -44,7 +44,9 @@ log_level: warn
 #     block_terminal_apps_on_host: true
 #     allow_clipboard_fallback: false   # prefer AX SetValue and direct Unicode events
 #   sandbox:
+#     # Supply an isolated guest yourself. The daemon connects over loopback.
 #     enabled: false
+#     endpoint: ws://127.0.0.1:9455
 #     backend: virtualization           # virtualization | container | windows_sandbox | loopback_guest
 #     allow_unattended_goal_and_cron: false
 
