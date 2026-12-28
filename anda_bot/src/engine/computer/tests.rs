@@ -144,6 +144,7 @@ fn all_five_computer_tools_pass_strict_openai_schema_and_effect_checks() {
         step_count: Default::default(),
         consecutive_no_effect: Default::default(),
         halted_unknown: Default::default(),
+        pending_dispatched_write: Default::default(),
         handoff_reason: Default::default(),
         completed_steps: Default::default(),
         last_evidence: Default::default(),
@@ -389,13 +390,14 @@ fn policy_blocks_forbidden_apps_host_terminals_passwords_and_commit_steps() {
         TargetPolicyVerdict::Allowed
     );
 
-    // Password node redaction & action denial
+    // Password node redaction & action denial (including clearing value_sha256)
     let mut pw_node = UiNode {
         r: "e9".into(),
         role: "password".into(),
         name: "Master Password".into(),
         value: Some("super-secret-123".into()),
         value_len: 16,
+        value_sha256: Some(super::protocol::sha256_hex(b"super-secret-123")),
         is_password: true,
         states: vec!["editable".into()],
         bbox: [100, 100, 400, 140],
@@ -405,6 +407,7 @@ fn policy_blocks_forbidden_apps_host_terminals_passwords_and_commit_steps() {
     pw_node.sanitize_in_place();
     assert_eq!(pw_node.value.as_deref(), Some(COMPUTER_REDACT_PLACEHOLDER));
     assert_eq!(pw_node.value_len, 0);
+    assert_eq!(pw_node.value_sha256, None);
 
     let snap = UiSnapshot {
         window_id: "w1".into(),
@@ -422,6 +425,7 @@ fn policy_blocks_forbidden_apps_host_terminals_passwords_and_commit_steps() {
                 name: "Send".into(),
                 value: None,
                 value_len: 0,
+                value_sha256: None,
                 is_password: false,
                 states: vec!["enabled".into()],
                 bbox: [800, 20, 900, 60],
@@ -786,6 +790,7 @@ async fn randomized_1000_iteration_fault_injection_guarantees_no_double_write_or
                     step_count: Default::default(),
                     consecutive_no_effect: Default::default(),
                     halted_unknown: Default::default(),
+                    pending_dispatched_write: Default::default(),
                     handoff_reason: Default::default(),
                     completed_steps: Default::default(),
                     last_evidence: Default::default(),
@@ -1407,4 +1412,443 @@ async fn computer_desktop_submission_routes_and_stops_an_inflight_write() {
     assert_eq!(result["result"]["status"], "unknown");
     assert!(bridge.leases().active_summaries().is_empty());
     assert!(other.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn mixed_batch_ax_set_value_and_press_key_tab_succeeds_without_false_unknown() {
+    // 1. Standard form flow: `[ax_set_value(e1), press_key("Tab")]` shifts focus e1 -> e5
+    //    and completes as `Verified` in a single micro-batch.
+    let batch = act(json!([
+        {"op":"ax_set_value","target_ref":"e1","literal_text":"hello-form","intent":"fill field"},
+        {"op":"press_key","key_or_chord":"Tab","intent":"advance focus"}
+    ]));
+    let (outcome, driver) = scripted_task(
+        LeaseScope::InteractiveInput,
+        vec![batch.clone()],
+        Default::default(),
+        10,
+    )
+    .await;
+    assert_eq!(outcome.status, ComputerTaskStatus::Verified);
+    assert_eq!(driver.write_count(), 1);
+    assert_eq!(driver.field_value("e1").as_deref(), Some("hello-form"));
+    assert_eq!(outcome.completed_steps, vec!["ax_set_value", "press_key"]);
+
+    // 2. Even when `Tab` produces no AX focus change (`Dispatched` + `writes_verified: true`),
+    //    the task MUST NOT abort as `Unknown`: if no further steps run it finishes as `Partial`,
+    //    and if a follow-up step runs it can continue normally!
+    let (partial_outcome, partial_driver) = scripted_task(
+        LeaseScope::InteractiveInput,
+        vec![batch.clone()],
+        FaultInjection {
+            no_focus_change_on_key: true,
+            ..Default::default()
+        },
+        10,
+    )
+    .await;
+    assert_eq!(partial_outcome.status, ComputerTaskStatus::Partial);
+    assert_eq!(partial_driver.write_count(), 1);
+    assert_eq!(partial_outcome.completed_steps, vec!["ax_set_value"]);
+
+    // Follow-up turn after `Dispatched + writes_verified: true` continues cleanly to `Verified`:
+    let runtime = make_runtime(enabled_cfg(), Arc::default());
+    let cont_driver = Arc::new(
+        FakeComputerDriver::text_editor(ComputerTargetKind::HostWindow).with_faults(
+            FaultInjection {
+                no_focus_change_on_key: true,
+                ..Default::default()
+            },
+        ),
+    );
+    let lease = runtime
+        .leases()
+        .activate_lease(
+            "grant-mixed-cont".into(),
+            5,
+            "session".into(),
+            "submit".into(),
+            ComputerTargetKind::HostWindow,
+            vec![cont_driver.window_selection()],
+            LeaseScope::InteractiveInput,
+            ModalityGrant::AxOnly,
+            false,
+        )
+        .unwrap();
+    let script = vec![
+        calls(
+            COMPUTER_OBSERVE_NAME,
+            vec![json!({"mode":"ax","window_slot":0})],
+        ),
+        calls(COMPUTER_ACT_NAME, vec![batch]),
+        calls(
+            COMPUTER_ACT_NAME,
+            vec![json!({
+                "observation_id": "obs_2",
+                "window_slot": 0,
+                "steps": [{"op":"ax_set_value","target_ref":"e5","literal_text":"next-field","intent":"fill second"}],
+                "observe_after": "ax_diff"
+            })],
+        ),
+        AgentOutput {
+            content: "Both fields filled.".into(),
+            ..Default::default()
+        },
+    ];
+    let cont_outcome = run_computer_subagent(ComputerSubagentRequest {
+        goal: "fill two fields".into(),
+        owner: test_owner(),
+        lease,
+        driver: cont_driver.clone(),
+        models: Arc::default(),
+        active_model: ScriptedComputerModel::into_model(script),
+        cfg: enabled_cfg(),
+        home_dir: runtime.home_dir.clone(),
+        may_write_profiles: false,
+        stop_before_commit: true,
+        inputs: HashMap::new(),
+        cancel: CancellationToken::new(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(cont_outcome.status, ComputerTaskStatus::Verified);
+    assert_eq!(cont_driver.write_count(), 2);
+    assert_eq!(cont_driver.field_value("e5").as_deref(), Some("next-field"));
+}
+
+#[tokio::test]
+async fn foreground_type_ref_supports_readback_write_fence_and_ocr_promotion() {
+    // 1. Native AX / Win32 readback available -> directly `Verified`.
+    let (verified, driver) = scripted_task(
+        LeaseScope::InteractiveInput,
+        vec![act(json!([
+            {"op":"type_ref","target_ref":"e1","literal_text":"typed-with-readback","intent":"type"}
+        ]))],
+        Default::default(),
+        10,
+    )
+    .await;
+    assert_eq!(verified.status, ComputerTaskStatus::Verified);
+    assert_eq!(driver.write_count(), 1);
+    assert_eq!(
+        driver.field_value("e1").as_deref(),
+        Some("typed-with-readback")
+    );
+
+    // 2. Custom canvas / Windows non-Win32 surface without AX readback (`unverified_type_ref`):
+    //    - Does NOT end in `Unknown`!
+    //    - Write Fence blocks duplicate `type_ref` of the same text (`write_count == 1`).
+    //    - Allows follow-up `press_key("Tab")` and finishes honestly as `Partial` (or `NeedsUser`).
+    let runtime = make_runtime(enabled_cfg(), Arc::default());
+    let canvas_driver = Arc::new(
+        FakeComputerDriver::text_editor(ComputerTargetKind::HostWindow).with_faults(
+            FaultInjection {
+                unverified_type_ref: true,
+                populate_ocr_on_type_ref: false,
+                ..Default::default()
+            },
+        ),
+    );
+    let lease = runtime
+        .leases()
+        .activate_lease(
+            "grant-canvas".into(),
+            5,
+            "session".into(),
+            "submit".into(),
+            ComputerTargetKind::HostWindow,
+            vec![canvas_driver.window_selection()],
+            LeaseScope::InteractiveInput,
+            ModalityGrant::AxOnly,
+            false,
+        )
+        .unwrap();
+    let script = vec![
+        calls(
+            COMPUTER_OBSERVE_NAME,
+            vec![json!({"mode":"ax","window_slot":0})],
+        ),
+        calls(
+            COMPUTER_ACT_NAME,
+            vec![json!({
+                "observation_id": "obs_1",
+                "window_slot": 0,
+                "steps": [{"op":"type_ref","literal_text":"canvas-input","intent":"type on canvas"}],
+                "observe_after": "ax_diff"
+            })],
+        ),
+        // Blind retry of identical text MUST be blocked by the write fence without hitting driver!
+        calls(
+            COMPUTER_ACT_NAME,
+            vec![json!({
+                "observation_id": "obs_2",
+                "window_slot": 0,
+                "steps": [{"op":"type_ref","literal_text":"canvas-input","intent":"accidental retry"}],
+                "observe_after": "ax_diff"
+            })],
+        ),
+        // Non-write follow-up navigation (`Tab`) is still permitted!
+        calls(
+            COMPUTER_ACT_NAME,
+            vec![json!({
+                "observation_id": "obs_2",
+                "window_slot": 0,
+                "steps": [{"op":"press_key","key_or_chord":"Tab","intent":"next field"}],
+                "observe_after": "ax_diff"
+            })],
+        ),
+        AgentOutput {
+            content: "Typed into custom canvas and pressed Tab.".into(),
+            ..Default::default()
+        },
+    ];
+    let canvas_outcome = run_computer_subagent(ComputerSubagentRequest {
+        goal: "type on custom canvas".into(),
+        owner: test_owner(),
+        lease,
+        driver: canvas_driver.clone(),
+        models: Arc::default(),
+        active_model: ScriptedComputerModel::into_model(script),
+        cfg: enabled_cfg(),
+        home_dir: runtime.home_dir.clone(),
+        may_write_profiles: false,
+        stop_before_commit: true,
+        inputs: HashMap::new(),
+        cancel: CancellationToken::new(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(canvas_outcome.status, ComputerTaskStatus::Partial);
+    assert_eq!(
+        canvas_driver.write_count(),
+        1,
+        "write fence must block duplicate foreground typing"
+    );
+    runtime
+        .leases()
+        .release_lease("grant-canvas", StopReason::UserCompleted);
+
+    // 3. Custom canvas with Local OCR (`populate_ocr_on_type_ref: true`):
+    //    `computer_observe(mode="ocr")` confirms the typed text and promotes outcome to `Verified`!
+    let ocr_driver = Arc::new(
+        FakeComputerDriver::text_editor(ComputerTargetKind::HostWindow).with_faults(
+            FaultInjection {
+                unverified_type_ref: true,
+                populate_ocr_on_type_ref: true,
+                ..Default::default()
+            },
+        ),
+    );
+    let ocr_lease = runtime
+        .leases()
+        .activate_lease(
+            "grant-canvas-ocr".into(),
+            5,
+            "session2".into(),
+            "submit2".into(),
+            ComputerTargetKind::HostWindow,
+            vec![ocr_driver.window_selection()],
+            LeaseScope::InteractiveInput,
+            ModalityGrant::AxAndLocalOcr,
+            false,
+        )
+        .unwrap();
+    let ocr_script = vec![
+        calls(
+            COMPUTER_OBSERVE_NAME,
+            vec![json!({"mode":"ax","window_slot":0})],
+        ),
+        calls(
+            COMPUTER_ACT_NAME,
+            vec![json!({
+                "observation_id": "obs_1",
+                "window_slot": 0,
+                "steps": [{"op":"type_ref","literal_text":"Canvas OCR Verified 2026","intent":"type"}],
+                "observe_after": "ax_diff"
+            })],
+        ),
+        calls(
+            COMPUTER_OBSERVE_NAME,
+            vec![json!({"mode":"ocr","window_slot":0})],
+        ),
+        AgentOutput {
+            content: "Confirmed via local OCR.".into(),
+            ..Default::default()
+        },
+    ];
+    let ocr_outcome = run_computer_subagent(ComputerSubagentRequest {
+        goal: "type and verify via ocr".into(),
+        owner: test_owner(),
+        lease: ocr_lease,
+        driver: ocr_driver.clone(),
+        models: Arc::default(),
+        active_model: ScriptedComputerModel::into_model(ocr_script),
+        cfg: enabled_cfg(),
+        home_dir: runtime.home_dir.clone(),
+        may_write_profiles: false,
+        stop_before_commit: true,
+        inputs: HashMap::new(),
+        cancel: CancellationToken::new(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(ocr_outcome.status, ComputerTaskStatus::Verified);
+    assert_eq!(ocr_driver.write_count(), 1);
+    assert_eq!(ocr_outcome.completed_steps, vec!["type_ref"]);
+}
+
+#[tokio::test]
+async fn long_cjk_write_over_512_chars_reconciles_via_sha256_and_detects_tail_mismatch() {
+    let long_draft = format!(
+        "{}\n末尾关键校验段落：第2048字之后的完整内容必须逐字节对齐🎯",
+        "这是一段超过五百一十二个字符的长文稿草稿内容，用于验证断线重连对账。".repeat(30)
+    );
+    assert!(long_draft.chars().count() > 1000);
+
+    // 1. Disconnect right after writing >1,000 chars: even though `observe()` truncates
+    //    `node.value` to 512 chars, `value_sha256` reconciles exact full content (`Verified`)
+    //    and `format_compact()` adds 0 hash tokens to the model prompt!
+    let (reconciled, driver) = scripted_task(
+        LeaseScope::BackgroundEdit,
+        vec![act(json!([
+            {"op":"ax_set_value","target_ref":"e1","literal_text":long_draft,"intent":"write long draft"}
+        ]))],
+        FaultInjection {
+            drop_after_write_on_seq: Some(1),
+            ..Default::default()
+        },
+        10,
+    )
+    .await;
+    assert_eq!(reconciled.status, ComputerTaskStatus::Verified);
+    assert_eq!(driver.write_count(), 1);
+
+    // Verify observed `node.value` is indeed truncated to 512 chars and `format_compact()` omits the hash.
+    let runtime = make_runtime(enabled_cfg(), Arc::default());
+    let check_lease = runtime
+        .leases()
+        .activate_lease(
+            "grant-check-trunc".into(),
+            5,
+            "s-trunc".into(),
+            "r-trunc".into(),
+            ComputerTargetKind::HostWindow,
+            vec![driver.window_selection()],
+            LeaseScope::ObserveOnly,
+            ModalityGrant::AxOnly,
+            false,
+        )
+        .unwrap();
+    let observed = driver
+        .observe(
+            &check_lease,
+            ObserveCommand {
+                lease_id: "grant-check-trunc".into(),
+                window_slot: 0,
+                window_id: driver.window_selection().window_id,
+                mode: ObserveMode::Ax,
+                diff_from: None,
+                zoom_region: None,
+                max_image_edge: 1280,
+                wait_ms: 0,
+                som_overlay: false,
+            },
+        )
+        .await
+        .unwrap();
+    let e1 = observed.snapshot.find_node("e1").unwrap();
+    assert_eq!(
+        e1.value.as_ref().unwrap().chars().count(),
+        super::protocol::COMPUTER_MAX_VALUE_PREVIEW_CHARS
+    );
+    assert_eq!(e1.value_len, long_draft.chars().count());
+    let sha = e1.value_sha256.as_ref().unwrap();
+    assert!(!e1.format_compact().contains(sha));
+    runtime
+        .leases()
+        .release_lease("grant-check-trunc", StopReason::UserCompleted);
+
+    // 2. Negative control: if the field holds a different >1,000-char string with the
+    //    EXACT SAME 512-character prefix and EXACT SAME char length, `value_sha256`
+    //    detects the tail difference and refuses false reconciliation (`Unknown`)!
+    let mut different_tail: Vec<char> = long_draft.chars().collect();
+    let last_idx = different_tail.len() - 1;
+    different_tail[last_idx] = '❌';
+    let tampered_same_len_and_prefix: String = different_tail.into_iter().collect();
+    assert_eq!(
+        tampered_same_len_and_prefix.chars().count(),
+        long_draft.chars().count()
+    );
+    assert_eq!(
+        tampered_same_len_and_prefix
+            .chars()
+            .take(512)
+            .collect::<String>(),
+        long_draft.chars().take(512).collect::<String>()
+    );
+
+    let mismatch_driver = Arc::new(
+        FakeComputerDriver::text_editor(ComputerTargetKind::HostWindow).with_faults(
+            FaultInjection {
+                drop_before_write_on_seq: Some(1),
+                ..Default::default()
+            },
+        ),
+    );
+    // Pre-populate e1 with the tampered tail and make apply drop before mutating (transport error).
+    mismatch_driver.set_field_value("e1", &tampered_same_len_and_prefix);
+    let lease_neg = runtime
+        .leases()
+        .activate_lease(
+            "grant-neg".into(),
+            5,
+            "s-neg".into(),
+            "r-neg".into(),
+            ComputerTargetKind::HostWindow,
+            vec![mismatch_driver.window_selection()],
+            LeaseScope::BackgroundEdit,
+            ModalityGrant::AxOnly,
+            false,
+        )
+        .unwrap();
+    let neg_script = vec![
+        calls(
+            COMPUTER_OBSERVE_NAME,
+            vec![json!({"mode":"ax","window_slot":0})],
+        ),
+        calls(
+            COMPUTER_ACT_NAME,
+            vec![json!({
+                "observation_id": "obs_1",
+                "window_slot": 0,
+                "steps": [{"op":"ax_set_value","target_ref":"e1","literal_text":long_draft,"intent":"write"}],
+                "observe_after": "ax_diff"
+            })],
+        ),
+        AgentOutput {
+            content: "done".into(),
+            ..Default::default()
+        },
+    ];
+    let neg_outcome = run_computer_subagent(ComputerSubagentRequest {
+        goal: "reconcile check".into(),
+        owner: test_owner(),
+        lease: lease_neg,
+        driver: mismatch_driver,
+        models: Arc::default(),
+        active_model: ScriptedComputerModel::into_model(neg_script),
+        cfg: enabled_cfg(),
+        home_dir: runtime.home_dir.clone(),
+        may_write_profiles: false,
+        stop_before_commit: true,
+        inputs: HashMap::new(),
+        cancel: CancellationToken::new(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        neg_outcome.status,
+        ComputerTaskStatus::Unknown,
+        "must not reconcile when tail beyond 512 chars differs"
+    );
 }

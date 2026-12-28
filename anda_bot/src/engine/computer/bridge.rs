@@ -430,6 +430,7 @@ impl ComputerDriver for ComputerBridge {
                 seq: cmd.seq,
                 state: super::protocol::ReceiptState::Unknown,
                 executed_steps: 0,
+                writes_verified: false,
                 aborted_at: Some(0),
                 reject_code: None,
                 message: format!("Transport interrupted during apply: {err}"),
@@ -688,6 +689,7 @@ impl ComputerDriver for SandboxDriver {
                 seq: cmd.seq,
                 state: super::protocol::ReceiptState::Unknown,
                 executed_steps: 0,
+                writes_verified: false,
                 aborted_at: Some(0),
                 reject_code: None,
                 message: format!("Sandbox guest interrupted during apply: {err}"),
@@ -725,8 +727,9 @@ pub mod fake {
     use super::*;
     use crate::engine::app_protocol::ComputerWindowSelection;
     use crate::engine::computer::protocol::{
-        ActionOp, FrameTransform, OcrVirtualNode, ReceiptState, RejectCode, UiDiff, UiNode,
-        UiSnapshot, VerificationEvidence,
+        ActionOp, COMPUTER_MAX_VALUE_PREVIEW_CHARS, FrameTransform, ObserveAfterMode,
+        OcrVirtualNode, ReceiptState, RejectCode, UiDiff, UiNode, UiSnapshot, VerificationEvidence,
+        sha256_hex,
     };
     use anda_engine::unix_ms;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -735,12 +738,22 @@ pub mod fake {
     pub struct FaultInjection {
         /// Drop transport *after* mutating the target control so the receipt becomes `Unknown`.
         pub drop_after_write_on_seq: Option<u64>,
+        /// Drop transport *before* mutating the target control so the receipt becomes `Unknown`.
+        pub drop_before_write_on_seq: Option<u64>,
         /// Reject with `OccludedByWindow` on the specified seq.
         pub occlude_on_seq: Option<u64>,
         /// Reject with `HumanInterrupt` on the specified seq.
         pub human_interrupt_on_seq: Option<u64>,
         /// Bump layout_epoch during confirmation to simulate stale confirmation.
         pub mutate_during_confirm: bool,
+        /// Simulate a custom canvas / Win32-less surface where `type_ref` injects keystrokes
+        /// without synchronous AX readback (`ReceiptState::Dispatched`, `writes_verified: false`).
+        pub unverified_type_ref: bool,
+        /// When `unverified_type_ref` is active, also populate `ocr_nodes` with typed text so
+        /// subsequent `computer_observe(mode="ocr" | "hybrid")` can verify via OCR.
+        pub populate_ocr_on_type_ref: bool,
+        /// Simulate a trailing `press_key` returning `Dispatched` without shifting AX focus.
+        pub no_focus_change_on_key: bool,
     }
 
     struct FakeState {
@@ -787,6 +800,7 @@ pub mod fake {
                                 name: "Document Body".into(),
                                 value: Some(String::new()),
                                 value_len: 0,
+                                value_sha256: Some(sha256_hex(b"")),
                                 is_password: false,
                                 states: vec!["editable".into(), "focused".into()],
                                 bbox: [40, 120, 960, 920],
@@ -799,6 +813,7 @@ pub mod fake {
                                 name: "Save".into(),
                                 value: None,
                                 value_len: 0,
+                                value_sha256: None,
                                 is_password: false,
                                 states: vec!["enabled".into()],
                                 bbox: [860, 20, 960, 70],
@@ -811,6 +826,7 @@ pub mod fake {
                                 name: "Format".into(),
                                 value: None,
                                 value_len: 0,
+                                value_sha256: None,
                                 is_password: false,
                                 states: vec!["enabled".into()],
                                 bbox: [100, 20, 180, 70],
@@ -823,6 +839,7 @@ pub mod fake {
                                 name: "Wrap to Page".into(),
                                 value: Some("false".into()),
                                 value_len: 5,
+                                value_sha256: Some(sha256_hex(b"false")),
                                 is_password: false,
                                 states: vec!["enabled".into()],
                                 bbox: [200, 20, 320, 70],
@@ -835,6 +852,7 @@ pub mod fake {
                                 name: "Find".into(),
                                 value: Some(String::new()),
                                 value_len: 0,
+                                value_sha256: Some(sha256_hex(b"")),
                                 is_password: false,
                                 states: vec!["editable".into()],
                                 bbox: [400, 20, 620, 70],
@@ -876,6 +894,7 @@ pub mod fake {
             if let Some(node) = st.snapshot.nodes.iter_mut().find(|n| n.r == node_ref) {
                 node.value = Some(value.to_string());
                 node.value_len = value.chars().count();
+                node.value_sha256 = Some(sha256_hex(value.as_bytes()));
                 st.layout_epoch += 1;
             }
         }
@@ -1046,6 +1065,7 @@ pub mod fake {
                         seq: cmd.seq,
                         state: ReceiptState::Rejected,
                         executed_steps: 0,
+                        writes_verified: false,
                         aborted_at: Some(0),
                         reject_code: Some(RejectCode::SequenceMismatch),
                         message: "Duplicate seq with mismatched args_digest rejected".into(),
@@ -1071,6 +1091,7 @@ pub mod fake {
                     seq: cmd.seq,
                     state: ReceiptState::Rejected,
                     executed_steps: 0,
+                    writes_verified: false,
                     aborted_at: Some(0),
                     reject_code: Some(RejectCode::SequenceMismatch),
                     message: format!("Expected monotonic seq {expected_seq}, got {}", cmd.seq),
@@ -1088,6 +1109,7 @@ pub mod fake {
                     seq: cmd.seq,
                     state: ReceiptState::Rejected,
                     executed_steps: 0,
+                    writes_verified: false,
                     aborted_at: Some(0),
                     reject_code: Some(RejectCode::OccludedByWindow),
                     message: "Target coordinate is occluded by an overlapping window".into(),
@@ -1105,6 +1127,7 @@ pub mod fake {
                     seq: cmd.seq,
                     state: ReceiptState::Rejected,
                     executed_steps: 0,
+                    writes_verified: false,
                     aborted_at: Some(0),
                     reject_code: Some(RejectCode::HumanInterrupt),
                     message: "Human physical input detected; halted immediately".into(),
@@ -1122,6 +1145,7 @@ pub mod fake {
                     seq: cmd.seq,
                     state: ReceiptState::Rejected,
                     executed_steps: 0,
+                    writes_verified: false,
                     aborted_at: Some(0),
                     reject_code: Some(RejectCode::StaleTarget),
                     message: "layout_epoch changed before execution".into(),
@@ -1135,25 +1159,53 @@ pub mod fake {
             st.last_seq
                 .insert((cmd.lease_id.clone(), cmd.epoch), cmd.seq);
 
+            if st.faults.drop_before_write_on_seq == Some(cmd.seq) {
+                let unknown = StepReceipt {
+                    lease_id: cmd.lease_id,
+                    epoch: cmd.epoch,
+                    seq: cmd.seq,
+                    state: ReceiptState::Unknown,
+                    executed_steps: 0,
+                    writes_verified: false,
+                    aborted_at: Some(0),
+                    reject_code: None,
+                    message: "Simulated transport disconnect before OS write".into(),
+                    evidence: VerificationEvidence::Unverified {
+                        reason: "disconnect_before_write".into(),
+                    },
+                    latest_observation: None,
+                };
+                st.receipts.insert(key, (cmd.args_digest, unknown.clone()));
+                return Ok(unknown);
+            }
+
+            let mut saw_write = false;
+            let mut all_writes_verified = true;
+            let mut saw_dispatched_key = false;
+            let mut write_evidence: Option<VerificationEvidence> = None;
             let mut evidence = VerificationEvidence::StateChanged {
                 detail: "applied".into(),
             };
             for step in &cmd.steps {
                 match step.op {
-                    ActionOp::AxSetValue | ActionOp::TypeRef => {
+                    ActionOp::AxSetValue => {
+                        saw_write = true;
                         let target = step.target_ref.as_deref().unwrap_or("e1");
                         let text = step.value.clone().unwrap_or_default();
                         if let Some(node) = st.snapshot.nodes.iter_mut().find(|n| n.r == target) {
                             let actual_len = text.chars().count();
+                            node.value_sha256 = Some(sha256_hex(text.as_bytes()));
                             node.value = Some(text);
                             node.value_len = actual_len;
                             st.write_count += 1;
                             st.layout_epoch += 1;
-                            evidence = VerificationEvidence::ValueReadback {
+                            let ev = VerificationEvidence::ValueReadback {
                                 matched: true,
                                 actual_len,
                                 expected_len: actual_len,
                             };
+                            write_evidence = Some(ev.clone());
+                            evidence = ev;
                         } else {
                             return Ok(StepReceipt {
                                 lease_id: cmd.lease_id,
@@ -1161,6 +1213,7 @@ pub mod fake {
                                 seq: cmd.seq,
                                 state: ReceiptState::Rejected,
                                 executed_steps: 0,
+                                writes_verified: false,
                                 aborted_at: Some(0),
                                 reject_code: Some(RejectCode::StaleTarget),
                                 message: format!("Control {target} not found"),
@@ -1169,6 +1222,76 @@ pub mod fake {
                                 },
                                 latest_observation: None,
                             });
+                        }
+                    }
+                    ActionOp::TypeRef => {
+                        saw_write = true;
+                        let text = step.value.clone().unwrap_or_default();
+                        st.write_count += 1;
+                        st.layout_epoch += 1;
+                        if st.faults.unverified_type_ref {
+                            all_writes_verified = false;
+                            if st.faults.populate_ocr_on_type_ref {
+                                let wc = st.write_count;
+                                for (idx, line) in text
+                                    .lines()
+                                    .map(str::trim)
+                                    .filter(|l| !l.is_empty())
+                                    .enumerate()
+                                {
+                                    st.ocr_nodes.push(OcrVirtualNode {
+                                        r: format!("ocr_typed_{wc}_{idx}"),
+                                        text: line.chars().take(120).collect(),
+                                        bbox: [50, 140, 800, 190],
+                                        confidence_permille: 985,
+                                    });
+                                }
+                            }
+                        } else {
+                            let target = step
+                                .target_ref
+                                .clone()
+                                .or_else(|| st.snapshot.focused_ref.clone())
+                                .unwrap_or_else(|| "e1".into());
+                            if let Some(node) = st.snapshot.nodes.iter_mut().find(|n| n.r == target)
+                            {
+                                let actual_len = text.chars().count();
+                                node.value_sha256 = Some(sha256_hex(text.as_bytes()));
+                                node.value = Some(text);
+                                node.value_len = actual_len;
+                                let ev = VerificationEvidence::ValueReadback {
+                                    matched: true,
+                                    actual_len,
+                                    expected_len: actual_len,
+                                };
+                                write_evidence = Some(ev.clone());
+                                evidence = ev;
+                            } else {
+                                all_writes_verified = false;
+                            }
+                        }
+                    }
+                    ActionOp::PressKey | ActionOp::Hotkey => {
+                        saw_dispatched_key = true;
+                        st.layout_epoch += 1;
+                        if step
+                            .key_or_chord
+                            .as_deref()
+                            .is_some_and(|k| k.eq_ignore_ascii_case("Tab"))
+                            && !st.faults.no_focus_change_on_key
+                        {
+                            let next_focus = if st.snapshot.focused_ref.as_deref() == Some("e1") {
+                                "e5"
+                            } else {
+                                "e1"
+                            };
+                            st.snapshot.focused_ref = Some(next_focus.into());
+                            for n in &mut st.snapshot.nodes {
+                                n.states.retain(|s| s != "focused");
+                                if n.r == next_focus {
+                                    n.states.push("focused".into());
+                                }
+                            }
                         }
                     }
                     ActionOp::AxPress
@@ -1182,6 +1305,7 @@ pub mod fake {
                         };
                     }
                     _ => {
+                        saw_dispatched_key = true;
                         st.layout_epoch += 1;
                     }
                 }
@@ -1194,6 +1318,7 @@ pub mod fake {
                     seq: cmd.seq,
                     state: ReceiptState::Unknown,
                     executed_steps: 0,
+                    writes_verified: false,
                     aborted_at: Some(0),
                     reject_code: None,
                     message: "Simulated transport disconnect after OS write".into(),
@@ -1206,33 +1331,67 @@ pub mod fake {
                 return Ok(unknown);
             }
 
-            st.obs_counter += 1;
-            let latest = ObservationPayload {
-                observation_id: format!("obs_{}", st.obs_counter),
-                frame_id: None,
-                layout_epoch: st.layout_epoch,
-                window_slot: cmd.window_slot,
-                captured_at_ms: unix_ms(),
-                snapshot: st.snapshot.clone(),
-                diff: None,
-                ocr_nodes: Vec::new(),
-                transform: Some(st.transform.clone()),
-                image_mime: None,
-                image_base64: None,
-                visual_delta_permille: 20,
-                effect_detected: true,
+            let writes_verified = saw_write && all_writes_verified;
+            let (receipt_state, final_evidence) =
+                if saw_dispatched_key || (saw_write && !all_writes_verified) {
+                    (
+                        ReceiptState::Dispatched,
+                        if writes_verified {
+                            write_evidence.unwrap_or(evidence)
+                        } else {
+                            VerificationEvidence::Unverified {
+                                reason: "Input dispatched without UI readback".into(),
+                            }
+                        },
+                    )
+                } else {
+                    (ReceiptState::Verified, write_evidence.unwrap_or(evidence))
+                };
+
+            let latest = if cmd.observe_after != ObserveAfterMode::None {
+                st.obs_counter += 1;
+                let mut snap = st.snapshot.clone();
+                snap.sanitize_in_place();
+                let ocr_nodes = if cmd.observe_after == ObserveAfterMode::Hybrid {
+                    st.ocr_nodes.clone()
+                } else {
+                    Vec::new()
+                };
+                let _ = COMPUTER_MAX_VALUE_PREVIEW_CHARS;
+                Some(ObservationPayload {
+                    observation_id: format!("obs_{}", st.obs_counter),
+                    frame_id: None,
+                    layout_epoch: st.layout_epoch,
+                    window_slot: cmd.window_slot,
+                    captured_at_ms: unix_ms(),
+                    snapshot: snap,
+                    diff: None,
+                    ocr_nodes,
+                    transform: Some(st.transform.clone()),
+                    image_mime: None,
+                    image_base64: None,
+                    visual_delta_permille: 20,
+                    effect_detected: !st.faults.no_focus_change_on_key || saw_write,
+                })
+            } else {
+                None
             };
             let receipt = StepReceipt {
                 lease_id: cmd.lease_id,
                 epoch: cmd.epoch,
                 seq: cmd.seq,
-                state: ReceiptState::Verified,
+                state: receipt_state,
                 executed_steps: cmd.steps.len(),
+                writes_verified,
                 aborted_at: None,
                 reject_code: None,
-                message: "Verified".into(),
-                evidence,
-                latest_observation: Some(latest),
+                message: if receipt_state == ReceiptState::Verified {
+                    "Verified".into()
+                } else {
+                    "Input dispatched; observe again".into()
+                },
+                evidence: final_evidence,
+                latest_observation: latest,
             };
             st.receipts.insert(key, (cmd.args_digest, receipt.clone()));
             Ok(receipt)

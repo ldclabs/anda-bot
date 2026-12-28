@@ -9,6 +9,7 @@ pub const COMPUTER_MAX_IMAGE_BYTES: usize = 1024 * 1024;
 pub const COMPUTER_MAX_MICRO_STEPS: usize = 3;
 pub const COMPUTER_MAX_AX_NODES: usize = 250;
 pub const COMPUTER_MAX_NAME_CHARS: usize = 120;
+pub const COMPUTER_MAX_VALUE_PREVIEW_CHARS: usize = 512;
 pub const COMPUTER_REDACT_PLACEHOLDER: &str = "[REDACTED]";
 
 /// Capabilities announced by Desktop Main (`computer/register`) or a sandbox guest.
@@ -168,6 +169,10 @@ pub struct UiNode {
     pub value: Option<String>,
     #[serde(default)]
     pub value_len: usize,
+    /// Full UTF-8 SHA-256 hex digest of `value` prior to 512-char preview truncation.
+    /// Omitted from compact model prompts (`0` token cost) and cleared on password controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_sha256: Option<String>,
     #[serde(default)]
     pub is_password: bool,
     #[serde(default)]
@@ -186,11 +191,41 @@ impl UiNode {
             self.is_password = true;
             self.value = Some(COMPUTER_REDACT_PLACEHOLDER.to_string());
             self.value_len = 0;
+            self.value_sha256 = None;
+        } else if let Some(val) = &mut self.value {
+            let char_len = val.chars().count();
+            if char_len > COMPUTER_MAX_VALUE_PREVIEW_CHARS {
+                if self.value_sha256.is_none() && self.value_len == char_len {
+                    self.value_sha256 = Some(sha256_hex(val.as_bytes()));
+                }
+                *val = val.chars().take(COMPUTER_MAX_VALUE_PREVIEW_CHARS).collect();
+            }
         }
         if self.name.chars().count() > COMPUTER_MAX_NAME_CHARS {
             let truncated: String = self.name.chars().take(COMPUTER_MAX_NAME_CHARS).collect();
             self.name = format!("{truncated}...");
         }
+    }
+
+    /// Checks whether this non-password node's full value matches `expected`,
+    /// supporting values longer than `COMPUTER_MAX_VALUE_PREVIEW_CHARS` via `value_sha256`.
+    pub fn value_matches(&self, expected: &str) -> bool {
+        let expected_chars = expected.chars().count();
+        if self.is_password || self.value_len != expected_chars {
+            return false;
+        }
+        if let Some(digest) = &self.value_sha256 {
+            if !digest.eq_ignore_ascii_case(&sha256_hex(expected.as_bytes())) {
+                return false;
+            }
+            if expected_chars <= COMPUTER_MAX_VALUE_PREVIEW_CHARS
+                && let Some(val) = &self.value
+            {
+                return val == expected;
+            }
+            return true;
+        }
+        self.value.as_deref() == Some(expected)
     }
 
     /// Compact single-line representation saving ~55% tokens over verbose JSON.
@@ -616,6 +651,11 @@ pub struct StepReceipt {
     pub seq: u64,
     pub state: ReceiptState,
     pub executed_steps: usize,
+    /// True when every write step (`ax_set_value` / `type_ref`) in the batch
+    /// passed synchronous readback verification before returning, even if a
+    /// trailing navigation/key step leaves overall `state` as `Dispatched`.
+    #[serde(default)]
+    pub writes_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aborted_at: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -684,14 +724,19 @@ pub struct DriverHealth {
     pub warnings: Vec<String>,
 }
 
-/// Normalized SHA-256 hex digest of an action batch for WAL deduplication.
-pub fn digest_steps(steps: &[ActionStep]) -> String {
+/// Lowercase SHA-256 hex digest of arbitrary bytes.
+pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    let bytes = serde_json::to_vec(steps).unwrap_or_default();
-    let hash = Sha256::digest(&bytes);
+    let hash = Sha256::digest(bytes);
     let mut hex = String::with_capacity(64);
     for b in hash {
         let _ = write!(hex, "{b:02x}");
     }
     hex
+}
+
+/// Normalized SHA-256 hex digest of an action batch for WAL deduplication.
+pub fn digest_steps(steps: &[ActionStep]) -> String {
+    let bytes = serde_json::to_vec(steps).unwrap_or_default();
+    sha256_hex(&bytes)
 }

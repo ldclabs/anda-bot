@@ -200,6 +200,7 @@ fn reject(lease_id: &str, epoch: u64, seq: u64, code: &str, msg: &str) -> Value 
         "seq": seq,
         "state": "rejected",
         "executedSteps": 0,
+        "writesVerified": false,
         "abortedAt": 0,
         "rejectCode": code,
         "message": msg,
@@ -224,13 +225,15 @@ mod platform {
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
         KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
         MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-        MOUSEINPUT, SendInput,
+        MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
+        VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+        ES_PASSWORD, EnumWindows, GA_ROOT, GUITHREADINFO, GWL_STYLE, GetAncestor, GetClassNameW,
+        GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongW, GetWindowRect,
         GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        WindowFromPoint,
+        SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT, WM_GETTEXTLENGTH, WindowFromPoint,
     };
     use windows_sys::core::BOOL;
 
@@ -444,8 +447,34 @@ mod platform {
             );
         }
         let steps = params["steps"].as_array().cloned().unwrap_or_default();
-        let mut executed = 0usize;
+
+        // Pre-validate foreground focus and password controls before step 0 so
+        // mixed batches fail cleanly with `executedSteps == 0` instead of `unknown`.
+        let mut click_preceded = false;
         for step in &steps {
+            let op = step["op"].as_str().unwrap_or("");
+            if matches!(op, "click" | "double_click") {
+                click_preceded = true;
+            } else if matches!(op, "type_ref" | "press_key" | "hotkey") && !click_preceded {
+                if let Err(code) = inspect_focused_win32_edit(hwnd) {
+                    return reject(
+                        lease_id,
+                        epoch,
+                        seq,
+                        code,
+                        "Keyboard focus invalid or secure field",
+                    );
+                }
+            }
+        }
+
+        let mut executed = 0usize;
+        let mut saw_write = false;
+        let mut all_writes_verified = true;
+        let mut saw_non_write = false;
+        let mut write_evidence: Option<Value> = None;
+
+        for (idx, step) in steps.iter().enumerate() {
             let failed = |code, msg, uncertain| {
                 let mut receipt = reject(lease_id, epoch, seq, code, msg);
                 if uncertain || executed > 0 {
@@ -464,6 +493,7 @@ mod platform {
             let op = step["op"].as_str().unwrap_or("");
             match op {
                 "click" | "right_click" | "double_click" if allow_foreground => {
+                    saw_non_write = true;
                     let nx = step["x"].as_i64().unwrap_or(-1);
                     let ny = step["y"].as_i64().unwrap_or(-1);
                     if !(0..=1000).contains(&nx) || !(0..=1000).contains(&ny) {
@@ -481,12 +511,24 @@ mod platform {
                             return failed("privilege_boundary", "Mouse input incomplete", true);
                         }
                     }
+                    if matches!(op, "click" | "double_click") && idx + 1 < steps.len() {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
                     executed += 1;
                 }
                 "type_ref" if allow_foreground => {
+                    saw_write = true;
                     let Some(text) = step["value"].as_str() else {
                         return failed("policy_denied", "Missing input text", false);
                     };
+                    let is_secret = step["valueIsSecret"].as_bool().unwrap_or(false);
+                    let edit_hwnd = match inspect_focused_win32_edit(hwnd) {
+                        Ok(edit) => edit,
+                        Err(code) => {
+                            return failed(code, "Keyboard focus lost or password control", false);
+                        }
+                    };
+                    let pre_text = edit_hwnd.and_then(read_win32_edit_text);
                     for (i, unit) in text.encode_utf16().enumerate() {
                         if unsafe { GetForegroundWindow() } != hwnd
                             || interrupted.load(Ordering::SeqCst)
@@ -497,21 +539,252 @@ mod platform {
                             return failed("privilege_boundary", "Keyboard input incomplete", true);
                         }
                     }
+                    if !is_secret && let Some(edit) = edit_hwnd {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        if let Some(post_text) = read_win32_edit_text(edit) {
+                            let matched = match pre_text.as_deref() {
+                                None | Some("") => post_text == text,
+                                Some(pre) => {
+                                    post_text == text || post_text == format!("{pre}{text}")
+                                }
+                            };
+                            if matched {
+                                let len = post_text.chars().count();
+                                write_evidence = Some(json!({
+                                    "kind": "value_readback",
+                                    "matched": true,
+                                    "actual_len": len,
+                                    "expected_len": len
+                                }));
+                            } else {
+                                all_writes_verified = false;
+                            }
+                        } else {
+                            all_writes_verified = false;
+                        }
+                    } else {
+                        all_writes_verified = false;
+                    }
+                    executed += 1;
+                }
+                "press_key" | "hotkey" if allow_foreground => {
+                    saw_non_write = true;
+                    let Some(chord) = step["keyOrChord"].as_str() else {
+                        return failed("policy_denied", "Missing keyOrChord", false);
+                    };
+                    if let Err(code) = inspect_focused_win32_edit(hwnd) {
+                        return failed(code, "Keyboard focus changed or password control", false);
+                    }
+                    match send_key_chord(chord) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return failed(
+                                "privilege_boundary",
+                                "Key chord injection incomplete",
+                                true,
+                            );
+                        }
+                        Err(msg) => return failed("policy_denied", msg, false),
+                    }
                     executed += 1;
                 }
                 _ => return failed("policy_denied", "Unsupported or unauthorized op", false),
             }
         }
         state.layout_epoch += 1;
+        let writes_verified = saw_write && all_writes_verified;
+        let verified = writes_verified && !saw_non_write;
+        let evidence = if writes_verified && let Some(ev) = write_evidence {
+            ev
+        } else {
+            json!({ "kind": "unverified", "reason": "No UI readback" })
+        };
         json!({
             "leaseId": lease_id,
             "epoch": epoch,
             "seq": seq,
-            "state": "dispatched",
+            "state": if verified { "verified" } else { "dispatched" },
             "executedSteps": executed,
-            "message": "Input dispatched without UI readback",
-            "evidence": { "kind": "unverified", "reason": "No UI readback" }
+            "writesVerified": writes_verified,
+            "message": if verified {
+                "Value readback matched"
+            } else if writes_verified {
+                "Write verified; trailing input dispatched"
+            } else {
+                "Input dispatched without UI readback"
+            },
+            "evidence": evidence
         })
+    }
+
+    /// Checks that `root_hwnd` owns foreground focus, blocks Win32 `ES_PASSWORD` controls,
+    /// and returns `Some(edit_hwnd)` only when focus is on a genuine Win32 Edit/RichEdit child
+    /// control (never top-level windows whose `WM_GETTEXT` returns the window caption).
+    fn inspect_focused_win32_edit(root_hwnd: HWND) -> Result<Option<HWND>, &'static str> {
+        unsafe {
+            if GetForegroundWindow() != root_hwnd {
+                return Err("focus_lost");
+            }
+            let mut pid = 0u32;
+            let tid = GetWindowThreadProcessId(root_hwnd, &mut pid);
+            if tid == 0 {
+                return Ok(None);
+            }
+            let mut gti = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if GetGUIThreadInfo(tid, &mut gti) == 0 || gti.hwndFocus.is_null() {
+                return Ok(None);
+            }
+            let focus = gti.hwndFocus;
+            if focus != root_hwnd && GetAncestor(focus, GA_ROOT) != root_hwnd {
+                return Err("focus_lost");
+            }
+            if focus == root_hwnd {
+                return Ok(None);
+            }
+            let mut class_buf = [0u16; 128];
+            let class_len = GetClassNameW(focus, class_buf.as_mut_ptr(), class_buf.len() as i32);
+            if class_len <= 0 {
+                return Ok(None);
+            }
+            let class_name =
+                String::from_utf16_lossy(&class_buf[..class_len as usize]).to_ascii_lowercase();
+            if class_name == "edit" || class_name.contains("richedit") {
+                let style = GetWindowLongW(focus, GWL_STYLE);
+                if (style & ES_PASSWORD) != 0 {
+                    return Err("forbidden_target");
+                }
+                return Ok(Some(focus));
+            }
+            Ok(None)
+        }
+    }
+
+    fn read_win32_edit_text(edit_hwnd: HWND) -> Option<String> {
+        unsafe {
+            let mut char_len: usize = 0;
+            if SendMessageTimeoutW(
+                edit_hwnd,
+                WM_GETTEXTLENGTH,
+                0,
+                0,
+                SMTO_ABORTIFHUNG,
+                150,
+                &mut char_len,
+            ) == 0
+                || char_len > 1_048_576
+            {
+                return None;
+            }
+            let mut buf = vec![0u16; char_len + 1];
+            let mut copied: usize = 0;
+            if SendMessageTimeoutW(
+                edit_hwnd,
+                WM_GETTEXT,
+                buf.len(),
+                buf.as_mut_ptr() as LPARAM,
+                SMTO_ABORTIFHUNG,
+                250,
+                &mut copied,
+            ) == 0
+            {
+                return None;
+            }
+            Some(String::from_utf16_lossy(&buf[..copied.min(char_len)]))
+        }
+    }
+
+    fn send_key_chord(chord: &str) -> Result<bool, &'static str> {
+        let mut mods: Vec<VIRTUAL_KEY> = Vec::new();
+        let mut main_vk: Option<VIRTUAL_KEY> = None;
+        for raw_part in chord.split('+') {
+            let part = raw_part.trim().to_ascii_lowercase();
+            match part.as_str() {
+                "ctrl" | "control" | "cmd" | "command" | "commandorcontrol" => {
+                    if !mods.contains(&VK_CONTROL) {
+                        mods.push(VK_CONTROL);
+                    }
+                }
+                "alt" | "option" => {
+                    if !mods.contains(&VK_MENU) {
+                        mods.push(VK_MENU);
+                    }
+                }
+                "shift" => {
+                    if !mods.contains(&VK_SHIFT) {
+                        mods.push(VK_SHIFT);
+                    }
+                }
+                "meta" | "super" | "win" => {
+                    if !mods.contains(&VK_LWIN) {
+                        mods.push(VK_LWIN);
+                    }
+                }
+                other => {
+                    if main_vk.is_some() {
+                        return Err("Multiple non-modifier keys in chord");
+                    }
+                    let vk: VIRTUAL_KEY = match other {
+                        "tab" => VK_TAB,
+                        "return" | "enter" => VK_RETURN,
+                        "escape" | "esc" => VK_ESCAPE,
+                        "backspace" => VK_BACK,
+                        "delete" => VK_DELETE,
+                        "space" => VK_SPACE,
+                        "left" => VK_LEFT,
+                        "right" => VK_RIGHT,
+                        "up" => VK_UP,
+                        "down" => VK_DOWN,
+                        s if s.len() == 1 => {
+                            let b = s.as_bytes()[0];
+                            if b.is_ascii_lowercase() {
+                                u16::from(b.to_ascii_uppercase())
+                            } else if b.is_ascii_digit() {
+                                u16::from(b)
+                            } else {
+                                return Err("Unsupported key in chord");
+                            }
+                        }
+                        _ => return Err("Unsupported key in chord"),
+                    };
+                    main_vk = Some(vk);
+                }
+            }
+        }
+        let Some(vk) = main_vk else {
+            return Err("Missing primary key in chord");
+        };
+        let mut inputs: Vec<INPUT> = Vec::with_capacity(mods.len() * 2 + 2);
+        let mk_key = |code: VIRTUAL_KEY, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: code,
+                    wScan: 0,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: ANDA_EVENT_MAGIC,
+                },
+            },
+        };
+        for &m in &mods {
+            inputs.push(mk_key(m, false));
+        }
+        inputs.push(mk_key(vk, false));
+        inputs.push(mk_key(vk, true));
+        for &m in mods.iter().rev() {
+            inputs.push(mk_key(m, true));
+        }
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+        Ok(sent == inputs.len() as u32)
     }
 
     fn send_mouse_click(px: i32, py: i32, right: bool) -> bool {

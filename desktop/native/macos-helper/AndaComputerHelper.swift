@@ -13,6 +13,7 @@
 import Cocoa
 import ApplicationServices
 import CoreGraphics
+import CryptoKit
 import ImageIO
 import ScreenCaptureKit
 import Security
@@ -551,9 +552,28 @@ final class HelperEngine: @unchecked Sendable {
             ActiveInputState.shared.releaseAll()
         }
 
+        // Pre-validate keyboard focus before executing step 0 so mixed batches like
+        // `[ax_set_value, press_key("Tab")]` reject cleanly with `executedSteps == 0`
+        // instead of mutating step 0 and failing mid-batch with `unknown`.
+        var clickPreceded = false
+        for step in steps {
+            let op = (step["op"] as? String) ?? ""
+            if ["click", "double_click"].contains(op) {
+                clickPreceded = true
+            } else if ["type_ref", "press_key", "hotkey"].contains(op) && !clickPreceded {
+                let checkRef = op == "type_ref" ? (step["targetRef"] as? String) : nil
+                if !keyboardTargetIsCurrent(cached, checkRef) {
+                    return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "focus_lost", message: "Leased window does not have keyboard focus", executed: 0, abortedAt: 0))
+                }
+            }
+        }
+
         var executed = 0
-        var evidence: [String: Any] = ["kind": "unverified", "reason": "Input dispatched without readback"]
-        var verified = true
+        var sawWriteStep = false
+        var allWritesVerified = true
+        var sawNonWriteStep = false
+        var sawClickInBatch = false
+        var writeEvidence: [String: Any]?
 
         for (idx, step) in steps.enumerated() {
             if ActiveInputState.shared.isInterrupted() {
@@ -567,12 +587,15 @@ final class HelperEngine: @unchecked Sendable {
             guard let now = findWindowInfo(windowId: cached.windowId), now.pid == cached.pid, now.bounds == live.bounds else {
                 return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "stale_target", message: "Window moved or closed", executed: executed, abortedAt: idx))
             }
-            if op != "ax_set_value" { verified = false }
-            if ["type_ref", "press_key", "hotkey"].contains(op) && !keyboardTargetIsCurrent(cached, targetRef) {
-                return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "focus_lost", message: "Leased window does not have keyboard focus", executed: executed, abortedAt: idx))
+            if ["type_ref", "press_key", "hotkey"].contains(op) {
+                let checkRef = (op == "type_ref" && !sawClickInBatch) ? targetRef : nil
+                if !keyboardTargetIsCurrent(cached, checkRef) {
+                    return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "focus_lost", message: "Leased window does not have keyboard focus", executed: executed, abortedAt: idx))
+                }
             }
             switch op {
             case "ax_set_value":
+                sawWriteStep = true
                 guard let ref = targetRef, let elem = cached.axElements[ref], let text = value,
                       !isSecureField(elem), !valueIsSecret, belongsToWindow(elem, root) else {
                     return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "stale_target", message: "AX control not found for ax_set_value", executed: executed, abortedAt: idx))
@@ -586,7 +609,7 @@ final class HelperEngine: @unchecked Sendable {
                       let actual = readbackRef as? String, actual.utf8.elementsEqual(text.utf8) else {
                     return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "stale_target", message: "AX readback failed or differed", executed: executed + 1, abortedAt: idx))
                 }
-                evidence = [
+                writeEvidence = [
                     "kind": "value_readback",
                     "matched": true,
                     "actual_len": actual.unicodeScalars.count,
@@ -595,6 +618,7 @@ final class HelperEngine: @unchecked Sendable {
                 executed += 1
 
             case "ax_press":
+                sawNonWriteStep = true
                 guard let ref = targetRef, let elem = cached.axElements[ref], belongsToWindow(elem, root), !isSecureField(elem) else {
                     return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "stale_target", message: "AX control not found for ax_press", executed: executed, abortedAt: idx))
                 }
@@ -605,6 +629,7 @@ final class HelperEngine: @unchecked Sendable {
                 executed += 1
 
             case "click", "double_click", "right_click", "hover", "scroll":
+                sawNonWriteStep = true
                 guard allowForeground else {
                     return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "policy_denied", message: "Foreground input not granted", executed: executed, abortedAt: idx))
                 }
@@ -631,23 +656,69 @@ final class HelperEngine: @unchecked Sendable {
                     ev.post(tap: .cghidEventTap)
                 } else {
                     performMouseAction(op: op, point: pt)
+                    if ["click", "double_click"].contains(op) {
+                        sawClickInBatch = true
+                        if idx + 1 < steps.count {
+                            Thread.sleep(forTimeInterval: 0.03)
+                        }
+                    }
                 }
                 executed += 1
 
             case "type_ref":
+                sawWriteStep = true
                 guard allowForeground, let text = value else {
                     return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "policy_denied", message: "Foreground typing not granted or missing text", executed: executed, abortedAt: idx))
                 }
+                let candidateElem: AXUIElement? = {
+                    if let ref = targetRef, let el = cached.axElements[ref], belongsToWindow(el, root), !isSecureField(el) {
+                        return el
+                    }
+                    return currentFocusedElement(cached)
+                }()
+                let preVal = candidateElem.flatMap { axStringAttr($0, kAXValueAttribute) }
+                let enforceRef = sawClickInBatch ? nil : targetRef
                 if text.utf16.count <= 64 && !text.contains("\n") {
-                    injectUnicodeString(text, cached: cached, targetRef: targetRef)
+                    injectUnicodeString(text, cached: cached, targetRef: enforceRef)
                 } else if allowClipboardPaste && !valueIsSecret {
                     guardedClipboardPaste(text)
                 } else {
-                    injectUnicodeString(text, cached: cached, targetRef: targetRef)
+                    injectUnicodeString(text, cached: cached, targetRef: enforceRef)
+                }
+                if ActiveInputState.shared.isInterrupted() {
+                    return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "human_interrupt", message: "Input interrupted during typing", executed: executed, abortedAt: idx, uncertain: true))
+                }
+                if !valueIsSecret {
+                    Thread.sleep(forTimeInterval: 0.035)
+                    let readElem = candidateElem ?? currentFocusedElement(cached)
+                    if let readElem, !isSecureField(readElem), let postVal = axStringAttr(readElem, kAXValueAttribute) {
+                        let matched: Bool = if preVal == nil || preVal == "" {
+                            postVal.utf8.elementsEqual(text.utf8)
+                        } else if let pre = preVal {
+                            postVal.utf8.elementsEqual((pre + text).utf8) || postVal.utf8.elementsEqual(text.utf8)
+                        } else {
+                            false
+                        }
+                        if matched {
+                            writeEvidence = [
+                                "kind": "value_readback",
+                                "matched": true,
+                                "actual_len": postVal.unicodeScalars.count,
+                                "expected_len": postVal.unicodeScalars.count,
+                            ]
+                        } else {
+                            allWritesVerified = false
+                        }
+                    } else {
+                        allWritesVerified = false
+                    }
+                } else {
+                    allWritesVerified = false
                 }
                 executed += 1
 
             case "press_key", "hotkey":
+                sawNonWriteStep = true
                 guard allowForeground, let chord = step["keyOrChord"] as? String else {
                     return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "policy_denied", message: "Foreground key input not granted", executed: executed, abortedAt: idx))
                 }
@@ -664,24 +735,9 @@ final class HelperEngine: @unchecked Sendable {
         if ActiveInputState.shared.isInterrupted() {
             return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "human_interrupt", message: "Input interrupted", executed: executed, abortedAt: max(0, executed - 1)))
         }
-        if !verified {
-            evidence = ["kind": "unverified", "reason": "Input dispatched without readback"]
-        }
-        var receipt: [String: Any] = [
-            "leaseId": leaseId,
-            "epoch": epoch,
-            "seq": seq,
-            "state": verified ? "verified" : "dispatched",
-            "executedSteps": executed,
-            "message": verified ? "Value readback matched" : "Input dispatched; observe again",
-            "evidence": evidence,
-        ]
-        lock.lock()
-        receiptsByKey[receiptKey] = (argsDigest, receipt)
-        lock.unlock()
 
-        // Keep media out of the replay ledger. A change is useful for planning,
-        // but only a matching value readback above verifies a write.
+        var latestObservation: [String: Any]?
+        var focusShifted = false
         if let mode = params["observeAfter"] as? String, mode != "none" {
             var request = params
             request["mode"] = mode == "hybrid" ? "hybrid" : "ax"
@@ -694,10 +750,38 @@ final class HelperEngine: @unchecked Sendable {
                 } else {
                     delta = 0
                 }
+                let prevFocus = cached.nodes.first(where: { ($0["states"] as? [String])?.contains("focused") == true })?["r"] as? String
+                let nextFocus = latest.nodes.first(where: { ($0["states"] as? [String])?.contains("focused") == true })?["r"] as? String
+                focusShifted = (prevFocus != nextFocus)
                 observation["visualDeltaPermille"] = delta
                 observation["effectDetected"] = delta > 15 || !NSArray(array: cached.nodes).isEqual(to: latest.nodes)
-                receipt["latestObservation"] = observation
+                latestObservation = observation
             }
+        }
+
+        let writesVerified = sawWriteStep && allWritesVerified
+        let verified = writesVerified && (!sawNonWriteStep || focusShifted)
+        let evidence: [String: Any] = if writesVerified, let writeEvidence {
+            writeEvidence
+        } else {
+            ["kind": "unverified", "reason": "Input dispatched without readback"]
+        }
+        var receipt: [String: Any] = [
+            "leaseId": leaseId,
+            "epoch": epoch,
+            "seq": seq,
+            "state": verified ? "verified" : "dispatched",
+            "executedSteps": executed,
+            "writesVerified": writesVerified,
+            "message": verified ? "Value readback matched" : (writesVerified ? "Write verified; trailing input dispatched" : "Input dispatched; observe again"),
+            "evidence": evidence,
+        ]
+        // Keep media out of the replay ledger.
+        lock.lock()
+        receiptsByKey[receiptKey] = (argsDigest, receipt)
+        lock.unlock()
+        if let latestObservation {
+            receipt["latestObservation"] = latestObservation
         }
         return .success(receipt)
     }
@@ -718,6 +802,7 @@ final class HelperEngine: @unchecked Sendable {
             "seq": seq,
             "state": (uncertain || executed > 0) ? "unknown" : "rejected",
             "executedSteps": executed,
+            "writesVerified": false,
             "abortedAt": abortedAt,
             "rejectCode": code,
             "message": message,
@@ -747,18 +832,24 @@ final class HelperEngine: @unchecked Sendable {
             && CFEqual(parent, window)
     }
 
-    private func keyboardTargetIsCurrent(_ cached: CachedObservation, _ targetRef: String?) -> Bool {
+    private func currentFocusedElement(_ cached: CachedObservation) -> AXUIElement? {
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == cached.pid,
-              let root = cached.root else { return false }
+              let root = cached.root else { return nil }
         let app = AXUIElementCreateApplication(cached.pid)
         var focused: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
-              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return false }
+              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
         let element = focused as! AXUIElement
+        guard belongsToWindow(element, root), !isSecureField(element) else { return nil }
+        return element
+    }
+
+    private func keyboardTargetIsCurrent(_ cached: CachedObservation, _ targetRef: String?) -> Bool {
+        guard let element = currentFocusedElement(cached) else { return false }
         if let targetRef {
             guard let target = cached.axElements[targetRef], CFEqual(target, element) else { return false }
         }
-        return belongsToWindow(element, root) && !isSecureField(element)
+        return true
     }
 
     private func verifyTopmostWindowAt(point: CGPoint, cached: CachedObservation, hudId: CGWindowID?) -> Bool {
@@ -876,7 +967,10 @@ final class HelperEngine: @unchecked Sendable {
                 if isPassword {
                     nodeDict["value"] = "[REDACTED]"
                 } else if let rawVal {
-                    nodeDict["value"] = String(rawVal.prefix(512))
+                    nodeDict["value"] = String(rawVal.unicodeScalars.prefix(512))
+                    if let digest = sha256Hex(rawVal) {
+                        nodeDict["valueSha256"] = digest
+                    }
                 }
                 nodes.append(nodeDict)
             }
@@ -1158,6 +1252,13 @@ final class HelperEngine: @unchecked Sendable {
 }
 
 // MARK: - AX & Geometry Utilities
+
+func sha256Hex(_ text: String) -> String? {
+    let utf8 = text.utf8
+    guard utf8.count <= 4 * 1024 * 1024 else { return nil }
+    let digest = SHA256.hash(data: Data(utf8))
+    return digest.map { String(format: "%02x", $0) }.joined()
+}
 
 func axStringAttr(_ elem: AXUIElement, _ attr: String) -> String? {
     var val: CFTypeRef?

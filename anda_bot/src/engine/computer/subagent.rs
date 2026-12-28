@@ -91,8 +91,9 @@ Security & Reliability Rules:
 3. Prefer background semantic actions (`ax_set_value`, `ax_press`, `ax_select`) over foreground clicks/typing.
 4. For draft/CJK/multiline text present in the provided `value_ref` keys, ALWAYS pass `value_ref` rather than re-typing text into `literal_text`.
 5. Never overwrite non-empty user content unexpectedly; if `stop_before_commit` is true, stop BEFORE Save/Send/Submit/Publish/Delete/Pay and issue a `handoff` step explaining what remains for the user.
-6. If any action returns `unknown` or `stopped` or `needs_user`, STOP immediately and summarize what was verified vs unverified. Never retry an uncertain write.
-7. When finished, reply with a concise plain summary stating what was verified, the readback evidence, and any step left for the user.";
+6. If `type_ref` returns `dispatched` (`writesVerified=false`), the keystrokes were already delivered without AX readback — NEVER type the same text again; verify with `computer_observe(mode='ocr' or 'hybrid')` if available, continue with follow-up navigation, or issue `handoff`.
+7. If any action returns `unknown` or `stopped` or `needs_user`, STOP immediately and summarize what was verified vs unverified. Never retry an uncertain write.
+8. When finished, reply with a concise plain summary stating what was verified, the readback evidence, and any step left for the user.";
 
 pub async fn run_computer_subagent(
     req: ComputerSubagentRequest,
@@ -115,6 +116,7 @@ async fn run_computer_subagent_inner(
         step_count: AtomicUsize::new(0),
         consecutive_no_effect: AtomicUsize::new(0),
         halted_unknown: AtomicBool::new(false),
+        pending_dispatched_write: Mutex::new(None),
         handoff_reason: Mutex::new(None),
         completed_steps: Mutex::new(Vec::new()),
         last_evidence: Mutex::new(None),

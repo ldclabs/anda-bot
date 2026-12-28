@@ -31,7 +31,7 @@ use super::{
         ActionOp, ActionStep, ApplyCommand, COMPUTER_MAX_IMAGE_BYTES, COMPUTER_MAX_MICRO_STEPS,
         ConfirmCommand, ConfirmDecision, ExpectedCheck, ObservationPayload, ObserveAfterMode,
         ObserveCommand, ObserveMode, ReceiptState, RejectCode, StepReceipt, VerificationEvidence,
-        digest_steps,
+        digest_steps, sha256_hex,
     },
 };
 use crate::{
@@ -49,6 +49,17 @@ pub const COMPUTER_OBSERVE_NAME: &str = "computer_observe";
 pub const COMPUTER_LOCATE_NAME: &str = "computer_locate";
 pub const COMPUTER_ACT_NAME: &str = "computer_act";
 
+/// Anti-double-write fence recorded when foreground typing (`type_ref`) completes
+/// cleanly (`ReceiptState::Dispatched`) on a surface without synchronous AX/Win32 readback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingDispatchedWrite {
+    pub window_slot: usize,
+    pub target_ref: Option<String>,
+    pub value_sha256: String,
+    pub expected_text: String,
+    pub observed_since_dispatch: bool,
+}
+
 /// Shared mutable state for one isolated `ComputerSubagent` run.
 pub struct SubagentRunState {
     pub driver: Arc<dyn ComputerDriver>,
@@ -62,6 +73,7 @@ pub struct SubagentRunState {
     pub step_count: AtomicUsize,
     pub consecutive_no_effect: AtomicUsize,
     pub halted_unknown: AtomicBool,
+    pub pending_dispatched_write: Mutex<Option<PendingDispatchedWrite>>,
     pub handoff_reason: Mutex<Option<String>>,
     pub completed_steps: Mutex<Vec<String>>,
     pub last_evidence: Mutex<Option<VerificationEvidence>>,
@@ -279,6 +291,25 @@ impl Tool<BaseCtx> for ComputerObserveTool {
             let ax_sparse = obs.snapshot.is_ax_sparse();
             state.persist_app_profile_observation(&obs.snapshot.app_id, ax_sparse);
             state.lease.record_observation(obs.clone());
+
+            {
+                let mut pending_guard = state.pending_dispatched_write.lock();
+                if let Some(pending) = pending_guard.as_mut()
+                    && pending.window_slot == args.window_slot
+                {
+                    if let Some(evidence) = observation_confirms_typed_text(
+                        &obs,
+                        pending.target_ref.as_deref(),
+                        &pending.expected_text,
+                    ) {
+                        state.record_completed(ActionOp::TypeRef, evidence);
+                        *state.last_status.lock() = "verified".into();
+                        *pending_guard = None;
+                    } else {
+                        pending.observed_since_dispatch = true;
+                    }
+                }
+            }
 
             let presentation = build_observation_presentation(&obs, ax_sparse);
             Ok(ok_output(
@@ -892,6 +923,38 @@ impl Tool<BaseCtx> for ComputerActTool {
                 ));
             }
 
+            if let Some(pending) = state.pending_dispatched_write.lock().clone()
+                && pending.window_slot == args.window_slot
+            {
+                for step in &resolved_steps {
+                    if matches!(step.op, ActionOp::AxSetValue | ActionOp::TypeRef)
+                        && step.target_ref == pending.target_ref
+                    {
+                        let val = step.value.as_deref().unwrap_or("");
+                        let digest = sha256_hex(val.as_bytes());
+                        if digest == pending.value_sha256 {
+                            let proven_empty = pending.observed_since_dispatch
+                                && step
+                                    .target_ref
+                                    .as_deref()
+                                    .and_then(|r| obs.snapshot.find_node(r))
+                                    .is_some_and(|n| !n.is_password && n.value.as_deref() == Some(""));
+                            if !proven_empty {
+                                return Ok(err_output(
+                                    "duplicate_unverified_write",
+                                    "This text was already dispatched via foreground typing without readback; do not type it again. Call computer_observe(mode='ocr' or 'hybrid') to check, continue with follow-up steps, or hand off to the user.",
+                                ));
+                            }
+                        } else if !pending.observed_since_dispatch {
+                            return Ok(err_output(
+                                "observe_required_after_dispatched_write",
+                                "Call computer_observe(mode='ocr' or 'hybrid') to inspect the previous foreground typing before writing to the same target again.",
+                            ));
+                        }
+                    }
+                }
+            }
+
             let window_id = state
                 .lease
                 .window_for_slot(args.window_slot)
@@ -993,6 +1056,7 @@ impl Tool<BaseCtx> for ComputerActTool {
                     seq,
                     state: ReceiptState::Unknown,
                     executed_steps: 0,
+                    writes_verified: false,
                     aborted_at: Some(0),
                     reject_code: None,
                     message: err.clone(),
@@ -1031,6 +1095,13 @@ async fn handle_step_receipt(
         && receipt.epoch == state.lease.epoch
         && receipt.seq == seq
         && receipt.executed_steps <= steps.len();
+    let has_readback_evidence = matches!(
+        receipt.evidence,
+        VerificationEvidence::ValueReadback { matched: true, .. }
+    );
+    if receipt.writes_verified && !has_readback_evidence {
+        receipt.writes_verified = false;
+    }
     let incomplete = match receipt.state {
         ReceiptState::Verified => {
             receipt.executed_steps != steps.len()
@@ -1041,11 +1112,15 @@ async fn handle_step_receipt(
                         | VerificationEvidence::ValueReadback { matched: false, .. }
                 )
         }
+        ReceiptState::Dispatched => {
+            receipt.executed_steps != steps.len() || receipt.aborted_at.is_some()
+        }
         ReceiptState::Rejected => receipt.executed_steps != 0,
-        _ => false,
+        ReceiptState::Unknown => false,
     };
     if !valid || incomplete {
         receipt.state = ReceiptState::Unknown;
+        receipt.writes_verified = false;
         receipt.latest_observation = None;
         receipt.message = "Incomplete or inconsistent action receipt".into();
     }
@@ -1058,24 +1133,68 @@ async fn handle_step_receipt(
             state.lease.record_observation(latest.clone());
         } else {
             receipt.latest_observation = None;
+            receipt.writes_verified = false;
             receipt.state = ReceiptState::Unknown;
         }
     }
 
-    if receipt.state == ReceiptState::Dispatched
-        && steps
-            .iter()
-            .any(|s| matches!(s.op, ActionOp::AxSetValue | ActionOp::TypeRef))
-    {
-        receipt.state = ReceiptState::Unknown;
+    let has_ax_set_value = steps.iter().any(|s| s.op == ActionOp::AxSetValue);
+    let has_type_ref = steps.iter().any(|s| s.op == ActionOp::TypeRef);
+    let has_non_write = steps
+        .iter()
+        .any(|s| !matches!(s.op, ActionOp::AxSetValue | ActionOp::TypeRef));
+
+    if receipt.state == ReceiptState::Dispatched {
+        if has_ax_set_value && !receipt.writes_verified {
+            // `ax_set_value` always requires synchronous AX readback in the helper;
+            // missing `writes_verified` means the receipt is indeterminate.
+            receipt.state = ReceiptState::Unknown;
+        } else if !receipt.writes_verified
+            && has_type_ref
+            && let Some(latest) = receipt.latest_observation.as_ref()
+        {
+            // Opportunistic post-action AX/OCR confirmation from `observe_after`.
+            let mut last_ev = None;
+            let all_typed_confirmed = steps.iter().filter(|s| s.op == ActionOp::TypeRef).all(|s| {
+                let Some(expected) = s.value.as_deref() else {
+                    return false;
+                };
+                let ev = observation_confirms_typed_text(latest, s.target_ref.as_deref(), expected);
+                if ev.is_some() {
+                    last_ev = ev;
+                    true
+                } else {
+                    false
+                }
+            });
+            if all_typed_confirmed && let Some(ev) = last_ev {
+                receipt.writes_verified = true;
+                receipt.evidence = ev;
+                if !has_non_write || latest.snapshot.focused_ref != snapshot.focused_ref {
+                    receipt.state = ReceiptState::Verified;
+                }
+            }
+        } else if receipt.writes_verified
+            && has_non_write
+            && receipt
+                .latest_observation
+                .as_ref()
+                .is_some_and(|latest| latest.snapshot.focused_ref != snapshot.focused_ref)
+        {
+            // Every write step passed synchronous readback AND the trailing key/focus step
+            // demonstrably shifted keyboard focus in `latest_observation`.
+            receipt.state = ReceiptState::Verified;
+        }
     }
+
     state
         .halted_unknown
         .store(receipt.state == ReceiptState::Unknown, Ordering::SeqCst);
     match receipt.state {
         ReceiptState::Verified => {
             state.consecutive_no_effect.store(0, Ordering::SeqCst);
-            if steps.iter().any(|s| s.op == ActionOp::AxSetValue) {
+            *state.pending_dispatched_write.lock() = None;
+            if has_ax_set_value {
                 state.persist_app_profile_bg_write(app_id, true);
             }
             for step in steps.iter().take(receipt.executed_steps) {
@@ -1100,8 +1219,31 @@ async fn handle_step_receipt(
                 .latest_observation
                 .as_ref()
                 .is_some_and(|o| !o.effect_detected);
-            if no_effect {
+            if no_effect && !receipt.writes_verified {
                 state.consecutive_no_effect.fetch_add(1, Ordering::SeqCst);
+            } else {
+                state.consecutive_no_effect.store(0, Ordering::SeqCst);
+            }
+            if receipt.writes_verified {
+                *state.pending_dispatched_write.lock() = None;
+                if has_ax_set_value {
+                    state.persist_app_profile_bg_write(app_id, true);
+                }
+                for step in steps
+                    .iter()
+                    .filter(|s| matches!(s.op, ActionOp::AxSetValue | ActionOp::TypeRef))
+                {
+                    state.record_completed(step.op, receipt.evidence.clone());
+                }
+            } else if let Some(type_step) = steps.iter().rev().find(|s| s.op == ActionOp::TypeRef) {
+                let expected = type_step.value.clone().unwrap_or_default();
+                *state.pending_dispatched_write.lock() = Some(PendingDispatchedWrite {
+                    window_slot,
+                    target_ref: type_step.target_ref.clone(),
+                    value_sha256: sha256_hex(expected.as_bytes()),
+                    expected_text: expected,
+                    observed_since_dispatch: receipt.latest_observation.is_some(),
+                });
             }
         }
         ReceiptState::Unknown => {
@@ -1112,6 +1254,7 @@ async fn handle_step_receipt(
             {
                 receipt = reconciled;
                 state.halted_unknown.store(false, Ordering::SeqCst);
+                *state.pending_dispatched_write.lock() = None;
                 for step in steps {
                     state.record_completed(step.op, receipt.evidence.clone());
                 }
@@ -1133,10 +1276,11 @@ async fn handle_step_receipt(
     let model_output = receipt.latest_observation.as_ref().map(|obs| {
         let mut view = build_observation_presentation(obs, obs.snapshot.is_ax_sparse());
         view.text = format!(
-            "receipt: seq={} state={:?} executed={} evidence={:?} message={}\n{}",
+            "receipt: seq={} state={:?} executed={} writes_verified={} evidence={:?} message={}\n{}",
             receipt.seq,
             receipt.state,
             receipt.executed_steps,
+            receipt.writes_verified,
             receipt.evidence,
             receipt.message,
             view.text
@@ -1153,6 +1297,7 @@ async fn handle_step_receipt(
             "seq": receipt.seq,
             "state": receipt.state,
             "executedSteps": receipt.executed_steps,
+            "writesVerified": receipt.writes_verified,
             "abortedAt": receipt.aborted_at,
             "rejectCode": receipt.reject_code,
             "message": receipt.message,
@@ -1164,6 +1309,49 @@ async fn handle_step_receipt(
         Usage::default(),
         is_error.then_some(true),
     ))
+}
+
+fn observation_confirms_typed_text(
+    obs: &ObservationPayload,
+    target_ref: Option<&str>,
+    expected: &str,
+) -> Option<VerificationEvidence> {
+    if expected.is_empty() {
+        return None;
+    }
+    let ax_node = target_ref
+        .and_then(|r| obs.snapshot.find_node(r))
+        .or_else(|| {
+            obs.snapshot
+                .focused_ref
+                .as_deref()
+                .and_then(|r| obs.snapshot.find_node(r))
+        });
+    if ax_node.is_some_and(|n| n.value_matches(expected)) {
+        let len = expected.chars().count();
+        return Some(VerificationEvidence::ValueReadback {
+            matched: true,
+            actual_len: len,
+            expected_len: len,
+        });
+    }
+    let lines: Vec<&str> = expected
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if !lines.is_empty()
+        && expected.trim().chars().count() >= 2
+        && !obs.ocr_nodes.is_empty()
+        && lines
+            .iter()
+            .all(|line| obs.ocr_nodes.iter().any(|ocr| ocr.text.contains(line)))
+    {
+        return Some(VerificationEvidence::StateChanged {
+            detail: "OCR confirmed typed text".into(),
+        });
+    }
+    None
 }
 
 async fn try_reconcile_unknown_write(
@@ -1178,7 +1366,7 @@ async fn try_reconcile_unknown_write(
     let [write_step] = steps else {
         return None;
     };
-    if write_step.op != ActionOp::AxSetValue {
+    if !matches!(write_step.op, ActionOp::AxSetValue | ActionOp::TypeRef) {
         return None;
     }
     let expected = write_step.value.as_deref()?;
@@ -1214,13 +1402,13 @@ async fn try_reconcile_unknown_write(
     state.lease.record_observation(obs.clone());
 
     let node = obs.snapshot.find_node(target_ref)?;
-    // AX references are observation-local traversal indices.
+    // AX references are observation-local traversal indices; `value_matches` verifies
+    // full SHA-256 digests when the preview string was truncated to 512 characters.
     if !node.is_password
         && node.role == original.role
         && node.name == original.name
         && node.bbox == original.bbox
-        && node.value_len == expected.chars().count()
-        && node.value.as_deref() == Some(expected)
+        && node.value_matches(expected)
     {
         return Some(StepReceipt {
             lease_id: state.lease.lease_id.clone(),
@@ -1228,6 +1416,7 @@ async fn try_reconcile_unknown_write(
             seq,
             state: ReceiptState::Verified,
             executed_steps: steps.len(),
+            writes_verified: true,
             aborted_at: None,
             reject_code: None,
             message: "Read-only reconciliation confirmed target field already matches expected value; avoided duplicate write.".into(),

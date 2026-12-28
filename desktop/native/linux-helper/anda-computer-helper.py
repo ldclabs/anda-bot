@@ -63,6 +63,7 @@ def handle_rpc(method: str, params: dict, guest_mode: bool) -> dict:
             "seq": seq,
             "state": "rejected",
             "executedSteps": 0,
+            "writesVerified": False,
             "abortedAt": 0,
             "rejectCode": "unsupported_background_action",
             "message": "AT-SPI2 / portal backend requires active graphical session driver",
