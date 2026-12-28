@@ -106,6 +106,8 @@ pub enum Commands {
     /// Browser (chrome) extension helper commands.
     #[command(subcommand)]
     Browser(BrowserCommand),
+    /// Computer Use diagnostics, active window leases, emergency stop, and sandbox status.
+    Computer(cli::computer::ComputerCommand),
     /// Model-related operations against the running daemon.
     #[command(subcommand)]
     Models(ModelsCommand),
@@ -435,6 +437,14 @@ async fn run(cli: Cli, command_name: Option<&str>) -> Result<(), BoxError> {
                 }
             }
         },
+        Some(Commands::Computer(cmd)) => {
+            let client = if daemon.running_pid().await?.is_some() {
+                build_control_client(&daemon).await.ok()
+            } else {
+                None
+            };
+            cli::computer::run(&daemon, client.as_ref(), cmd).await?;
+        }
         Some(Commands::Auth(cmd)) => {
             let client = build_control_client(&daemon).await?;
             cli::auth::run(&daemon, &client, cmd).await?;

@@ -35,6 +35,7 @@ mod app_protocol;
 mod bookmark;
 mod browser;
 mod browser_ws;
+pub mod computer;
 pub(crate) mod control_rpc;
 mod conversation;
 mod conversation_index;
@@ -118,6 +119,7 @@ pub struct Engines {
     brain: brain::Client,
     pub(crate) memory: brain::MemoryService,
     browser_bridge: Arc<BrowserBridge>,
+    computer_bridge: Arc<computer::ComputerBridge>,
     voice_capabilities: BrowserVoiceCapabilities,
     auto_updater: Arc<AutoUpdater>,
     runtime_models: RuntimeModels,
@@ -146,6 +148,8 @@ pub struct EngineConfig {
     pub workspaces: Vec<PathBuf>,
     pub tts: config::TtsConfig,
     pub transcription: config::TranscriptionConfig,
+    pub computer_use: config::ComputerUseConfig,
+    pub model_provider_bases: Vec<(String, String)>,
     pub https_proxy: Option<String>,
     /// The daemon's outbound client (model providers, TTS, transcription, `https_call`).
     pub http_client: reqwest::Client,
@@ -877,6 +881,27 @@ impl Engines {
                     channel::ListImChannelsTool::new(channel_sender),
                 )))?;
         }
+        let computer_runtime = computer::ComputerRuntime::new(
+            bot.events().instance.clone(),
+            cfg.owner,
+            cfg.computer_use.clone(),
+            cfg.models.clone(),
+            cfg.home_dir.clone(),
+            cfg.model_provider_bases.clone(),
+        );
+        let computer_bridge = computer_runtime.bridge.clone();
+        engine_builder = engine_builder.register_tool(record_artifacts(Arc::new(
+            computer::ComputerApiTool::new(computer_runtime.clone()),
+        )))?;
+        if computer_runtime.is_enabled() {
+            engine_builder = engine_builder
+                .register_tool(record_artifacts(Arc::new(
+                    computer::ComputerStatusTool::new(computer_runtime.clone()),
+                )))?
+                .register_tool(record_artifacts(Arc::new(computer::ComputerTaskTool::new(
+                    computer_runtime,
+                ))))?;
+        }
         // Every agent call to an MCP tool passes the gate, which asks first
         // when the server's policy says so.
         #[cfg(feature = "code-mode")]
@@ -909,6 +934,7 @@ impl Engines {
                 BookmarksTool::NAME.to_string(),
                 SkillLibrary::NAME.to_string(),
                 AndaBot::TOOL_NAME.to_string(),
+                computer::COMPUTER_API_NAME.to_string(),
             ]);
 
         let engine = engine.build(AndaBot::NAME.to_string()).await?;
@@ -950,6 +976,7 @@ impl Engines {
             brain: brain_client,
             memory,
             browser_bridge,
+            computer_bridge,
             voice_capabilities,
             auto_updater: cfg.auto_updater,
             runtime_models,
@@ -1024,6 +1051,7 @@ impl Engines {
             app: self.state.clone(),
             brain: self.brain,
             bridge: self.browser_bridge,
+            computer_bridge: self.computer_bridge,
             voice_capabilities: self.voice_capabilities,
             home_dir: self.home_dir.clone(),
             runtime_models: self.runtime_models.clone(),

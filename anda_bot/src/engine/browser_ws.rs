@@ -58,6 +58,7 @@ pub struct BrowserWebSocketState {
     pub app: AppState,
     pub brain: brain::Client,
     pub bridge: Arc<BrowserBridge>,
+    pub computer_bridge: Arc<super::computer::ComputerBridge>,
     pub voice_capabilities: BrowserVoiceCapabilities,
     pub home_dir: PathBuf,
     pub(crate) runtime_models: RuntimeModels,
@@ -134,6 +135,7 @@ struct WsConnection {
     /// The bridge connection that browser registrations and replies belong to.
     id: u64,
     actions: mpsc::Sender<BrowserCommand>,
+    computer_commands: mpsc::Sender<super::computer::ComputerWsCommand>,
     writer: mpsc::Sender<String>,
     playback: voice::Playback,
 }
@@ -274,6 +276,8 @@ async fn handle_browser_websocket(
 ) {
     let (mut socket_writer, mut socket_reader) = websocket.split();
     let (connection_id, actions, mut action_receiver) = state.bridge.open_ws_connection();
+    let (computer_commands, mut computer_receiver) =
+        mpsc::channel::<super::computer::ComputerWsCommand>(32);
     let (writer, mut write_receiver) = mpsc::channel::<String>(64);
     // Cancels in-flight request tasks (agent runs, tool calls, ...) when the
     // connection goes away, so orphans do not keep running side effects that a
@@ -288,6 +292,7 @@ async fn handle_browser_websocket(
         engine,
         id: connection_id,
         actions,
+        computer_commands,
         writer: writer.clone(),
         playback: Default::default(),
     });
@@ -339,6 +344,7 @@ async fn handle_browser_websocket(
 
     let action_task = {
         let cancel = request_tasks.clone();
+        let writer = writer.clone();
         tokio::spawn(async move {
             while let Some(command) = action_receiver.recv().await {
                 let payload = match serde_json::to_string(&BrowserWsRequest {
@@ -352,6 +358,25 @@ async fn handle_browser_websocket(
                         continue;
                     }
                 };
+                if writer.send(payload).await.is_err() {
+                    break;
+                }
+            }
+            cancel.cancel();
+        })
+    };
+
+    let computer_task = {
+        let cancel = request_tasks.clone();
+        tokio::spawn(async move {
+            while let Some(command) = computer_receiver.recv().await {
+                let payload = json!({
+                    "jsonrpc": "2.0",
+                    "id": command.rpc_id,
+                    "method": command.method,
+                    "params": command.params,
+                })
+                .to_string();
                 if writer.send(payload).await.is_err() {
                     break;
                 }
@@ -401,8 +426,13 @@ async fn handle_browser_websocket(
         .state
         .bridge
         .disconnect_ws_connection(connection_id);
+    connection
+        .state
+        .computer_bridge
+        .disconnect_connection(connection_id);
     request_tasks.cancel();
     action_task.abort();
+    computer_task.abort();
     event_task.abort();
     write_task.abort();
 }
@@ -526,9 +556,45 @@ async fn dispatch_browser_ws_request(
             instance_id: state.events.instance.clone(),
             capabilities: AppCapabilities {
                 state_invalidation: true,
-                submission_receipts: true
+                submission_receipts: true,
+                computer_use_v1: state.computer_bridge.leases().is_enabled(),
             }
         })),
+        "computer/register" if state.app_protocol => {
+            if !connection.is_owner() {
+                return Err("Only the local owner may register Computer Use capabilities".into());
+            }
+            let args: super::computer::ComputerRegisterArgs =
+                serde_json::from_value(params).map_err(|e| e.to_string())?;
+            state.computer_bridge.register_connection(
+                connection.id,
+                connection.caller,
+                connection.computer_commands.clone(),
+                args,
+            )?;
+            Ok(json!({ "registered": true }))
+        }
+        "computer/stopped" if state.app_protocol => {
+            if !connection.is_owner() {
+                return Err("Only the local owner may stop Computer Use leases".into());
+            }
+            let notice: super::computer::ComputerStoppedNotification =
+                serde_json::from_value(params).map_err(|e| e.to_string())?;
+            state
+                .computer_bridge
+                .handle_stopped_notification(connection.id, notice);
+            Ok(json!({ "stopped": true }))
+        }
+        "computer/revoke_all" if state.app_protocol => {
+            if !connection.is_owner() {
+                return Err("Only the local owner may revoke Computer Use leases".into());
+            }
+            let revoked = state
+                .computer_bridge
+                .leases()
+                .revoke_all(super::computer::StopReason::UserEmergencyStop);
+            Ok(json!({ "revoked": revoked }))
+        }
         "chat/submit" if state.app_protocol => boxed(handle_app_submit(params, connection)).await,
         "submission/read" if state.app_protocol => {
             let args: SubmissionRead = serde_json::from_value(params).map_err(|e| e.to_string())?;
@@ -545,7 +611,11 @@ async fn dispatch_browser_ws_request(
         "ping" => Ok(json!({ "ok": true })),
         "browser_register" => handle_browser_register(params, connection),
         "agent_run" => {
-            let (input,): (AgentInput,) = params_from_value(params)?;
+            let (mut input,): (AgentInput,) = params_from_value(params)?;
+            if let Some(meta) = input.meta.as_mut() {
+                meta.extra
+                    .remove(super::computer::INTERNAL_COMPUTER_GRANT_TOKEN_KEY);
+            }
             boxed(run_agent(connection, input)).await
         }
         "tool_call" => boxed(handle_tool_call(params, connection)).await,
@@ -610,7 +680,11 @@ async fn dispatch_browser_ws_request(
 }
 
 async fn handle_app_submit(params: Value, connection: &Arc<WsConnection>) -> Result<Value, String> {
-    let args: AppSubmit = serde_json::from_value(params).map_err(|e| e.to_string())?;
+    let mut args: AppSubmit = serde_json::from_value(params).map_err(|e| e.to_string())?;
+    if let Some(meta) = args.input.meta.as_mut() {
+        meta.extra
+            .remove(super::computer::INTERNAL_COMPUTER_GRANT_TOKEN_KEY);
+    }
     let source = args
         .input
         .meta
@@ -620,17 +694,48 @@ async fn handle_app_submit(params: Value, connection: &Arc<WsConnection>) -> Res
     if !connection.is_owner() || source.contains(":reply_target:") || !args.input.name.is_empty() {
         return Err("Desktop submissions require the local owner and a local chat".into());
     }
-    let input = serde_json::to_value(&args.input).map_err(|e| e.to_string())?;
+    let digest_payload = if let Some(grant) = &args.computer_grant {
+        json!({
+            "input": &args.input,
+            "computerGrant": grant,
+        })
+    } else {
+        serde_json::to_value(&args.input).map_err(|e| e.to_string())?
+    };
+    if let Some(grant) = args.computer_grant.take() {
+        let token = connection
+            .state
+            .computer_bridge
+            .leases()
+            .register_pre_grant(
+                connection.caller,
+                connection.id,
+                source.clone(),
+                args.request_id.clone(),
+                grant,
+            )?;
+        let meta = args.input.meta.get_or_insert_with(Default::default);
+        meta.extra.insert(
+            super::computer::INTERNAL_COMPUTER_GRANT_TOKEN_KEY.to_string(),
+            json!(token),
+        );
+    }
     let caller = connection.caller.to_string();
     let run = connection.clone();
     let receipt = connection
         .state
         .submissions
-        .submit(&caller, source, args.request_id, &input, async move {
-            let result = crate::util::boxed(run_agent(&run, args.input)).await;
-            run.state.events.changed(&run.caller.to_string());
-            result
-        })
+        .submit(
+            &caller,
+            source,
+            args.request_id,
+            &digest_payload,
+            async move {
+                let result = crate::util::boxed(run_agent(&run, args.input)).await;
+                run.state.events.changed(&run.caller.to_string());
+                result
+            },
+        )
         .await?;
     to_json(receipt)
 }
@@ -795,6 +900,14 @@ fn handle_browser_ws_response(connection: &WsConnection, incoming: BrowserWsInco
     let Some(id) = incoming.id else {
         return;
     };
+    if connection.state.computer_bridge.try_complete_ws_response(
+        connection.id,
+        id,
+        incoming.result.clone(),
+        incoming.error.clone(),
+    ) {
+        return;
+    }
     let Some(session) = incoming.session else {
         log::warn!("Chrome browser response {id} is missing session");
         return;
@@ -1124,6 +1237,13 @@ mod tests {
             app,
             brain,
             bridge: Arc::new(BrowserBridge::new()),
+            computer_bridge: Arc::new(super::super::computer::ComputerBridge::new(Arc::new(
+                super::super::computer::ComputerLeaseManager::new(
+                    "test-daemon".into(),
+                    auth_key.id(),
+                    crate::config::ComputerUseConfig::default(),
+                ),
+            ))),
             voice_capabilities: BrowserVoiceCapabilities {
                 tts,
                 ..Default::default()
@@ -1146,6 +1266,7 @@ mod tests {
         mpsc::Receiver<BrowserCommand>,
     ) {
         let (id, actions, commands) = state.bridge.open_ws_connection();
+        let (computer_commands, _computer_rx) = mpsc::channel(8);
         let (writer, frames) = mpsc::channel(64);
         let engine = state.app.engines[&state.app.default_engine].clone();
         let connection = WsConnection {
@@ -1154,6 +1275,7 @@ mod tests {
             engine,
             id,
             actions,
+            computer_commands,
             writer,
             playback: Default::default(),
         };

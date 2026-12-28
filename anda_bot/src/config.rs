@@ -11,6 +11,7 @@ use std::{
 use crate::util::text::read_text_file;
 
 mod channel;
+mod computer;
 mod mcp;
 mod model;
 mod transcription;
@@ -18,6 +19,7 @@ mod tts;
 mod user;
 
 pub use channel::*;
+pub use computer::*;
 pub use mcp::*;
 pub use model::*;
 pub use transcription::*;
@@ -52,6 +54,9 @@ pub struct Config {
 
     #[serde(default)]
     pub code_mode: CodeModeSettings,
+
+    #[serde(default)]
+    pub computer_use: ComputerUseConfig,
 
     #[serde(default)]
     pub tts: TtsConfig,
@@ -131,6 +136,7 @@ impl Default for Config {
             model: ModelSettings::default(),
             brain: BrainSettings::default(),
             code_mode: CodeModeSettings::default(),
+            computer_use: ComputerUseConfig::default(),
             users: Vec::new(),
             channels: ChannelSettings::default(),
             tts: TtsConfig::default(),

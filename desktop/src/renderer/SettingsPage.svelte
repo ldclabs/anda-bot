@@ -19,6 +19,7 @@
   import DropdownMenu from '$lib/anda/DropdownMenu.svelte'
   import type { DesktopClient } from './client.svelte'
   import type { Preferences } from '../shared/contract'
+  import type { ComputerDoctorReport } from '../shared/computer'
   import type { Label } from './labels'
   import AudioPanel from './AudioPanel.svelte'
   import LocaleSwitcher from './LocaleSwitcher.svelte'
@@ -80,6 +81,36 @@
       client.fail(error)
     }
   }
+  let computerDoctor = $state<ComputerDoctorReport | null>(null)
+  let computerChecking = $state(false)
+
+  async function checkComputerPermissions() {
+    computerChecking = true
+    try {
+      computerDoctor = (await window.anda.computer({ action: 'doctor' })) as ComputerDoctorReport
+    } catch (error) {
+      client.fail(error)
+    } finally {
+      computerChecking = false
+    }
+  }
+
+  async function openComputerPrivacy(kind: 'accessibility' | 'screen_recording') {
+    try {
+      await window.anda.computer({ action: 'open_privacy_settings', kind })
+    } catch (error) {
+      client.fail(error)
+    }
+  }
+
+  async function stopComputerTask() {
+    try {
+      await window.anda.computer({ action: 'stop' })
+    } catch (error) {
+      client.fail(error)
+    }
+  }
+
   async function restartConfiguredDaemon(): Promise<boolean> {
     const previousInstance = client.connection.instanceId
     await runtime.restart()
@@ -185,6 +216,25 @@
             >{t('reconnect')}</button
           >{/if}
       </div>
+      <h2>{t('computerUse')}</h2>
+      <p class="muted">{t('computerUseHint')}</p>
+      <div class="settings-buttons">
+        <button disabled={computerChecking} onclick={() => void checkComputerPermissions()}
+          >{t('computerCheckPermissions')}</button
+        ><button onclick={() => void openComputerPrivacy('accessibility')}
+          >{t('computerAccessibility')}</button
+        ><button onclick={() => void openComputerPrivacy('screen_recording')}
+          >{t('computerScreenRecording')}</button
+        ><button class="danger" onclick={() => void stopComputerTask()}
+          >{t('computerStopNow')}</button
+        >
+      </div>
+      {#if computerDoctor}<dl>
+          <dt>{t('computerAccessibility')}</dt>
+          <dd>{computerDoctor.accessibilityGranted === true ? 'OK' : computerDoctor.accessibilityGranted === false ? 'Not granted' : 'N/A'}</dd>
+          <dt>{t('computerScreenRecording')}</dt>
+          <dd>{computerDoctor.screenRecordingGranted === true ? 'OK' : computerDoctor.screenRecordingGranted === false ? 'Not granted' : 'N/A'}</dd>
+        </dl>{/if}
     </div>
   {:else if category === 'general'}<div class="settings-page">
       <h1>{t('general')}</h1>

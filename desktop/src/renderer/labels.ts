@@ -241,7 +241,13 @@ const en = {
   modelConnection: 'Model connection',
   modelConnectionHint: 'Choose ChatGPT or an API-key provider for Anda.',
   notificationsHint: 'Notify me when a background task finishes or needs attention.',
-  loginHint: 'Start Anda Desktop and the service when you log in.'
+  loginHint: 'Start Anda Desktop and the service when you log in.',
+  computerUse: 'Computer Use',
+  computerUseHint: 'Window-scoped native app automation (opt-in via computer_use.enabled in config.yaml).',
+  computerCheckPermissions: 'Check permissions',
+  computerAccessibility: 'Accessibility',
+  computerScreenRecording: 'Screen Recording',
+  computerStopNow: 'Stop active window task'
 }
 export type Label = keyof typeof en
 /** Each update operation's dialog title and the heading while it runs. */
@@ -488,7 +494,13 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     modelConnection: '模型连接',
     modelConnectionHint: '为 Anda 选择 ChatGPT 或 API 密钥提供商。',
     notificationsHint: '后台任务完成或需要处理时通知我。',
-    loginHint: '登录时启动 Anda Desktop 和服务。'
+    loginHint: '登录时启动 Anda Desktop 和服务。',
+    computerUse: '电脑操作（Computer Use）',
+    computerUseHint: '按窗口授权的原生应用自动化（需在 config.yaml 中显式开启 computer_use.enabled）。',
+    computerCheckPermissions: '检查权限',
+    computerAccessibility: '辅助功能权限',
+    computerScreenRecording: '屏幕录制权限',
+    computerStopNow: '停止当前窗口操作'
   },
   fr: {
     ...modelSetupMessages.fr!,
@@ -735,7 +747,13 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     modelConnectionHint: 'Choisissez ChatGPT ou un fournisseur avec clé API pour Anda.',
     notificationsHint:
       'M’avertir quand une tâche en arrière-plan se termine ou demande une action.',
-    loginHint: 'Démarrer Anda Desktop et le service à l’ouverture de session.'
+    loginHint: 'Démarrer Anda Desktop et le service à l’ouverture de session.',
+    computerUse: 'Computer Use',
+    computerUseHint: 'Automatisation par fenêtre d’applications natives (optionnelle via computer_use.enabled).',
+    computerCheckPermissions: 'Vérifier les permissions',
+    computerAccessibility: 'Accessibilité',
+    computerScreenRecording: 'Enregistrement d’écran',
+    computerStopNow: 'Arrêter la tâche fenêtre'
   },
   es: {
     ...modelSetupMessages.es!,
@@ -981,7 +999,13 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     modelConnection: 'Conexión del modelo',
     modelConnectionHint: 'Elige ChatGPT o un proveedor con clave de API para Anda.',
     notificationsHint: 'Avisarme cuando una tarea en segundo plano termine o necesite atención.',
-    loginHint: 'Iniciar Anda Desktop y el servicio al iniciar sesión.'
+    loginHint: 'Iniciar Anda Desktop y el servicio al iniciar sesión.',
+    computerUse: 'Computer Use',
+    computerUseHint: 'Automatización de aplicaciones nativas por ventana (opcional vía computer_use.enabled).',
+    computerCheckPermissions: 'Comprobar permisos',
+    computerAccessibility: 'Accesibilidad',
+    computerScreenRecording: 'Grabación de pantalla',
+    computerStopNow: 'Detener tarea de ventana'
   },
   ru: {
     ...modelSetupMessages.ru!,
@@ -1225,7 +1249,13 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     modelConnection: 'Подключение модели',
     modelConnectionHint: 'Выберите ChatGPT или провайдера с API-ключом для Anda.',
     notificationsHint: 'Уведомлять, когда фоновая задача завершена или требует внимания.',
-    loginHint: 'Запускать Anda Desktop и службу при входе в систему.'
+    loginHint: 'Запускать Anda Desktop и службу при входе в систему.',
+    computerUse: 'Computer Use',
+    computerUseHint: 'Автоматизация нативных приложений по окнам (включается через computer_use.enabled).',
+    computerCheckPermissions: 'Проверить разрешения',
+    computerAccessibility: 'Универсальный доступ',
+    computerScreenRecording: 'Запись экрана',
+    computerStopNow: 'Остановить задачу окна'
   },
   ar: {
     ...modelSetupMessages.ar!,
@@ -1465,7 +1495,13 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     modelConnection: 'الاتصال بالنموذج',
     modelConnectionHint: 'اختر ChatGPT أو مزودًا بمفتاح API لـ Anda.',
     notificationsHint: 'أعلمني عند انتهاء مهمة في الخلفية أو حاجتها إلى انتباهي.',
-    loginHint: 'تشغيل Anda Desktop والخدمة عند تسجيل الدخول.'
+    loginHint: 'تشغيل Anda Desktop والخدمة عند تسجيل الدخول.',
+    computerUse: 'استخدام الحاسوب',
+    computerUseHint: 'أتمتة التطبيقات الأصلية على مستوى النافذة (اختياري عبر computer_use.enabled).',
+    computerCheckPermissions: 'التحقق من الأذونات',
+    computerAccessibility: 'إمكانية الوصول',
+    computerScreenRecording: 'تسجيل الشاشة',
+    computerStopNow: 'إيقاف مهمة النافذة النشطة'
   }
 }
 export function label(language: string, key: Label): string {

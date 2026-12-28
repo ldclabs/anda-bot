@@ -70,7 +70,10 @@ pub(crate) fn shell_session_deferred(ctx: &BaseCtx, name: &str) -> bool {
 pub(crate) fn is_hidden_model_tool(lowercase_name: &str) -> bool {
     matches!(
         lowercase_name,
-        AndaBot::NAME | ActionsTool::NAME | AndaBot::TOOL_NAME
+        AndaBot::NAME
+            | ActionsTool::NAME
+            | AndaBot::TOOL_NAME
+            | crate::engine::computer::COMPUTER_API_NAME
     )
 }
 
@@ -170,6 +173,10 @@ mod tests {
         assert!(!is_model_tool_visible(&ctx.base, AndaBot::NAME));
         assert!(!is_model_tool_visible(&ctx.base, ActionsTool::NAME));
         assert!(!is_model_tool_visible(&ctx.base, AndaBot::TOOL_NAME));
+        assert!(!is_model_tool_visible(
+            &ctx.base,
+            crate::engine::computer::COMPUTER_API_NAME
+        ));
         assert!(is_model_tool_visible(&ctx.base, SkillLibrary::NAME));
         assert!(is_model_tool_visible(&ctx.base, brain::Client::NAME));
     }

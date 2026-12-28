@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod auth;
 pub mod channel;
+pub mod computer;
 pub mod installer;
 mod launcher_retirement;
 pub mod mcp;

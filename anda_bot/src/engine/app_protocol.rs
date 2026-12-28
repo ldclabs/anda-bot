@@ -34,6 +34,52 @@ pub enum SubmissionState {
 pub struct AppCapabilities {
     pub state_invalidation: bool,
     pub submission_receipts: bool,
+    pub computer_use_v1: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerWindowSelection {
+    pub window_id: String,
+    pub app_id: String,
+    pub app_name: String,
+    pub title: String,
+    pub pid: u32,
+    #[serde(default)]
+    pub process_start_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseScope {
+    ObserveOnly,
+    BackgroundEdit,
+    InteractiveInput,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)]
+pub enum ModalityGrant {
+    AxOnly,
+    AxAndLocalOcr,
+    AxOcrAndVision,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerGrantSubmit {
+    pub grant_id: String,
+    pub target: String,
+    pub windows: Vec<ComputerWindowSelection>,
+    pub scope: LeaseScope,
+    pub modality: ModalityGrant,
+    #[serde(default)]
+    pub local_only: bool,
 }
 
 #[derive(Serialize)]
@@ -60,6 +106,9 @@ pub struct AppSubmit {
     pub request_id: String,
     #[cfg_attr(test, ts(type = "unknown"))]
     pub input: anda_core::AgentInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub computer_grant: Option<ComputerGrantSubmit>,
 }
 
 #[derive(Deserialize)]
@@ -402,6 +451,10 @@ mod tests {
             AppCapabilities::decl(&config),
             AppInitialize::decl(&config),
             StateChanged::decl(&config),
+            ComputerWindowSelection::decl(&config),
+            LeaseScope::decl(&config),
+            ModalityGrant::decl(&config),
+            ComputerGrantSubmit::decl(&config),
             AppSubmit::decl(&config),
             SubmissionRead::decl(&config),
         ];

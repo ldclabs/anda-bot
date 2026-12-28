@@ -444,6 +444,14 @@ impl Daemon {
             workspaces: self.workspaces(),
             tts: self.cfg.tts.clone(),
             transcription: self.cfg.transcription.clone(),
+            computer_use: self.cfg.computer_use.clone(),
+            model_provider_bases: self
+                .cfg
+                .model
+                .providers
+                .iter()
+                .map(|p| (p.selection_id(), p.api_base.clone()))
+                .collect(),
             https_proxy: self.cfg.https_proxy.clone(),
             http_client: outer_http_client.clone(),
             auto_updater,

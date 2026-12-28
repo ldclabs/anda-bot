@@ -8,7 +8,12 @@ import { homedir } from 'node:os'
 import { randomUUID, createHash } from 'node:crypto'
 import { parse as parseYaml } from 'yaml'
 import WebSocket from 'ws'
-import type { AppInitialize, AppSubmit, SubmissionReceipt } from '../shared/app-protocol'
+import type {
+  AppInitialize,
+  AppSubmit,
+  ComputerGrantSubmit,
+  SubmissionReceipt
+} from '../shared/app-protocol'
 import type { DaemonView, PendingSubmission } from '../shared/contract'
 import { loopbackBaseUrl, validateRpc } from './policy'
 import { DesktopStore } from './store'
@@ -90,6 +95,7 @@ export class DaemonClient extends EventEmitter {
   private configWrites: Promise<unknown> = Promise.resolve()
   private browserSessions = new Set<string>()
   private resolving?: Promise<string>
+  private computerGrantProvider?: () => ComputerGrantSubmit | undefined
   /** The outcome of the last `anda install` from the bundle. */
   installReport?: InstallReport
   /**
@@ -339,6 +345,7 @@ export class DaemonClient extends EventEmitter {
         capabilities = caps
         this.view.liveEvents = true
         this.view.instanceId = initialized.instanceId
+        this.view.computerUse = Boolean(initialized.capabilities?.computerUseV1)
       } else {
         await this.openSocket(false)
         const [, legacy] = await Promise.all([
@@ -388,6 +395,7 @@ export class DaemonClient extends EventEmitter {
       if (this.socket !== ws) return
       this.view.connected = false
       this.view.liveEvents = false
+      this.view.computerUse = false
       delete this.view.instanceId
       this.failPending(new Error('WebSocket connection closed; write results may be unknown'))
       this.emitChange()
@@ -433,6 +441,10 @@ export class DaemonClient extends EventEmitter {
     }
     if (message.method === 'browser_action') {
       this.emit('browser-action', { ...message, connectionId })
+      return
+    }
+    if (typeof message.method === 'string' && message.method.startsWith('computer/')) {
+      this.emit('computer-request', { ...message, connectionId })
       return
     }
     if (message.method || typeof message.id !== 'number') return
@@ -517,10 +529,11 @@ export class DaemonClient extends EventEmitter {
     await this.store.save()
     try {
       if (submission.receipt) {
-        const receipt = (await this.request('chat/submit', {
-          requestId: submission.id,
-          input
-        } satisfies AppSubmit)) as SubmissionReceipt
+        const computerGrant = this.computerGrantProvider?.()
+        const submitParams: AppSubmit = computerGrant
+          ? { requestId: submission.id, input, computerGrant }
+          : { requestId: submission.id, input }
+        const receipt = (await this.request('chat/submit', submitParams)) as SubmissionReceipt
         // Main surviving a renderer reload is not proof that the UI received
         // the result. Keep its durable reference until the renderer ACKs it.
         if (receipt.state === 'completed' || receipt.state === 'failed')
@@ -663,6 +676,33 @@ export class DaemonClient extends EventEmitter {
       this.socket.send(
         JSON.stringify({ ...(this.appTransport ? { jsonrpc: '2.0' } : {}), id, session, result })
       )
+  }
+  setComputerGrantProvider(provider: () => ComputerGrantSubmit | undefined): void {
+    this.computerGrantProvider = provider
+  }
+  async registerComputerHelper(payload: Record<string, unknown>): Promise<void> {
+    if (!this.appTransport || this.socket?.readyState !== WebSocket.OPEN) return
+    await this.request('computer/register', payload)
+  }
+  computerReply(
+    id: number,
+    result: unknown,
+    error: string | null,
+    connectionId: number
+  ): void {
+    if (this.socket?.readyState === WebSocket.OPEN && connectionId === this.connectionId) {
+      this.socket.send(
+        JSON.stringify(
+          error != null
+            ? { jsonrpc: '2.0', id, error }
+            : { jsonrpc: '2.0', id, result }
+        )
+      )
+    }
+  }
+  computerNotifyStopped(leaseId: string | null, reason: string): void {
+    if (!this.appTransport || this.socket?.readyState !== WebSocket.OPEN) return
+    void this.request('computer/stopped', { leaseId, reason }).catch(() => {})
   }
   private async reconcileSubmissions(): Promise<void> {
     if (!this.appTransport) return

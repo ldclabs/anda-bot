@@ -22,6 +22,32 @@ log_level: warn
 # code_mode:
 #   enabled: false
 
+# Optional: window-scoped native application automation (Computer Use).
+# Disabled by default. Host operations always require an interactive window
+# lease granted in Anda Desktop by the local owner; unattended cron/goal runs
+# can only target an isolated sandbox VM when explicitly enabled below.
+# computer_use:
+#   enabled: false
+#   default_target: host_window         # host_window | virtual_display | sandbox
+#   grounding_model_label: grounding    # falls back to image -> active
+#   perception:
+#     default_mode: auto                # auto (AX -> local OCR -> WebP -> 1:1 Zoom) | ax_only
+#     max_image_edge: 1280
+#     keep_recent_frames: 2
+#     evict_stride: 4
+#   limits:
+#     lease_ttl_secs: 300
+#     max_steps_per_task: 30
+#     settle_timeout_ms: 1500
+#   safety:
+#     emergency_hotkey: "CommandOrControl+Shift+Escape"
+#     block_terminal_apps_on_host: true
+#     allow_clipboard_fallback: false   # prefer AX SetValue and direct Unicode events
+#   sandbox:
+#     enabled: false
+#     backend: virtualization           # virtualization | container | windows_sandbox | loopback_guest
+#     allow_unattended_goal_and_cron: false
+
 # Optional: for example http://127.0.0.1:7890
 # https_proxy: http://127.0.0.1:7890
 

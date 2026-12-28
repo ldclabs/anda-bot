@@ -43,4 +43,5 @@ desktop/out/
 desktop/release/
 desktop/test-results/
 desktop/resources/runtime/
+desktop/resources/computer/
 desktop/resources/release-channel.json

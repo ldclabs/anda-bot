@@ -279,7 +279,7 @@ impl SessionRequestMeta {
         self.scope().meta
     }
 
-    pub(super) fn party(&self) -> Party {
+    pub(crate) fn party(&self) -> Party {
         scope_party(Some(&self.scope()))
     }
 
@@ -1006,7 +1006,7 @@ impl ConversationInput {
             )
     }
 
-    pub(super) fn party(&self) -> Party {
+    pub(crate) fn party(&self) -> Party {
         scope_party(self.scope.as_ref())
     }
 }

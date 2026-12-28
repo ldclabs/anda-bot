@@ -33,6 +33,7 @@ import { accelerator, type MenuAction } from '../shared/shortcuts'
 import type { WorkspaceFileRequest } from '../shared/workbench'
 import { TerminalService } from './terminal'
 import { BrowserService } from './browser'
+import { ComputerService } from './computer'
 import { DesktopUpdater } from './updater'
 import type { Bootstrap, DaemonView, NativeEvent, Preferences } from '../shared/contract'
 import {
@@ -109,6 +110,7 @@ let daemon: DaemonClient
 let git: GitService
 let terminals: TerminalService
 let browser: BrowserService
+let computer: ComputerService
 let updater: DesktopUpdater
 let panels: PanelWindows | undefined
 let quitPrompt = false
@@ -350,6 +352,7 @@ app.on('before-quit', (event) => {
   }
   quitting = true
   updater?.stop()
+  computer?.dispose()
   browser?.destroy()
   clearTimeout(reconnectTimer)
   daemon?.disconnect()
@@ -749,7 +752,19 @@ async function setup(): Promise<void> {
       upgradeNoticeShown = true
       inform(t('restartToUpgrade').replace('{version}', installed.version || ''))
     }
-    if (state.connected && state.liveEvents) void browser?.reconnect().catch(() => {})
+    if (state.connected && state.liveEvents) {
+      void browser?.reconnect().catch(() => {})
+      computer?.setDaemonEnabled(Boolean(state.computerUse))
+      if (state.computerUse) {
+        void computer
+          ?.registerPayload()
+          .then((payload) => (payload ? daemon.registerComputerHelper(payload) : undefined))
+          .catch(() => {})
+      }
+    } else if (!state.connected) {
+      computer?.setDaemonEnabled(false)
+      void computer?.onDaemonDisconnected().catch(() => {})
+    }
     clearTimeout(reconnectTimer)
     if (state.connected) reconnectDelay = firstReconnectDelay
     else if (!quitting && !daemon.manuallyStopped) {
@@ -778,6 +793,31 @@ async function setup(): Promise<void> {
     (name) => daemon.registerBrowserSession(name),
     home
   )
+  computer = new ComputerService(
+    home,
+    () => window,
+    (value) => broadcast({ type: 'computer', value }),
+    (leaseId, reason) => daemon.computerNotifyStopped(leaseId, reason)
+  )
+  daemon.setComputerGrantProvider(() => computer.consumeStagedGrant())
+  handleFrom('anda:computer', (sender, request) => {
+    if (sender.panel && request?.action === 'prepare_grant')
+      throw new Error('Untrusted IPC sender')
+    return computer.handleUiRequest(request)
+  })
+  daemon.on('computer-request', async (message) => {
+    try {
+      const result = await computer.handleDaemonRequest(message.method, message.params || {})
+      daemon.computerReply(message.id, result, null, message.connectionId)
+    } catch (error) {
+      daemon.computerReply(
+        message.id,
+        null,
+        error instanceof Error ? error.message : 'Computer action failed',
+        message.connectionId
+      )
+    }
+  })
   updater = new DesktopUpdater(
     daemon,
     store,

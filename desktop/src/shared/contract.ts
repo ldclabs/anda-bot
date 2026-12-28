@@ -75,6 +75,7 @@ export interface DaemonView {
   instanceId?: string
   desktopProtocol?: number
   liveEvents?: boolean
+  computerUse?: boolean
 }
 export interface Bootstrap {
   daemon: DaemonView
@@ -124,6 +125,7 @@ export interface NativeEvent {
     | 'terminal'
     | 'browser'
     | 'browser-reveal'
+    | 'computer'
     | 'preferences'
     | 'fullscreen'
     | 'panel-window'
@@ -135,6 +137,7 @@ export interface DesktopBridge {
     request: import('../../../chrome-extension/src/lib/anda/chatgpt/types').ChatGptRequest
   ): Promise<Result>
   browser(request: BrowserRequest): Promise<BrowserState>
+  computer<Result = unknown>(request: import('./computer').ComputerUiRequest): Promise<Result>
   git<Result>(request: GitRequest): Promise<Result>
   workspaceFile<Result>(request: WorkspaceFileRequest): Promise<Result>
   terminal<Result>(request: TerminalRequest): Promise<Result>

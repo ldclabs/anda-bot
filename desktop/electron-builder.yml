@@ -16,6 +16,8 @@ extraResources:
   # shared CLI location; the app never runs it as the daemon.
   - from: resources/runtime
     to: runtime
+  - from: resources/computer
+    to: computer
   - from: ../skills
     to: runtime/skills
     filter: ['**/*', '!**/__pycache__/**', '!**/*.pyc', '!**/.DS_Store']

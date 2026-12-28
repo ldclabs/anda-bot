@@ -1,7 +1,7 @@
 const { execFile } = require('node:child_process')
 const { promisify } = require('node:util')
 const { join } = require('node:path')
-const { readFile, writeFile } = require('node:fs/promises')
+const { readFile, writeFile, access } = require('node:fs/promises')
 const { createHash } = require('node:crypto')
 const { identifiers, verifySignature } = require('../../scripts/macos-signing.cjs')
 const run = promisify(execFile)
@@ -31,6 +31,15 @@ module.exports = async function sealRuntime(context) {
         '--entitlements', join(__dirname, '../../anda_bot/assets/anda.entitlements.plist'),
         runtime
       ])
+      const computerHelper = join(resources, 'computer', 'anda-computer-helper')
+      if (await access(computerHelper).then(() => true).catch(() => false)) {
+        await run('/usr/bin/codesign', [
+          '--force', '--sign', '-', '--options', 'runtime',
+          '--identifier', `${identifiers.app}.computer-helper`,
+          '--entitlements', join(__dirname, '../resources/entitlements.local.plist'),
+          computerHelper
+        ])
+      }
     } else {
       verifySignature(runtime, 'runtime')
     }
