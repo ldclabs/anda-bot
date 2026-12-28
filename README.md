@@ -333,7 +333,7 @@ cargo build --locked -p anda_bot --bin anda
 cargo run --locked -p anda_bot --bin anda --
 ```
 
-Cargo resolves Brain, DB and KIP from crates.io. Core, Engine and Engine Server share the Git revision pinned in `Cargo.toml` for the inline media window. To build without the Python worker, pass `--no-default-features`. Optional `learning` and `mib` features are independent: the former enables the configured learning integration, while the latter adds an isolated [MIB evaluation host](docs/mib-integration.md). Neither is required for ordinary memory, and compiling them does not enable automatic learning.
+Cargo resolves Brain, DB, KIP, Core and Engine from crates.io using the versions in `Cargo.lock`. To build without the Python worker, pass `--no-default-features`. Optional `learning` and `mib` features are independent: the former enables the configured learning integration, while the latter adds an isolated [MIB evaluation host](docs/mib-integration.md). Neither is required for ordinary memory, and compiling them does not enable automatic learning.
 
 JavaScript projects use the root pnpm workspace. CI uses Node.js 24 and pnpm 11.7.0.
 

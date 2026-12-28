@@ -25,7 +25,7 @@ async-trait = "0.1"
 # http2 is additive.
 axum = { version = "0.8", features = ["http2"] }
 anda_core = { version = "0.19" }
-anda_engine = { version = "0.22" }
+anda_engine = { version = "0.22.3" }
 anda_engine_server = { version = "0.22" }
 anda_object_store = "0.15"
 anda_db = { version = "0.15", features = ["full"] }
@@ -150,12 +150,13 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 # Pin patches to explicit revs so builds stay reproducible even without the
 # lockfile; bump the rev when upstream main moves.
 [patch.crates-io]
-# ToolMediaWindow is newer than the published Engine 0.22.1. Pin the stack
-# together until its next release to keep a single Core and Engine identity.
+# The Brain, Engine and DB stack is published on crates.io. The commented
+# lines patch the shared stack from sibling checkouts for development; keep one
+# DB/KIP/Core type identity (verify with `cargo metadata`).
 # anda_brain = { path = "../anda-brain/anda_brain" }
-anda_core = { git = "https://github.com/ldclabs/anda.git", rev = "3912593d105a074c3c1a05da1fa261bf299d2cb5" }
-anda_engine = { git = "https://github.com/ldclabs/anda.git", rev = "3912593d105a074c3c1a05da1fa261bf299d2cb5" }
-anda_engine_server = { git = "https://github.com/ldclabs/anda.git", rev = "3912593d105a074c3c1a05da1fa261bf299d2cb5" }
+# anda_core = { path = "../anda/anda_core" }
+# anda_engine = { path = "../anda/anda_engine" }
+# anda_engine_server = { path = "../anda/anda_engine_server" }
 # anda_cognitive_nexus = { path = "../anda-db/rs/anda_cognitive_nexus" }
 # anda_db = { path = "../anda-db/rs/anda_db" }
 # anda_db_schema = { path = "../anda-db/rs/anda_db_schema" }

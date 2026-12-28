@@ -333,7 +333,7 @@ cargo build --locked -p anda_bot --bin anda
 cargo run --locked -p anda_bot --bin anda --
 ```
 
-Cargo 从 crates.io 获取 Brain、DB 和 KIP。为支持内联媒体滑窗，Core、Engine 和 Engine Server 使用 `Cargo.toml` 中固定的同一个 Git 提交。源码构建时可传入 `--no-default-features` 以排除 Python 工作进程。可选的 `learning` 和 `mib` 特性互相独立：前者提供需要配置的学习集成，后者增加隔离的 [MIB 评测宿主](docs/mib-integration_cn.md)。日常记忆不需要它们，编译这些特性也不会自动开启学习。
+Cargo 根据 `Cargo.lock` 从 crates.io 获取 Brain、DB、KIP、Core 和 Engine。源码构建时可传入 `--no-default-features` 以排除 Python 工作进程。可选的 `learning` 和 `mib` 特性互相独立：前者提供需要配置的学习集成，后者增加隔离的 [MIB 评测宿主](docs/mib-integration_cn.md)。日常记忆不需要它们，编译这些特性也不会自动开启学习。
 
 JavaScript 子项目由根目录的 pnpm workspace 管理。CI 使用 Node.js 24 和 pnpm 11.7.0。
 
