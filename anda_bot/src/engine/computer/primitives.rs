@@ -66,16 +66,25 @@ pub struct PendingDispatchedWrite {
 }
 
 impl PendingDispatchedWrite {
-    /// References are observation-local, so a moved reference is matched by its control.
-    /// An unknown target may be any control, including this one.
+    /// References are observation-local, so a moved reference is matched by its control
+    /// identity (`role`, `name`, and `r` or `bbox`). An unknown target may be any control.
     fn may_target(&self, node: Option<&UiNode>) -> bool {
         match (&self.target, node) {
-            (Some(a), Some(b)) => {
-                a.r == b.r || (a.role == b.role && a.name == b.name && a.bbox == b.bbox)
-            }
+            (Some(a), Some(b)) => same_control(a, b),
             _ => true,
         }
     }
+}
+
+fn same_control(a: &UiNode, b: &UiNode) -> bool {
+    a.role == b.role && a.name == b.name && (a.r == b.r || a.bbox == b.bbox)
+}
+
+fn find_matching_control<'a>(snapshot: &'a UiSnapshot, target: &UiNode) -> Option<&'a UiNode> {
+    snapshot
+        .find_node(&target.r)
+        .filter(|n| same_control(target, n))
+        .or_else(|| snapshot.nodes.iter().find(|n| same_control(target, n)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1107,17 +1116,13 @@ impl Tool<BaseCtx> for ComputerActTool {
                         let val = step.value.as_deref().unwrap_or("");
                         let digest = sha256_hex(val.as_bytes());
                         if digest == pending.value_sha256 {
-                            // An empty readback proves that the text did not land only in a named
-                            // field; the focused control may never report its text.
-                            let proven_empty = pending.observed_since_dispatch
-                                && step.target_ref.is_some()
-                                && target.is_some_and(|n| !n.is_password && n.value.as_deref() == Some(""));
-                            if !proven_empty {
-                                return Ok(err_output(
-                                    "duplicate_unverified_write",
-                                    "This text was already dispatched via foreground typing without readback; do not type it again. Call computer_observe(mode='ocr' or 'hybrid') to check, continue with follow-up steps, or hand off to the user.",
-                                ));
-                            }
+                            // A control whose `type_ref` returned `Dispatched` (`!writes_verified`)
+                            // does not reliably reflect typed text in AX `value` (often staying `""`),
+                            // so identical text must never be blindly re-typed into the same control.
+                            return Ok(err_output(
+                                "duplicate_unverified_write",
+                                "This text was already dispatched via foreground typing without readback; do not type it again. Call computer_observe(mode='ocr' or 'hybrid') to check, continue with follow-up steps, or hand off to the user.",
+                            ));
                         } else if !pending.observed_since_dispatch {
                             return Ok(err_output(
                                 "observe_required_after_dispatched_write",
@@ -1522,7 +1527,7 @@ fn observation_confirms_typed_text(
         return None;
     }
     let ax_node = target
-        .and_then(|n| obs.snapshot.find_node(&n.r))
+        .and_then(|n| find_matching_control(&obs.snapshot, n))
         .or_else(|| {
             obs.snapshot
                 .focused_ref

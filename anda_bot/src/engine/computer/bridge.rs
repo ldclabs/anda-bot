@@ -949,6 +949,41 @@ pub mod fake {
             self
         }
 
+        /// Prepends a new UI node and renumbers `e1..eN` traversal indices (simulating a
+        /// dynamic banner/toast insertion between observations).
+        pub fn prepend_banner_shifting_refs(&self) {
+            let mut st = self.state.lock();
+            st.snapshot.nodes.insert(
+                0,
+                UiNode {
+                    r: String::new(),
+                    role: "textfield".into(),
+                    name: "Filter".into(),
+                    value: Some(String::new()),
+                    value_len: 0,
+                    value_sha256: Some(sha256_hex(b"")),
+                    is_password: false,
+                    states: vec!["editable".into()],
+                    bbox: [10, 5, 190, 18],
+                    actions: vec!["set_value".into()],
+                    depth: 1,
+                },
+            );
+            let old_focus = st.snapshot.focused_ref.clone();
+            let mut new_focus = None;
+            for (idx, node) in st.snapshot.nodes.iter_mut().enumerate() {
+                let next_r = format!("e{}", idx + 1);
+                if old_focus.as_deref() == Some(node.r.as_str()) {
+                    new_focus = Some(next_r.clone());
+                }
+                node.r = next_r;
+            }
+            if let Some(f) = new_focus {
+                st.snapshot.focused_ref = Some(f);
+            }
+            st.layout_epoch += 1;
+        }
+
         pub fn applied_steps(&self) -> Vec<ActionStep> {
             self.state.lock().applied_steps.clone()
         }

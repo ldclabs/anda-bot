@@ -373,7 +373,7 @@ final class HelperEngine: @unchecked Sendable {
         return findAxWindow(pid: pid, bounds: bounds, title: "").flatMap { axStringAttr($0, kAXTitleAttribute) } ?? ""
     }
 
-    private func observeWindow(params: [String: Any]) -> Result<Any, HelperError> {
+    private func observeWindow(params: [String: Any], precollectedTree: AxTree? = nil) -> Result<Any, HelperError> {
         guard let leaseId = params["leaseId"] as? String,
               let windowIdStr = params["windowId"] as? String,
               let windowId = UInt32(windowIdStr) else {
@@ -393,31 +393,37 @@ final class HelperEngine: @unchecked Sendable {
         if FORBIDDEN_BUNDLES.contains(info.appId) {
             return .failure(HelperError(message: "Target application \(info.appId) is forbidden"))
         }
+        // Accessibility is required across all modes so `AXSecureTextField` rects are
+        // always discovered and masked before any screenshot or local OCR runs.
+        guard AXIsProcessTrusted() else {
+            return .failure(HelperError(message: "Accessibility permission is not granted to Anda; ask the user to grant it in System Settings > Privacy & Security > Accessibility"))
+        }
 
         var changed = true
-        if mode == "ax" || mode == "wait_change" {
-            guard AXIsProcessTrusted() else {
-                return .failure(HelperError(message: "Accessibility permission is not granted to Anda; ask the user to grant it in System Settings > Privacy & Security > Accessibility"))
-            }
-        }
+        var waitedTree: AxTree?
         if mode == "wait_change" {
             lock.lock()
             let base = ((params["diffFrom"] as? String) ?? latestObservationId).flatMap { observations[$0] }
             lock.unlock()
             let baseline = base?.windowId == windowId ? base?.nodes : nil
-            changed = waitForChange(
+            let waitRes = waitForChange(
                 windowId: windowId,
                 from: baseline ?? collectAxTree(pid: info.pid, targetWindowBounds: info.bounds, targetTitle: info.title).nodes,
                 timeoutMs: (params["waitMs"] as? Int) ?? 0
             )
+            changed = waitRes.changed
+            waitedTree = waitRes.tree
             guard let now = findWindowInfo(windowId: windowId), now.pid == info.pid else {
                 return .failure(HelperError(message: "Target window \(windowId) no longer exists"))
+            }
+            if now.bounds != info.bounds || now.title != info.title {
+                waitedTree = nil
             }
             info = now
         }
 
-        // Collect AX tree with pre/post bounds consistency check to prevent torn frames.
-        let tree = collectAxTree(
+        // Reuse an already-settled AX tree when valid to avoid redundant cross-process AX walks.
+        let tree = precollectedTree ?? waitedTree ?? collectAxTree(
             pid: info.pid,
             targetWindowBounds: info.bounds,
             targetTitle: info.title
@@ -531,20 +537,49 @@ final class HelperEngine: @unchecked Sendable {
         return .success(payload)
     }
 
-    /// Polls until the controls differ from `baseline` and then hold still, or until the timeout.
-    private func waitForChange(windowId: CGWindowID, from baseline: [[String: Any]], timeoutMs: Int) -> Bool {
-        let deadline = Date().addingTimeInterval(Double(timeoutMs.clamped(to: 0...MAX_WAIT_MS)) / 1000.0)
-        var previous: [[String: Any]]?
+    /// Polls until semantic controls (including focus and values, excluding ticking clocks/progress)
+    /// differ from `baseline` and hold still, or until the timeout / unchanged-early-exit budget.
+    private func waitForChange(
+        windowId: CGWindowID,
+        from baseline: [[String: Any]],
+        timeoutMs: Int,
+        stopEarlyIfUnchangedMs: Int? = nil
+    ) -> (changed: Bool, tree: AxTree?) {
+        let start = Date()
+        let clampedMs = timeoutMs.clamped(to: 0...MAX_WAIT_MS)
+        let deadline = start.addingTimeInterval(Double(clampedMs) / 1000.0)
+        let earlyUnchangedDeadline = stopEarlyIfUnchangedMs.map {
+            start.addingTimeInterval(Double(min(clampedMs, max(0, $0))) / 1000.0)
+        }
+        let baseControls = settleControls(baseline)
+        let useRawFallback = baseControls.isEmpty
+        let baseSig = useRawFallback ? baseline : baseControls
+        var previousSig: [[String: Any]]?
         var changed = false
+        var lastTree: AxTree?
+        var lastBounds: CGRect?
+        var lastTitle: String?
         while true {
-            guard let info = findWindowInfo(windowId: windowId) else { return true }
-            let nodes = collectAxTree(pid: info.pid, targetWindowBounds: info.bounds, targetTitle: info.title).nodes
-            changed = !NSArray(array: baseline).isEqual(to: nodes)
-            if changed, let previous, NSArray(array: previous).isEqual(to: nodes) { return true }
-            previous = nodes
-            if Date() >= deadline { return changed }
+            guard let info = findWindowInfo(windowId: windowId) else { return (true, nil) }
+            let tree = collectAxTree(pid: info.pid, targetWindowBounds: info.bounds, targetTitle: info.title)
+            let sig = (useRawFallback && settleControls(tree.nodes).isEmpty) ? tree.nodes : settleControls(tree.nodes)
+            changed = !NSArray(array: baseSig).isEqual(to: sig)
+            lastTree = tree
+            lastBounds = info.bounds
+            lastTitle = info.title
+            if changed, let previousSig, NSArray(array: previousSig).isEqual(to: sig) {
+                return (true, tree)
+            }
+            previousSig = sig
+            let now = Date()
+            if now >= deadline { break }
+            if !changed, let early = earlyUnchangedDeadline, now >= early { break }
             Thread.sleep(forTimeInterval: 0.08)
         }
+        if let info = findWindowInfo(windowId: windowId), info.bounds == lastBounds, info.title == lastTitle {
+            return (changed, lastTree)
+        }
+        return (changed, nil)
     }
 
     private func applySteps(params: [String: Any]) -> Result<Any, HelperError> {
@@ -634,9 +669,29 @@ final class HelperEngine: @unchecked Sendable {
                 if !keyboardTargetIsCurrent(cached, checkRef) {
                     return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "focus_lost", message: "Leased window does not have keyboard focus", executed: 0, abortedAt: 0))
                 }
-                // The daemon judged the risk by the observed focus, so the first key must land there.
-                if !keyboardPreceded && checkRef == nil && focusedRefNow(cached) != cached.focusedRef {
-                    return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "focus_lost", message: "Keyboard focus changed since the observation; observe again", executed: 0, abortedAt: 0))
+                // The daemon judged risk against the observed focus. When `observe` ran while
+                // Anda Desktop was frontmost, `cached.focusedRef` is often `nil` until `bringToFront`
+                // restores the window's firstResponder; only force a re-observe then if the newly
+                // active control would have altered overwrite or Space-activation risk checks.
+                if !keyboardPreceded && checkRef == nil {
+                    if let expectedFocus = cached.focusedRef {
+                        if focusedRefNow(cached) != expectedFocus {
+                            Thread.sleep(forTimeInterval: 0.06)
+                            if focusedRefNow(cached) != expectedFocus {
+                                return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "focus_lost", message: "Keyboard focus changed since the observation; observe again", executed: 0, abortedAt: 0))
+                            }
+                        }
+                    } else if let nowRef = focusedRefNow(cached),
+                              let node = cached.nodes.first(where: { ($0["r"] as? String) == nowRef }) {
+                        let valLen = (node["valueLen"] as? Int) ?? 0
+                        let acts = (node["actions"] as? [String]) ?? []
+                        let chord = ((step["keyOrChord"] as? String) ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+                        let riskyActivationFocus = (op == "type_ref" && valLen > 0)
+                            || (["press_key", "hotkey"].contains(op) && chord.hasSuffix("space") && acts.contains("press"))
+                        if riskyActivationFocus {
+                            return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "focus_lost", message: "Window activation focused an existing control; observe again", executed: 0, abortedAt: 0))
+                        }
+                    }
                 }
                 keyboardPreceded = true
             }
@@ -814,12 +869,24 @@ final class HelperEngine: @unchecked Sendable {
         var focusShifted = false
         if let mode = params["observeAfter"] as? String, mode != "none" {
             HumanInterruptMonitor.shared.setMonitoring(false)
-            // Windows without controls never report a change, so do not spend the whole timeout on them.
-            let settleMs = (params["settleTimeoutMs"] as? Int) ?? 1500
-            _ = waitForChange(windowId: cached.windowId, from: cached.nodes, timeoutMs: cached.nodes.count < 5 ? min(settleMs, 400) : settleMs)
+            let hasAsyncUiStep = sawNonWriteStep || steps.contains(where: { ($0["op"] as? String) == "type_ref" })
+            var settledTree: AxTree?
+            if hasAsyncUiStep {
+                if cached.nodes.count < 5 {
+                    Thread.sleep(forTimeInterval: 0.12)
+                } else {
+                    let settleMs = (params["settleTimeoutMs"] as? Int) ?? 1500
+                    settledTree = waitForChange(
+                        windowId: cached.windowId,
+                        from: cached.nodes,
+                        timeoutMs: min(settleMs, 750),
+                        stopEarlyIfUnchangedMs: 240
+                    ).tree
+                }
+            }
             var request = params
             request["mode"] = mode == "hybrid" ? "hybrid" : "ax"
-            if case .success(let result) = observeWindow(params: request),
+            if case .success(let result) = observeWindow(params: request, precollectedTree: settledTree),
                var observation = result as? [String: Any],
                let id = observation["observationId"] as? String, let latest = observations[id] {
                 let delta: Int
@@ -904,8 +971,17 @@ final class HelperEngine: @unchecked Sendable {
     private func belongsToWindow(_ element: AXUIElement, _ window: AXUIElement) -> Bool {
         if CFEqual(element, window) { return true }
         var parent: CFTypeRef?
-        return AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &parent) == .success
-            && CFEqual(parent, window)
+        if AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &parent) == .success,
+           let parent, CFEqual(parent, window) {
+            return true
+        }
+        var current: AXUIElement = element
+        for _ in 0..<64 {
+            guard let next = axElementAttr(current, kAXParentAttribute) else { break }
+            if CFEqual(next, window) { return true }
+            current = next
+        }
+        return false
     }
 
     private func currentFocusedElement(_ cached: CachedObservation) -> AXUIElement? {
@@ -917,16 +993,42 @@ final class HelperEngine: @unchecked Sendable {
     }
 
     private func keyboardTargetIsCurrent(_ cached: CachedObservation, _ targetRef: String?) -> Bool {
-        guard let element = currentFocusedElement(cached) else { return false }
+        let app = AXUIElementCreateApplication(cached.pid)
+        guard axBoolAttr(app, kAXFrontmostAttribute) == true, let root = cached.root else { return false }
         if let targetRef {
-            guard let target = cached.axElements[targetRef], CFEqual(target, element) else { return false }
+            guard let element = currentFocusedElement(cached),
+                  let target = cached.axElements[targetRef], CFEqual(target, element) else { return false }
+            return true
         }
-        return true
+        if let focused = axElementAttr(app, kAXFocusedUIElementAttribute) {
+            if isSecureField(focused) { return false }
+            if CFEqual(focused, app) {
+                return axElementAttr(app, kAXFocusedWindowAttribute).map { CFEqual($0, root) } ?? false
+            }
+            return belongsToWindow(focused, root)
+        }
+        // Windows with no focused child control (e.g. Preview PDFs, Finder, custom canvases)
+        // still legitimately receive window-level shortcuts and foreground keys when focused.
+        return axElementAttr(app, kAXFocusedWindowAttribute).map { CFEqual($0, root) } ?? false
     }
 
     private func focusedRefNow(_ cached: CachedObservation) -> String? {
         guard let element = currentFocusedElement(cached) else { return nil }
         return cached.axElements.first(where: { CFEqual($0.value, element) })?.key
+    }
+
+    /// Semantic controls used for UI settle detection: keeps focus and input values, while
+    /// ignoring static text labels (clocks/timers) and animated progress indicators.
+    private func settleControls(_ nodes: [[String: Any]]) -> [[String: Any]] {
+        nodes.compactMap { node in
+            guard let role = node["role"] as? String, role != "text" else { return nil }
+            var node = node
+            node["r"] = nil
+            if ["progressindicator", "levelindicator", "busyindicator"].contains(role) {
+                for key in ["value", "valueLen", "valueSha256"] { node[key] = nil }
+            }
+            return node
+        }
     }
 
     /// The controls an action relies on. Labels, clocks and progress change on their own, and

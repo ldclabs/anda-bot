@@ -231,8 +231,9 @@ mod platform {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
+        AttachThreadInput, GetCurrentThreadId, GetProcessTimes, INFINITE, OpenProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+        WaitForSingleObject,
     };
     use windows_sys::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -245,12 +246,12 @@ mod platform {
         VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        ES_PASSWORD, EnumWindows, GA_ROOT, GUITHREADINFO, GWL_STYLE, GetAncestor, GetClassNameW,
-        GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, WM_GETTEXT, WM_GETTEXTLENGTH,
-        WindowFromPoint,
+        BringWindowToTop, ES_PASSWORD, EnumWindows, GA_ROOT, GUITHREADINFO, GWL_STYLE, GetAncestor,
+        GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongW,
+        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow,
+        ShowWindowAsync, WM_GETTEXT, WM_GETTEXTLENGTH, WindowFromPoint,
     };
     use windows_sys::core::BOOL;
 
@@ -649,21 +650,70 @@ mod platform {
         })
     }
 
-    /// Activates the leased window. The caller checks focus and occlusion afterwards.
+    /// Restores and activates the leased window across the Win32 Foreground Lock
+    /// (needed after Anda Desktop's Electron main process took focus for a lease/confirm dialog).
+    /// Never taps `VK_MENU` (`Alt`) so classic Win32 menu bars are never accidentally activated.
     fn bring_to_front(hwnd: HWND) -> bool {
         unsafe {
+            if IsIconic(hwnd) != 0 {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
             if GetForegroundWindow() == hwnd {
                 return true;
             }
-            SetForegroundWindow(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if GetForegroundWindow() == hwnd {
+                return true;
+            }
+
+            // Share foreground input state briefly with the current foreground thread (typically
+            // Anda Desktop right after `dialog.showMessageBox`), activate `hwnd`, and detach immediately.
+            let fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg.is_null() {
+                GetWindowThreadProcessId(fg, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let attached =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+            if GetForegroundWindow() == hwnd {
+                return true;
+            }
+
+            // Zero-delta mouse move fallback (0 px displacement, 0 keystrokes, tagged with magic)
+            // satisfies the active-input stream check when `fg` was null or shell-owned.
+            let noop_move = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dwExtraInfo: ANDA_EVENT_MAGIC,
+                    },
+                },
+            };
+            let _ = SendInput(1, &noop_move, std::mem::size_of::<INPUT>() as i32);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+
             for _ in 0..25 {
-                std::thread::sleep(std::time::Duration::from_millis(20));
                 if GetForegroundWindow() == hwnd {
                     return true;
                 }
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
+            GetForegroundWindow() == hwnd
         }
-        false
     }
 
     /// Checks that `root_hwnd` owns foreground focus, blocks Win32 `ES_PASSWORD` controls,

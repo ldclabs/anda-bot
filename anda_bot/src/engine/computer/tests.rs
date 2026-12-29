@@ -2024,11 +2024,36 @@ fn risk_checks_follow_the_control_that_receives_the_input() {
         ActionRiskVerdict::Allow
     );
 
-    // A typed line break submits like Return.
+    // Any typed line break (including an internal newline in multiline text) submits like Return,
+    // whereas `ax_set_value` writes multiline text safely without keystroke submission.
     assert!(matches!(
         verdict("e1", json!({"op": "type_ref", "value": "\n"}), true),
         ActionRiskVerdict::ForceHandoff { .. }
     ));
+    assert!(matches!(
+        verdict(
+            "e1",
+            json!({"op": "type_ref", "value": "first line\nsecond line"}),
+            true
+        ),
+        ActionRiskVerdict::ForceHandoff { .. }
+    ));
+    assert!(matches!(
+        verdict(
+            "e1",
+            json!({"op": "type_ref", "value": "first line\nsecond line"}),
+            false
+        ),
+        ActionRiskVerdict::RequireConfirm { .. }
+    ));
+    assert_eq!(
+        verdict(
+            "e1",
+            json!({"op": "ax_set_value", "targetRef": "e1", "value": "first line\nsecond line"}),
+            true
+        ),
+        ActionRiskVerdict::Allow
+    );
 
     // The named field decides about overwriting, not the focus from before a click.
     let type_into = |target: &str| json!({"op": "type_ref", "targetRef": target, "value": "hi"});
@@ -2279,4 +2304,223 @@ async fn computer_health_reads_permissions_granted_after_registration() {
         assert!(bridge.try_complete_ws_response(21, request.rpc_id, Some(reply), None));
         assert_eq!(health.await.unwrap().accessibility_granted, expected);
     }
+}
+
+#[tokio::test]
+async fn embedded_newline_in_type_ref_triggers_handoff_and_shifted_ax_refs_match_true_control() {
+    // 1. End-to-end `ComputerActTool`: `type_ref` with an internal newline ("hello\nworld")
+    //    cannot bypass `stop_before_commit` via trailing-newline trimming.
+    let (handoff_outcome, handoff_driver) = scripted_task(
+        LeaseScope::InteractiveInput,
+        vec![act(json!([
+            {"op":"type_ref","target_ref":"e1","literal_text":"hello\nworld","intent":"type multiline"}
+        ]))],
+        Default::default(),
+        10,
+    )
+    .await;
+    assert_eq!(handoff_outcome.status, ComputerTaskStatus::NeedsUser);
+    assert_eq!(handoff_driver.write_count(), 0);
+
+    // 2. Observation-local AX ref index shift (`e5` "Find" shifts to `e6` after a banner insertion,
+    //    while a different control now occupies `e1` / `e5`):
+    //    - The write fence must NOT falsely block writing to a different control that took over `"e5"`;
+    //    - The write fence MUST still block duplicate typing into the shifted `"Find"` control (`"e6"`);
+    //    - Subsequent `computer_observe(mode="ax")` when `"e6"` shows the expected value confirms it!
+    let runtime = make_runtime(enabled_cfg(), Arc::default());
+    let driver = Arc::new(
+        FakeComputerDriver::text_editor(ComputerTargetKind::HostWindow)
+            .with_faults(unverified_typing(false)),
+    );
+    let lease = runtime
+        .leases()
+        .activate_lease(
+            "grant-shift".into(),
+            5,
+            "session-shift".into(),
+            "submit-shift".into(),
+            ComputerTargetKind::HostWindow,
+            vec![driver.window_selection()],
+            LeaseScope::InteractiveInput,
+            ModalityGrant::AxOnly,
+            false,
+        )
+        .unwrap();
+    let state = Arc::new(SubagentRunState {
+        driver: driver.clone(),
+        lease: lease.clone(),
+        models: Arc::default(),
+        cfg: enabled_cfg(),
+        home_dir: runtime.home_dir.clone(),
+        may_write_profiles: false,
+        stop_before_commit: true,
+        inputs: HashMap::new(),
+        step_count: Default::default(),
+        consecutive_no_effect: Default::default(),
+        halted_unknown: Default::default(),
+        pending_dispatched_write: Default::default(),
+        handoff_reason: Default::default(),
+        completed_steps: Default::default(),
+        last_evidence: Default::default(),
+        last_status: Default::default(),
+    });
+    let obs_tool = ComputerObserveTool::new(state.clone());
+    let act_tool = ComputerActTool::new(state.clone());
+    let ctx = EngineBuilder::new().mock_ctx().base;
+
+    // Initial observe: e5 is "Find".
+    obs_tool
+        .call(
+            ctx.clone(),
+            super::primitives::ComputerObserveArgs {
+                mode: ObserveMode::Ax,
+                window_slot: 0,
+                diff_from: None,
+                zoom_x1: None,
+                zoom_y1: None,
+                zoom_x2: None,
+                zoom_y2: None,
+                wait_ms: None,
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    // Dispatch unverified `type_ref("query")` to e5 ("Find").
+    let first = act_tool
+        .call(
+            ctx.clone(),
+            super::primitives::ComputerActArgs {
+                observation_id: "obs_1".into(),
+                frame_id: None,
+                window_slot: 0,
+                steps: vec![super::primitives::ComputerActStepInput {
+                    op: ActionOp::TypeRef,
+                    target_ref: Some("e5".into()),
+                    x: None,
+                    y: None,
+                    value_ref: None,
+                    literal_text: Some("query".into()),
+                    key_or_chord: None,
+                    scroll_dx: None,
+                    scroll_dy: None,
+                    expected_check: None,
+                    intent: "type query".into(),
+                }],
+                observe_after: ObserveAfterMode::AxDiff,
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_ne!(first.is_error, Some(true));
+    assert_eq!(driver.write_count(), 1);
+
+    // Insert a new top-level node: "Filter" becomes e1, "Wrap to Page" checkbox becomes e5,
+    // and "Find" shifts from e5 -> e6!
+    driver.prepend_banner_shifting_refs();
+    obs_tool
+        .call(
+            ctx.clone(),
+            super::primitives::ComputerObserveArgs {
+                mode: ObserveMode::Ax,
+                window_slot: 0,
+                diff_from: None,
+                zoom_x1: None,
+                zoom_y1: None,
+                zoom_x2: None,
+                zoom_y2: None,
+                wait_ms: None,
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    // Duplicate `type_ref("query")` targeting the shifted "Find" (`e6`) MUST still be blocked!
+    let dup_shifted = act_tool
+        .call(
+            ctx.clone(),
+            super::primitives::ComputerActArgs {
+                observation_id: "obs_3".into(),
+                frame_id: None,
+                window_slot: 0,
+                steps: vec![super::primitives::ComputerActStepInput {
+                    op: ActionOp::TypeRef,
+                    target_ref: Some("e6".into()),
+                    x: None,
+                    y: None,
+                    value_ref: None,
+                    literal_text: Some("query".into()),
+                    key_or_chord: None,
+                    scroll_dx: None,
+                    scroll_dy: None,
+                    expected_check: None,
+                    intent: "accidental retry on shifted Find".into(),
+                }],
+                observe_after: ObserveAfterMode::AxDiff,
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_shifted.is_error, Some(true));
+    assert_eq!(driver.write_count(), 1);
+
+    // Meanwhile writing to `e1` ("Filter", a completely different control) is allowed!
+    let other_field = act_tool
+        .call(
+            ctx.clone(),
+            super::primitives::ComputerActArgs {
+                observation_id: "obs_3".into(),
+                frame_id: None,
+                window_slot: 0,
+                steps: vec![super::primitives::ComputerActStepInput {
+                    op: ActionOp::AxSetValue,
+                    target_ref: Some("e1".into()),
+                    x: None,
+                    y: None,
+                    value_ref: None,
+                    literal_text: Some("query".into()),
+                    key_or_chord: None,
+                    scroll_dx: None,
+                    scroll_dy: None,
+                    expected_check: None,
+                    intent: "fill unrelated Filter".into(),
+                }],
+                observe_after: ObserveAfterMode::AxDiff,
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_ne!(other_field.is_error, Some(true));
+    assert!(
+        state.pending_dispatched_write.lock().is_some(),
+        "unrelated write must keep fence for shifted Find"
+    );
+
+    // Once the shifted "Find" control (`e6`) exposes `"query"` on AX observe, the pending
+    // write is confirmed despite its ref having shifted from `e5` to `e6`!
+    driver.set_field_value("e6", "query");
+    obs_tool
+        .call(
+            ctx,
+            super::primitives::ComputerObserveArgs {
+                mode: ObserveMode::Ax,
+                window_slot: 0,
+                diff_from: None,
+                zoom_x1: None,
+                zoom_y1: None,
+                zoom_x2: None,
+                zoom_y2: None,
+                wait_ms: None,
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert!(state.pending_dispatched_write.lock().is_none());
+    assert_eq!(*state.last_status.lock(), "verified");
 }

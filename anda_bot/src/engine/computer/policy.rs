@@ -317,12 +317,13 @@ pub fn evaluate_action_risk(
                 || lower.contains("delete")
                 || lower.contains("backspace")
         })
-        // A typed trailing line break submits single-line fields and chat boxes.
+        // Any typed line break (including internal newlines in multiline strings) acts as
+        // Return in single-line inputs and IM chat boxes when injected as keystrokes.
         || (step.op == ActionOp::TypeRef
             && step
                 .value
                 .as_deref()
-                .is_some_and(|text| text.ends_with(['\n', '\r'])));
+                .is_some_and(|text| text.contains(['\n', '\r'])));
 
     if stop_before_commit && (hits_commit_keyword || is_shortcut_send_or_save) {
         return ActionRiskVerdict::ForceHandoff {
