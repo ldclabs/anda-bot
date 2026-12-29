@@ -175,9 +175,10 @@ pub fn check_target_app_policy(
         }
     }
 
-    // macOS System Settings privacy/security panes.
+    // macOS System Settings privacy/security panes. Without a title the pane is unknown.
     if (id_norm == "com.apple.systempreferences" || id_norm == "com.apple.systemsettings")
-        && (title_lower.contains("privacy")
+        && (title_lower.trim().is_empty()
+            || title_lower.contains("privacy")
             || title_lower.contains("security")
             || title_lower.contains("隐私")
             || title_lower.contains("安全性")
@@ -290,6 +291,17 @@ pub fn evaluate_action_risk(
             combined_text.push(' ');
             combined_text.push_str(&n.name.to_ascii_lowercase());
         }
+        // Space activates the focused button or link.
+        let activates_focus = step
+            .key_or_chord
+            .as_deref()
+            .is_some_and(|chord| chord.trim().to_ascii_lowercase().ends_with("space"));
+        if activates_focus
+            && let Some(n) = focused.filter(|n| n.actions.iter().any(|a| a == "press"))
+        {
+            combined_text.push(' ');
+            combined_text.push_str(&n.name.to_ascii_lowercase());
+        }
     }
     let hits_commit_keyword = is_trigger_op
         && HIGH_RISK_KEYWORDS
@@ -304,7 +316,13 @@ pub fn evaluate_action_risk(
                 || lower.ends_with("+s")
                 || lower.contains("delete")
                 || lower.contains("backspace")
-        });
+        })
+        // A typed trailing line break submits single-line fields and chat boxes.
+        || (step.op == ActionOp::TypeRef
+            && step
+                .value
+                .as_deref()
+                .is_some_and(|text| text.ends_with(['\n', '\r'])));
 
     if stop_before_commit && (hits_commit_keyword || is_shortcut_send_or_save) {
         return ActionRiskVerdict::ForceHandoff {
@@ -316,9 +334,10 @@ pub fn evaluate_action_risk(
         return ActionRiskVerdict::Allow;
     }
 
-    // Foreground typing is sent to the actual focused control.
+    // Foreground typing goes to the named control, or else to the current focus.
+    // A click earlier in the batch may move focus after this snapshot was taken.
     let node = if step.op == ActionOp::TypeRef {
-        focused.or(node)
+        node.or(focused)
     } else {
         node
     };

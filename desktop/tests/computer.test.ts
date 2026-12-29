@@ -6,13 +6,18 @@ import { describe, expect, test, vi } from 'vitest'
 // Mock electron modules used by ComputerService so WAL & state machine logic
 // can be tested deterministically in Node without a display server.
 vi.mock('electron', () => ({
-  app: { isPackaged: false },
+  app: { isPackaged: false, focus: vi.fn() },
   dialog: { showMessageBox: vi.fn(async () => ({ response: 0 })) },
   globalShortcut: {
     register: vi.fn(() => true),
     unregister: vi.fn()
   },
   powerMonitor: { on: vi.fn() },
+  screen: {
+    screenToDipRect: vi.fn((_window: unknown, rect: Record<string, number>) =>
+      Object.fromEntries(Object.entries(rect).map(([key, value]) => [key, value / 1.5]))
+    )
+  },
   shell: { openExternal: vi.fn(async () => {}) },
   BrowserWindow: vi.fn()
 }))
@@ -262,6 +267,60 @@ describe('Desktop Computer Use authorization', () => {
       await expect(service.handleDaemonRequest('computer/observe', params)).rejects.toThrow(/lease/)
       expect(helper.mock.calls.some(([op]) => op === 'apply')).toBe(false)
     } finally {
+      await dispose()
+    }
+  })
+
+  test('brings Anda to the front before a dialog, even when its window is minimized', async () => {
+    const { app, dialog } = await import('electron')
+    const calls: string[] = []
+    const parent = {
+      isMinimized: () => true,
+      restore: () => calls.push('restore'),
+      show: () => calls.push('show')
+    }
+    const home = await mkdtemp(join(tmpdir(), 'anda-computer-front-'))
+    const service = new ComputerService(
+      home,
+      () => parent as never,
+      () => {},
+      () => {}
+    )
+    vi.spyOn(
+      service as unknown as { callHelper: () => Promise<unknown> },
+      'callHelper'
+    ).mockResolvedValue([win])
+    vi.mocked(app.focus).mockImplementationOnce(() => void calls.push('focus'))
+    vi.mocked(dialog.showMessageBox).mockImplementationOnce((async (window: unknown) => {
+      calls.push(window === parent ? 'dialog' : 'detached dialog')
+      return { response: 1, checkboxChecked: false }
+    }) as never)
+    try {
+      await service.handleDaemonRequest('computer/request_lease', { target: 'host_window' })
+      expect(calls).toEqual(['restore', 'show', 'focus', 'dialog'])
+    } finally {
+      service.dispose()
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  test.each([
+    ['win32', { x: 600, y: 200, width: 800, height: 400 }],
+    ['darwin', { x: 900, y: 300, width: 1200, height: 600 }]
+  ] as const)('draws the HUD around the window on %s', async (platform, expected) => {
+    const { service, helper, params, dispose } = await setup()
+    const show = vi.fn()
+    Object.assign(service, { hud: { show, hide: vi.fn(), windowId: () => undefined } })
+    helper.mockResolvedValueOnce({
+      transform: { windowOriginX: 900, windowOriginY: 300, windowWidth: 1200, windowHeight: 600 }
+    } as never)
+    const original = process.platform
+    Object.defineProperty(process, 'platform', { value: platform })
+    try {
+      await service.handleDaemonRequest('computer/observe', params)
+      expect(show.mock.calls[0][0]).toEqual(expected)
+    } finally {
+      Object.defineProperty(process, 'platform', { value: original })
       await dispose()
     }
   })

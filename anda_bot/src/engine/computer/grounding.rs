@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use anda_core::{ByteBufB64, CompletionRequest, ContentPart};
+use anda_core::{ByteBufB64, CompletionRequest, ContentPart, Usage};
 use anda_engine::model::{Model, Models};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -117,6 +117,7 @@ pub async fn locate_target(
     target_desc: &str,
     refine_zoom: bool,
     hint_region: Option<[u16; 4]>,
+    usage: &mut Usage,
 ) -> Result<GroundingResult, String> {
     lease.check_active()?;
 
@@ -163,6 +164,7 @@ pub async fn locate_target(
         &coarse_obs,
         target_desc,
         "Locate the UI element described by the user in this window image. Coordinates are integers in 0..=1000 relative to this image.",
+        usage,
     ))
     .await?;
 
@@ -223,6 +225,7 @@ pub async fn locate_target(
         &zoom_obs,
         target_desc,
         "This is a 1:1 native-resolution zoomed crop around the target. Return exact center (x, y) and bbox in 0..=1000 relative to THIS cropped image.",
+        usage,
     ))
     .await?;
 
@@ -252,6 +255,7 @@ async fn run_visual_grounding_pass(
     obs: &ObservationPayload,
     target_desc: &str,
     instruction: &str,
+    usage: &mut Usage,
 ) -> Result<RawGroundingReply, String> {
     let b64 = obs
         .image_base64
@@ -293,6 +297,10 @@ async fn run_visual_grounding_pass(
         .completion(req)
         .await
         .map_err(|e| format!("Grounding model failed: {e}"))?;
+    usage.accumulate(&out.usage);
+    if let Some(reason) = &out.failed_reason {
+        return Err(format!("Grounding model failed: {reason}"));
+    }
     let json_text = extract_json_object(&out.content);
     serde_json::from_str::<RawGroundingReply>(json_text)
         .map_err(|e| format!("Grounding model returned invalid JSON: {e}"))

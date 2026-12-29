@@ -29,9 +29,9 @@ use super::{
     policy::{ActionRiskVerdict, AppProfileStore, evaluate_action_risk},
     protocol::{
         ActionOp, ActionStep, ApplyCommand, COMPUTER_MAX_IMAGE_BYTES, COMPUTER_MAX_MICRO_STEPS,
-        ConfirmCommand, ConfirmDecision, ExpectedCheck, ObservationPayload, ObserveAfterMode,
-        ObserveCommand, ObserveMode, ReceiptState, RejectCode, StepReceipt, VerificationEvidence,
-        digest_steps, sha256_hex,
+        COMPUTER_MAX_WAIT_MS, ConfirmCommand, ConfirmDecision, ExpectedCheck, ObservationPayload,
+        ObserveAfterMode, ObserveCommand, ObserveMode, OcrVirtualNode, ReceiptState, RejectCode,
+        StepReceipt, UiNode, UiSnapshot, VerificationEvidence, digest_steps, sha256_hex,
     },
 };
 use crate::{
@@ -54,10 +54,132 @@ pub const COMPUTER_ACT_NAME: &str = "computer_act";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingDispatchedWrite {
     pub window_slot: usize,
-    pub target_ref: Option<String>,
+    /// The control that received the text, as last observed. `None` when it is unknown.
+    pub target: Option<UiNode>,
     pub value_sha256: String,
     pub expected_text: String,
+    /// How often the text was already visible before typing. `None` when OCR cannot prove it.
+    ocr_baseline: Option<OcrBaseline>,
     pub observed_since_dispatch: bool,
+    /// Another step also lacks evidence, so confirming this text does not verify the task.
+    pub others_unverified: bool,
+}
+
+impl PendingDispatchedWrite {
+    /// References are observation-local, so a moved reference is matched by its control.
+    /// An unknown target may be any control, including this one.
+    fn may_target(&self, node: Option<&UiNode>) -> bool {
+        match (&self.target, node) {
+            (Some(a), Some(b)) => {
+                a.r == b.r || (a.role == b.role && a.name == b.name && a.bbox == b.bbox)
+            }
+            _ => true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OcrBaseline {
+    /// Only text inside this box counts when the edited control is known.
+    region: Option<[u16; 4]>,
+    lines: Vec<(String, usize)>,
+}
+
+impl OcrBaseline {
+    fn before_typing(
+        prior: &ObservationPayload,
+        target: Option<&UiNode>,
+        expected: &str,
+    ) -> Option<Self> {
+        if expected.trim().chars().count() < 2 {
+            return None;
+        }
+        let field = target.filter(|n| n.is_text_input());
+        let region = field.map(|n| n.bbox);
+        let lines = expected
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                let before = if !prior.ocr_nodes.is_empty() {
+                    count_ocr_text(&prior.ocr_nodes, region, line)
+                } else if field.is_some_and(|n| n.value_len == 0) {
+                    0
+                } else {
+                    return None;
+                };
+                Some((line.to_owned(), before))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { region, lines })
+    }
+
+    fn shows_new_text(&self, obs: &ObservationPayload) -> bool {
+        self.lines
+            .iter()
+            .all(|(line, before)| count_ocr_text(&obs.ocr_nodes, self.region, line) > *before)
+    }
+}
+
+fn count_ocr_text(nodes: &[OcrVirtualNode], region: Option<[u16; 4]>, line: &str) -> usize {
+    nodes
+        .iter()
+        .filter(|n| {
+            region.is_none_or(|[x1, y1, x2, y2]| {
+                let (x, y) = bbox_center(n.bbox);
+                (x1..=x2).contains(&x) && (y1..=y2).contains(&y)
+            })
+        })
+        .map(|n| n.text.matches(line).count())
+        .sum()
+}
+
+fn bbox_center([x1, y1, x2, y2]: [u16; 4]) -> (u16, u16) {
+    (
+        ((u32::from(x1) + u32::from(x2)) / 2) as u16,
+        ((u32::from(y1) + u32::from(y2)) / 2) as u16,
+    )
+}
+
+/// The control that receives the text of `steps[index]`: the named one, else the input
+/// clicked earlier in the batch, else the focused one.
+fn write_target<'a>(
+    snapshot: &'a UiSnapshot,
+    steps: &[ActionStep],
+    index: usize,
+) -> Option<&'a UiNode> {
+    let step = &steps[index];
+    if let Some(target_ref) = step.target_ref.as_deref() {
+        return snapshot.find_node(target_ref);
+    }
+    if step.op != ActionOp::TypeRef {
+        return None;
+    }
+    let click = steps[..index]
+        .iter()
+        .rev()
+        .find(|s| matches!(s.op, ActionOp::Click | ActionOp::DoubleClick));
+    let Some(click) = click else {
+        return snapshot
+            .focused_ref
+            .as_deref()
+            .and_then(|r| snapshot.find_node(r));
+    };
+    click
+        .target_ref
+        .as_deref()
+        .and_then(|r| snapshot.find_node(r))
+        .or_else(|| {
+            let (x, y) = (click.x?, click.y?);
+            snapshot.nodes.iter().find(|n| {
+                let [x1, y1, x2, y2] = n.bbox;
+                n.is_text_input() && (x1..=x2).contains(&x) && (y1..=y2).contains(&y)
+            })
+        })
+}
+
+fn is_write(op: ActionOp) -> bool {
+    matches!(op, ActionOp::AxSetValue | ActionOp::TypeRef)
 }
 
 /// Shared mutable state for one isolated `ComputerSubagent` run.
@@ -92,6 +214,20 @@ impl SubagentRunState {
             },
             other => other,
         });
+    }
+
+    /// Drops the duplicate-write fence once a verified write replaced the same control's text.
+    fn clear_fence_for(&self, slot: usize, snapshot: &UiSnapshot, steps: &[ActionStep]) {
+        let mut pending = self.pending_dispatched_write.lock();
+        if pending.as_ref().is_some_and(|p| {
+            p.window_slot == slot
+                && steps
+                    .iter()
+                    .enumerate()
+                    .any(|(i, s)| is_write(s.op) && p.may_target(write_target(snapshot, steps, i)))
+        }) {
+            *pending = None;
+        }
     }
 
     pub fn persist_app_profile_observation(&self, app_id: &str, ax_sparse: bool) {
@@ -150,7 +286,7 @@ impl Tool<BaseCtx> for ComputerObserveTool {
          `ocr` (AX + on-device local OCR virtual nodes), \
          `hybrid` (AX + local OCR + single-window overview image), \
          `zoom` (1:1 native physical-pixel crop of [zoom_x1, zoom_y1, zoom_x2, zoom_y2] in 0..1000), \
-         or `wait_change` (wait for UI settle/change)."
+         or `wait_change` (wait until the UI changes and settles, or until wait_ms passes)."
             .to_string()
     }
 
@@ -202,7 +338,9 @@ impl Tool<BaseCtx> for ComputerObserveTool {
                 ),
                 (
                     "wait_ms",
-                    opt_int("Wait timeout in ms when mode is wait_change, or null."),
+                    opt_int(
+                        "Longest wait in ms when mode is wait_change (at most 10000), or null.",
+                    ),
                 ),
             ]),
             strict: Some(true),
@@ -277,7 +415,10 @@ impl Tool<BaseCtx> for ComputerObserveTool {
                 diff_from: args.diff_from,
                 zoom_region,
                 max_image_edge: state.cfg.perception.max_image_edge,
-                wait_ms: args.wait_ms.unwrap_or(state.cfg.limits.settle_timeout_ms),
+                wait_ms: args
+                    .wait_ms
+                    .unwrap_or(state.cfg.limits.settle_timeout_ms)
+                    .min(COMPUTER_MAX_WAIT_MS),
                 som_overlay: false,
             };
 
@@ -299,11 +440,14 @@ impl Tool<BaseCtx> for ComputerObserveTool {
                 {
                     if let Some(evidence) = observation_confirms_typed_text(
                         &obs,
-                        pending.target_ref.as_deref(),
+                        pending.target.as_ref(),
                         &pending.expected_text,
+                        pending.ocr_baseline.as_ref(),
                     ) {
                         state.record_completed(ActionOp::TypeRef, evidence);
-                        *state.last_status.lock() = "verified".into();
+                        if !pending.others_unverified {
+                            *state.last_status.lock() = "verified".into();
+                        }
                         *pending_guard = None;
                     } else {
                         pending.observed_since_dispatch = true;
@@ -333,13 +477,20 @@ impl Tool<BaseCtx> for ComputerObserveTool {
     }
 }
 
+/// Marks screen content as untrusted. The content cannot close the markers itself.
+pub(crate) fn fence_screen_text(text: &str) -> String {
+    let text = text.replace("UNTRUSTED_SCREEN_DATA", "SCREEN_DATA");
+    format!(
+        "[UNTRUSTED_SCREEN_DATA_START]\n{}\n[UNTRUSTED_SCREEN_DATA_END]",
+        text.trim_end()
+    )
+}
+
 pub(crate) fn build_observation_presentation(
     obs: &ObservationPayload,
     ax_sparse: bool,
 ) -> ToolPresentation {
-    let mut text = String::new();
-    text.push_str("[UNTRUSTED_SCREEN_DATA_START]\n");
-    text.push_str(&format!(
+    let mut text = format!(
         "observation_id={} frame_id={} layout_epoch={} window_slot={} ax_sparse={} effect_detected={} visual_delta={}\n",
         obs.observation_id,
         obs.frame_id.as_deref().unwrap_or("none"),
@@ -348,7 +499,7 @@ pub(crate) fn build_observation_presentation(
         ax_sparse,
         obs.effect_detected,
         obs.visual_delta_permille
-    ));
+    );
     if let Some(diff) = &obs.diff {
         text.push_str(&diff.format_compact());
     } else {
@@ -361,10 +512,10 @@ pub(crate) fn build_observation_presentation(
             text.push('\n');
         }
     }
+    let mut text = fence_screen_text(&text);
     if ax_sparse && obs.ocr_nodes.is_empty() && obs.image_base64.is_none() {
-        text.push_str("hint: AX tree is sparse; escalate to mode=`ocr` or `hybrid`.\n");
+        text.push_str("\nhint: AX tree is sparse; escalate to mode=`ocr` or `hybrid`.");
     }
-    text.push_str("[UNTRUSTED_SCREEN_DATA_END]");
 
     let mut media = Vec::new();
     if let (Some(mime), Some(b64)) = (&obs.image_mime, &obs.image_base64)
@@ -487,7 +638,8 @@ impl Tool<BaseCtx> for ComputerLocateTool {
                 _ => None,
             };
 
-            match locate_target(
+            let mut usage = Usage::default();
+            let located = locate_target(
                 &state.driver,
                 &state.models,
                 &state.cfg,
@@ -496,16 +648,16 @@ impl Tool<BaseCtx> for ComputerLocateTool {
                 &args.target_desc,
                 args.refine_zoom,
                 hint_region,
+                &mut usage,
             )
-            .await
-            {
-                Ok(hit) => Ok(ok_output(
-                    serde_json::to_value(hit)?,
-                    None,
-                    Usage::default(),
-                    None,
-                )),
-                Err(err) => Ok(err_output("locate_failed", err)),
+            .await;
+            match located {
+                Ok(hit) => Ok(ok_output(serde_json::to_value(hit)?, None, usage, None)),
+                Err(err) => {
+                    let mut out = err_output("locate_failed", err);
+                    out.usage = usage;
+                    Ok(out)
+                }
             }
         })
         .await
@@ -529,8 +681,6 @@ pub struct ComputerActStepInput {
     pub target_ref: Option<String>,
     pub x: Option<u16>,
     pub y: Option<u16>,
-    pub to_x: Option<u16>,
-    pub to_y: Option<u16>,
     pub value_ref: Option<String>,
     pub literal_text: Option<String>,
     pub key_or_chord: Option<String>,
@@ -559,7 +709,7 @@ impl Tool<BaseCtx> for ComputerActTool {
 
     fn description(&self) -> String {
         "Execute 1 to 3 verified same-window UI steps against the leased window. \
-         Prefer background semantic actions (`ax_set_value`, `ax_press`, `ax_select`) with `value_ref` \
+         Prefer background semantic actions (`ax_set_value`, `ax_press`) with `value_ref` \
          to avoid stealing focus or re-copying text. High-risk steps require native confirmation; \
          `stop_before_commit=true` hands off final send/save/submit steps to the user."
             .to_string()
@@ -573,12 +723,10 @@ impl Tool<BaseCtx> for ComputerActTool {
                     &[
                         "ax_press",
                         "ax_set_value",
-                        "ax_select",
                         "click",
                         "double_click",
                         "right_click",
                         "hover",
-                        "drag",
                         "type_ref",
                         "press_key",
                         "hotkey",
@@ -607,14 +755,6 @@ impl Tool<BaseCtx> for ComputerActTool {
                 ),
             ),
             (
-                "to_x",
-                opt_int("Drag destination normalized X in 0..=1000, or null."),
-            ),
-            (
-                "to_y",
-                opt_int("Drag destination normalized Y in 0..=1000, or null."),
-            ),
-            (
                 "value_ref",
                 opt_str(
                     "Key from the task's approved read-only inputs map (preferred for drafts/CJK text), or null.",
@@ -622,7 +762,9 @@ impl Tool<BaseCtx> for ComputerActTool {
             ),
             (
                 "literal_text",
-                opt_str("Short non-sensitive literal text when value_ref is null, or null."),
+                opt_str(
+                    "Short non-sensitive literal text when value_ref is null, or null. `type_ref` drops trailing line breaks; press Return as its own step.",
+                ),
             ),
             (
                 "key_or_chord",
@@ -789,8 +931,10 @@ impl Tool<BaseCtx> for ComputerActTool {
             let mut confirm_needed: Option<PendingConfirm> = None;
 
             for input in &args.steps {
-                if input.x.is_some() != input.y.is_some() || input.to_x.is_some() != input.to_y.is_some()
-                    || input.to_x.is_some_and(|x| x > 1000) || input.to_y.is_some_and(|y| y > 1000) {
+                if matches!(input.op, ActionOp::AxSelect | ActionOp::Drag) {
+                    return Ok(err_output("unsupported_op", "The desktop helper does not support this operation."));
+                }
+                if input.x.is_some() != input.y.is_some() {
                     return Ok(err_output("coordinate_out_of_bounds", "Expected paired coordinates in 0..=1000."));
                 }
                 if let (Some(x), Some(y)) = (input.x, input.y) {
@@ -827,14 +971,40 @@ impl Tool<BaseCtx> for ComputerActTool {
                 } else {
                     input.literal_text.clone()
                 };
+                // A draft often ends with a line break, which would act as Return when typed.
+                let resolved_value = resolved_value.map(|text| {
+                    let trimmed = text.trim_end_matches(['\r', '\n']);
+                    if input.op == ActionOp::TypeRef && !trimmed.is_empty() {
+                        trimmed.to_owned()
+                    } else {
+                        text
+                    }
+                });
 
                 let (mut x, mut y) = (input.x, input.y);
-                if (x.is_none() || y.is_none())
+                if x.is_none()
                     && let Some(ref_id) = input.target_ref.as_deref()
-                    && let Some(ocr) = obs.ocr_nodes.iter().find(|n| n.r == ref_id)
                 {
-                    x = Some(((u32::from(ocr.bbox[0]) + u32::from(ocr.bbox[2])) / 2) as u16);
-                    y = Some(((u32::from(ocr.bbox[1]) + u32::from(ocr.bbox[3])) / 2) as u16);
+                    let pointer = input.op.requires_foreground()
+                        && !matches!(input.op, ActionOp::TypeRef | ActionOp::PressKey | ActionOp::Hotkey);
+                    let bbox = obs
+                        .ocr_nodes
+                        .iter()
+                        .find(|n| n.r == ref_id)
+                        .map(|n| n.bbox)
+                        .or_else(|| {
+                            obs.snapshot
+                                .find_node(ref_id)
+                                .filter(|_| pointer)
+                                .map(|n| n.bbox)
+                        });
+                    if let Some(bbox) = bbox {
+                        if bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
+                            return Ok(err_output("target_offscreen", "The target is outside the visible window; scroll it into view first."));
+                        }
+                        let center = bbox_center(bbox);
+                        (x, y) = (Some(center.0), Some(center.1));
+                    }
                 }
 
                 let step = ActionStep {
@@ -842,8 +1012,8 @@ impl Tool<BaseCtx> for ComputerActTool {
                     target_ref: input.target_ref.clone(),
                     x,
                     y,
-                    to_x: input.to_x,
-                    to_y: input.to_y,
+                    to_x: None,
+                    to_y: None,
                     value: resolved_value,
                     value_is_secret: false,
                     key_or_chord: input.key_or_chord.clone(),
@@ -853,7 +1023,13 @@ impl Tool<BaseCtx> for ComputerActTool {
                     intent: input.intent.clone(),
                 };
 
+                resolved_steps.push(step.clone());
                 let mut risk_step = step.clone();
+                if step.op == ActionOp::TypeRef {
+                    risk_step.target_ref =
+                        write_target(&obs.snapshot, &resolved_steps, resolved_steps.len() - 1)
+                            .map(|n| n.r.clone());
+                }
                 if let Some(ocr) = obs.ocr_nodes.iter().find(|n| {
                     Some(n.r.as_str()) == step.target_ref.as_deref()
                         || matches!((step.x, step.y), (Some(x), Some(y))
@@ -913,7 +1089,6 @@ impl Tool<BaseCtx> for ComputerActTool {
                         });
                     }
                 }
-                resolved_steps.push(step);
             }
 
             if needs_foreground && !state.lease.permits_foreground() {
@@ -926,19 +1101,17 @@ impl Tool<BaseCtx> for ComputerActTool {
             if let Some(pending) = state.pending_dispatched_write.lock().clone()
                 && pending.window_slot == args.window_slot
             {
-                for step in &resolved_steps {
-                    if matches!(step.op, ActionOp::AxSetValue | ActionOp::TypeRef)
-                        && step.target_ref == pending.target_ref
-                    {
+                for (index, step) in resolved_steps.iter().enumerate() {
+                    let target = write_target(&obs.snapshot, &resolved_steps, index);
+                    if is_write(step.op) && pending.may_target(target) {
                         let val = step.value.as_deref().unwrap_or("");
                         let digest = sha256_hex(val.as_bytes());
                         if digest == pending.value_sha256 {
+                            // An empty readback proves that the text did not land only in a named
+                            // field; the focused control may never report its text.
                             let proven_empty = pending.observed_since_dispatch
-                                && step
-                                    .target_ref
-                                    .as_deref()
-                                    .and_then(|r| obs.snapshot.find_node(r))
-                                    .is_some_and(|n| !n.is_password && n.value.as_deref() == Some(""));
+                                && step.target_ref.is_some()
+                                && target.is_some_and(|n| !n.is_password && n.value.as_deref() == Some(""));
                             if !proven_empty {
                                 return Ok(err_output(
                                     "duplicate_unverified_write",
@@ -1067,7 +1240,7 @@ impl Tool<BaseCtx> for ComputerActTool {
 
             handle_step_receipt(
                 &state,
-                &obs.snapshot,
+                &obs,
                 args.window_slot,
                 &window_id,
                 &resolved_steps,
@@ -1082,13 +1255,14 @@ impl Tool<BaseCtx> for ComputerActTool {
 
 async fn handle_step_receipt(
     state: &Arc<SubagentRunState>,
-    snapshot: &super::protocol::UiSnapshot,
+    prior: &ObservationPayload,
     window_slot: usize,
     window_id: &str,
     steps: &[ActionStep],
     seq: u64,
     mut receipt: StepReceipt,
 ) -> Result<ToolOutput<Response>, BoxError> {
+    let snapshot = &prior.snapshot;
     let app_id = &snapshot.app_id;
     state.lease.invalidate_observations();
     let valid = receipt.lease_id == state.lease.lease_id
@@ -1140,9 +1314,7 @@ async fn handle_step_receipt(
 
     let has_ax_set_value = steps.iter().any(|s| s.op == ActionOp::AxSetValue);
     let has_type_ref = steps.iter().any(|s| s.op == ActionOp::TypeRef);
-    let has_non_write = steps
-        .iter()
-        .any(|s| !matches!(s.op, ActionOp::AxSetValue | ActionOp::TypeRef));
+    let has_non_write = steps.iter().any(|s| !is_write(s.op));
 
     if receipt.state == ReceiptState::Dispatched {
         if has_ax_set_value && !receipt.writes_verified {
@@ -1155,18 +1327,29 @@ async fn handle_step_receipt(
         {
             // Opportunistic post-action AX/OCR confirmation from `observe_after`.
             let mut last_ev = None;
-            let all_typed_confirmed = steps.iter().filter(|s| s.op == ActionOp::TypeRef).all(|s| {
-                let Some(expected) = s.value.as_deref() else {
-                    return false;
-                };
-                let ev = observation_confirms_typed_text(latest, s.target_ref.as_deref(), expected);
-                if ev.is_some() {
-                    last_ev = ev;
-                    true
-                } else {
-                    false
-                }
-            });
+            let all_typed_confirmed = steps
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.op == ActionOp::TypeRef)
+                .all(|(index, s)| {
+                    let Some(expected) = s.value.as_deref() else {
+                        return false;
+                    };
+                    let target = write_target(snapshot, steps, index);
+                    let baseline = OcrBaseline::before_typing(prior, target, expected);
+                    let ev = observation_confirms_typed_text(
+                        latest,
+                        target,
+                        expected,
+                        baseline.as_ref(),
+                    );
+                    if ev.is_some() {
+                        last_ev = ev;
+                        true
+                    } else {
+                        false
+                    }
+                });
             if all_typed_confirmed && let Some(ev) = last_ev {
                 receipt.writes_verified = true;
                 receipt.evidence = ev;
@@ -1193,16 +1376,22 @@ async fn handle_step_receipt(
     match receipt.state {
         ReceiptState::Verified => {
             state.consecutive_no_effect.store(0, Ordering::SeqCst);
-            *state.pending_dispatched_write.lock() = None;
+            state.clear_fence_for(window_slot, snapshot, steps);
             if has_ax_set_value {
                 state.persist_app_profile_bg_write(app_id, true);
             }
             for step in steps.iter().take(receipt.executed_steps) {
                 state.record_completed(step.op, receipt.evidence.clone());
             }
-            *state.last_status.lock() = "verified".into();
+            // Text typed earlier is still unconfirmed.
+            if state.pending_dispatched_write.lock().is_none() {
+                *state.last_status.lock() = "verified".into();
+            }
         }
         ReceiptState::Rejected => {
+            if let Some(pending) = state.pending_dispatched_write.lock().as_mut() {
+                pending.others_unverified = true;
+            }
             if receipt.reject_code == Some(RejectCode::UnsupportedBackgroundAction) {
                 state.persist_app_profile_bg_write(app_id, false);
             }
@@ -1225,24 +1414,34 @@ async fn handle_step_receipt(
                 state.consecutive_no_effect.store(0, Ordering::SeqCst);
             }
             if receipt.writes_verified {
-                *state.pending_dispatched_write.lock() = None;
+                state.clear_fence_for(window_slot, snapshot, steps);
                 if has_ax_set_value {
                     state.persist_app_profile_bg_write(app_id, true);
                 }
-                for step in steps
-                    .iter()
-                    .filter(|s| matches!(s.op, ActionOp::AxSetValue | ActionOp::TypeRef))
-                {
+                for step in steps.iter().filter(|s| is_write(s.op)) {
                     state.record_completed(step.op, receipt.evidence.clone());
                 }
-            } else if let Some(type_step) = steps.iter().rev().find(|s| s.op == ActionOp::TypeRef) {
-                let expected = type_step.value.clone().unwrap_or_default();
-                *state.pending_dispatched_write.lock() = Some(PendingDispatchedWrite {
+            }
+            if let Some(pending) = state.pending_dispatched_write.lock().as_mut() {
+                pending.others_unverified = true;
+            }
+            if !receipt.writes_verified
+                && let Some(index) = steps.iter().rposition(|s| s.op == ActionOp::TypeRef)
+            {
+                let expected = steps[index].value.clone().unwrap_or_default();
+                let target = write_target(snapshot, steps, index);
+                let mut pending = state.pending_dispatched_write.lock();
+                let earlier = pending
+                    .take()
+                    .is_some_and(|p| p.window_slot != window_slot || !p.may_target(target));
+                *pending = Some(PendingDispatchedWrite {
                     window_slot,
-                    target_ref: type_step.target_ref.clone(),
+                    target: target.cloned(),
                     value_sha256: sha256_hex(expected.as_bytes()),
+                    ocr_baseline: OcrBaseline::before_typing(prior, target, &expected),
                     expected_text: expected,
                     observed_since_dispatch: receipt.latest_observation.is_some(),
+                    others_unverified: earlier || index + 1 < steps.len(),
                 });
             }
         }
@@ -1254,11 +1453,13 @@ async fn handle_step_receipt(
             {
                 receipt = reconciled;
                 state.halted_unknown.store(false, Ordering::SeqCst);
-                *state.pending_dispatched_write.lock() = None;
+                state.clear_fence_for(window_slot, snapshot, steps);
                 for step in steps {
                     state.record_completed(step.op, receipt.evidence.clone());
                 }
-                *state.last_status.lock() = "verified".into();
+                if state.pending_dispatched_write.lock().is_none() {
+                    *state.last_status.lock() = "verified".into();
+                }
             } else {
                 *state.last_status.lock() = "unknown".into();
             }
@@ -1313,14 +1514,15 @@ async fn handle_step_receipt(
 
 fn observation_confirms_typed_text(
     obs: &ObservationPayload,
-    target_ref: Option<&str>,
+    target: Option<&UiNode>,
     expected: &str,
+    ocr_baseline: Option<&OcrBaseline>,
 ) -> Option<VerificationEvidence> {
     if expected.is_empty() {
         return None;
     }
-    let ax_node = target_ref
-        .and_then(|r| obs.snapshot.find_node(r))
+    let ax_node = target
+        .and_then(|n| obs.snapshot.find_node(&n.r))
         .or_else(|| {
             obs.snapshot
                 .focused_ref
@@ -1335,18 +1537,7 @@ fn observation_confirms_typed_text(
             expected_len: len,
         });
     }
-    let lines: Vec<&str> = expected
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if !lines.is_empty()
-        && expected.trim().chars().count() >= 2
-        && !obs.ocr_nodes.is_empty()
-        && lines
-            .iter()
-            .all(|line| obs.ocr_nodes.iter().any(|ocr| ocr.text.contains(line)))
-    {
+    if ocr_baseline.is_some_and(|baseline| baseline.shows_new_text(obs)) {
         return Some(VerificationEvidence::StateChanged {
             detail: "OCR confirmed typed text".into(),
         });

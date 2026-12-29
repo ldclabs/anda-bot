@@ -331,8 +331,26 @@ impl ComputerDriver for ComputerBridge {
     }
 
     async fn health(&self, caller: Principal) -> Result<DriverHealth, String> {
-        let conns = self.connections.read();
-        let Some(conn) = conns.values().find(|c| c.caller == caller) else {
+        let registered = self
+            .connections
+            .read()
+            .values()
+            .find(|c| c.caller == caller)
+            .map(|conn| {
+                (
+                    conn.connection_id,
+                    conn.sender.clone(),
+                    DriverHealth {
+                        connected: true,
+                        target_kind: ComputerTargetKind::HostWindow.as_str().into(),
+                        capabilities: Some(conn.capabilities.clone()),
+                        accessibility_granted: conn.accessibility_granted,
+                        screen_recording_granted: conn.screen_recording_granted,
+                        warnings: conn.warnings.clone(),
+                    },
+                )
+            });
+        let Some((connection_id, sender, mut health)) = registered else {
             return Ok(DriverHealth {
                 connected: false,
                 target_kind: ComputerTargetKind::HostWindow.as_str().into(),
@@ -344,14 +362,23 @@ impl ComputerDriver for ComputerBridge {
                 ],
             });
         };
-        Ok(DriverHealth {
-            connected: true,
-            target_kind: ComputerTargetKind::HostWindow.as_str().into(),
-            capabilities: Some(conn.capabilities.clone()),
-            accessibility_granted: conn.accessibility_granted,
-            screen_recording_granted: conn.screen_recording_granted,
-            warnings: conn.warnings.clone(),
-        })
+        // The user can grant or revoke OS permissions after the Desktop registered.
+        if let Ok(live) = self
+            .call_connection(
+                connection_id,
+                sender,
+                "computer/status",
+                json!({}),
+                Duration::from_secs(5),
+            )
+            .await
+            && live["available"] == true
+        {
+            health.accessibility_granted = live["accessibilityGranted"].as_bool();
+            health.screen_recording_granted = live["screenRecordingGranted"].as_bool();
+            health.warnings.clear();
+        }
+        Ok(health)
     }
 
     async fn request_lease(
@@ -727,7 +754,7 @@ pub mod fake {
     use super::*;
     use crate::engine::app_protocol::ComputerWindowSelection;
     use crate::engine::computer::protocol::{
-        ActionOp, COMPUTER_MAX_VALUE_PREVIEW_CHARS, FrameTransform, ObserveAfterMode,
+        ActionOp, ActionStep, COMPUTER_MAX_VALUE_PREVIEW_CHARS, FrameTransform, ObserveAfterMode,
         OcrVirtualNode, ReceiptState, RejectCode, UiDiff, UiNode, UiSnapshot, VerificationEvidence,
         sha256_hex,
     };
@@ -767,6 +794,7 @@ pub mod fake {
         faults: FaultInjection,
         write_count: usize,
         screenshot_uploads: usize,
+        applied_steps: Vec<ActionStep>,
         stopped_reasons: Vec<StopReason>,
     }
 
@@ -873,6 +901,7 @@ pub mod fake {
                     faults: FaultInjection::default(),
                     write_count: 0,
                     screenshot_uploads: 0,
+                    applied_steps: Vec::new(),
                     stopped_reasons: Vec::new(),
                 }),
             }
@@ -907,6 +936,21 @@ pub mod fake {
                 .iter()
                 .find(|n| n.r == node_ref)
                 .and_then(|n| n.value.clone())
+        }
+
+        /// Shows text on screen outside the accessibility tree.
+        pub fn with_screen_text(self, text: &str, bbox: [u16; 4]) -> Self {
+            self.state.lock().ocr_nodes.push(OcrVirtualNode {
+                r: "ocr_2".into(),
+                text: text.into(),
+                bbox,
+                confidence_permille: 990,
+            });
+            self
+        }
+
+        pub fn applied_steps(&self) -> Vec<ActionStep> {
+            self.state.lock().applied_steps.clone()
         }
 
         pub fn write_count(&self) -> usize {
@@ -1186,6 +1230,7 @@ pub mod fake {
             let mut evidence = VerificationEvidence::StateChanged {
                 detail: "applied".into(),
             };
+            st.applied_steps.extend(cmd.steps.iter().cloned());
             for step in &cmd.steps {
                 match step.op {
                     ActionOp::AxSetValue => {

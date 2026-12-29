@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 
 pub const COMPUTER_MAX_IMAGE_BYTES: usize = 1024 * 1024;
 pub const COMPUTER_MAX_MICRO_STEPS: usize = 3;
+pub const COMPUTER_MAX_WAIT_MS: u64 = 10_000;
 pub const COMPUTER_MAX_AX_NODES: usize = 250;
 pub const COMPUTER_MAX_NAME_CHARS: usize = 120;
 pub const COMPUTER_MAX_VALUE_PREVIEW_CHARS: usize = 512;
@@ -204,6 +205,15 @@ impl UiNode {
         if self.name.chars().count() > COMPUTER_MAX_NAME_CHARS {
             let truncated: String = self.name.chars().take(COMPUTER_MAX_NAME_CHARS).collect();
             self.name = format!("{truncated}...");
+        }
+    }
+
+    pub fn is_text_input(&self) -> bool {
+        match self.role.as_str() {
+            "textfield" | "textarea" => true,
+            // An editable combo box, unlike a pop-up button.
+            "select" => self.states.iter().any(|s| s == "editable"),
+            _ => false,
         }
     }
 

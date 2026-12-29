@@ -16,6 +16,9 @@ use std::sync::{
 
 const ANDA_EVENT_MAGIC: usize = 0x414E4441;
 
+#[cfg(windows)]
+const MAX_WAIT_MS: u64 = 10_000;
+
 const FORBIDDEN_EXES: &[&str] = &[
     "anda.exe",
     "anda-computer-helper.exe",
@@ -127,6 +130,19 @@ fn handle_rpc(
             }
             #[cfg(windows)]
             {
+                match params["mode"].as_str().unwrap_or("ax") {
+                    // This helper reads no controls, so it can only give the UI time to settle.
+                    "wait_change" => {
+                        let ms = params["waitMs"].as_u64().unwrap_or(0).min(MAX_WAIT_MS);
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                    }
+                    "ax" => {}
+                    mode => {
+                        return Err(format!(
+                            "mode={mode} is not available on Windows: this helper has no screenshots or OCR"
+                        ));
+                    }
+                }
                 platform::observe_window(state, params)
             }
             #[cfg(not(windows))]
@@ -233,7 +249,8 @@ mod platform {
         GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongW, GetWindowRect,
         GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT, WM_GETTEXTLENGTH, WindowFromPoint,
+        SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, WM_GETTEXT, WM_GETTEXTLENGTH,
+        WindowFromPoint,
     };
     use windows_sys::core::BOOL;
 
@@ -448,6 +465,17 @@ mod platform {
         }
         let steps = params["steps"].as_array().cloned().unwrap_or_default();
 
+        // The lease and confirmation dialogs leave Anda in front of the leased window.
+        if allow_foreground && !bring_to_front(hwnd) {
+            return reject(
+                lease_id,
+                epoch,
+                seq,
+                "focus_lost",
+                "Could not bring the leased window to the front",
+            );
+        }
+
         // Pre-validate foreground focus and password controls before step 0 so
         // mixed batches fail cleanly with `executedSteps == 0` instead of `unknown`.
         let mut click_preceded = false;
@@ -528,7 +556,11 @@ mod platform {
                             return failed(code, "Keyboard focus lost or password control", false);
                         }
                     };
-                    let pre_text = edit_hwnd.and_then(read_win32_edit_text);
+                    // Edit controls store a line break as CRLF whatever was typed.
+                    let text = text.replace("\r\n", "\n");
+                    let read_text =
+                        |edit| read_win32_edit_text(edit).map(|t| t.replace("\r\n", "\n"));
+                    let pre_text = edit_hwnd.and_then(read_text);
                     for (i, unit) in text.encode_utf16().enumerate() {
                         if unsafe { GetForegroundWindow() } != hwnd
                             || interrupted.load(Ordering::SeqCst)
@@ -541,7 +573,7 @@ mod platform {
                     }
                     if !is_secret && let Some(edit) = edit_hwnd {
                         std::thread::sleep(std::time::Duration::from_millis(25));
-                        if let Some(post_text) = read_win32_edit_text(edit) {
+                        if let Some(post_text) = read_text(edit) {
                             let matched = match pre_text.as_deref() {
                                 None | Some("") => post_text == text,
                                 Some(pre) => {
@@ -615,6 +647,23 @@ mod platform {
             },
             "evidence": evidence
         })
+    }
+
+    /// Activates the leased window. The caller checks focus and occlusion afterwards.
+    fn bring_to_front(hwnd: HWND) -> bool {
+        unsafe {
+            if GetForegroundWindow() == hwnd {
+                return true;
+            }
+            SetForegroundWindow(hwnd);
+            for _ in 0..25 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                if GetForegroundWindow() == hwnd {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Checks that `root_hwnd` owns foreground focus, blocks Win32 `ES_PASSWORD` controls,

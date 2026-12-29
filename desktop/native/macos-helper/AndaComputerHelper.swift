@@ -211,8 +211,20 @@ final class HumanInterruptMonitor: @unchecked Sendable {
 
 // MARK: - Helper State (AX Element Cache, Sequence Ledger, Perceptual dHash)
 
+let MAX_IMAGE_BYTES = 1024 * 1024
+let MAX_WAIT_MS = 10_000
+
 struct HelperError: Error {
     let message: String
+}
+
+struct AxTree {
+    var nodes: [[String: Any]] = []
+    var elements: [String: AXUIElement] = [:]
+    var focusedRef: String?
+    var modalOpen = false
+    var passwordRects: [CGRect] = []
+    var root: AXUIElement?
 }
 
 struct CachedObservation {
@@ -225,6 +237,7 @@ struct CachedObservation {
     let root: AXUIElement?
     let nodes: [[String: Any]]
     let axElements: [String: AXUIElement]
+    let focusedRef: String?
     let dHash: UInt64?
 }
 
@@ -233,6 +246,7 @@ final class HelperEngine: @unchecked Sendable {
     private var obsCounter: UInt64 = 0
     private var layoutEpoch: UInt64 = 1
     private var observations: [String: CachedObservation] = [:]
+    private var latestObservationId: String?
     private var lastSeqByLease: [String: UInt64] = [:]
     private var receiptsByKey: [String: (String, [String: Any])] = [:]
 
@@ -299,10 +313,6 @@ final class HelperEngine: @unchecked Sendable {
         guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
-        var appsByPid: [pid_t: NSRunningApplication] = [:]
-        for app in NSWorkspace.shared.runningApplications {
-            appsByPid[app.processIdentifier] = app
-        }
         var results: [[String: Any]] = []
         for entry in infoList {
             let layer = entry[kCGWindowLayer as String] as? Int ?? 0
@@ -311,21 +321,22 @@ final class HelperEngine: @unchecked Sendable {
                   let pidVal = entry[kCGWindowOwnerPID as String] as? Int32,
                   let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
                   let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
-                  bounds.width >= 80, bounds.height >= 60 else { continue }
+                  bounds.width >= 80, bounds.height >= 60,
+                  let startMs = processStartMs(pidVal) else { continue }
 
-            let app = appsByPid[pidVal]
+            // NSWorkspace's application list only updates in a run loop, which the RPC loop never enters.
+            let app = NSRunningApplication(processIdentifier: pidVal)
             let bundleId = (app?.bundleIdentifier ?? "").lowercased()
             if FORBIDDEN_BUNDLES.contains(bundleId) { continue }
             let appName = (entry[kCGWindowOwnerName as String] as? String) ?? app?.localizedName ?? "Unknown"
-            let title = (entry[kCGWindowName as String] as? String) ?? ""
-            let launchMs = UInt64((app?.launchDate?.timeIntervalSince1970 ?? 0) * 1000.0)
+            let title = windowTitle(entry, pid: pidVal, bounds: bounds)
             results.append([
                 "windowId": String(wid),
                 "appId": bundleId.isEmpty ? appName.lowercased() : bundleId,
                 "appName": appName,
                 "title": title,
                 "pid": pidVal,
-                "processStartMs": launchMs,
+                "processStartMs": startMs,
                 "bounds": [
                     "x": bounds.origin.x,
                     "y": bounds.origin.y,
@@ -349,10 +360,17 @@ final class HelperEngine: @unchecked Sendable {
             let app = NSRunningApplication(processIdentifier: pidVal)
             let bundleId = (app?.bundleIdentifier ?? "").lowercased()
             let appName = (entry[kCGWindowOwnerName as String] as? String) ?? app?.localizedName ?? "Unknown"
-            let title = (entry[kCGWindowName as String] as? String) ?? ""
+            let title = windowTitle(entry, pid: pidVal, bounds: bounds)
             return (pidVal, bounds, bundleId.isEmpty ? appName.lowercased() : bundleId, appName, title)
         }
         return nil
+    }
+
+    /// WindowServer hides titles without the Screen Recording permission. The daemon needs
+    /// the title to exclude privacy panes, so fall back to the accessibility title.
+    private func windowTitle(_ entry: [String: Any], pid: pid_t, bounds: CGRect) -> String {
+        if let title = entry[kCGWindowName as String] as? String, !title.isEmpty { return title }
+        return findAxWindow(pid: pid, bounds: bounds, title: "").flatMap { axStringAttr($0, kAXTitleAttribute) } ?? ""
     }
 
     private func observeWindow(params: [String: Any]) -> Result<Any, HelperError> {
@@ -366,7 +384,7 @@ final class HelperEngine: @unchecked Sendable {
         let maxImageEdge = (params["maxImageEdge"] as? Int) ?? 1280
         let zoomRegion = params["zoomRegion"] as? [Int]
 
-        guard let info = findWindowInfo(windowId: windowId) else {
+        guard var info = findWindowInfo(windowId: windowId) else {
             return .failure(HelperError(message: "Target window \(windowId) no longer exists"))
         }
         guard matchesSelection(params, info.pid, info.appId, windowId) else {
@@ -376,8 +394,30 @@ final class HelperEngine: @unchecked Sendable {
             return .failure(HelperError(message: "Target application \(info.appId) is forbidden"))
         }
 
+        var changed = true
+        if mode == "ax" || mode == "wait_change" {
+            guard AXIsProcessTrusted() else {
+                return .failure(HelperError(message: "Accessibility permission is not granted to Anda; ask the user to grant it in System Settings > Privacy & Security > Accessibility"))
+            }
+        }
+        if mode == "wait_change" {
+            lock.lock()
+            let base = ((params["diffFrom"] as? String) ?? latestObservationId).flatMap { observations[$0] }
+            lock.unlock()
+            let baseline = base?.windowId == windowId ? base?.nodes : nil
+            changed = waitForChange(
+                windowId: windowId,
+                from: baseline ?? collectAxTree(pid: info.pid, targetWindowBounds: info.bounds, targetTitle: info.title).nodes,
+                timeoutMs: (params["waitMs"] as? Int) ?? 0
+            )
+            guard let now = findWindowInfo(windowId: windowId), now.pid == info.pid else {
+                return .failure(HelperError(message: "Target window \(windowId) no longer exists"))
+            }
+            info = now
+        }
+
         // Collect AX tree with pre/post bounds consistency check to prevent torn frames.
-        let (nodes, axMap, focusedRef, modalOpen, passwordRects, root) = collectAxTree(
+        let tree = collectAxTree(
             pid: info.pid,
             targetWindowBounds: info.bounds,
             targetTitle: info.title
@@ -394,33 +434,35 @@ final class HelperEngine: @unchecked Sendable {
         var dHash: UInt64?
 
         if mode == "ocr" || mode == "hybrid" || mode == "zoom" {
-            if let rawImg = captureSingleWindow(windowId: windowId) {
-                guard let masked = maskPasswordRects(in: rawImg, windowBounds: info.bounds, passwordRects: passwordRects) else {
-                    return .failure(HelperError(message: "Could not redact secure fields"))
+            guard let rawImg = captureSingleWindow(windowId: windowId) else {
+                return .failure(HelperError(message: CGPreflightScreenCaptureAccess()
+                    ? "Could not capture the window image; observe again or use mode=ax"
+                    : "Screen Recording permission is not granted to Anda; use mode=ax or ask the user to grant it in System Settings > Privacy & Security"))
+            }
+            guard let masked = maskPasswordRects(in: rawImg, windowBounds: info.bounds, passwordRects: tree.passwordRects) else {
+                return .failure(HelperError(message: "Could not redact secure fields"))
+            }
+            dHash = computeDHash(masked)
+            if mode == "ocr" || mode == "hybrid" {
+                ocrNodes = runLocalVisionOcr(image: masked)
+            }
+            var encoded: (data: Data, mime: String, image: CGImage)?
+            if mode == "hybrid" {
+                encoded = encodeWithinLimit(resizeImage(masked, maxEdge: maxImageEdge), lossless: false)
+            } else if mode == "zoom" {
+                guard let roi = zoomRegion, roi.count == 4, let cropped = cropNormalizedRoi(masked, roi: roi) else {
+                    return .failure(HelperError(message: "Invalid zoom region"))
                 }
-                dHash = computeDHash(masked)
-                if mode == "ocr" || mode == "hybrid" {
-                    ocrNodes = runLocalVisionOcr(image: masked)
-                }
-                if mode == "hybrid" {
-                    let resized = resizeImage(masked, maxEdge: maxImageEdge)
-                    encodedWidth = resized.width
-                    encodedHeight = resized.height
-                    if let data = encodeJpeg(resized, quality: 0.78) {
-                        imageBase64 = data.base64EncodedString()
-                        imageMime = "image/jpeg"
-                    }
-                } else if mode == "zoom", let roi = zoomRegion, roi.count == 4 {
-                    effectiveZoom = roi
-                    if let cropped = cropNormalizedRoi(masked, roi: roi) {
-                        encodedWidth = cropped.width
-                        encodedHeight = cropped.height
-                        if let data = encodePng(cropped) {
-                            imageBase64 = data.base64EncodedString()
-                            imageMime = "image/png"
-                        }
-                    }
-                }
+                effectiveZoom = roi
+                encoded = encodeWithinLimit(cropped, lossless: true)
+            }
+            if let encoded {
+                imageBase64 = encoded.data.base64EncodedString()
+                imageMime = encoded.mime
+                encodedWidth = encoded.image.width
+                encodedHeight = encoded.image.height
+            } else if mode != "ocr" {
+                return .failure(HelperError(message: "Could not encode the window image"))
             }
         }
 
@@ -445,11 +487,13 @@ final class HelperEngine: @unchecked Sendable {
             windowId: windowId,
             pid: info.pid,
             windowBounds: info.bounds,
-            root: root,
-            nodes: nodes,
-            axElements: axMap,
+            root: tree.root,
+            nodes: tree.nodes,
+            axElements: tree.elements,
+            focusedRef: tree.focusedRef,
             dHash: dHash
         )
+        latestObservationId = obsId
         lock.unlock()
 
         var payload: [String: Any] = [
@@ -463,9 +507,9 @@ final class HelperEngine: @unchecked Sendable {
                 "appName": info.appName,
                 "title": info.title,
                 "pid": info.pid,
-                "focusedRef": focusedRef as Any,
-                "modalOpen": modalOpen,
-                "nodes": nodes,
+                "focusedRef": tree.focusedRef as Any,
+                "modalOpen": tree.modalOpen,
+                "nodes": tree.nodes,
             ],
             "ocrNodes": ocrNodes,
             "transform": [
@@ -479,12 +523,28 @@ final class HelperEngine: @unchecked Sendable {
                 "imageHeightPx": encodedHeight,
             ],
             "visualDeltaPermille": 0,
-            "effectDetected": true,
+            "effectDetected": changed,
         ]
         if let frameId { payload["frameId"] = frameId }
         if let imageMime { payload["imageMime"] = imageMime }
         if let imageBase64 { payload["imageBase64"] = imageBase64 }
         return .success(payload)
+    }
+
+    /// Polls until the controls differ from `baseline` and then hold still, or until the timeout.
+    private func waitForChange(windowId: CGWindowID, from baseline: [[String: Any]], timeoutMs: Int) -> Bool {
+        let deadline = Date().addingTimeInterval(Double(timeoutMs.clamped(to: 0...MAX_WAIT_MS)) / 1000.0)
+        var previous: [[String: Any]]?
+        var changed = false
+        while true {
+            guard let info = findWindowInfo(windowId: windowId) else { return true }
+            let nodes = collectAxTree(pid: info.pid, targetWindowBounds: info.bounds, targetTitle: info.title).nodes
+            changed = !NSArray(array: baseline).isEqual(to: nodes)
+            if changed, let previous, NSArray(array: previous).isEqual(to: nodes) { return true }
+            previous = nodes
+            if Date() >= deadline { return changed }
+            Thread.sleep(forTimeInterval: 0.08)
+        }
     }
 
     private func applySteps(params: [String: Any]) -> Result<Any, HelperError> {
@@ -537,9 +597,12 @@ final class HelperEngine: @unchecked Sendable {
               !FORBIDDEN_BUNDLES.contains(live.appId) else {
             return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "stale_target", message: "Window changed since observation"))
         }
-        let (current, _, _, _, _, root) = collectAxTree(pid: live.pid, targetWindowBounds: live.bounds, targetTitle: live.title)
-        guard let root, let original = cached.root, CFEqual(root, original),
-              NSArray(array: cached.nodes).isEqual(to: current) else {
+        guard let original = cached.root else {
+            return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "unsupported_background_action", message: "The window exposes no accessibility controls, so input cannot be checked"))
+        }
+        let current = collectAxTree(pid: live.pid, targetWindowBounds: live.bounds, targetTitle: live.title)
+        guard let root = current.root, CFEqual(root, original),
+              NSArray(array: stableControls(cached.nodes)).isEqual(to: stableControls(current.nodes)) else {
             return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "stale_target", message: "Window controls changed; observe again"))
         }
 
@@ -552,10 +615,16 @@ final class HelperEngine: @unchecked Sendable {
             ActiveInputState.shared.releaseAll()
         }
 
+        // The lease and confirmation dialogs leave Anda in front of the leased window.
+        if allowForeground && !bringToFront(cached.pid, root) {
+            return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "focus_lost", message: "Could not bring the leased window to the front"))
+        }
+
         // Pre-validate keyboard focus before executing step 0 so mixed batches like
         // `[ax_set_value, press_key("Tab")]` reject cleanly with `executedSteps == 0`
         // instead of mutating step 0 and failing mid-batch with `unknown`.
         var clickPreceded = false
+        var keyboardPreceded = false
         for step in steps {
             let op = (step["op"] as? String) ?? ""
             if ["click", "double_click"].contains(op) {
@@ -565,6 +634,11 @@ final class HelperEngine: @unchecked Sendable {
                 if !keyboardTargetIsCurrent(cached, checkRef) {
                     return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "focus_lost", message: "Leased window does not have keyboard focus", executed: 0, abortedAt: 0))
                 }
+                // The daemon judged the risk by the observed focus, so the first key must land there.
+                if !keyboardPreceded && checkRef == nil && focusedRefNow(cached) != cached.focusedRef {
+                    return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "focus_lost", message: "Keyboard focus changed since the observation; observe again", executed: 0, abortedAt: 0))
+                }
+                keyboardPreceded = true
             }
         }
 
@@ -739,6 +813,10 @@ final class HelperEngine: @unchecked Sendable {
         var latestObservation: [String: Any]?
         var focusShifted = false
         if let mode = params["observeAfter"] as? String, mode != "none" {
+            HumanInterruptMonitor.shared.setMonitoring(false)
+            // Windows without controls never report a change, so do not spend the whole timeout on them.
+            let settleMs = (params["settleTimeoutMs"] as? Int) ?? 1500
+            _ = waitForChange(windowId: cached.windowId, from: cached.nodes, timeoutMs: cached.nodes.count < 5 ? min(settleMs, 400) : settleMs)
             var request = params
             request["mode"] = mode == "hybrid" ? "hybrid" : "ax"
             if case .success(let result) = observeWindow(params: request),
@@ -750,9 +828,7 @@ final class HelperEngine: @unchecked Sendable {
                 } else {
                     delta = 0
                 }
-                let prevFocus = cached.nodes.first(where: { ($0["states"] as? [String])?.contains("focused") == true })?["r"] as? String
-                let nextFocus = latest.nodes.first(where: { ($0["states"] as? [String])?.contains("focused") == true })?["r"] as? String
-                focusShifted = (prevFocus != nextFocus)
+                focusShifted = cached.focusedRef != latest.focusedRef
                 observation["visualDeltaPermille"] = delta
                 observation["effectDetected"] = delta > 15 || !NSArray(array: cached.nodes).isEqual(to: latest.nodes)
                 latestObservation = observation
@@ -816,8 +892,8 @@ final class HelperEngine: @unchecked Sendable {
         guard let win = params["window"] as? [String: Any],
               win["windowId"] as? String == String(windowId),
               win["pid"] as? Int32 == pid, win["appId"] as? String == appId,
-              let launch = NSRunningApplication(processIdentifier: pid)?.launchDate else { return false }
-        return win["processStartMs"] as? UInt64 == UInt64(launch.timeIntervalSince1970 * 1000)
+              let startMs = processStartMs(pid) else { return false }
+        return win["processStartMs"] as? UInt64 == startMs
     }
 
     private func isSecureField(_ element: AXUIElement) -> Bool {
@@ -833,13 +909,9 @@ final class HelperEngine: @unchecked Sendable {
     }
 
     private func currentFocusedElement(_ cached: CachedObservation) -> AXUIElement? {
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == cached.pid,
-              let root = cached.root else { return nil }
         let app = AXUIElementCreateApplication(cached.pid)
-        var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
-              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
-        let element = focused as! AXUIElement
+        guard axBoolAttr(app, kAXFrontmostAttribute) == true, let root = cached.root,
+              let element = axElementAttr(app, kAXFocusedUIElementAttribute) else { return nil }
         guard belongsToWindow(element, root), !isSecureField(element) else { return nil }
         return element
     }
@@ -850,6 +922,45 @@ final class HelperEngine: @unchecked Sendable {
             guard let target = cached.axElements[targetRef], CFEqual(target, element) else { return false }
         }
         return true
+    }
+
+    private func focusedRefNow(_ cached: CachedObservation) -> String? {
+        guard let element = currentFocusedElement(cached) else { return nil }
+        return cached.axElements.first(where: { CFEqual($0.value, element) })?.key
+    }
+
+    /// The controls an action relies on. Labels, clocks and progress change on their own, and
+    /// focus is checked separately because a confirmation dialog moves it to Anda and back.
+    private func stableControls(_ nodes: [[String: Any]]) -> [[String: Any]] {
+        nodes.compactMap { node in
+            guard let role = node["role"] as? String, role != "text" else { return nil }
+            var node = node
+            node["r"] = nil
+            node["states"] = (node["states"] as? [String])?.filter { $0 != "focused" }
+            if ["slider", "scrollbar", "valueindicator", "progressindicator", "levelindicator"].contains(role) {
+                for key in ["value", "valueLen", "valueSha256"] { node[key] = nil }
+            }
+            return node
+        }
+    }
+
+    /// Activates the leased window. The caller checks occlusion and focus afterwards.
+    private func bringToFront(_ pid: pid_t, _ window: AXUIElement) -> Bool {
+        let app = AXUIElementCreateApplication(pid)
+        func isFront() -> Bool {
+            guard axBoolAttr(app, kAXFrontmostAttribute) == true else { return false }
+            return axElementAttr(app, kAXFocusedWindowAttribute).map { CFEqual($0, window) } ?? false
+        }
+        if isFront() { return true }
+        AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        for _ in 0..<25 {
+            Thread.sleep(forTimeInterval: 0.02)
+            if isFront() { return true }
+        }
+        // Some applications report no focused window; their focused control is checked later.
+        return axBoolAttr(app, kAXFrontmostAttribute) == true
     }
 
     private func verifyTopmostWindowAt(point: CGPoint, cached: CachedObservation, hudId: CGWindowID?) -> Bool {
@@ -874,46 +985,50 @@ final class HelperEngine: @unchecked Sendable {
 
     // MARK: - Accessibility Tree Traversal (Pruned + Password Redaction)
 
+    /// Matches the window deterministically by bounds, then by title.
+    private func findAxWindow(pid: pid_t, bounds: CGRect, title: String) -> AXUIElement? {
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let windows = windowsRef as? [AXUIElement] else { return nil }
+        let matches = windows.filter { win in
+            guard let rect = axElementFrame(win) else { return false }
+            return abs(rect.minX - bounds.minX) < 2 && abs(rect.minY - bounds.minY) < 2
+                && abs(rect.width - bounds.width) < 2 && abs(rect.height - bounds.height) < 2
+        }
+        let candidates = matches.count <= 1 || title.isEmpty ? matches
+            : matches.filter { axStringAttr($0, kAXTitleAttribute) == title }
+        return candidates.count == 1 ? candidates.first : nil
+    }
+
     private func collectAxTree(
         pid: pid_t,
         targetWindowBounds: CGRect,
         targetTitle: String
-    ) -> ([[String: Any]], [String: AXUIElement], String?, Bool, [CGRect], AXUIElement?) {
-        let appElem = AXUIElementCreateApplication(pid)
-        var windowsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-              let windows = windowsRef as? [AXUIElement], !windows.isEmpty else {
-            return ([], [:], nil, false, [], nil)
+    ) -> AxTree {
+        var tree = AxTree()
+        guard let rootWindow = findAxWindow(pid: pid, bounds: targetWindowBounds, title: targetTitle) else {
+            return tree
         }
+        tree.root = rootWindow
+        // The live focus check reads the same attribute, so both name the same control.
+        let focusedElement = axElementAttr(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute)
+        var visited = 0
+        var textCount = 0
 
-        // Match target window deterministically by bounds + title.
-        let matches = windows.filter { win in
-            guard let rect = axElementFrame(win) else { return false }
-            return abs(rect.minX - targetWindowBounds.minX) < 2 && abs(rect.minY - targetWindowBounds.minY) < 2
-                && abs(rect.width - targetWindowBounds.width) < 2 && abs(rect.height - targetWindowBounds.height) < 2
-        }
-        let candidates = matches.count <= 1 || targetTitle.isEmpty ? matches
-            : matches.filter { axStringAttr($0, kAXTitleAttribute) == targetTitle }
-        guard candidates.count == 1, let rootWindow = candidates.first else {
-            return ([], [:], nil, false, [], nil)
-        }
-
-        var nodes: [[String: Any]] = []
-        var axMap: [String: AXUIElement] = [:]
-        var passwordRects: [CGRect] = []
-        var focusedRef: String?
-        var modalOpen = false
-        var refCounter = 0
-
-        func visit(_ elem: AXUIElement, depth: Int) {
-            if depth > 14 || nodes.count >= 250 { return }
+        // Web content nests deeply, so the number of visited elements bounds the walk.
+        func visit(_ elem: AXUIElement, depth: Int, parentName: String) {
+            visited += 1
+            if depth > 60 || visited > 1500 || tree.nodes.count >= 250 { return }
             let rawRole = axStringAttr(elem, kAXRoleAttribute) ?? ""
             let subrole = axStringAttr(elem, kAXSubroleAttribute) ?? ""
             if rawRole == "AXSheet" || subrole == "AXDialog" {
-                modalOpen = true
+                tree.modalOpen = true
             }
-            let title = axStringAttr(elem, kAXTitleAttribute) ?? axStringAttr(elem, kAXDescriptionAttribute) ?? ""
+            // Icon buttons have an empty title and keep their name in the description.
+            var name = nonEmptyAttr(elem, kAXTitleAttribute) ?? nonEmptyAttr(elem, kAXDescriptionAttribute) ?? ""
             let isPassword = (subrole == "AXSecureTextField" || rawRole == "AXSecureTextField")
+            let isStaticText = rawRole == "AXStaticText"
+            if isStaticText && name.isEmpty { name = nonEmptyAttr(elem, kAXValueAttribute) ?? "" }
             var actionsRef: CFArray?
             var actionNames: [String] = []
             if AXUIElementCopyActionNames(elem, &actionsRef) == .success, let arr = actionsRef as? [String] {
@@ -933,30 +1048,42 @@ final class HelperEngine: @unchecked Sendable {
 
             let rect = axElementFrame(elem)
             if isPassword, let rect {
-                passwordRects.append(rect)
+                tree.passwordRects.append(rect)
             }
 
-            let semantic = !actionNames.isEmpty || !title.isEmpty || isPassword
+            var semantic = !actionNames.isEmpty || !name.isEmpty || isPassword
                 || ["AXButton", "AXTextField", "AXTextArea", "AXCheckBox", "AXPopUpButton", "AXMenuItem", "AXTab", "AXLink"].contains(rawRole)
+            if isStaticText {
+                // Links and buttons repeat their name as text. Long pages must not crowd out controls.
+                semantic = !name.isEmpty && name != parentName && textCount < 120
+            }
 
             if semantic, let rect, rect.width > 1, rect.height > 1 {
-                refCounter += 1
-                let r = "e\(refCounter)"
-                axMap[r] = elem
+                if isStaticText { textCount += 1 }
+                let r = "e\(tree.nodes.count + 1)"
+                tree.elements[r] = elem
 
-                let focused = axBoolAttr(elem, kAXFocusedAttribute) ?? false
-                if focused { focusedRef = r }
+                let focused = focusedElement.map { CFEqual($0, elem) } ?? (axBoolAttr(elem, kAXFocusedAttribute) ?? false)
+                if focused { tree.focusedRef = r }
                 var states: [String] = []
                 if focused { states.append("focused") }
                 if axBoolAttr(elem, kAXEnabledAttribute) == false { states.append("disabled") }
                 if settable.boolValue { states.append("editable") }
 
-                let rawVal = isPassword ? nil : axStringAttr(elem, kAXValueAttribute)
+                var rawVal = isPassword ? nil : axStringAttr(elem, kAXValueAttribute)
+                if isStaticText && rawVal == name && name.count <= 120 { rawVal = nil }
+                if !isPassword, rawVal == nil, let number = axNumberAttr(elem, kAXValueAttribute) {
+                    if ["AXCheckBox", "AXRadioButton"].contains(rawRole) {
+                        states.append(number.intValue == 0 ? "unchecked" : number.intValue == 1 ? "checked" : "mixed")
+                    } else {
+                        rawVal = number.stringValue
+                    }
+                }
                 let bbox = normalizeRect(rect, inside: targetWindowBounds)
                 var nodeDict: [String: Any] = [
                     "r": r,
                     "role": mapAxRole(rawRole, isPassword: isPassword),
-                    "name": String(title.prefix(120)),
+                    "name": String(name.prefix(120)),
                     "valueLen": isPassword ? 0 : (rawVal?.unicodeScalars.count ?? 0),
                     "isPassword": isPassword,
                     "states": states,
@@ -972,21 +1099,21 @@ final class HelperEngine: @unchecked Sendable {
                         nodeDict["valueSha256"] = digest
                     }
                 }
-                nodes.append(nodeDict)
+                tree.nodes.append(nodeDict)
             }
 
             var childrenRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                let children = childrenRef as? [AXUIElement] {
                 for child in children {
-                    if nodes.count >= 250 { break }
-                    visit(child, depth: depth + 1)
+                    if visited > 1500 || tree.nodes.count >= 250 { break }
+                    visit(child, depth: depth + 1, parentName: name)
                 }
             }
         }
 
-        visit(rootWindow, depth: 0)
-        return (nodes, axMap, focusedRef, modalOpen, passwordRects, rootWindow)
+        visit(rootWindow, depth: 0, parentName: "")
+        return tree
     }
 
     // MARK: - Single-Window ScreenCaptureKit + Local Vision OCR + Image Ops
@@ -1114,6 +1241,19 @@ final class HelperEngine: @unchecked Sendable {
         return CGImageDestinationFinalize(dest) ? (data as Data) : nil
     }
 
+    /// The daemon drops larger images, so step down from lossless to JPEG to a smaller JPEG.
+    private func encodeWithinLimit(_ image: CGImage, lossless: Bool) -> (data: Data, mime: String, image: CGImage)? {
+        if lossless, let data = encodePng(image), data.count <= MAX_IMAGE_BYTES {
+            return (data, "image/png", image)
+        }
+        if let data = encodeJpeg(image, quality: 0.78), data.count <= MAX_IMAGE_BYTES {
+            return (data, "image/jpeg", image)
+        }
+        let smaller = resizeImage(image, maxEdge: 1280)
+        guard let data = encodeJpeg(smaller, quality: 0.6), data.count <= MAX_IMAGE_BYTES else { return nil }
+        return (data, "image/jpeg", smaller)
+    }
+
     private func computeDHash(_ image: CGImage) -> UInt64 {
         guard let ctx = CGContext(
             data: nil,
@@ -1199,7 +1339,14 @@ final class HelperEngine: @unchecked Sendable {
 
     private func guardedClipboardPaste(_ text: String) {
         let pb = NSPasteboard.general
-        let saved = pb.string(forType: .string)
+        // Items become invalid once the pasteboard changes, so copy every type of each one.
+        let saved = (pb.pasteboardItems ?? []).map { item in
+            let copy = NSPasteboardItem()
+            for type in item.types {
+                if let data = item.data(forType: type) { copy.setData(data, forType: type) }
+            }
+            return copy
+        }
         pb.clearContents()
         pb.setString(text, forType: .string)
         let afterSetChangeCount = pb.changeCount
@@ -1208,9 +1355,7 @@ final class HelperEngine: @unchecked Sendable {
         // Only restore clipboard if the user did not copy something concurrently.
         if pb.changeCount == afterSetChangeCount {
             pb.clearContents()
-            if let saved {
-                pb.setString(saved, forType: .string)
-            }
+            if !saved.isEmpty { pb.writeObjects(saved) }
         }
     }
 
@@ -1264,6 +1409,32 @@ func axStringAttr(_ elem: AXUIElement, _ attr: String) -> String? {
     var val: CFTypeRef?
     guard AXUIElementCopyAttributeValue(elem, attr as CFString, &val) == .success else { return nil }
     return val as? String
+}
+
+func nonEmptyAttr(_ elem: AXUIElement, _ attr: String) -> String? {
+    guard let text = axStringAttr(elem, attr)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+    return text
+}
+
+func axNumberAttr(_ elem: AXUIElement, _ attr: String) -> NSNumber? {
+    var val: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(elem, attr as CFString, &val) == .success else { return nil }
+    return val as? NSNumber
+}
+
+func axElementAttr(_ elem: AXUIElement, _ attr: String) -> AXUIElement? {
+    var val: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(elem, attr as CFString, &val) == .success,
+          let val, CFGetTypeID(val) == AXUIElementGetTypeID() else { return nil }
+    return (val as! AXUIElement)
+}
+
+/// The kernel's start time exists for every process, unlike `NSRunningApplication.launchDate`.
+func processStartMs(_ pid: pid_t) -> UInt64? {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+    return info.pbi_start_tvsec * 1000 + info.pbi_start_tvusec / 1000
 }
 
 func axBoolAttr(_ elem: AXUIElement, _ attr: String) -> Bool? {

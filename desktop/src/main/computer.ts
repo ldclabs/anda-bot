@@ -12,7 +12,16 @@
  *   before notifying the daemon via `computer/stopped`.
  */
 
-import { app, dialog, globalShortcut, powerMonitor, shell, type BrowserWindow } from 'electron'
+import {
+  app,
+  dialog,
+  globalShortcut,
+  powerMonitor,
+  screen,
+  shell,
+  type BrowserWindow,
+  type MessageBoxOptions
+} from 'electron'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { access, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
@@ -338,26 +347,15 @@ export class ComputerService {
       'Deny',
       ...top.map((w) => `${w.appName}${w.title ? ` — ${w.title.slice(0, 36)}` : ''}`)
     ]
-    const parent = this.mainWindow()
-    const choice = await (parent
-      ? dialog.showMessageBox(parent, {
-          type: 'question',
-          title: 'Anda Computer Use — Select Window',
-          message: `Allow Anda to operate a window?`,
-          detail: `Goal: ${goal}\nScope: ${scope}\nModality: ${modality}\nModels: ${models}\nPress ${hotkey} anytime to stop immediately.`,
-          buttons,
-          defaultId: 0,
-          cancelId: 0
-        })
-      : dialog.showMessageBox({
-          type: 'question',
-          title: 'Anda Computer Use — Select Window',
-          message: `Allow Anda to operate a window?`,
-          detail: `Goal: ${goal}\nScope: ${scope}\nModality: ${modality}\nModels: ${models}`,
-          buttons,
-          defaultId: 0,
-          cancelId: 0
-        }))
+    const choice = await this.ask({
+      type: 'question',
+      title: 'Anda Computer Use — Select Window',
+      message: `Allow Anda to operate a window?`,
+      detail: `Goal: ${goal}\nScope: ${scope}\nModality: ${modality}\nModels: ${models}\nPress ${hotkey} anytime to stop immediately.`,
+      buttons,
+      defaultId: 0,
+      cancelId: 0
+    })
     if (generation !== this.generation || this.activeLease)
       throw new Error('Window request cancelled')
     if (choice.response === 0) throw new Error('User declined Computer Use window lease.')
@@ -382,6 +380,19 @@ export class ComputerService {
     // The daemon checks policy and acquires exclusivity before its first observation.
     this.lastConsumedGrant = grant
     return grant
+  }
+
+  /**
+   * Asks the owner. The leased application is usually in front of Anda at this point, and a
+   * dialog attached to a covered window would expire unseen. The helper brings the leased
+   * window back before it sends input.
+   */
+  private ask(options: MessageBoxOptions): Promise<{ response: number }> {
+    const parent = this.mainWindow()
+    if (parent?.isMinimized()) parent.restore()
+    parent?.show()
+    app.focus({ steal: true })
+    return parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options)
   }
 
   private leasedWindow(params: Record<string, unknown>): ComputerWindowSelection {
@@ -433,12 +444,15 @@ export class ComputerService {
       }
     )?.transform
     if (transform && this.activeLease) {
-      this.activeLease.bounds = {
+      const bounds = {
         x: transform.windowOriginX,
         y: transform.windowOriginY,
         width: transform.windowWidth,
         height: transform.windowHeight
       }
+      // The Windows helper reports physical pixels; Electron places windows in DIPs.
+      this.activeLease.bounds =
+        process.platform === 'win32' ? screen.screenToDipRect(null, bounds) : bounds
       this.hud.show(this.activeLease.bounds, win.appName, 'Observing...', this.activeLease.hotkey)
     }
     return result
@@ -600,26 +614,15 @@ export class ComputerService {
     if (!confirmation.observationId || !confirmation.digest || !Number.isSafeInteger(layoutEpoch))
       throw new Error('Invalid confirmation identity')
     this.activeLease!.confirmation = confirmation
-    const parent = this.mainWindow()
-    const choice = await (parent
-      ? dialog.showMessageBox(parent, {
-          type: 'warning',
-          title: 'Confirm Computer Use Action',
-          message: intent,
-          detail: `${riskReason}${preview}`,
-          buttons: ['Deny & Stop', 'Approve Once'],
-          defaultId: 0,
-          cancelId: 0
-        })
-      : dialog.showMessageBox({
-          type: 'warning',
-          title: 'Confirm Computer Use Action',
-          message: intent,
-          detail: `${riskReason}${preview}`,
-          buttons: ['Deny & Stop', 'Approve Once'],
-          defaultId: 0,
-          cancelId: 0
-        }))
+    const choice = await this.ask({
+      type: 'warning',
+      title: 'Confirm Computer Use Action',
+      message: intent,
+      detail: `${riskReason}${preview}`,
+      buttons: ['Deny & Stop', 'Approve Once'],
+      defaultId: 0,
+      cancelId: 0
+    })
     this.leasedWindow(params)
     if (expired()) return { decision: 'expired' }
     if (choice.response === 1) {
