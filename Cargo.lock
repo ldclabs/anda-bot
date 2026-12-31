@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "anda_bot"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "anda_brain",
  "anda_cognitive_nexus",
@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "anda_mib"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "anda_brain",
  "anda_core",

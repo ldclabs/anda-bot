@@ -4,18 +4,30 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+## [0.18.0] — 2026-12-31
+
+### Upgrade notes
+
+- **Back up `~/.anda` before upgrading.** Stop Anda first. The first start on `anda_brain` 0.16 installs the updated `cognitive-memory@2.0.0` schema package revision (`sha256:d28de430…`), after which older Anda releases cannot reopen the store.
+
 ### Added
 
+- Added opt-in **Computer Use** (`computer_use.enabled: true` in `config.yaml`, `computer_task` / `computer_status`, and `anda computer doctor|status|stop|sandbox`). Tasks run through an isolated subagent with window-scoped owner leases, native macOS/Windows/Linux helpers, an accessibility → local OCR → hybrid screenshot → 1:1 zoom perception ladder, zero-copy `value_ref` text input, verified write readback with 24-hour WAL receipts, a `Cmd/Ctrl+Shift+Esc` emergency stop, and optional sandbox-only execution for unattended `/goal` and cron runs.
 - While Computer Use works, Anda Desktop hides its own windows and floats a small bar over the desktop. The bar asks for the window and for confirmations, shows the current step, stops the task and opens Anda, without taking keyboard focus. **Settings → Runtime → Collapse window to floating pill bar** turns it off.
 - **Dynamic Island for running sessions** in **Settings → Appearance** (on by default) keeps that bar on screen while sessions run, at the top edge or floating. It lists the sessions with their current step, stops or opens one, and answers approvals and choices in place, with the same details as the card in the chat.
 - Talk to Anda from that bar: its microphone button or `Cmd/Ctrl+Shift+Space` records a message for the open chat, with live captions where the speech provider streams them, hands-free mode and spoken replies. The microphone stays off until then. **Settings → Appearance → Global shortcut for island voice** turns the shortcut off.
 
 ### Changed
 
-- Synced the embedded KIP 2.0 stack to `anda_brain` 0.16, `anda_engine` / `anda_engine_server` 0.23, `anda_cognitive_nexus` 0.18, `anda_kip` 0.17 (KIP `3907db7`), and `mimalloc` 3.7.3. Back up `~/.anda` before upgrading: first open installs the updated `cognitive-memory@2.0.0` schema package revision (`sha256:d28de430…`), after which older releases cannot reopen the store.
+- Bumped `anda_bot`, `anda_mib`, Anda Desktop, the browser extension, and the Computer Use native helpers to `0.18.0`.
+- Synced the embedded KIP 2.0 stack to `anda_brain` 0.16, `anda_engine` / `anda_engine_server` 0.23, `anda_cognitive_nexus` 0.18, `anda_kip` 0.17 (KIP `3907db7`), and `mimalloc` 3.7.3.
 - New sessions now start from a deterministic, model-free `recall({ mode: "resume" })` briefing (`KIP2-MIF-022`) combining pending memory attention with in-scope working state, constraints, open commitments, insights, skills, and core entity beliefs; the attention cursor advances only when every returned attention item fits in the briefing.
 - Enabled periodic background Maintenance auto-sleep (`AutoSleepConfig::local_daemon_default()`) in the local daemon, configurable or disableable via `brain.auto_sleep` in `config.yaml`.
 - Exposed `GET /health` and the Brain Memory Interface HTTP endpoints (`/v1/{space_id}/memory`, `/sources`, `/receipts/{receipt_ref}`, `/plans/{plan_ref}`, `/attention`, `/v1/{space_id}/memory_status`) on the embedded Brain router, rejected host-only `CONTROL` operations at the HTTP KIP boundary, and forwarded inline-media window pruning hooks through `LiveBrainCompleter`.
+
+### Fixed
+
+- Removed Chrome-specific wording from browser extension runtime error messages and store permission justifications for Microsoft Edge Add-ons compliance, and treated `edge:` and `extension:` URLs alongside `chrome:` URLs during page navigation checks.
 
 ## [0.17.1] — 2026-12-25
 
