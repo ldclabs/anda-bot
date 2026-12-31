@@ -16,6 +16,8 @@
   })
   const active = $derived(browserState.tabs.find((tab) => tab.id === browserState.active))
   let address = $state('')
+  let addressEdit = 0
+  let editingAddress = false
   let error = $state('')
   let downloads = $state(false)
   let find = $state('')
@@ -34,15 +36,21 @@
   let host: HTMLDivElement
   let disposed = false
   let frame = 0
-  function update(next: BrowserState) {
+  function update(next: BrowserState, resetAddress = false) {
+    const switched = next.active !== browserState.active
     browserState = next
-    address = next.tabs.find((tab) => tab.id === next.active)?.url || ''
+    if (resetAddress || switched || !editingAddress) {
+      editingAddress = false
+      address = next.tabs.find((tab) => tab.id === next.active)?.url || ''
+    }
   }
   async function request(value: BrowserRequest) {
     error = ''
+    const edit = addressEdit
+    const resetAddress = ['navigate', 'select', 'back', 'forward', 'reload'].includes(value.action)
     try {
       const next = await window.anda.browser(value)
-      if (!disposed) update(next)
+      if (!disposed) update(next, resetAddress && addressEdit === edit)
     } catch (e) {
       error = String(e)
     }
@@ -169,6 +177,13 @@
       placeholder="https://"
       disabled={!active}
       bind:value={address}
+      oninput={() => {
+        editingAddress = true
+        addressEdit++
+      }}
+      onblur={() => {
+        editingAddress = false
+      }}
     /><button
       type="button"
       title={t('downloads')}
