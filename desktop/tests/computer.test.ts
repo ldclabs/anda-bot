@@ -23,6 +23,8 @@ vi.mock('electron', () => ({
 }))
 
 import { ComputerService } from '../src/main/computer'
+import { ComputerHud } from '../src/main/computer-hud'
+import { computerPillCopy, computerPillLocale } from '../src/shared/computer-pill-i18n'
 
 describe('ComputerService WAL & lease lifecycle', () => {
   test('replays recorded WAL status without re-dispatching and rejects digest mismatch', async () => {
@@ -503,7 +505,7 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
   }
 
   /** Anda with a main window and one panel window, asked to operate a full-screen app. */
-  async function pillFixture({ mainVisible = true } = {}) {
+  async function pillFixture({ mainVisible = true, language = 'en' } = {}) {
     const { BrowserWindow } = await import('electron')
     const { created } = mockRealPillWindow()
     await installPillWindowFactory(created)
@@ -516,6 +518,7 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
       () => {},
       () => {},
       {
+        language: () => language,
         panelWindows: () => [panel as never],
         showMainWindow: () => {
           main.show()
@@ -722,19 +725,105 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
     }
   })
 
-  test('keeps the hidden pill window closable and the app in the Dock', async () => {
+  test('keeps both the pill and HUD overlay windows closable and the app in the Dock', async () => {
     const { BrowserWindow } = await import('electron')
     const anda = await pillFixture()
+    const hud = new ComputerHud()
     try {
       await anda.approve()
-      const options = vi.mocked(BrowserWindow).mock.calls.at(-1)![0]!
-      expect(options.closable).not.toBe(false)
+      const pillOptions = vi.mocked(BrowserWindow).mock.calls.at(-1)![0]!
+      expect(pillOptions.closable).not.toBe(false)
       expect(anda.pillWindow().setVisibleOnAllWorkspaces).toHaveBeenCalledWith(true, {
         visibleOnFullScreen: true,
         skipTransformProcessType: true
       })
+
+      hud.show({ x: 100, y: 100, width: 640, height: 480 }, 'Notes', 'Observing...', 'Cmd+Shift+Esc', {
+        minimal: true
+      })
+      const hudOptions = vi.mocked(BrowserWindow).mock.calls.at(-1)![0]!
+      expect(hudOptions.closable).not.toBe(false)
+    } finally {
+      hud.hide()
+      await anda.dispose()
+    }
+  })
+
+  test('resizes active prompt cards to rendered height, clamps bounds, and re-anchors bottom dock', async () => {
+    const anda = await pillFixture()
+    try {
+      const { reply } = await anda.request()
+      const pill = anda.service.pillController()
+      const promptId = String(anda.view().promptId)
+      const initial = pill.bounds()!
+      expect(initial.height).toBe(284)
+
+      // Shrinks to fit rendered content height so Windows has no transparent click-blocking tail.
+      anda.service.handlePillAction({ action: 'resize', promptId, height: 192.4 })
+      expect(pill.bounds()!.height).toBe(193)
+
+      // Ignores stale prompt ids.
+      anda.service.handlePillAction({ action: 'resize', promptId: 'stale-id', height: 120 })
+      expect(pill.bounds()!.height).toBe(193)
+
+      // Clamps oversize height back to the card's max height (preserving internal detail scroll).
+      anda.service.handlePillAction({ action: 'resize', promptId, height: 900 })
+      expect(pill.bounds()!.height).toBe(initial.height)
+
+      // Clamps undersize height to compact bar height and keeps bottom-center anchored.
+      anda.service.handlePillAction({ action: 'dock', position: 'bottom-center' })
+      const bottomTall = pill.bounds()!
+      anda.service.handlePillAction({ action: 'resize', promptId, height: 180 })
+      const bottomShort = pill.bounds()!
+      expect(bottomShort.height).toBe(180)
+      expect(bottomShort.y + bottomShort.height).toBe(bottomTall.y + bottomTall.height)
+
+      anda.service.handlePillAction({ action: 'resolve_prompt', promptId, response: 0 })
+      await expect(reply).rejects.toThrow('declined')
     } finally {
       await anda.dispose()
+    }
+  })
+
+  test('localizes pill copy across all 6 desktop languages and sets RTL for Arabic', async () => {
+    expect(computerPillLocale('zh-CN')).toBe('zh')
+    expect(computerPillLocale('fr-FR')).toBe('fr')
+    expect(computerPillLocale('es-419')).toBe('es')
+    expect(computerPillLocale('ru')).toBe('ru')
+    expect(computerPillLocale('ar-SA')).toBe('ar')
+    expect(computerPillLocale('ja')).toBe('en')
+
+    for (const locale of ['en', 'zh', 'fr', 'es', 'ru', 'ar'] as const) {
+      const copy = computerPillCopy(locale)
+      expect(copy.locale).toBe(locale)
+      expect(copy.dir).toBe(locale === 'ar' ? 'rtl' : 'ltr')
+      expect(copy.stop.length).toBeGreaterThan(0)
+      expect(copy.openAnda.length).toBeGreaterThan(0)
+      expect(copy.connectingTo('Notes')).toContain('Notes')
+      expect(copy.handoffSubtitle('Notes')).toContain('Notes')
+    }
+
+    const fr = await pillFixture({ language: 'fr' })
+    try {
+      const leaseId = await fr.approve()
+      expect(fr.view()).toMatchObject({
+        language: 'fr',
+        title: 'En cours',
+        subtitle: 'Connexion à Notes'
+      })
+      await fr.observe(leaseId)
+      expect(fr.view()).toMatchObject({
+        title: 'En cours',
+        subtitle: 'Observation de Notes'
+      })
+      await fr.service.handleDaemonRequest('computer/stop', { leaseId, reason: 'user_handoff' })
+      expect(fr.view()).toMatchObject({
+        mode: 'handoff',
+        title: 'À vous de jouer',
+        subtitle: 'Continuer dans Notes'
+      })
+    } finally {
+      await fr.dispose()
     }
   })
 

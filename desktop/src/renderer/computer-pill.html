@@ -171,7 +171,8 @@
       .header {
         flex: 0 0 auto;
         min-height: 54px;
-        padding: 8px 10px 8px 12px;
+        padding-block: 8px;
+        padding-inline: 12px 10px;
         display: flex;
         align-items: center;
         gap: 10px;
@@ -337,7 +338,7 @@
         white-space: nowrap;
       }
 
-      /* The window has a fixed height: a long goal or reason scrolls, so the buttons stay in it. */
+      /* Bounded by the window's max height: a long goal or reason scrolls so buttons stay reachable. */
       .body {
         min-height: 0;
         padding: 0 14px 14px;

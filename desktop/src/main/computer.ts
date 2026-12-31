@@ -43,6 +43,7 @@ import type {
 } from '../shared/computer'
 import { ComputerHud } from './computer-hud'
 import { ComputerPillController, type ComputerPillHost } from './computer-pill'
+import { computerPillCopy } from '../shared/computer-pill-i18n'
 
 const WAL_TTL_MS = 24 * 60 * 60 * 1000
 const MAX_FRAME_BYTES = 8 * 1024 * 1024
@@ -379,12 +380,12 @@ export class ComputerService {
       ...top.map((w) => `${w.appName}${w.title ? ` — ${w.title.slice(0, 36)}` : ''}`)
     ]
     const detail = `Goal: ${goal}\nScope: ${scope} · Modality: ${modality}${models ? `\nModels: ${models}` : ''}`
-    const zh = this.isZh()
+    const copy = computerPillCopy(this.pillLanguage())
     let choice: { response: number }
     if (this.pill.supportsInlinePrompts()) {
       this.pill.stashDesktopWindows()
       choice = await this.pill.promptLease({
-        title: zh ? '选择要操作的窗口' : 'Allow Anda to operate a window?',
+        title: copy.selectWindowTitle,
         subtitle: goal.slice(0, 72),
         detail,
         hotkey,
@@ -442,8 +443,8 @@ export class ComputerService {
     }
     if (this.pill.isCollapsedModeEnabled()) {
       this.pill.showExecuting({
-        title: zh ? '正在执行' : 'Running',
-        subtitle: zh ? `正在连接 ${picked.appName}` : `Connecting to ${picked.appName}`,
+        title: copy.running,
+        subtitle: copy.connectingTo(picked.appName),
         accent: scope === 'interactive_input' ? 'foreground' : 'background',
         hotkey,
         targetBounds: picked.bounds
@@ -525,15 +526,15 @@ export class ComputerService {
       // The Windows helper reports physical pixels; Electron places windows in DIPs.
       this.activeLease.bounds =
         process.platform === 'win32' ? screen.screenToDipRect(null, bounds) : bounds
-      const observingLabel = this.isZh() ? '正在观察窗口' : 'Observing...'
+      const copy = computerPillCopy(this.pillLanguage())
       const minimalHud = this.pill.isCollapsedModeEnabled()
-      this.hud.show(this.activeLease.bounds, win.appName, observingLabel, this.activeLease.hotkey, {
+      this.hud.show(this.activeLease.bounds, win.appName, copy.observingLabel, this.activeLease.hotkey, {
         minimal: minimalHud
       })
       if (minimalHud) {
         this.pill.showExecuting({
-          title: this.isZh() ? '正在执行' : 'Running',
-          subtitle: this.isZh() ? `正在观察 ${win.appName}` : `Observing ${win.appName}`,
+          title: copy.running,
+          subtitle: copy.observingApp(win.appName),
           accent: this.activeLease.scope === 'interactive_input' ? 'foreground' : 'background',
           hotkey: this.activeLease.hotkey,
           targetBounds: this.activeLease.bounds
@@ -627,7 +628,8 @@ export class ComputerService {
     })
 
     this.leasedWindow(params)
-    const stepLabel = steps[0]?.intent || (this.isZh() ? '正在执行操作' : 'Executing step')
+    const copy = computerPillCopy(this.pillLanguage())
+    const stepLabel = steps[0]?.intent || copy.executingStep
     if (this.activeLeaseView) {
       this.activeLeaseView = { ...this.activeLeaseView, currentStep: stepLabel }
       this.emitState(this.state())
@@ -640,7 +642,7 @@ export class ComputerService {
     const bounds = lease.bounds
     if (minimalHud) {
       this.pill.showExecuting({
-        title: this.isZh() ? '正在执行' : 'Running',
+        title: copy.running,
         subtitle: `${win.appName} · ${stepLabel}`,
         accent: foreground ? 'foreground' : 'background',
         hotkey: lease.hotkey,
@@ -730,10 +732,11 @@ export class ComputerService {
     this.activeLease!.confirmation = confirmation
     const lease = this.activeLease!
     const win = lease.windows[Number(params.windowSlot)]
+    const copy = computerPillCopy(this.pillLanguage())
     let choice: { response: number }
     if (this.pill.supportsInlinePrompts()) {
       choice = await this.pill.promptConfirm({
-        title: this.isZh() ? '确认高危操作' : 'Confirm Computer Use Action',
+        title: copy.confirmTitle,
         subtitle: win ? `${win.appName} · ${intent}` : intent,
         detail: riskReason,
         preview: typeof params.valuePreview === 'string' ? params.valuePreview : undefined,
@@ -756,7 +759,7 @@ export class ComputerService {
     if (expired()) {
       if (this.pill.isCollapsedModeEnabled()) {
         this.pill.showExecuting({
-          title: this.isZh() ? '确认已超时' : 'Confirmation expired',
+          title: copy.confirmExpired,
           subtitle: win?.appName || 'Window',
           accent: 'warning',
           hotkey: lease.hotkey,
@@ -769,7 +772,7 @@ export class ComputerService {
       confirmation.approved = true
       if (this.pill.isCollapsedModeEnabled()) {
         this.pill.showExecuting({
-          title: this.isZh() ? '正在执行' : 'Running',
+          title: copy.running,
           subtitle: win ? `${win.appName} · ${intent}` : intent,
           accent: 'foreground',
           hotkey: lease.hotkey,
@@ -808,11 +811,10 @@ export class ComputerService {
     }
     this.pill.stashDesktopWindows()
     if (this.pill.isCollapsedModeEnabled()) {
+      const copy = computerPillCopy(this.pillLanguage())
       this.pill.showExecuting({
-        title: this.isZh() ? '正在执行' : 'Running',
-        subtitle: this.isZh()
-          ? `正在操作 ${this.activeLeaseView.appName}`
-          : `Operating ${this.activeLeaseView.appName}`,
+        title: copy.running,
+        subtitle: copy.operatingApp(this.activeLeaseView.appName),
         accent: scope === 'interactive_input' ? 'foreground' : 'background',
         hotkey
       })
@@ -841,12 +843,13 @@ export class ComputerService {
     }
     const appName = previousView?.appName || previousLease?.windows[0]?.appName || 'Window'
     const hotkey = previousLease?.hotkey ?? EMERGENCY_HOTKEY
+    const copy = computerPillCopy(this.pillLanguage())
     if (reason === 'user_handoff' && this.pill.isCollapsedModeEnabled()) {
       // Keep the main window stashed so it does not cover the target window. The task may have
       // stopped anywhere, not only at a final Send or Save, so do not ask to submit.
       this.pill.showHandoff({
-        title: this.isZh() ? '需要你接手' : 'Over to you',
-        subtitle: this.isZh() ? `请在 ${appName} 中继续` : `Continue in ${appName}`,
+        title: copy.handoffTitle,
+        subtitle: copy.handoffSubtitle(appName),
         hotkey,
         targetBounds: previousLease?.bounds
       })
@@ -856,7 +859,7 @@ export class ComputerService {
       this.pill.hasStashedMainWindow()
     ) {
       this.pill.showCompletedAndRestore({
-        title: this.isZh() ? '任务已结束' : 'Task ended',
+        title: copy.taskEndedTitle,
         subtitle: appName,
         hotkey,
         targetBounds: previousLease?.bounds
@@ -865,10 +868,6 @@ export class ComputerService {
       this.pill.hide(true)
     }
     this.emitState(this.state())
-  }
-
-  private isZh(): boolean {
-    return this.pillLanguage().toLowerCase().startsWith('zh')
   }
 
   private registerEmergencyShortcut(hotkey: string): void {

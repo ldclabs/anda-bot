@@ -1434,6 +1434,34 @@ async fn computer_grant_refused_by_policy_is_handed_back_to_desktop() {
 }
 
 #[tokio::test]
+async fn computer_grant_with_mismatched_target_is_handed_back_to_desktop() {
+    let models = Arc::new(Models::default());
+    models.set_model(ScriptedComputerModel::into_model(vec![]));
+    let runtime = make_runtime(enabled_cfg(), models);
+    let bridge = runtime.bridge.clone();
+    let mut desktop = connect_desktop(&bridge, 15);
+    let task = spawn_desktop_task(runtime, 15);
+
+    let prompt = receive_command(&mut desktop).await;
+    assert_eq!(prompt.method, "computer/request_lease");
+    let win = FakeComputerDriver::text_editor(ComputerTargetKind::HostWindow).window_selection();
+    let respond = |id, result| assert!(bridge.try_complete_ws_response(15, id, Some(result), None));
+    respond(
+        prompt.rpc_id,
+        json!({"grantId":"grant-target-mismatch","target":"sandbox","windows":[win],
+        "scope":"background_edit","modality":"ax_only","localOnly":false}),
+    );
+
+    let stop = receive_command(&mut desktop).await;
+    assert_eq!(stop.method, "computer/stop");
+    assert_eq!(stop.params["leaseId"], "grant-target-mismatch");
+    respond(stop.rpc_id, json!({"stopped":true}));
+    let result = task.await.unwrap();
+    assert_eq!(result["error"]["code"], "lease_denied");
+    assert!(bridge.leases().active_summaries().is_empty());
+}
+
+#[tokio::test]
 async fn computer_desktop_submission_routes_and_stops_an_inflight_write() {
     let models = Arc::new(Models::default());
     models.set_model(ScriptedComputerModel::into_model(vec![

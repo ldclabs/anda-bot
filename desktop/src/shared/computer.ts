@@ -95,6 +95,7 @@ export type ComputerPillAction =
   | { action: 'stop' }
   | { action: 'expand_main' }
   | { action: 'resolve_prompt'; promptId: string; response: number }
+  | { action: 'resize'; promptId: string; height: number }
   | { action: 'move_by'; dx: number; dy: number }
   | { action: 'dock'; position: ComputerPillDock }
 

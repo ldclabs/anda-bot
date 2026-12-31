@@ -1,4 +1,5 @@
 import type { ComputerPillBridge, ComputerPillDock, ComputerPillView } from '../shared/computer'
+import { computerPillCopy } from '../shared/computer-pill-i18n'
 
 declare global {
   interface Window {
@@ -6,63 +7,8 @@ declare global {
   }
 }
 
-interface PillCopy {
-  stop: string
-  expand: string
-  deny: string
-  denyAndStop: string
-  approveOnce: string
-  allow: string
-  dragHandle: string
-  movedLeft: string
-  movedRight: string
-  movedUp: string
-  movedDown: string
-  docked: Record<ComputerPillDock, string>
-}
-
-function copyFor(lang: string): PillCopy {
-  if (lang.toLowerCase().startsWith('zh')) {
-    return {
-      stop: '停止执行',
-      expand: '展开 Anda 窗口',
-      deny: '拒绝',
-      denyAndStop: '拒绝并停止',
-      approveOnce: '批准一次',
-      allow: '允许',
-      dragHandle: '拖动或使用方向键移动 Anda 状态条，单击切换停靠位置',
-      movedLeft: '状态条已向左移动',
-      movedRight: '状态条已向右移动',
-      movedUp: '状态条已向上移动',
-      movedDown: '状态条已向下移动',
-      docked: {
-        'top-center': '状态条已停靠到顶部居中',
-        'top-right': '状态条已停靠到右上角',
-        'top-left': '状态条已停靠到左上角',
-        'bottom-center': '状态条已停靠到底部居中'
-      }
-    }
-  }
-  return {
-    stop: 'Stop task',
-    expand: 'Open Anda window',
-    deny: 'Deny',
-    denyAndStop: 'Deny & Stop',
-    approveOnce: 'Approve Once',
-    allow: 'Allow',
-    dragHandle: 'Move Anda status bar. Drag, use arrow keys, or click to cycle dock position.',
-    movedLeft: 'Status bar moved left',
-    movedRight: 'Status bar moved right',
-    movedUp: 'Status bar moved up',
-    movedDown: 'Status bar moved down',
-    docked: {
-      'top-center': 'Status bar docked top center',
-      'top-right': 'Status bar docked top right',
-      'top-left': 'Status bar docked top left',
-      'bottom-center': 'Status bar docked bottom center'
-    }
-  }
-}
+// Matches `main { padding: 10px 12px 14px }` in computer-pill.html.
+const SHADOW_PAD_Y = 24
 
 /** Electron's `CommandOrControl+Shift+Escape`, as the keyboard spells it. */
 function hotkeyLabel(accelerator: string): string {
@@ -81,8 +27,10 @@ const liveEl = document.getElementById('live-status') as HTMLElement
 
 const bridge = window.andaPill
 let currentState: ComputerPillView | null = null
-let currentCopy = copyFor('en')
+let currentCopy = computerPillCopy('en')
 let liveClearTimer: number | undefined
+let resizeFrame: number | undefined
+let lastReportedResizeKey = ''
 const dockOrder: ComputerPillDock[] = ['top-center', 'top-right', 'top-left', 'bottom-center']
 let dockIndex = 0
 
@@ -137,7 +85,7 @@ let shownActions = ''
  */
 function renderActions(state: ComputerPillView, hotkey: string): void {
   const ended = state.mode === 'handoff' || state.mode === 'completed'
-  const actions = `${ended} ${state.language} ${hotkey}`
+  const actions = `${ended} ${currentCopy.locale} ${hotkey}`
   if (actions === shownActions) return
   shownActions = actions
 
@@ -146,7 +94,7 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
     const expandBtn = document.createElement('button')
     expandBtn.type = 'button'
     expandBtn.className = 'text-pill-btn'
-    expandBtn.textContent = state.language.toLowerCase().startsWith('zh') ? '展开对话' : 'Open Anda'
+    expandBtn.textContent = currentCopy.openAnda
     expandBtn.addEventListener('click', () => void bridge?.invoke({ action: 'expand_main' }))
     actionsEl.appendChild(expandBtn)
   } else {
@@ -171,13 +119,33 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
   }
 }
 
+function scheduleCardResize(): void {
+  if (resizeFrame !== undefined) window.cancelAnimationFrame(resizeFrame)
+  resizeFrame = window.requestAnimationFrame(() => {
+    resizeFrame = undefined
+    if (dragging || !currentState?.promptId) return
+    if (currentState.mode !== 'lease_prompt' && currentState.mode !== 'confirming') return
+    const detailEl = bodyEl.querySelector<HTMLElement>('.detail')
+    const pillOverflow = Math.max(0, pill.scrollHeight - pill.clientHeight)
+    const detailOverflow = detailEl
+      ? Math.max(0, detailEl.scrollHeight - detailEl.clientHeight)
+      : 0
+    const naturalHeight = pill.getBoundingClientRect().height + pillOverflow + detailOverflow
+    const height = Math.ceil(naturalHeight) + SHADOW_PAD_Y
+    const key = `${currentState.promptId}:${height}`
+    if (height <= 0 || key === lastReportedResizeKey) return
+    lastReportedResizeKey = key
+    void bridge?.invoke({ action: 'resize', promptId: currentState.promptId, height })
+  })
+}
+
 function render(state: ComputerPillView): void {
   currentState = state
-  currentCopy = copyFor(state.language)
+  currentCopy = computerPillCopy(state.language)
   const hotkey = hotkeyLabel(state.hotkey)
 
-  const langTag = state.language.toLowerCase().startsWith('zh') ? 'zh-Hans' : 'en'
-  document.documentElement.lang = langTag
+  document.documentElement.lang = currentCopy.langTag
+  document.documentElement.dir = currentCopy.dir
   document.documentElement.dataset.theme = state.theme
   dragHandle.setAttribute('aria-label', currentCopy.dragHandle)
 
@@ -193,6 +161,7 @@ function render(state: ComputerPillView): void {
   bodyEl.replaceChildren()
   if (!expanded) {
     bodyEl.hidden = true
+    lastReportedResizeKey = ''
     return
   }
 
@@ -249,6 +218,7 @@ function render(state: ComputerPillView): void {
     })
     footer.append(hint, denyBtn)
     bodyEl.appendChild(footer)
+    scheduleCardResize()
     return
   }
 
@@ -280,11 +250,14 @@ function render(state: ComputerPillView): void {
     btns.append(denyBtn, approveBtn)
     footer.append(hint, btns)
     bodyEl.appendChild(footer)
+    scheduleCardResize()
   }
 }
 
 // Dragging with Pointer Capture (>= 4px threshold so clicks cycle dock position without jumping).
 let dragging = false
+let suppressClick = false
+let suppressClickTimer: number | undefined
 let pointerDown = false
 let startScreenX = 0
 let startScreenY = 0
@@ -295,6 +268,8 @@ dragHandle.addEventListener('pointerdown', (event) => {
   if (event.button !== 0) return
   pointerDown = true
   dragging = false
+  suppressClick = false
+  window.clearTimeout(suppressClickTimer)
   startScreenX = event.screenX
   startScreenY = event.screenY
   lastScreenX = event.screenX
@@ -323,12 +298,22 @@ dragHandle.addEventListener('pointermove', (event) => {
 dragHandle.addEventListener('lostpointercapture', () => {
   pointerDown = false
   dragHandle.classList.remove('dragging')
+  if (dragging) {
+    dragging = false
+    // Releasing a drag over the handle also dispatches `click` in the same task; drop that one,
+    // then clear the guard on the next tick when a cancelled/out-of-bounds drag emits no click.
+    suppressClick = true
+    window.clearTimeout(suppressClickTimer)
+    suppressClickTimer = window.setTimeout(() => {
+      suppressClick = false
+    }, 0)
+  }
 })
 
 dragHandle.addEventListener('click', () => {
-  // Releasing a drag also clicks, once the capture is gone. That click must not dock the bar.
-  if (dragging) {
-    dragging = false
+  if (suppressClick) {
+    suppressClick = false
+    window.clearTimeout(suppressClickTimer)
     return
   }
   dockIndex = (dockIndex + 1) % dockOrder.length
@@ -367,16 +352,21 @@ dragHandle.addEventListener('keydown', (event) => {
   announce(note)
 })
 
+if (typeof ResizeObserver === 'function') {
+  new ResizeObserver(() => scheduleCardResize()).observe(pill)
+}
+
 if (bridge) {
   bridge.onState(render)
   void bridge.invoke({ action: 'ready' })
 }
 if (!currentState) {
+  const initialLang = navigator.language || 'en'
   render({
     mode: 'executing',
     theme: 'system',
-    language: navigator.language || 'en',
-    title: navigator.language.toLowerCase().startsWith('zh') ? '正在执行' : 'Running',
+    language: initialLang,
+    title: computerPillCopy(initialLang).running,
     subtitle: 'Anda Computer Use',
     accent: 'background',
     hotkey: 'Cmd+Shift+Esc'

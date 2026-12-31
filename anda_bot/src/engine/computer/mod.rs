@@ -422,6 +422,9 @@ impl Tool<BaseCtx> for ComputerTaskTool {
             };
 
             if grant.target != target.as_str() {
+                driver
+                    .discard_grant(ws_conn_id, *ctx.caller(), &grant.grant_id)
+                    .await;
                 return Ok(err_output(
                     "lease_denied",
                     "Grant does not match requested target",

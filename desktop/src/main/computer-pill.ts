@@ -154,6 +154,7 @@ export class ComputerPillController {
   private ready = false
   private currentView: ComputerPillView | null = null
   private currentBounds: DisplayRect | null = null
+  private currentMaxHeight = COMPACT_HEIGHT
   private activeArea: DisplayRect = defaultWorkArea()
   private currentDock: ComputerPillDock = 'top-center'
   /** Where the user dragged the pill; it stays there until they dock it or it has to dodge. */
@@ -418,8 +419,9 @@ export class ComputerPillController {
 
   /**
    * Shows a card and waits for its answer. The daemon stops waiting at `expiresAtMs`, so the
-   * card declines by itself then instead of keeping Anda's windows hidden. `height` leaves room
-   * for five or six lines of detail, which then scrolls; a shorter card leaves it transparent.
+   * card declines by itself then instead of keeping Anda's windows hidden. `height` is the
+   * card's maximum window height (longer detail scrolls inside it); the renderer reports its
+   * fitted height via `resize` so shorter cards do not leave a click-blocking region on Windows.
    */
   private openPrompt(
     view: Omit<ComputerPillView, 'promptId'>,
@@ -487,6 +489,26 @@ export class ComputerPillController {
           action.response >= 0
         ) {
           this.settlePrompt(action.response)
+        }
+        break
+      case 'resize':
+        if (
+          this.currentBounds &&
+          this.pendingPrompt &&
+          action.promptId === this.pendingPrompt.id &&
+          Number.isFinite(action.height)
+        ) {
+          const height = Math.max(
+            COMPACT_HEIGHT,
+            Math.min(Math.ceil(action.height), this.currentMaxHeight)
+          )
+          if (height !== this.currentBounds.height) {
+            const { width } = this.currentBounds
+            const pos = this.moved
+              ? clampRectToArea(this.moved.x, this.moved.y, width, height, this.activeArea)
+              : dockPosition(this.activeArea, width, height, this.currentDock)
+            this.applyBounds({ x: pos.x, y: pos.y, width, height })
+          }
         }
         break
       case 'move_by':
@@ -575,6 +597,7 @@ export class ComputerPillController {
     targetBounds?: HudBounds
   ): void {
     this.currentView = view
+    this.currentMaxHeight = height
     // A step that names no window leaves the pill on the display it is on.
     if (targetBounds || !this.currentBounds) this.activeArea = workAreaFor(targetBounds)
     const pos = this.moved

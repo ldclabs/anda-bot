@@ -50,6 +50,7 @@ export class ComputerHud {
     const height = Math.max(minimal ? 60 : 120, Math.round(bounds.height) + topPad + 4)
 
     if (!this.overlay || this.overlay.isDestroyed()) {
+      // Keep the overlay closable so `quitAndInstall` never hangs waiting for it during a task.
       this.overlay = new BrowserWindow({
         x,
         y,
@@ -61,7 +62,6 @@ export class ComputerHud {
         movable: false,
         minimizable: false,
         maximizable: false,
-        closable: false,
         fullscreenable: false,
         focusable: false,
         skipTaskbar: true,

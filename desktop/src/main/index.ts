@@ -369,11 +369,12 @@ app.on('before-quit', (event) => {
 app.on('window-all-closed', () => {
   /* Tray owns the UI lifetime until explicit Quit. */
 })
-// quitAndInstall closes every window before `before-quit`; a hidden window
-// would keep the update (and the stopped runtime) waiting indefinitely.
+// quitAndInstall closes every window before `before-quit`; a hidden or overlay
+// window (or running computer helper) would keep the update waiting.
 autoUpdater.on('before-quit-for-update', () => {
   quitting = true
   updater?.stop()
+  computer?.dispose()
 })
 
 /**
