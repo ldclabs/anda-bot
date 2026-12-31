@@ -839,42 +839,17 @@ async function setup(): Promise<void> {
     liveSessionsInFlight = true
     try {
       const raw = await daemon.listLiveSessions()
+      // The bar is gone by now, and opening it again would keep an update waiting.
+      if (quitting) return
       const chatTitles = new Map(
         store.state.preferences.chats
           .filter((chat) => chat.title.trim())
           .map((chat) => [chat.source, chat.title.trim()])
       )
       const items: IslandSessionItem[] = raw.map((s) => ({
-        sessionId: s.sessionId,
-        source: s.source,
-        conversationId: s.conversationId,
+        ...s,
         title: chatTitles.get(s.source) || s.title || s.source,
-        phase: toSessionPhase(s.phase),
-        detail: s.detail,
-        model: s.model,
-        startedAtMs: s.startedAtMs,
-        activeAtMs: s.activeAtMs,
-        contextTokens: s.contextTokens,
-        contextWindow: s.contextWindow,
-        totalTokens: s.totalTokens,
-        hasGoal: s.hasGoal,
-        backgroundTaskCount: s.backgroundTaskCount,
-        pendingActions: Array.isArray(s.pendingActions)
-          ? s.pendingActions.map((a) => ({
-              actionId: a.actionId,
-              sessionId: a.sessionId,
-              conversationId: a.conversationId,
-              kind: a.kind,
-              title: a.title,
-              summary: a.summary,
-              command: a.command,
-              approveLabel: a.approveLabel,
-              denyLabel: a.denyLabel,
-              rememberLabel: a.rememberLabel,
-              choices: a.choices,
-              createdAtMs: a.createdAtMs
-            }))
-          : []
+        phase: toSessionPhase(s.phase)
       }))
       computer.updateLiveSessions(items)
       // Poll gently only while sessions are actively running; zero polling when idle.
@@ -943,11 +918,10 @@ async function setup(): Promise<void> {
           .then(() => scheduleLiveSessionsRefresh(80))
           .catch(() => {})
       },
-      onRespondAction: (payload) => {
-        void daemon
-          .respondSessionAction(payload)
-          .then(() => scheduleLiveSessionsRefresh(60))
-          .catch(() => {})
+      onRespondAction: async (payload) => {
+        const answered = await daemon.respondSessionAction(payload)
+        scheduleLiveSessionsRefresh(60)
+        return answered
       },
       onRefreshSessions: () => {
         scheduleLiveSessionsRefresh(0)
@@ -971,7 +945,7 @@ async function setup(): Promise<void> {
     if (current.protocol !== expected.protocol || current.origin !== expected.origin) {
       throw new Error('Untrusted application origin')
     }
-    computer.handlePillAction(action)
+    return computer.handlePillAction(action)
   })
   daemon.setComputerGrantProvider(() => computer.consumeStagedGrant())
   daemon.on('computer-disconnected', () => {
@@ -1180,6 +1154,9 @@ async function setup(): Promise<void> {
     if (patch.islandMode) {
       computer?.setIslandMode(patch.islandMode)
     }
+    // Connecting read the camera's size only for an island that was on.
+    if (patch.islandLiveSessions && process.platform === 'darwin')
+      void computer?.doctor().catch(() => {})
     if (patch.islandPinned !== undefined) {
       computer?.pillController().setPreferredPinned(patch.islandPinned, false)
     }

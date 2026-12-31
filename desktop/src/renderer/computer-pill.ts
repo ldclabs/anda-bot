@@ -1,12 +1,25 @@
+import {
+  actionApproveLabel,
+  actionDenyLabel,
+  actionDetailIsBlock,
+  actionDetailLabel,
+  actionDetailText,
+  actionMessage,
+  actionRememberLabel,
+  actionTitle,
+  isShellApproval
+} from '$lib/anda/chat/action-view'
+import type { ChatAction } from '$lib/anda/client/types'
+import type { PendingActionSnapshot } from '../shared/app-protocol'
 import type {
   ComputerPillBridge,
   ComputerPillDock,
   ComputerPillView,
-  IslandPendingAction,
   IslandSessionItem,
   IslandSessionPhase
 } from '../shared/computer'
 import { computerPillCopy } from '../shared/computer-pill-i18n'
+import { loadMessages } from './messages'
 
 declare global {
   interface Window {
@@ -75,7 +88,12 @@ let openedByHover = false
 let resizeFrame: number | undefined
 let lastReportedResizeKey = ''
 let mousePassthrough: boolean | null = null
-const pendingActionIds = new Set<string>()
+/** What the body shows; it is built anew only when this changes. */
+let shownBody = ''
+let drawer: Drawer | null = null
+/** The language asked for and the one whose chat messages are loaded. */
+let wantedMessages = ''
+let loadedMessages = ''
 const dockOrder: ComputerPillDock[] = ['top-center', 'top-right', 'top-left', 'bottom-center']
 let dockIndex = 0
 
@@ -85,6 +103,13 @@ function announce(message: string): void {
   liveClearTimer = window.setTimeout(() => {
     liveEl.textContent = ''
   }, 1000)
+}
+
+function element(tag: string, className: string, text = ''): HTMLElement {
+  const el = document.createElement(tag)
+  el.className = className
+  if (text) el.textContent = text
+  return el
 }
 
 function makeSvg(pathData: string, size = 14): SVGSVGElement {
@@ -196,12 +221,12 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
   const presentation = state.presentation ?? 'floating'
   const sessions = state.sessions ?? []
   const pendingTotal = totalPendingApprovals(state)
-  const drawer = Boolean(state.drawerExpanded)
+  const expanded = Boolean(state.drawerExpanded)
   const ended = state.mode === 'handoff' || state.mode === 'completed'
   const key = [
     state.mode,
     presentation,
-    drawer,
+    expanded,
     Boolean(state.pinned),
     sessions.length,
     pendingTotal,
@@ -213,7 +238,7 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
 
   actionsEl.replaceChildren()
 
-  if (drawer && (state.mode === 'sessions' || state.mode === 'executing')) {
+  if (expanded && (state.mode === 'sessions' || state.mode === 'executing')) {
     const nextPres = presentation === 'notch' ? 'floating' : 'notch'
     const presLabel = presentation === 'notch' ? currentCopy.detachToPill : currentCopy.snapToNotch
     actionsEl.appendChild(
@@ -301,56 +326,33 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
   )
 }
 
-function renderSessionDrawer(state: ComputerPillView): void {
-  const sessions = state.sessions ?? []
-  const nowMs = Date.now()
-  const list = document.createElement('div')
-  list.className = 'session-list'
+/**
+ * The open drawer. Its nodes stay across updates, which arrive all the time while sessions run:
+ * a button replaced between press and release loses its click, and the list its scroll position.
+ */
+interface Drawer {
+  list: HTMLElement
+  empty: HTMLElement
+  count: HTMLElement
+  phases: HTMLElement
+  sessions: Map<string, SessionEntry>
+}
 
-  if (sessions.length === 0) {
-    const empty = document.createElement('div')
-    empty.className = 'empty-sessions'
-    empty.textContent = currentCopy.noActiveSessions
-    list.appendChild(empty)
-  } else {
-    for (const item of sessions) {
-      const entry = document.createElement('div')
-      entry.className = 'session-entry'
-      entry.appendChild(buildSessionCard(item, nowMs))
-      for (const action of item.pendingActions ?? []) {
-        entry.appendChild(buildPendingActionCard(item, action))
-      }
-      list.appendChild(entry)
-    }
-  }
-  bodyEl.appendChild(list)
+interface SessionEntry {
+  root: HTMLElement
+  update: (item: IslandSessionItem) => void
+}
 
-  const footer = document.createElement('div')
-  footer.className = 'drawer-footer'
+function openDrawer(): Drawer {
+  const list = element('div', 'session-list')
+  const empty = element('div', 'empty-sessions', currentCopy.noActiveSessions)
+  list.append(empty)
 
-  const left = document.createElement('span')
-  left.textContent = currentCopy.sessionsCount(sessions.length)
-
-  const right = document.createElement('div')
-  right.className = 'drawer-footer-right'
-
-  const thinkingCount = sessions.filter((s) => s.phase === 'thinking').length
-  const workingCount = sessions.filter(
-    (s) => s.phase === 'working' || s.phase === 'computer_use'
-  ).length
-  const approvalCount = sessions.filter((s) => s.phase === 'waiting_approval').length
-  const parts: string[] = []
-  if (thinkingCount > 0) parts.push(`${thinkingCount} ${currentCopy.thinking}`)
-  if (workingCount > 0) parts.push(`${workingCount} ${currentCopy.working}`)
-  if (approvalCount > 0) parts.push(`${approvalCount} ${currentCopy.waitingApproval}`)
-  if (parts.length > 0) {
-    const summary = document.createElement('span')
-    summary.className = 'phase-summary'
-    summary.textContent = parts.join(' · ')
-    right.appendChild(summary)
-  }
-
-  right.appendChild(
+  const count = element('span', '')
+  const phases = element('span', 'phase-summary')
+  const right = element('div', 'drawer-footer-right')
+  right.append(
+    phases,
     iconButton(
       currentCopy.refresh,
       REFRESH_SVG,
@@ -358,9 +360,7 @@ function renderSessionDrawer(state: ComputerPillView): void {
       () => void bridge?.invoke({ action: 'refresh_sessions' }),
       currentCopy.refresh,
       13
-    )
-  )
-  right.appendChild(
+    ),
     iconButton(
       currentCopy.expand,
       EXPAND_SVG,
@@ -368,9 +368,7 @@ function renderSessionDrawer(state: ComputerPillView): void {
       () => void bridge?.invoke({ action: 'expand_main' }),
       currentCopy.expand,
       13
-    )
-  )
-  right.appendChild(
+    ),
     iconButton(
       currentCopy.settings,
       SETTINGS_SVG,
@@ -380,92 +378,79 @@ function renderSessionDrawer(state: ComputerPillView): void {
       13
     )
   )
-
-  footer.append(left, right)
-  bodyEl.appendChild(footer)
+  const footer = element('div', 'drawer-footer')
+  footer.append(count, right)
+  bodyEl.append(list, footer)
+  return { list, empty, count, phases, sessions: new Map() }
 }
 
-function buildSessionCard(item: IslandSessionItem, nowMs: number): HTMLElement {
-  const card = document.createElement('div')
-  card.className = 'session-card'
-  card.dataset.phase = item.phase
+function updateDrawer({ list, empty, count, phases, sessions }: Drawer, items: IslandSessionItem[]): void {
+  empty.hidden = items.length > 0
+  count.textContent = currentCopy.sessionsCount(items.length)
+  const inPhase = (...names: IslandSessionPhase[]) =>
+    items.filter((item) => names.includes(item.phase)).length
+  phases.textContent = [
+    [inPhase('thinking'), currentCopy.thinking],
+    [inPhase('working', 'computer_use'), currentCopy.working],
+    [inPhase('waiting_approval'), currentCopy.waitingApproval]
+  ]
+    .filter(([n]) => n)
+    .map(([n, label]) => `${n} ${label}`)
+    .join(' · ')
+
+  const live = new Set(items.map((item) => item.sessionId))
+  for (const [id, entry] of sessions) {
+    if (live.has(id)) continue
+    entry.root.remove()
+    sessions.delete(id)
+  }
+  items.forEach((item, index) => {
+    let entry = sessions.get(item.sessionId)
+    if (!entry) {
+      entry = sessionEntry(item)
+      sessions.set(item.sessionId, entry)
+    }
+    entry.update(item)
+    const at = list.children[index]
+    if (at !== entry.root) list.insertBefore(entry.root, at ?? null)
+  })
+}
+
+function sessionEntry(first: IslandSessionItem): SessionEntry {
+  let item = first
+  const root = element('div', 'session-entry')
+  const card = element('div', 'session-card')
   card.setAttribute('role', 'button')
   card.setAttribute('tabindex', '0')
-  card.setAttribute('aria-label', `${item.title} — ${currentCopy.openSession}`)
-
-  const openSession = () => {
+  const open = () => {
     void bridge?.invoke({
       action: 'focus_session',
       source: item.source,
       conversationId: item.conversationId
     })
   }
-  card.addEventListener('click', openSession)
+  card.addEventListener('click', open)
   card.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault()
-      openSession()
+      open()
     }
   })
 
-  const orb = document.createElement('span')
-  orb.className = 'orb'
-  orb.dataset.tone = phaseTone(item.phase)
+  const orb = element('span', 'orb')
   orb.setAttribute('aria-hidden', 'true')
-
-  const mainCol = document.createElement('div')
-  mainCol.className = 'session-main'
-  const title = document.createElement('div')
-  title.className = 'session-title'
-  title.textContent = item.title
-  const sub = document.createElement('div')
-  sub.className = 'session-sub'
-  const phase = phaseLabel(item.phase)
-  sub.textContent = item.detail ? `${phase} · ${item.detail}` : phase
+  const title = element('div', 'session-title')
+  const sub = element('div', 'session-sub')
+  const mainCol = element('div', 'session-main')
   mainCol.append(title, sub)
 
-  const metaCol = document.createElement('div')
-  metaCol.className = 'session-meta'
-
-  const topRow = document.createElement('div')
-  topRow.className = 'meta-row'
-  const modelText = formatModelName(item.model)
-  if (modelText) {
-    const modelSpan = document.createElement('span')
-    modelSpan.textContent = modelText
-    topRow.appendChild(modelSpan)
-    const sep = document.createElement('span')
-    sep.className = 'meta-sep'
-    sep.textContent = '|'
-    topRow.appendChild(sep)
-  }
-  const elapsed = document.createElement('span')
-  elapsed.dataset.startedAt = String(item.startedAtMs)
-  elapsed.textContent = formatElapsed(item.startedAtMs, nowMs)
-  topRow.appendChild(elapsed)
-  metaCol.appendChild(topRow)
-
-  const bottomRow = document.createElement('div')
-  bottomRow.className = 'meta-row'
-  if (item.contextWindow > 0 && item.contextTokens > 0) {
-    const pct = Math.min(100, Math.round((item.contextTokens / item.contextWindow) * 100))
-    const ctxSpan = document.createElement('span')
-    ctxSpan.append(makeContextRing(pct), document.createTextNode(` ${pct}%`))
-    bottomRow.appendChild(ctxSpan)
-  }
-  const tokStr = formatTokens(item.totalTokens)
-  if (tokStr) {
-    if (bottomRow.childElementCount > 0) {
-      const sep = document.createElement('span')
-      sep.className = 'meta-sep'
-      sep.textContent = '|'
-      bottomRow.appendChild(sep)
-    }
-    const tokSpan = document.createElement('span')
-    tokSpan.textContent = tokStr
-    bottomRow.appendChild(tokSpan)
-  }
-  const stopBtn = iconButton(
+  const model = element('span', '')
+  const elapsed = element('span', '')
+  const topRow = element('div', 'meta-row')
+  const context = element('span', '')
+  const tokens = element('span', '')
+  const bottomRow = element('div', 'meta-row')
+  const stop = iconButton(
     currentCopy.stopSession,
     STOP_SVG,
     'session-stop-btn',
@@ -476,121 +461,160 @@ function buildSessionCard(item: IslandSessionItem, nowMs: number): HTMLElement {
     currentCopy.stopSession,
     11
   )
-  bottomRow.appendChild(stopBtn)
-  metaCol.appendChild(bottomRow)
-
+  topRow.append(model, elapsed)
+  bottomRow.append(context, tokens, stop)
+  const metaCol = element('div', 'session-meta')
+  metaCol.append(topRow, bottomRow)
   card.append(orb, mainCol, metaCol)
-  return card
+  root.append(card)
+
+  const actions = new Map<string, HTMLElement>()
+  const update = (next: IslandSessionItem) => {
+    item = next
+    card.dataset.phase = item.phase
+    card.setAttribute('aria-label', `${item.title} — ${currentCopy.openSession}`)
+    orb.dataset.tone = phaseTone(item.phase)
+    title.textContent = item.title
+    const phase = phaseLabel(item.phase)
+    sub.textContent = item.detail ? `${phase} · ${item.detail}` : phase
+    model.textContent = formatModelName(item.model)
+    elapsed.dataset.startedAt = String(item.startedAtMs)
+    elapsed.textContent = formatElapsed(item.startedAtMs, Date.now())
+    context.replaceChildren()
+    if (item.contextWindow > 0 && item.contextTokens > 0) {
+      const percent = Math.min(100, Math.round((item.contextTokens / item.contextWindow) * 100))
+      context.append(makeContextRing(percent), ` ${percent}%`)
+    }
+    tokens.textContent = formatTokens(item.totalTokens)
+
+    const pending = item.pendingActions ?? []
+    for (const [id, box] of actions) {
+      if (pending.some((action) => action.actionId === id)) continue
+      box.remove()
+      actions.delete(id)
+    }
+    for (const action of pending) {
+      if (actions.has(action.actionId)) continue
+      const box = actionCard(action, open)
+      actions.set(action.actionId, box)
+      root.append(box)
+    }
+  }
+  return { root, update }
 }
 
-function buildPendingActionCard(
-  session: IslandSessionItem,
-  action: IslandPendingAction
-): HTMLElement {
-  const box = document.createElement('div')
-  box.className = 'action-card'
-  if (pendingActionIds.has(action.actionId)) {
+/** The action as the chat's own card reads it, so both word it the same. */
+function chatAction(action: PendingActionSnapshot): ChatAction {
+  return {
+    id: action.actionId,
+    name: '',
+    kind: action.kind,
+    status: 'pending',
+    tool: { name: action.tool ?? '' },
+    title: action.title,
+    message: action.message,
+    summary: action.summary,
+    command: action.command,
+    details: action.details as ChatAction['details'],
+    approval: {
+      approveLabel: action.approveLabel,
+      denyLabel: action.denyLabel,
+      rememberLabel: action.rememberLabel
+    },
+    payload: {}
+  }
+}
+
+/** One question of a session. It shows all the chat's card does: this is what gets approved. */
+function actionCard(action: PendingActionSnapshot, openChat: () => void): HTMLElement {
+  const view = chatAction(action)
+  const box = element('div', 'action-card')
+  box.append(element('div', 'action-title', actionTitle(view) || currentCopy.waitingApproval))
+  // A shell card says the same in its title, and its summary is the command.
+  const message = isShellApproval(view) ? '' : actionMessage(view)
+  const summary = action.summary === action.command ? '' : action.summary
+  for (const text of [message, summary]) {
+    if (text) box.append(element('p', 'action-summary', text))
+  }
+  if (action.command) box.append(element('pre', 'action-cmd', action.command))
+  for (const detail of view.details ?? []) {
+    const text = actionDetailText(detail)
+    if (!text || text === action.command) continue
+    const row = element('div', 'action-detail')
+    row.append(
+      element('span', 'action-detail-label', actionDetailLabel(detail)),
+      actionDetailIsBlock(detail)
+        ? element('pre', 'action-cmd', text)
+        : element('span', 'action-detail-text', text)
+    )
+    box.append(row)
+  }
+
+  const answer = async (payload: { approve?: boolean; remember?: boolean; choiceId?: string }) => {
+    if (box.getAttribute('aria-busy') === 'true') return
     box.setAttribute('aria-busy', 'true')
-  }
-
-  const title = document.createElement('div')
-  title.className = 'action-title'
-  title.textContent = action.title || currentCopy.waitingApproval
-  box.appendChild(title)
-
-  if (action.summary) {
-    const summary = document.createElement('p')
-    summary.className = 'action-summary'
-    summary.textContent = action.summary
-    box.appendChild(summary)
-  }
-
-  if (action.command) {
-    const cmd = document.createElement('pre')
-    cmd.className = 'action-cmd'
-    cmd.textContent = action.command
-    box.appendChild(cmd)
-  }
-
-  const submitAction = (payload: {
-    approve?: boolean
-    remember?: boolean
-    choiceId?: string
-  }) => {
-    if (pendingActionIds.has(action.actionId)) return
-    pendingActionIds.add(action.actionId)
-    box.setAttribute('aria-busy', 'true')
-    void bridge?.invoke({
-      action: 'respond_action',
-      actionId: action.actionId,
-      conversationId: action.conversationId,
-      ...payload
-    })
-  }
-
-  if (action.kind === 'choice' && action.choices && action.choices.length > 0) {
-    const choicesWrap = document.createElement('div')
-    choicesWrap.className = 'action-choice-list'
-    for (const opt of action.choices) {
-      const btn = document.createElement('button')
-      btn.type = 'button'
-      btn.className = opt.requiresInput ? 'action-btn' : 'action-btn primary'
-      btn.textContent = opt.requiresInput ? `${opt.label} · ${currentCopy.answerInChat}` : opt.label
-      if (opt.description) btn.title = opt.description
-      btn.addEventListener('click', (event) => {
-        event.stopPropagation()
-        if (opt.requiresInput) {
-          void bridge?.invoke({
-            action: 'focus_session',
-            source: session.source,
-            conversationId: session.conversationId
-          })
-          return
-        }
-        submitAction({ choiceId: opt.id })
+    const sent = await bridge
+      ?.invoke({
+        action: 'respond_action',
+        actionId: action.actionId,
+        conversationId: action.conversationId,
+        ...payload
       })
-      choicesWrap.appendChild(btn)
+      .catch(() => false)
+    // An answered card goes away with the next update. One that is still open can be tried again.
+    if (sent === false) box.removeAttribute('aria-busy')
+  }
+  const button = (label: string, kind: string, onClick: () => void, hint = '') => {
+    const btn = element('button', `action-btn ${kind}`, label) as HTMLButtonElement
+    btn.type = 'button'
+    if (hint) btn.title = hint
+    btn.addEventListener('click', onClick)
+    return btn
+  }
+
+  if (action.kind === 'choice' && action.choices?.length) {
+    const list = element('div', 'action-choice-list')
+    for (const choice of action.choices) {
+      list.append(
+        choice.requiresInput
+          ? button(`${choice.label} · ${currentCopy.answerInChat}`, '', openChat, choice.description)
+          : button(
+              choice.label,
+              'primary',
+              () => void answer({ choiceId: choice.id }),
+              choice.description
+            )
+      )
     }
-    box.appendChild(choicesWrap)
+    box.append(list)
     return box
   }
 
-  const btns = document.createElement('div')
-  btns.className = 'action-buttons'
-
-  const denyBtn = document.createElement('button')
-  denyBtn.type = 'button'
-  denyBtn.className = 'action-btn danger'
-  denyBtn.textContent = action.denyLabel || currentCopy.deny
-  denyBtn.addEventListener('click', (event) => {
-    event.stopPropagation()
-    submitAction({ approve: false })
-  })
-  btns.appendChild(denyBtn)
-
+  const buttons = element('div', 'action-buttons')
+  buttons.append(
+    button(
+      actionDenyLabel(view) || currentCopy.deny,
+      'danger',
+      () => void answer({ approve: false })
+    )
+  )
   if (action.rememberLabel) {
-    const remBtn = document.createElement('button')
-    remBtn.type = 'button'
-    remBtn.className = 'action-btn'
-    remBtn.textContent = action.rememberLabel || currentCopy.alwaysAllow
-    remBtn.addEventListener('click', (event) => {
-      event.stopPropagation()
-      submitAction({ approve: true, remember: true })
-    })
-    btns.appendChild(remBtn)
+    buttons.append(
+      button(
+        actionRememberLabel(view) || currentCopy.alwaysAllow,
+        '',
+        () => void answer({ approve: true, remember: true })
+      )
+    )
   }
-
-  const approveBtn = document.createElement('button')
-  approveBtn.type = 'button'
-  approveBtn.className = 'action-btn primary'
-  approveBtn.textContent = action.approveLabel || currentCopy.approve
-  approveBtn.addEventListener('click', (event) => {
-    event.stopPropagation()
-    submitAction({ approve: true })
-  })
-  btns.appendChild(approveBtn)
-
-  box.appendChild(btns)
+  buttons.append(
+    button(
+      actionApproveLabel(view) || currentCopy.approve,
+      'primary',
+      () => void answer({ approve: true })
+    )
+  )
+  box.append(buttons)
   return box
 }
 
@@ -649,24 +673,23 @@ function syncElapsedTicker(active: boolean): void {
 function render(state: ComputerPillView): void {
   currentState = state
   currentCopy = computerPillCopy(state.language)
-  // Prune resolved action IDs so future approvals are never left busy.
-  const liveIds = new Set<string>()
-  for (const s of state.sessions ?? []) {
-    for (const a of s.pendingActions ?? []) liveIds.add(a.actionId)
-  }
-  for (const id of [...pendingActionIds]) {
-    if (!liveIds.has(id)) pendingActionIds.delete(id)
-  }
-  if (!state.drawerExpanded) {
-    openedByHover = false
+  if (state.language !== wantedMessages) {
+    const language = (wantedMessages = state.language)
+    void loadMessages(language)
+      .then(() => {
+        loadedMessages = language
+        if (currentState) render(currentState)
+      })
+      .catch(() => {})
   }
   const hotkey = hotkeyLabel(state.hotkey)
   const presentation = state.presentation ?? 'floating'
   const notchWidth = presentation === 'notch' ? Math.max(0, state.notchWidth ?? 0) : 0
   const notchHeight = presentation === 'notch' ? Math.max(36, state.notchHeight ?? 36) : 36
-  const drawer = Boolean(state.drawerExpanded) && (state.mode === 'sessions' || state.mode === 'executing')
+  const showsDrawer =
+    Boolean(state.drawerExpanded) && (state.mode === 'sessions' || state.mode === 'executing')
   const isPrompt = state.mode === 'lease_prompt' || state.mode === 'confirming'
-  const expanded = isPrompt || drawer
+  const expanded = isPrompt || showsDrawer
 
   document.documentElement.lang = currentCopy.langTag
   document.documentElement.dir = currentCopy.dir
@@ -681,22 +704,16 @@ function render(state: ComputerPillView): void {
   dragHandle.setAttribute('aria-expanded', expanded ? 'true' : 'false')
 
   pill.classList.toggle('expanded', expanded)
+  pill.classList.toggle('prompt', isPrompt)
   pill.dataset.mode = state.mode
   pill.dataset.accent = state.accent
   pill.dataset.presentation = presentation
   pill.dataset.snapping = state.snappingPreview ? 'true' : 'false'
 
-  const primarySession = state.sessions?.[0]
   headerOrb.dataset.tone =
-    state.mode === 'sessions' && primarySession
-      ? phaseTone(primarySession.phase)
-      : state.accent === 'warning'
-        ? 'warning'
-        : state.accent === 'foreground'
-          ? 'working'
-          : 'thinking'
+    state.accent === 'warning' ? 'warning' : state.accent === 'foreground' ? 'working' : 'thinking'
 
-  if (drawer && state.mode === 'sessions') {
+  if (showsDrawer && state.mode === 'sessions') {
     const sessions = state.sessions ?? []
     const pendingTotal = totalPendingApprovals(state)
     const workingCount = sessions.filter(
@@ -716,23 +733,22 @@ function render(state: ComputerPillView): void {
 
   renderActions(state, hotkey)
 
-  bodyEl.replaceChildren()
-  syncElapsedTicker(drawer && (state.sessions?.length ?? 0) > 0)
-
-  if (!expanded) {
-    bodyEl.hidden = true
-    lastReportedResizeKey = ''
-    return
+  const body = showsDrawer ? 'drawer' : isPrompt ? `prompt ${state.promptId}` : ''
+  const bodyKey = body && [body, currentCopy.locale, loadedMessages].join('|')
+  if (bodyKey !== shownBody) {
+    shownBody = bodyKey
+    bodyEl.replaceChildren()
+    drawer = showsDrawer ? openDrawer() : null
+    if (isPrompt) renderPrompt(state, hotkey)
   }
+  bodyEl.hidden = !expanded
+  if (drawer) updateDrawer(drawer, state.sessions ?? [])
+  syncElapsedTicker(showsDrawer && (state.sessions?.length ?? 0) > 0)
+  lastReportedResizeKey = ''
+  if (expanded) scheduleCardResize()
+}
 
-  bodyEl.hidden = false
-
-  if (drawer) {
-    renderSessionDrawer(state)
-    scheduleCardResize()
-    return
-  }
-
+function renderPrompt(state: ComputerPillView, hotkey: string): void {
   if (state.detail) {
     const detail = document.createElement('p')
     detail.className = 'detail'
@@ -785,7 +801,6 @@ function render(state: ComputerPillView): void {
     })
     footer.append(hint, denyBtn)
     bodyEl.appendChild(footer)
-    scheduleCardResize()
     return
   }
 
@@ -817,7 +832,6 @@ function render(state: ComputerPillView): void {
     btns.append(denyBtn, approveBtn)
     footer.append(hint, btns)
     bodyEl.appendChild(footer)
-    scheduleCardResize()
   }
 }
 
@@ -886,9 +900,11 @@ dragHandle.addEventListener('click', () => {
     return
   }
   if (currentState?.mode === 'sessions') {
+    // Moving here to click may have opened the drawer already: then the click keeps it open.
+    const expanded = openedByHover || undefined
     openedByHover = false
     clearHoverTimers()
-    void bridge?.invoke({ action: 'toggle_drawer', source: 'click' })
+    void bridge?.invoke({ action: 'toggle_drawer', expanded, source: 'click' })
     return
   }
   if (currentState?.mode === 'executing' && (currentState.sessions?.length ?? 0) > 0) {
@@ -996,8 +1012,8 @@ pill.addEventListener('pointerleave', () => {
   }, HOVER_CLOSE_DELAY_MS)
 })
 
-// On Windows/Linux, forward pointer hits in transparent exterior margins so underlying windows stay clickable.
-if (!navigator.platform.startsWith('Mac')) {
+// On Windows, let clicks in the transparent margins reach the windows below. macOS does so itself.
+if (navigator.platform.startsWith('Win')) {
   document.addEventListener('pointermove', (event) => {
     if (dragging) return
     const target = event.target as Node | null

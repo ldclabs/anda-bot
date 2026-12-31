@@ -203,6 +203,12 @@ fn is_system_runtime_prompt(text: &str) -> bool {
     text.trim_start().starts_with(SYSTEM_RUNTIME_MESSAGE_PREFIX)
 }
 
+/// Whether `text` starts with a runtime header: a notice of the runtime or an
+/// external sender's message, not the user's own words.
+pub fn is_marked_prompt(text: &str) -> bool {
+    is_system_runtime_prompt(text) || is_external_user_prompt(text)
+}
+
 fn is_external_user_prompt(text: &str) -> bool {
     text.trim_start().starts_with(EXTERNAL_USER_MESSAGE_PREFIX)
 }

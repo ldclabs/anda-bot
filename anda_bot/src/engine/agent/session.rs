@@ -660,11 +660,7 @@ impl Session {
                 live.started_at_ms = update.now_ms;
             }
             live.phase = update.phase;
-            if update.detail.is_some() {
-                live.detail = update.detail;
-            } else if update.phase == SessionLivePhase::Thinking {
-                live.detail = None;
-            }
+            live.detail = update.detail;
         }
         if update.title.is_some() {
             live.title = update.title;

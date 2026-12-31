@@ -24,6 +24,7 @@ vi.mock('electron', () => ({
 
 import { ComputerService } from '../src/main/computer'
 import { ComputerHud } from '../src/main/computer-hud'
+import type { ComputerPillHost } from '../src/main/computer-pill'
 import { computerPillCopy, computerPillLocale } from '../src/shared/computer-pill-i18n'
 
 describe('ComputerService WAL & lease lifecycle', () => {
@@ -505,7 +506,11 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
   }
 
   /** Anda with a main window and one panel window, asked to operate a full-screen app. */
-  async function pillFixture({ mainVisible = true, language = 'en' } = {}) {
+  async function pillFixture({
+    mainVisible = true,
+    language = 'en',
+    host = {}
+  }: { mainVisible?: boolean; language?: string; host?: Partial<ComputerPillHost> } = {}) {
     const { BrowserWindow } = await import('electron')
     const { created } = mockRealPillWindow()
     await installPillWindowFactory(created)
@@ -523,7 +528,8 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
         showMainWindow: () => {
           main.show()
           service.onMainWindowRevealed()
-        }
+        },
+        ...host
       }
     )
     vi.spyOn(
@@ -1066,7 +1072,10 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
         hoverExpand: () => false,
         islandPinned: () => false,
         onPinnedChange: (pinned) => pinnedChanges.push(pinned),
-        onRespondAction: (payload) => responses.push(payload)
+        onRespondAction: async (payload) => {
+          responses.push(payload)
+          return false
+        }
       }
     )
     const pill = service.pillController()
@@ -1120,14 +1129,17 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
       service.updateLiveSessions([baseSession])
       expect(pill.isDrawerExpanded()).toBe(false)
 
-      // Responding from the island routes approve/remember directly to daemon.
-      service.handlePillAction({
-        action: 'respond_action',
-        actionId: 'act-1',
-        conversationId: 77,
-        approve: true,
-        remember: true
-      })
+      // Responding from the island routes approve/remember directly to daemon, and the page learns
+      // when the answer did not arrive.
+      await expect(
+        service.handlePillAction({
+          action: 'respond_action',
+          actionId: 'act-1',
+          conversationId: 77,
+          approve: true,
+          remember: true
+        })
+      ).resolves.toBe(false)
       expect(responses).toEqual([
         {
           actionId: 'act-1',
@@ -1161,6 +1173,184 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
       service.dispose()
       vi.mocked(BrowserWindow).mockReset()
       await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  const islandHost: Partial<ComputerPillHost> = {
+    showLiveIsland: () => true,
+    islandMode: () => 'notch'
+  }
+
+  function liveSession(sessionId: string, approvals: string[] = []) {
+    return {
+      sessionId,
+      source: `desktop:${sessionId}`,
+      conversationId: 1,
+      title: sessionId,
+      phase: approvals.length ? ('waiting_approval' as const) : ('working' as const),
+      startedAtMs: 1,
+      activeAtMs: 1,
+      contextTokens: 0,
+      contextWindow: 0,
+      totalTokens: 0,
+      hasGoal: false,
+      backgroundTaskCount: 0,
+      pendingActions: approvals.map((actionId) => ({
+        actionId,
+        sessionId,
+        conversationId: 1,
+        kind: 'tool_approval',
+        title: 'Approve shell command',
+        createdAtMs: 1
+      }))
+    }
+  }
+
+  test('shows an approval raised during a Computer Use task until a click lands under it', async () => {
+    const anda = await pillFixture({ host: islandHost })
+    try {
+      const pill = anda.service.pillController()
+      const { reply } = await anda.request()
+      // The window request on screen goes first.
+      anda.service.updateLiveSessions([liveSession('s1', ['act-1'])])
+      expect(anda.view()).toMatchObject({ mode: 'lease_prompt', drawerExpanded: false })
+      anda.service.handlePillAction({
+        action: 'resolve_prompt',
+        promptId: String(anda.view().promptId),
+        response: 1
+      })
+      const leaseId = (await reply).grantId
+      anda.service.updateLiveSessions([liveSession('s1', ['act-1'])])
+      expect(anda.view()).toMatchObject({ mode: 'executing', drawerExpanded: true })
+
+      await anda.observe(leaseId)
+      await anda.apply(leaseId, [{ op: 'click', x: 10, y: 990 }])
+      expect(anda.view()).toMatchObject({ mode: 'executing', drawerExpanded: true })
+
+      const compact = 40
+      expect(pill.bounds()!.height).toBeGreaterThan(compact)
+      await anda.apply(leaseId, [{ op: 'click', x: 500, y: 180 }])
+      expect(anda.view()).toMatchObject({ mode: 'executing', drawerExpanded: false })
+      expect(pill.bounds()!.height).toBeLessThanOrEqual(compact)
+
+      // Still unanswered when the task ends, so it comes back.
+      await anda.service.handleDaemonRequest('computer/stop', { leaseId, reason: 'cancelled' })
+      expect(anda.view()).toMatchObject({ mode: 'sessions', drawerExpanded: true })
+      anda.service.updateLiveSessions([liveSession('s1')])
+      expect(pill.isDrawerExpanded()).toBe(false)
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  test('keeps the fitted height of an open drawer or card across updates', async () => {
+    const anda = await pillFixture({ host: { ...islandHost, islandMode: () => 'floating' } })
+    try {
+      const pill = anda.service.pillController()
+      anda.service.updateLiveSessions([liveSession('s1')])
+      anda.service.handlePillAction({ action: 'toggle_drawer', expanded: true })
+      // A long approval needs more room than the first estimate.
+      for (const height of [150, 430]) {
+        anda.service.handlePillAction({ action: 'resize', drawer: true, height })
+        anda.service.updateLiveSessions([liveSession('s1')])
+        expect(pill.bounds()!.height).toBe(height)
+      }
+
+      await anda.request()
+      const promptId = String(anda.view().promptId)
+      anda.service.handlePillAction({ action: 'resize', promptId, height: 190 })
+      anda.service.updateLiveSessions([liveSession('s1')])
+      expect(pill.bounds()!.height).toBe(190)
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  test('leaves the top edge at full size when clicked, only for the task', async () => {
+    const anda = await pillFixture({ host: islandHost })
+    try {
+      const pill = anda.service.pillController()
+      pill.showHandoff({ title: 'Over to you', subtitle: 'Continue in Notes', hotkey: 'x' })
+      expect(pill.bounds()!.y).toBe(0)
+      anda.service.handlePillAction({ action: 'dock', position: 'top-right' })
+      expect(pill.currentPresentation()).toBe('floating')
+      expect(pill.bounds()!).toMatchObject({ width: 408, height: 80 })
+      pill.hide()
+      expect(pill.currentPresentation()).toBe('notch')
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  test('hides an empty bar once unpinned and reopens a pinned drawer after a task', async () => {
+    const anda = await pillFixture({ host: islandHost })
+    try {
+      const pill = anda.service.pillController()
+      for (const close of [{ action: 'toggle_pin' }, { action: 'toggle_drawer' }] as const) {
+        anda.service.updateLiveSessions([liveSession('s1')])
+        anda.service.handlePillAction({ action: 'toggle_pin' })
+        anda.service.updateLiveSessions([])
+        expect(anda.pillWindow().visible).toBe(true)
+
+        pill.showExecuting({ title: 'Running', subtitle: '', accent: 'background', hotkey: 'x' })
+        expect(pill.isDrawerExpanded()).toBe(false)
+        pill.hide()
+        expect(anda.view()).toMatchObject({ mode: 'sessions', drawerExpanded: true })
+
+        anda.service.handlePillAction(close)
+        expect(anda.pillWindow().visible).toBe(false)
+      }
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  test('trusts the helper about the camera, also when it answers late', async () => {
+    const { screen } = await import('electron')
+    const previous = screen.getPrimaryDisplay
+    screen.getPrimaryDisplay = vi.fn(
+      () =>
+        ({
+          internal: true,
+          bounds: { x: 0, y: 0, width: 1728, height: 1117 },
+          workArea: { x: 0, y: 33, width: 1728, height: 1084 }
+        }) as never
+    )
+    const anda = await pillFixture({ host: islandHost })
+    const display = { index: 0, originX: 0, originY: 0, width: 1728, height: 1117, backingScale: 2 }
+    const pill = anda.service.pillController()
+    try {
+      anda.service.updateLiveSessions([liveSession('s1')])
+      for (const [notchTop, notchWidth] of [
+        [32, 185],
+        [0, 0]
+      ] as const) {
+        pill.setDisplayNotches([{ ...display, notchTop, notchWidth }])
+        expect(anda.view().notchWidth).toBe(process.platform === 'darwin' ? notchWidth : 0)
+      }
+    } finally {
+      await anda.dispose()
+      screen.getPrimaryDisplay = previous
+    }
+  })
+
+  test('lets clicks through the margins only where the page can take that back', async () => {
+    const anda = await pillFixture({ host: islandHost })
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+    try {
+      anda.service.updateLiveSessions([liveSession('s1')])
+      const { setIgnoreMouseEvents } = anda.pillWindow()
+      for (const [value, calls] of [
+        ['linux', 0],
+        ['win32', 1]
+      ] as const) {
+        Object.defineProperty(process, 'platform', { ...platform, value })
+        anda.service.handlePillAction({ action: 'set_mouse_passthrough', ignore: true })
+        expect(setIgnoreMouseEvents).toHaveBeenCalledTimes(calls)
+      }
+    } finally {
+      Object.defineProperty(process, 'platform', platform)
+      await anda.dispose()
     }
   })
 

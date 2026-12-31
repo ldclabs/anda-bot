@@ -665,18 +665,24 @@ impl AndaBot {
             .collect()
     }
 
-    /// Returns caller-scoped active sessions currently running or awaiting approval.
+    /// The caller's sessions that are running or awaiting approval, oldest first:
+    /// the order of last activity would swap two running sessions at every step.
     pub(crate) fn live_sessions_for_caller(
         &self,
         caller: &Principal,
     ) -> Vec<super::app_protocol::LiveSessionSnapshot> {
         let caller_id = caller.to_string();
         let now_ms = unix_ms();
-        self.active_sessions()
+        let mut live: Vec<_> = self
+            .active_sessions()
             .into_iter()
             .filter(|session| session.caller == caller_id)
             .filter_map(|session| session.live_snapshot(now_ms))
-            .collect()
+            .collect();
+        live.sort_by(|a, b| {
+            (a.started_at_ms, &a.session_id).cmp(&(b.started_at_ms, &b.session_id))
+        });
+        live
     }
 
     /// Stops one live session owned by `caller`, mirroring `/stop` without needing
@@ -3628,6 +3634,57 @@ mod tests {
             .await
             .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn live_sessions_keep_their_order_and_stay_with_their_caller() {
+        use session::{LiveActivityUpdate, SessionLivePhase};
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, bot) = build_bot_engine(dir.path().to_path_buf()).await;
+        let caller = test_caller();
+        let find = |source: &str| {
+            bot.active_sessions()
+                .into_iter()
+                .find(|session| session.source_key == source)
+                .unwrap()
+        };
+        for (source, started_at) in [("desktop:first", 1_000), ("desktop:second", 2_000)] {
+            engine
+                .agent_run(caller, input_for_source("hi", source))
+                .await
+                .unwrap();
+            let session = find(source);
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !session.is_idle() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            session.set_live_state(LiveActivityUpdate {
+                phase: SessionLivePhase::Working,
+                now_ms: started_at,
+                ..Default::default()
+            });
+        }
+
+        // Each step of a session makes it the latest one.
+        let now_ms = unix_ms();
+        for (latest, active_at) in [("desktop:second", now_ms), ("desktop:first", now_ms + 1)] {
+            find(latest).active_at.store(active_at, Ordering::SeqCst);
+            let order: Vec<_> = bot
+                .live_sessions_for_caller(&caller)
+                .into_iter()
+                .map(|session| session.source)
+                .collect();
+            assert_eq!(order, ["desktop:first", "desktop:second"]);
+        }
+
+        let other = Principal::self_authenticating(b"other caller");
+        let id = find("desktop:first").id.to_string();
+        assert!(bot.live_sessions_for_caller(&other).is_empty());
+        assert!(!bot.stop_live_session(other, &id).await);
+        assert!(bot.stop_live_session(caller, &id).await);
     }
 
     #[tokio::test]

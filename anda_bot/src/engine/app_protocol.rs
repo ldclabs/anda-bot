@@ -133,6 +133,19 @@ pub struct PendingActionChoiceSnapshot {
     pub requires_input: bool,
 }
 
+/// One row of an approval card: a file, a message to send, a tool's arguments.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PendingActionDetailSnapshot {
+    pub label: String,
+    #[cfg_attr(test, ts(type = "unknown"))]
+    pub value: Value,
+    pub format: String,
+}
+
+/// What an approval or choice card shows. It carries everything the chat card
+/// does, so nobody approves something they cannot see.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -143,13 +156,21 @@ pub struct PendingActionSnapshot {
     pub conversation_id: u64,
     // `"tool_approval"` | `"choice"`
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub tool: Option<String>,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<PendingActionDetailSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub approve_label: Option<String>,
@@ -560,6 +581,7 @@ mod tests {
             AppSubmit::decl(&config),
             SubmissionRead::decl(&config),
             PendingActionChoiceSnapshot::decl(&config),
+            PendingActionDetailSnapshot::decl(&config),
             PendingActionSnapshot::decl(&config),
             LiveSessionSnapshot::decl(&config),
         ];

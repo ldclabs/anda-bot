@@ -11,7 +11,7 @@ import type { ComposerQuote } from '$lib/anda/chat/quotes'
 import { workspaceFromCliSource } from '$lib/anda/client/workspace'
 import { normalizeSettings } from '$lib/service-worker/settings'
 import { setClientPlatform } from '$lib/anda/client/platform'
-import { normalizeUiLanguage, setNativeMessages } from '$lib/i18n'
+import { normalizeUiLanguage } from '$lib/i18n'
 import {
   daemonToolCall,
   emptyModelState,
@@ -45,15 +45,7 @@ import {
 } from '../shared/contract'
 import { needsModelSetup } from '../shared/model-setup'
 import type { PanelTab, PanelWindowEvent } from '../shared/panels'
-
-const translationLoaders = {
-  en: () => import('../../../chrome-extension/public/_locales/en/messages.json'),
-  zh_CN: () => import('../../../chrome-extension/public/_locales/zh_CN/messages.json'),
-  fr: () => import('../../../chrome-extension/public/_locales/fr/messages.json'),
-  es: () => import('../../../chrome-extension/public/_locales/es/messages.json'),
-  ru: () => import('../../../chrome-extension/public/_locales/ru/messages.json'),
-  ar: () => import('../../../chrome-extension/public/_locales/ar/messages.json')
-} as const
+import { loadMessages } from './messages'
 
 export class DesktopClient extends EventTarget implements DaemonApi {
   preferences = $state<Preferences>(structuredClone(defaultPreferences))
@@ -230,7 +222,7 @@ export class DesktopClient extends EventTarget implements DaemonApi {
     this.panelWindows = bootstrap.panelWindows
     const language = normalizeUiLanguage(this.preferences.language || navigator.language) || 'en'
     this.preferences.language = language
-    setNativeMessages(language, (await translationLoaders[language]()).default)
+    await loadMessages(language)
     setClientPlatform({
       chatgpt: (request) => window.anda.chatgpt(request),
       openExternal: (url) => window.anda.openExternal(url),

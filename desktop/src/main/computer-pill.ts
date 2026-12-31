@@ -75,7 +75,7 @@ export interface ComputerPillHost {
     approve?: boolean
     remember?: boolean
     choiceId?: string
-  }) => void
+  }) => Promise<boolean>
   onRefreshSessions?: () => void
   onOpenSettings?: () => void
   theme?: () => 'system' | 'light' | 'dark'
@@ -114,7 +114,11 @@ function defaultDisplayRect(): DisplayRect {
   return { x: 0, y: 0, width: 1440, height: 900 }
 }
 
-function displayFor(bounds?: HudBounds): { bounds: DisplayRect; workArea: DisplayRect } {
+function displayFor(bounds?: HudBounds): {
+  bounds: DisplayRect
+  workArea: DisplayRect
+  internal: boolean
+} {
   try {
     const matched =
       bounds && screen?.getDisplayMatching
@@ -128,14 +132,15 @@ function displayFor(bounds?: HudBounds): { bounds: DisplayRect; workArea: Displa
     if (matched?.workArea) {
       return {
         bounds: matched.bounds ?? matched.workArea,
-        workArea: matched.workArea
+        workArea: matched.workArea,
+        internal: matched.internal === true
       }
     }
   } catch {
     // fall back to default display
   }
   const fallback = defaultDisplayRect()
-  return { bounds: fallback, workArea: fallback }
+  return { bounds: fallback, workArea: fallback, internal: false }
 }
 
 function dockPosition(
@@ -280,34 +285,31 @@ export class ComputerPillController {
     if (persist) {
       this.host.onPinnedChange?.(this.pinned)
     }
-    if (this.currentView) {
-      this.refreshCurrentLayout()
-    }
+    this.refreshOrHideEmpty()
   }
 
   setLiveSessions(sessions: IslandSessionItem[]): void {
     this.liveSessions = sessions
-    const activeApprovalIds = new Set<string>()
-    let hasNewApproval = false
-    for (const s of sessions) {
-      for (const action of s.pendingActions ?? []) {
-        activeApprovalIds.add(action.actionId)
-        if (!this.surfacedApprovalIds.has(action.actionId)) {
-          this.surfacedApprovalIds.add(action.actionId)
-          hasNewApproval = true
-        }
-      }
-    }
-    for (const id of [...this.surfacedApprovalIds]) {
-      if (!activeApprovalIds.has(id)) this.surfacedApprovalIds.delete(id)
+    const approvalIds = sessions.flatMap((s) => (s.pendingActions ?? []).map((a) => a.actionId))
+    // The step bar shows new approvals too: Anda's own windows are hidden during a task. A card
+    // that waits for an answer goes first, and the approvals open after it.
+    const canSurface = !this.computerActive || this.currentView?.mode === 'executing'
+    const hasNewApproval =
+      canSurface && approvalIds.some((id) => !this.surfacedApprovalIds.has(id))
+    this.surfacedApprovalIds = new Set(
+      canSurface ? approvalIds : approvalIds.filter((id) => this.surfacedApprovalIds.has(id))
+    )
+    // Auto-surface new pending approvals once so the user can act without leaving their window.
+    if (hasNewApproval && !this.drawerExpanded) {
+      this.drawerExpanded = true
+      this.autoExpandedForApproval = true
+    } else if (approvalIds.length === 0 && this.autoExpandedForApproval) {
+      this.drawerExpanded = this.pinned
+      this.autoExpandedForApproval = false
     }
 
     if (this.computerActive && this.currentView) {
-      this.currentView = {
-        ...this.currentView,
-        sessions: this.liveSessions
-      }
-      this.pushState()
+      this.refreshCurrentLayout()
       return
     }
     if (!this.isLiveIslandEnabled()) {
@@ -317,7 +319,6 @@ export class ComputerPillController {
       return
     }
     if (sessions.length === 0) {
-      this.autoExpandedForApproval = false
       if (this.pinned && this.currentView?.mode === 'sessions') {
         this.renderSessionsView()
         return
@@ -328,16 +329,7 @@ export class ComputerPillController {
       }
       return
     }
-    // Auto-surface new pending approvals once so the user can act without leaving their window.
-    if (hasNewApproval && !this.drawerExpanded) {
-      this.drawerExpanded = true
-      this.autoExpandedForApproval = true
-    } else if (activeApprovalIds.size === 0 && this.autoExpandedForApproval && !this.pinned) {
-      this.drawerExpanded = false
-      this.autoExpandedForApproval = false
-    } else if (this.pinned) {
-      this.drawerExpanded = true
-    }
+    if (this.pinned) this.drawerExpanded = true
     this.renderSessionsView()
   }
 
@@ -456,7 +448,8 @@ export class ComputerPillController {
     clearTimeout(this.restoreTimer)
     this.settlePrompt(0)
     this.computerActive = true
-    this.drawerExpanded = false
+    // A drawer opened during the task stays across its steps until a click lands under it.
+    if (this.currentView?.mode !== 'executing') this.drawerExpanded = false
     this.updateView(
       {
         mode: 'executing',
@@ -467,8 +460,6 @@ export class ComputerPillController {
         accent: opts.accent,
         hotkey: opts.hotkey
       },
-      COMPACT_WIDTH,
-      COMPACT_HEIGHT,
       opts.targetBounds
     )
   }
@@ -497,8 +488,6 @@ export class ComputerPillController {
         accent: 'warning',
         hotkey: opts.hotkey
       },
-      COMPACT_WIDTH + 24,
-      COMPACT_HEIGHT,
       opts.targetBounds
     )
   }
@@ -533,8 +522,6 @@ export class ComputerPillController {
         accent: 'background',
         hotkey: opts.hotkey
       },
-      COMPACT_WIDTH + 16,
-      COMPACT_HEIGHT,
       opts.targetBounds
     )
     this.restoreTimer = setTimeout(() => {
@@ -567,7 +554,6 @@ export class ComputerPillController {
         leaseOptions: opts.options,
         expiresAtMs: opts.expiresAtMs
       },
-      220 + opts.options.length * 40 + SHADOW_PAD_Y,
       opts.targetBounds
     )
   }
@@ -596,25 +582,23 @@ export class ComputerPillController {
         hotkey: opts.hotkey,
         expiresAtMs: opts.expiresAtMs
       },
-      (opts.preview ? 278 : 200) + SHADOW_PAD_Y,
       opts.targetBounds
     )
   }
 
   /**
    * Shows a card and waits for its answer. The daemon stops waiting at `expiresAtMs`, so the
-   * card declines by itself then instead of keeping Anda's windows hidden. `height` is the
-   * card's maximum window height (longer detail scrolls inside it); the renderer reports its
-   * fitted height via `resize` so shorter cards do not leave a click-blocking region on Windows.
+   * card declines by itself then instead of keeping Anda's windows hidden. It opens at its
+   * maximum window height (longer detail scrolls inside it); the renderer reports its fitted
+   * height via `resize` so shorter cards do not leave a click-blocking region on Windows.
    */
   private openPrompt(
     view: Omit<ComputerPillView, 'promptId'>,
-    height: number,
     targetBounds?: HudBounds
   ): Promise<{ response: number }> {
     this.settlePrompt(0)
     const id = randomUUID()
-    this.updateView({ ...view, promptId: id }, CARD_WIDTH, height, targetBounds)
+    this.updateView({ ...view, promptId: id }, targetBounds)
     return new Promise((resolve) => {
       const timer =
         view.expiresAtMs === undefined
@@ -637,6 +621,11 @@ export class ComputerPillController {
     const covers = (rect: DisplayRect) =>
       points.some(({ x, y }) => pointNearRect(x, y, rect, DODGE_BUFFER_PX))
     if (!this.currentBounds || !covers(this.currentBounds)) return false
+    if (this.drawerExpanded) {
+      this.drawerExpanded = false
+      this.refreshCurrentLayout()
+      if (!covers(this.currentBounds)) return true
+    }
     const width = this.presentation === 'notch' ? COMPACT_WIDTH : this.currentBounds.width
     const height = this.presentation === 'notch' ? COMPACT_HEIGHT : this.currentBounds.height
     for (const dock of DODGE_DOCKS) {
@@ -648,17 +637,14 @@ export class ComputerPillController {
       }
       this.currentDock = dock
       this.moved = null
-      this.applyBounds(rect)
-      if (this.currentView) {
-        this.currentView = this.decorateView(this.currentView)
-        this.pushState()
-      }
+      this.refreshCurrentLayout()
       return true
     }
     return false
   }
 
-  handleAction(action: ComputerPillAction): void {
+  /** Runs what the page asks for. Resolves to `false` when an answer did not reach the daemon. */
+  handleAction(action: ComputerPillAction): Promise<boolean> | void {
     if (!action || typeof action !== 'object') return
     switch (action.action) {
       case 'ready':
@@ -702,22 +688,15 @@ export class ComputerPillController {
           this.currentBounds &&
           ['top-center', 'top-left', 'top-right', 'bottom-center'].includes(action.position)
         ) {
-          this.presentation = 'floating'
-          this.dodgedFromNotch = false
+          if (this.presentation === 'notch') {
+            // Only for this task: the bar goes back to the top edge afterwards.
+            this.presentation = 'floating'
+            this.dodgedFromNotch = true
+          }
           this.currentDock = action.position
           this.moved = null
           this.snappingPreview = false
-          const pos = dockPosition(
-            this.activeArea,
-            this.currentBounds.width,
-            this.currentBounds.height,
-            action.position
-          )
-          this.applyBounds({ ...this.currentBounds, x: pos.x, y: pos.y })
-          if (this.currentView) {
-            this.currentView = this.decorateView(this.currentView)
-            this.pushState()
-          }
+          this.refreshCurrentLayout()
         }
         break
       case 'toggle_drawer':
@@ -732,7 +711,7 @@ export class ComputerPillController {
             this.pinned = false
             this.host.onPinnedChange?.(false)
           }
-          this.refreshCurrentLayout()
+          this.refreshOrHideEmpty()
         }
         break
       case 'toggle_pin':
@@ -759,7 +738,7 @@ export class ComputerPillController {
         break
       case 'respond_action':
         if (typeof action.actionId === 'string' && action.actionId.trim()) {
-          this.host.onRespondAction?.({
+          return this.host.onRespondAction?.({
             actionId: action.actionId,
             conversationId: Number(action.conversationId) || 0,
             approve: typeof action.approve === 'boolean' ? action.approve : undefined,
@@ -776,8 +755,9 @@ export class ComputerPillController {
         this.host.onOpenSettings?.()
         break
       case 'set_mouse_passthrough':
+        // Only Windows needs it, and Linux never forwards the moves that would end it.
         if (
-          process.platform !== 'darwin' &&
+          process.platform === 'win32' &&
           this.pillWindow &&
           !this.pillWindow.isDestroyed?.() &&
           typeof this.pillWindow.setIgnoreMouseEvents === 'function'
@@ -799,6 +779,7 @@ export class ComputerPillController {
     if (restoreWindows) {
       this.restoreDesktopWindows()
     }
+    this.drawerExpanded = this.pinned || this.autoExpandedForApproval
     if (this.isLiveIslandEnabled() && (this.liveSessions.length > 0 || this.pinned)) {
       this.renderSessionsView()
       return
@@ -876,12 +857,7 @@ export class ComputerPillController {
         height,
         this.activeArea
       )
-      this.currentMaxHeight = height
-      this.applyBounds({ ...this.moved, width, height })
-      if (this.currentView) {
-        this.currentView = this.decorateView(this.currentView)
-        this.pushState()
-      }
+      this.refreshCurrentLayout()
       return
     }
 
@@ -956,7 +932,8 @@ export class ComputerPillController {
 
   private renderSessionsView(): void {
     const copy = computerPillCopy(this.language())
-    const primary = this.liveSessions[0]
+    const primary =
+      this.liveSessions.find((s) => s.phase === 'waiting_approval') ?? this.liveSessions[0]
     let title = copy.noActiveSessions
     let subtitle = ''
     let accent: ComputerPillAccent = 'background'
@@ -985,14 +962,25 @@ export class ComputerPillController {
       accent,
       hotkey: ''
     }
-    const { width, height } = this.targetSizeForView(baseView)
-    this.updateView(baseView, width, height)
+    this.updateView(baseView)
   }
 
   private refreshCurrentLayout(): void {
-    if (!this.currentView) return
-    const { width, height } = this.targetSizeForView(this.currentView)
-    this.updateView(this.currentView, width, height)
+    if (this.currentView) this.updateView(this.currentView)
+  }
+
+  /** After the drawer closed or was unpinned: a bar without sessions has nothing left to show. */
+  private refreshOrHideEmpty(): void {
+    if (this.currentView?.mode === 'sessions' && !this.pinned && this.liveSessions.length === 0) {
+      this.drawerExpanded = false
+      this.hideWindowOnly()
+    } else {
+      this.refreshCurrentLayout()
+    }
+  }
+
+  private drawerOpen(view: ComputerPillView): boolean {
+    return this.drawerExpanded && (view.mode === 'sessions' || view.mode === 'executing')
   }
 
   private targetSizeForCurrentView(): { width: number; height: number } {
@@ -1007,18 +995,19 @@ export class ComputerPillController {
       const height =
         view.mode === 'lease_prompt'
           ? 220 + (view.leaseOptions?.length ?? 1) * 40 + SHADOW_PAD_Y
-          : (view.preview ? 278 : 200) + SHADOW_PAD_Y
+          : (view.preview ? 306 : 228) + SHADOW_PAD_Y
       if (this.presentation === 'notch') {
+        // The heading sits below the camera, where its whole line can be read.
         const notchPad = Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight)
         return {
           width: Math.max(CARD_WIDTH, DRAWER_NOTCH_MIN_WIDTH),
-          height: Math.min(DRAWER_MAX_HEIGHT, height + notchPad - 12)
+          height: Math.min(DRAWER_MAX_HEIGHT, height + notchPad)
         }
       }
       return { width: CARD_WIDTH, height }
     }
 
-    if (this.drawerExpanded && (view.mode === 'sessions' || view.mode === 'executing')) {
+    if (this.drawerOpen(view)) {
       const count = Math.max(1, Math.min(this.liveSessions.length, 4))
       const pendingExtra = this.liveSessions.reduce(
         (acc, s) => acc + Math.min(2, s.pendingActions?.length ?? 0) * 116,
@@ -1061,7 +1050,7 @@ export class ComputerPillController {
   }
 
   private resolveDisplayGeometry(targetBounds?: HudBounds): DisplayGeometry {
-    const { bounds, workArea } = displayFor(targetBounds)
+    const { bounds, workArea, internal } = displayFor(targetBounds)
     let notchWidth = 0
     let notchHeight = 0
     if (process.platform === 'darwin') {
@@ -1071,15 +1060,14 @@ export class ComputerPillController {
           Math.abs(d.height - bounds.height) <= 2 &&
           Math.abs(d.originX - bounds.x) <= 2
       )
-      if (matched && matched.notchTop > 0) {
+      const topInset = workArea.y - bounds.y
+      if (matched) {
         notchHeight = Math.round(matched.notchTop)
         notchWidth = Math.round(matched.notchWidth)
-      } else {
-        const topInset = workArea.y - bounds.y
-        if (topInset >= 30) {
-          notchHeight = Math.round(topInset)
-          notchWidth = 196
-        }
+      } else if (internal && topInset > 30) {
+        // A guess until the helper reports the display: a menu bar without a camera is 30px.
+        notchHeight = Math.round(topInset)
+        notchWidth = 196
       }
     }
     return { bounds, workArea, notchWidth, notchHeight }
@@ -1128,28 +1116,30 @@ export class ComputerPillController {
     return this.host.language?.() ?? 'en'
   }
 
-  private updateView(
-    view: ComputerPillView,
-    width: number,
-    height: number,
-    targetBounds?: HudBounds
-  ): void {
-    // A step that names no window leaves the pill on the display it is on.
-    if (targetBounds || !this.currentBounds) {
-      const geo = this.resolveDisplayGeometry(targetBounds)
-      this.activeArea = geo.workArea
-      this.activeDisplayBounds = geo.bounds
-      this.activeNotchWidth = geo.notchWidth
-      this.activeNotchHeight = geo.notchHeight
-    }
+  private updateView(view: ComputerPillView, targetBounds?: HudBounds): void {
+    // A step that names no window leaves the pill on the display it is on. Read that display
+    // again each time: its size changes, and the helper reports its camera later.
+    const geo = this.resolveDisplayGeometry(targetBounds ?? this.currentBounds ?? undefined)
+    this.activeArea = geo.workArea
+    this.activeDisplayBounds = geo.bounds
+    this.activeNotchWidth = geo.notchWidth
+    this.activeNotchHeight = geo.notchHeight
 
-    const sized =
-      this.presentation === 'notch' ? this.targetSizeForView(view) : { width, height }
+    const { width, height: fullHeight } = this.targetSizeForView(view)
+    const drawer = this.drawerOpen(view)
+    const shown = this.currentView
+    // The page already fitted this card or drawer to its content: an update keeps that height.
+    const fitted =
+      shown?.presentation === this.presentation &&
+      (drawer
+        ? shown.drawerExpanded && (shown.mode === 'sessions' || shown.mode === 'executing')
+        : Boolean(shown.promptId) && shown.promptId === view.promptId)
+    const height = fitted && this.currentBounds ? this.currentBounds.height : fullHeight
     this.currentView = this.decorateView(view)
-    this.currentMaxHeight = sized.height
+    this.currentMaxHeight = drawer ? DRAWER_MAX_HEIGHT : fullHeight
 
-    const pos = this.placeRect(sized.width, sized.height)
-    const nextBounds: DisplayRect = { x: pos.x, y: pos.y, width: sized.width, height: sized.height }
+    const pos = this.placeRect(width, height)
+    const nextBounds: DisplayRect = { x: pos.x, y: pos.y, width, height }
     const win = this.ensureWindow(nextBounds)
     this.applyBounds(nextBounds)
     if (win && !win.isDestroyed?.() && !win.isVisible?.()) {

@@ -10,6 +10,7 @@ use anda_engine::{
     memory::{Conversation, ConversationRef, ConversationStatus},
     rfc3339_datetime, unix_ms,
 };
+use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::{HashMap, VecDeque},
@@ -31,8 +32,8 @@ use crate::engine::{
     is_action_message_value, multimodal, plan,
     prompt::{PromptCommand, skill_command_directive},
     system::{
-        compaction_continue_prompt, mark_special_user_messages, system_extra_user_context,
-        system_runtime_prompt, system_user_message,
+        compaction_continue_prompt, is_marked_prompt, mark_special_user_messages,
+        system_extra_user_context, system_runtime_prompt, system_user_message,
     },
 };
 use crate::util::request_meta::keys;
@@ -1495,7 +1496,9 @@ impl SessionRunner {
             self.runner.steer_content(steer_batch);
         }
 
-        if has_request {
+        // The engine runs the tools the model last asked for at the start of this
+        // step, so the activity that names them stays.
+        if has_request && self.runner.no_pending_tool_calls() {
             let has_bg = self.session.has_running_background_tasks();
             let phase = if has_bg {
                 super::session::SessionLivePhase::Working
@@ -2144,24 +2147,23 @@ fn clip_live_text(raw: &str, max_chars: usize) -> String {
     out
 }
 
+/// The user's own first words, or `None` for a session that starts without any,
+/// such as a cron job or an external sender's chat. Runs on every step, so it
+/// reads only the first few messages.
 fn conversation_display_title(conversation: &Conversation) -> Option<String> {
-    for value in &conversation.messages {
-        let Ok(msg) = serde_json::from_value::<Message>(value.clone()) else {
-            continue;
-        };
-        if msg.role != "user" {
-            continue;
-        }
-        for part in msg.content {
-            if let ContentPart::Text { text } = part {
-                let candidate = clip_live_text(&text, 64);
-                if !candidate.is_empty() && !candidate.starts_with("<system") {
-                    return Some(candidate);
-                }
+    conversation
+        .messages
+        .iter()
+        .take(8)
+        .filter_map(|value| Message::deserialize(value).ok())
+        .filter(|message| message.role == "user")
+        .flat_map(|message| message.content)
+        .find_map(|part| match part {
+            ContentPart::Text { text } if !is_marked_prompt(&text) => {
+                Some(clip_live_text(&text, 64)).filter(|title| !title.is_empty())
             }
-        }
-    }
-    None
+            _ => None,
+        })
 }
 
 fn apply_action_event_to_conversation(conversation: &mut Conversation, event: ActionEvent) -> bool {
@@ -5809,6 +5811,117 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    /// Records what the session reports about itself while a tool of it runs.
+    struct LiveProbeTool {
+        session: Arc<Mutex<Option<Arc<Session>>>>,
+        seen: Arc<Mutex<Vec<crate::engine::app_protocol::LiveSessionSnapshot>>>,
+    }
+
+    impl anda_core::Tool<anda_engine::context::BaseCtx> for LiveProbeTool {
+        type Args = serde_json::Value;
+        type Output = String;
+
+        fn name(&self) -> String {
+            "mcp_party_probe".to_string()
+        }
+
+        fn description(&self) -> String {
+            String::new()
+        }
+
+        fn definition(&self) -> anda_core::FunctionDefinition {
+            anda_core::FunctionDefinition {
+                name: self.name(),
+                parameters: json!({"type": "object", "properties": {}}),
+                ..Default::default()
+            }
+        }
+
+        async fn call(
+            &self,
+            _ctx: anda_engine::context::BaseCtx,
+            _args: Self::Args,
+            _resources: Vec<Resource>,
+        ) -> Result<anda_core::ToolOutput<Self::Output>, BoxError> {
+            let session = self.session.lock().clone().unwrap();
+            self.seen.lock().extend(session.live_snapshot(unix_ms()));
+            Ok(anda_core::ToolOutput::new("ok".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn live_session_shows_the_running_tool_and_the_users_words() {
+        let bot = build_runner_bot().await;
+        let session: Arc<Mutex<Option<Arc<Session>>>> = Default::default();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let model = AnswerCompleter(Box::new(|content: &str| {
+            Ok(if content.contains("clean the build folder") {
+                probe_call("call-1")
+            } else {
+                AgentOutput::default()
+            })
+        }));
+        let ctx = EngineBuilder::new()
+            .with_model(Model::new(Arc::new(model)))
+            .register_tool(Arc::new(LiveProbeTool {
+                session: session.clone(),
+                seen: seen.clone(),
+            }))
+            .unwrap()
+            .mock_ctx();
+        let (mut r, _rx) = build_session_runner_with_ctx(&bot, ctx).await;
+        *session.lock() = Some(r.session.clone());
+
+        let mut inputs = vec![ConversationInput {
+            extra: json!({"source": "cli:/tmp"}).as_object().unwrap().clone(),
+            ..input(PromptCommand::Plain {
+                prompt: "clean the build folder".into(),
+            })
+        }];
+        while r.session.live_snapshot(unix_ms()).is_some() || !inputs.is_empty() {
+            r.run(std::mem::take(&mut inputs), &mut HashMap::new())
+                .await
+                .unwrap();
+        }
+
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].phase, "working");
+        assert_eq!(seen[0].detail.as_deref(), Some("mcp_party_probe"));
+        assert_eq!(seen[0].title, "clean the build folder");
+    }
+
+    #[test]
+    fn live_title_skips_runtime_and_external_messages() {
+        let user = |text: String| {
+            json!(Message {
+                role: "user".into(),
+                content: vec![text.into()],
+                ..Default::default()
+            })
+        };
+        let mut conversation = Conversation {
+            messages: vec![
+                user(system_runtime_prompt("cron job", "daily report")),
+                user(crate::engine::system::external_user_prompt_with_space(
+                    "wechat:family",
+                    "aunt",
+                    None,
+                    "hi",
+                )),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(conversation_display_title(&conversation), None);
+        conversation
+            .messages
+            .push(user("\n  fix the login page  \nthen deploy".into()));
+        assert_eq!(
+            conversation_display_title(&conversation).as_deref(),
+            Some("fix the login page")
+        );
     }
 
     /// Runs a session that a request with the metadata `first` starts, whose

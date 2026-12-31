@@ -1,4 +1,10 @@
-import type { ComputerGrantSubmit, ComputerWindowSelection, LeaseScope, ModalityGrant } from './app-protocol'
+import type {
+  ComputerGrantSubmit,
+  ComputerWindowSelection,
+  LeaseScope,
+  LiveSessionSnapshot,
+  ModalityGrant
+} from './app-protocol'
 
 export interface ComputerWindowBounds {
   x: number
@@ -85,46 +91,8 @@ export type IslandPresentation = 'notch' | 'floating'
 
 export type IslandSessionPhase = 'thinking' | 'working' | 'waiting_approval' | 'computer_use'
 
-export interface IslandPendingActionChoice {
-  id: string
-  label: string
-  description?: string
-  requiresInput: boolean
-}
-
-export interface IslandPendingAction {
-  actionId: string
-  sessionId: string
-  conversationId: number
-  kind: 'tool_approval' | 'choice' | string
-  title: string
-  summary?: string
-  command?: string
-  approveLabel?: string
-  denyLabel?: string
-  rememberLabel?: string
-  choices?: IslandPendingActionChoice[]
-  createdAtMs: number
-}
-
-export interface IslandSessionItem {
-  sessionId: string
-  source: string
-  conversationId: number
-  title: string
-  phase: IslandSessionPhase
-  detail?: string
-  model?: string
-  startedAtMs: number
-  activeAtMs: number
-  contextTokens: number
-  contextWindow: number
-  totalTokens: number
-  hasGoal: boolean
-  backgroundTaskCount: number
-  isComputerUse?: boolean
-  pendingActions?: IslandPendingAction[]
-}
+/** A running session as the daemon reports it, titled like its chat. */
+export type IslandSessionItem = Omit<LiveSessionSnapshot, 'phase'> & { phase: IslandSessionPhase }
 
 export interface ComputerPillWindowOption {
   index: number
@@ -184,6 +152,7 @@ export type ComputerPillAction =
   | { action: 'set_mouse_passthrough'; ignore: boolean }
 
 export interface ComputerPillBridge {
-  invoke(action: ComputerPillAction): Promise<void>
+  /** Resolves to `false` when an approval or choice did not reach the daemon. */
+  invoke(action: ComputerPillAction): Promise<boolean | void>
   onState(listener: (state: ComputerPillView) => void): () => void
 }

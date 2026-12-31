@@ -137,8 +137,8 @@ export class ComputerService {
     return this.pill.webContentsId()
   }
 
-  handlePillAction(action: ComputerPillAction): void {
-    this.pill.handleAction(action)
+  handlePillAction(action: ComputerPillAction): Promise<boolean> | void {
+    return this.pill.handleAction(action)
   }
 
   onMainWindowRevealed(): void {

@@ -836,11 +836,22 @@ impl Drop for AbandonGuard<'_> {
 fn pending_snapshot_from_payload(
     payload: &ActionPayload,
 ) -> crate::engine::app_protocol::PendingActionSnapshot {
-    let summary = payload
-        .summary
-        .clone()
-        .or_else(|| payload.message.clone())
-        .filter(|s| !s.trim().is_empty());
+    let text = |value: &Option<String>| value.clone().filter(|text| !text.trim().is_empty());
+    let tool = payload.tool.as_ref().map(|tool| match tool {
+        ActionToolRef::Labeled { name, .. } | ActionToolRef::Name(name) => name.clone(),
+    });
+    let details = payload
+        .details
+        .iter()
+        .flatten()
+        .map(
+            |detail| crate::engine::app_protocol::PendingActionDetailSnapshot {
+                label: detail.label.clone(),
+                value: detail.value.clone(),
+                format: detail.format.clone(),
+            },
+        )
+        .collect();
     let (approve_label, deny_label, remember_label) = match &payload.approval {
         Some(labels) => (
             (!labels.approve_label.is_empty()).then(|| labels.approve_label.clone()),
@@ -871,9 +882,12 @@ fn pending_snapshot_from_payload(
         session_id: payload.session.clone(),
         conversation_id: payload.conversation,
         kind: payload.kind.clone(),
+        tool,
         title: payload.title.clone(),
-        summary,
+        message: text(&payload.message),
+        summary: text(&payload.summary),
         command: payload.command.clone(),
+        details,
         approve_label,
         deny_label,
         remember_label,
@@ -2353,6 +2367,44 @@ mod tests {
         (card, request.await.unwrap())
     }
 
+    #[test]
+    fn approval_snapshot_carries_everything_the_card_shows() {
+        let snapshot = pending_snapshot_from_payload(&ActionPayload {
+            id: "act_1".into(),
+            kind: "tool_approval".into(),
+            tool: Some(ActionToolRef::labeled("send_im_message", "IM")),
+            title: "Send message".into(),
+            message: Some("The agent wants to send a message.".into()),
+            summary: Some("lark / bob".into()),
+            details: Some(vec![
+                approval_detail("Message", "ship it", "text"),
+                approval_detail("Arguments", json!({"force": true}), "json"),
+            ]),
+            approval: Some(ApprovalLabels::approve_deny()),
+            ..Default::default()
+        });
+        assert_eq!(
+            serde_json::to_value(snapshot).unwrap(),
+            json!({
+                "actionId": "act_1",
+                "sessionId": "",
+                "conversationId": 0,
+                "kind": "tool_approval",
+                "tool": "send_im_message",
+                "title": "Send message",
+                "message": "The agent wants to send a message.",
+                "summary": "lark / bob",
+                "details": [
+                    {"label": "Message", "value": "ship it", "format": "text"},
+                    {"label": "Arguments", "value": {"force": true}, "format": "json"},
+                ],
+                "approveLabel": "Approve",
+                "denyLabel": "Deny",
+                "createdAtMs": 0,
+            })
+        );
+    }
+
     #[tokio::test]
     async fn shell_approval_can_stop_asking_about_the_exact_command() {
         let home = tempfile::tempdir().unwrap();
@@ -2621,20 +2673,7 @@ mod tests {
                 approved_payload: json!({}),
                 rememberable: false,
             },
-            snapshot: crate::engine::app_protocol::PendingActionSnapshot {
-                action_id: "act_approval".to_string(),
-                session_id: "session_1".to_string(),
-                conversation_id: 9,
-                kind: "tool_approval".to_string(),
-                title: "Approve tool".to_string(),
-                summary: None,
-                command: None,
-                approve_label: None,
-                deny_label: None,
-                remember_label: None,
-                choices: Vec::new(),
-                created_at_ms: 1,
-            },
+            snapshot: pending_snapshot_from_payload(&ActionPayload::default()),
             event_sender: mpsc::channel(1).0,
             tx: approval_tx,
         });
@@ -2869,25 +2908,7 @@ mod tests {
                     url: None,
                 }],
             },
-            snapshot: crate::engine::app_protocol::PendingActionSnapshot {
-                action_id: action_id.clone(),
-                session_id: "test".to_string(),
-                conversation_id: 42,
-                kind: "choice".to_string(),
-                title: "Choose option".to_string(),
-                summary: None,
-                command: None,
-                approve_label: None,
-                deny_label: None,
-                remember_label: None,
-                choices: vec![crate::engine::app_protocol::PendingActionChoiceSnapshot {
-                    id: "a".to_string(),
-                    label: "Option A".to_string(),
-                    description: None,
-                    requires_input: false,
-                }],
-                created_at_ms: 2,
-            },
+            snapshot: pending_snapshot_from_payload(&ActionPayload::default()),
             event_sender,
             tx,
         });
@@ -2958,20 +2979,7 @@ mod tests {
                 approved_payload: json!({}),
                 rememberable: false,
             },
-            snapshot: crate::engine::app_protocol::PendingActionSnapshot {
-                action_id: "cancelled-action".into(),
-                session_id: "cancelled-session".into(),
-                conversation_id: 1,
-                kind: "tool_approval".into(),
-                title: "Run command".into(),
-                summary: Some("Approve shell command".into()),
-                command: Some("cargo test".into()),
-                approve_label: Some("Approve".into()),
-                deny_label: Some("Deny".into()),
-                remember_label: None,
-                choices: Vec::new(),
-                created_at_ms: 3,
-            },
+            snapshot: pending_snapshot_from_payload(&ActionPayload::default()),
             event_sender,
             tx,
         });
