@@ -278,13 +278,25 @@ final class HelperEngine: @unchecked Sendable {
         let axTrusted = AXIsProcessTrusted()
         let screenGranted = CGPreflightScreenCaptureAccess()
         let displays: [[String: Any]] = NSScreen.screens.enumerated().map { idx, scr in
-            [
+            var notchTop: CGFloat = 0
+            var notchWidth: CGFloat = 0
+            if #available(macOS 12.0, *) {
+                notchTop = scr.safeAreaInsets.top
+                if notchTop > 0,
+                   let left = scr.auxiliaryTopLeftArea,
+                   let right = scr.auxiliaryTopRightArea {
+                    notchWidth = max(0, scr.frame.size.width - left.width - right.width)
+                }
+            }
+            return [
                 "index": idx,
                 "originX": scr.frame.origin.x,
                 "originY": scr.frame.origin.y,
                 "width": scr.frame.size.width,
                 "height": scr.frame.size.height,
                 "backingScale": scr.backingScaleFactor,
+                "notchTop": notchTop,
+                "notchWidth": notchWidth,
             ]
         }
         return [

@@ -799,6 +799,11 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
       expect(copy.dir).toBe(locale === 'ar' ? 'rtl' : 'ltr')
       expect(copy.stop.length).toBeGreaterThan(0)
       expect(copy.openAnda.length).toBeGreaterThan(0)
+      expect(copy.thinking.length).toBeGreaterThan(0)
+      expect(copy.working.length).toBeGreaterThan(0)
+      expect(copy.sessionsCount(3)).toContain('3')
+      expect(copy.snapToNotch.length).toBeGreaterThan(0)
+      expect(copy.detachToPill.length).toBeGreaterThan(0)
       expect(copy.connectingTo('Notes')).toContain('Notes')
       expect(copy.handoffSubtitle('Notes')).toContain('Notes')
     }
@@ -824,6 +829,217 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
       })
     } finally {
       await fr.dispose()
+    }
+  })
+
+  test('magnetically snaps between top Dynamic Island notch mode and detached floating pill', async () => {
+    const { BrowserWindow, screen } = await import('electron')
+    const { created } = mockRealPillWindow()
+    await installPillWindowFactory(created)
+    const prevPrimary = screen.getPrimaryDisplay
+    screen.getPrimaryDisplay = vi.fn(
+      () =>
+        ({
+          bounds: { x: 0, y: 0, width: 1728, height: 1117 },
+          workArea: { x: 0, y: 33, width: 1728, height: 1084 }
+        }) as never
+    )
+    const home = await mkdtemp(join(tmpdir(), 'anda-island-morph-'))
+    const presentations: string[] = []
+    const main = fakeDesktopWindow(true)
+    const service = new ComputerService(
+      home,
+      () => main as never,
+      () => {},
+      () => {},
+      {
+        showLiveIsland: () => true,
+        islandMode: () => 'notch',
+        onPresentationChange: (p) => presentations.push(p)
+      }
+    )
+    const pill = service.pillController()
+    pill.setDisplayNotches([
+      {
+        index: 0,
+        originX: 0,
+        originY: 0,
+        width: 1728,
+        height: 1117,
+        backingScale: 2,
+        notchTop: 33,
+        notchWidth: 196
+      }
+    ])
+
+    const sampleSession = {
+      sessionId: 'sess-1',
+      source: 'desktop:chat-1',
+      conversationId: 10,
+      title: 'Render a voice waveform',
+      phase: 'working' as const,
+      detail: 'shell',
+      model: 'chatgpt:acct:gpt-5.2',
+      startedAtMs: Date.now() - 65_000,
+      activeAtMs: Date.now(),
+      contextTokens: 84_000,
+      contextWindow: 100_000,
+      totalTokens: 18_400,
+      hasGoal: false,
+      backgroundTaskCount: 0
+    }
+
+    try {
+      service.updateLiveSessions([sampleSession])
+      const pillWin = created[0]!
+      const notchBounds = pill.bounds()!
+      expect(notchBounds.y).toBe(0)
+      expect(pillWin.states.at(-1)).toMatchObject({
+        mode: 'sessions',
+        presentation: 'notch'
+      })
+      if (process.platform === 'darwin') {
+        expect(pillWin.states.at(-1)?.notchWidth).toBe(196)
+        expect(pillWin.states.at(-1)?.notchHeight).toBe(36)
+      }
+
+      // Small downward pull stays magnetically tethered to top edge.
+      service.handlePillAction({ action: 'drag_start' })
+      service.handlePillAction({ action: 'move_by', dx: 4, dy: 14 })
+      expect(pill.currentPresentation()).toBe('notch')
+      expect(pill.bounds()!.y).toBe(0)
+
+      // Pulling past the detach threshold pops it out into a free-floating pill.
+      service.handlePillAction({ action: 'move_by', dx: 0, dy: 20 })
+      expect(pill.currentPresentation()).toBe('floating')
+      expect(presentations).toEqual(['floating'])
+      expect(pill.bounds()!.y).toBeGreaterThanOrEqual(33)
+      service.handlePillAction({ action: 'drag_end' })
+
+      // Dragging up near top-center activates snapping preview, and drag_end snaps back to notch.
+      const cur = pill.bounds()!
+      service.handlePillAction({ action: 'drag_start' })
+      service.handlePillAction({ action: 'move_by', dx: 0, dy: -(cur.y - 20) })
+      expect(pillWin.states.at(-1)?.snappingPreview).toBe(true)
+      service.handlePillAction({ action: 'drag_end' })
+      expect(pill.currentPresentation()).toBe('notch')
+      expect(pill.bounds()!.y).toBe(0)
+      expect(presentations).toEqual(['floating', 'notch'])
+    } finally {
+      service.dispose()
+      screen.getPrimaryDisplay = prevPrimary
+      vi.mocked(BrowserWindow).mockReset()
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  test('expands live multi-session drawer, focuses/stops sessions, pins open, and yields to Computer Use', async () => {
+    const { BrowserWindow } = await import('electron')
+    const { created } = mockRealPillWindow()
+    await installPillWindowFactory(created)
+    const home = await mkdtemp(join(tmpdir(), 'anda-island-drawer-'))
+    const main = fakeDesktopWindow(false)
+    const focused: Array<[string, number]> = []
+    const stoppedSessions: string[] = []
+    const service = new ComputerService(
+      home,
+      () => main as never,
+      () => {},
+      () => {},
+      {
+        showMainWindow: () => main.show(),
+        showLiveIsland: () => true,
+        islandMode: () => 'notch',
+        onFocusSession: (source, convId) => focused.push([source, convId]),
+        onStopSession: (sessionId) => stoppedSessions.push(sessionId)
+      }
+    )
+    const pill = service.pillController()
+    const sessions = [
+      {
+        sessionId: 's1',
+        source: 'desktop:a',
+        conversationId: 1,
+        title: 'Task A',
+        phase: 'working' as const,
+        detail: 'shell',
+        model: 'claude-opus-4-6',
+        startedAtMs: Date.now() - 120_000,
+        activeAtMs: Date.now(),
+        contextTokens: 50_000,
+        contextWindow: 200_000,
+        totalTokens: 12_000,
+        hasGoal: true,
+        backgroundTaskCount: 1
+      },
+      {
+        sessionId: 's2',
+        source: 'desktop:b',
+        conversationId: 2,
+        title: 'Task B',
+        phase: 'thinking' as const,
+        model: 'gemini-3.1-pro',
+        startedAtMs: Date.now() - 30_000,
+        activeAtMs: Date.now() - 1_000,
+        contextTokens: 20_000,
+        contextWindow: 1_000_000,
+        totalTokens: 5_000,
+        hasGoal: false,
+        backgroundTaskCount: 0
+      }
+    ]
+
+    try {
+      service.updateLiveSessions(sessions)
+      const pillWin = created[0]!
+      expect(pillWin.visible).toBe(true)
+      expect(pill.isDrawerExpanded()).toBe(false)
+
+      // Expand drawer & resize to fitted height.
+      service.handlePillAction({ action: 'toggle_drawer' })
+      expect(pill.isDrawerExpanded()).toBe(true)
+      const expandedBounds = pill.bounds()!
+      expect(expandedBounds.height).toBeGreaterThan(120)
+      service.handlePillAction({ action: 'resize', drawer: true, height: 210 })
+      expect(pill.bounds()!.height).toBe(210)
+
+      // Focus & stop session actions route to host callbacks.
+      service.handlePillAction({ action: 'focus_session', source: 'desktop:b', conversationId: 2 })
+      expect(focused).toEqual([['desktop:b', 2]])
+      expect(main.show).toHaveBeenCalledTimes(1)
+      expect(pill.isDrawerExpanded()).toBe(false)
+
+      service.handlePillAction({ action: 'stop_session', sessionId: 's1' })
+      expect(stoppedSessions).toEqual(['s1'])
+
+      // Computer Use takes priority and temporarily dodges from notch, then restores notch + sessions.
+      pill.showExecuting({
+        title: 'Running',
+        subtitle: 'Operating Calculator',
+        accent: 'foreground',
+        hotkey: 'Cmd+Shift+Esc'
+      })
+      expect(pillWin.states.at(-1)?.mode).toBe('executing')
+      const notchCenter = pill.bounds()!
+      expect(pill.dodgePoints([{ x: notchCenter.x + notchCenter.width / 2, y: 12 }])).toBe(true)
+      expect(pill.currentPresentation()).toBe('floating')
+
+      pill.hide(false)
+      expect(pill.currentPresentation()).toBe('notch')
+      expect(pillWin.states.at(-1)?.mode).toBe('sessions')
+      expect(pillWin.visible).toBe(true)
+
+      // Pin keeps drawer open even after all sessions finish; unpin hides when idle.
+      service.handlePillAction({ action: 'toggle_pin' })
+      service.updateLiveSessions([])
+      expect(pillWin.visible).toBe(true)
+      service.handlePillAction({ action: 'toggle_drawer', expanded: false })
+      service.updateLiveSessions([])
+      expect(pillWin.visible).toBe(false)
+    } finally {
+      service.dispose()
+      vi.mocked(BrowserWindow).mockReset()
+      await rm(home, { recursive: true, force: true })
     }
   })
 

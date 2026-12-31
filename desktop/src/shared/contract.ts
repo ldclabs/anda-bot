@@ -31,6 +31,10 @@ export interface Preferences {
   launchAtLogin: boolean
   /** Collapse the desktop window into a floating top pill during Computer Use. */
   computerCollapseToPill: boolean
+  /** Floating surface presentation: docked to top notch/edge ('notch') or detached ('floating'). */
+  islandMode: 'notch' | 'floating'
+  /** Show the Dynamic Island / floating pill automatically when agent sessions are running. */
+  islandLiveSessions: boolean
   /** Sidebar width in CSS pixels, set by dragging its edge. */
   sidebarWidth: number
   /** How the chat and the open workbench panels tile the main window. */
@@ -55,6 +59,8 @@ export const defaultPreferences: Preferences = {
   betaUpdates: false,
   launchAtLogin: false,
   computerCollapseToPill: true,
+  islandMode: 'notch',
+  islandLiveSessions: true,
   sidebarWidth: 242,
   workbench: defaultWorkbench,
   detachedPanels: [],

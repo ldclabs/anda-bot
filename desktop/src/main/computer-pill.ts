@@ -1,16 +1,22 @@
 /**
- * Floating, non-activating Dynamic Pill ("Dynamic Island" style) and Main-Window
- * Auto-Stash controller for Anda Desktop Computer Use.
+ * Unified Dynamic Island & Floating Pill controller for Anda Desktop.
  *
- * Security & OS Interaction Contract:
+ * Interaction & OS Contract:
+ * - Two seamless presentations:
+ *   1. `notch`: Docked flush at `y = display.bounds.y` (top edge / MacBook hardware
+ *      camera notch) with SVG concave top-corner ears and automatic physical-notch
+ *      clearance so left/right wings never collide with the camera cutout.
+ *   2. `floating`: Detached rounded pill (`border-radius: 9999px`) freely draggable
+ *      across the screen; dragging near top-center magnetically snaps it back into
+ *      `notch` mode, and pulling down past the detach threshold pops it back out.
  * - Uses `focusable: false` (macOS `NSPanel` / Windows `WS_EX_NOACTIVATE`) so
- *   clicking Stop, Expand, or Approve Once delivers DOM clicks & minimal IPC
- *   WITHOUT stealing foreground keyboard focus from the leased target app.
- * - Auto-stashes visible non-fullscreen Anda windows when a desktop lease begins
- *   and restores them when the task ends (staying stashed on `user_handoff` so
- *   the user can click Send/Save in the target window unobstructed).
- * - Automatically dodges away from target pointer coordinates before foreground
- *   mouse actions so the pill itself never causes `occluded_by_window`.
+ *   clicking Stop, Expand, Pin, Approve, or a session card never steals keyboard
+ *   focus from the active app unless the user explicitly jumps to Anda.
+ * - Keeps `closable` enabled so `autoUpdater.quitAndInstall()` never hangs, and
+ *   uses `skipTransformProcessType: true` so macOS preserves Anda's Dock icon.
+ * - Priority layering: Computer Use prompts & active leases take visual priority
+ *   over the ambient Live Sessions island, while keeping running sessions inspectable
+ *   in the expandable drawer and seamlessly returning to `sessions` mode afterward.
  */
 
 import { BrowserWindow, screen } from 'electron'
@@ -21,19 +27,31 @@ import type {
   ComputerPillAction,
   ComputerPillDock,
   ComputerPillView,
-  ComputerPillWindowOption
+  ComputerPillWindowOption,
+  DisplayNotchInfo,
+  IslandPresentation,
+  IslandSessionItem
 } from '../shared/computer'
+import { computerPillCopy } from '../shared/computer-pill-i18n'
 import type { HudBounds } from './computer-hud'
 
 const SHADOW_PAD_X = 24
 const SHADOW_PAD_Y = 24
+const EAR_PAD_X = 16
 const COMPACT_WIDTH = 360 + SHADOW_PAD_X
 const COMPACT_HEIGHT = 56 + SHADOW_PAD_Y
 const CARD_WIDTH = 416 + SHADOW_PAD_X
+const DRAWER_FLOATING_WIDTH = 432 + SHADOW_PAD_X
+const DRAWER_NOTCH_MIN_WIDTH = 448 + EAR_PAD_X * 2
+const NOTCH_WING_WIDTH = 138
+const NOTCH_MIN_HEIGHT = 36
+const DRAWER_MAX_HEIGHT = 480
 const DODGE_BUFFER_PX = 22
 const TOP_MARGIN_PX = 10
 const SIDE_MARGIN_PX = 16
 const BOTTOM_MARGIN_PX = 16
+const DETACH_THRESHOLD_PX = 28
+const SNAP_CENTER_TOLERANCE_PX = 220
 // Lets a prompt outlive its deadline by a moment, so the caller sees it as expired.
 const PROMPT_EXPIRY_GRACE_MS = 50
 const DODGE_DOCKS: ComputerPillDock[] = ['top-right', 'top-left', 'bottom-center', 'top-center']
@@ -43,6 +61,13 @@ export interface ComputerPillHost {
   panelWindows?: () => BrowserWindow[]
   showMainWindow?: () => void
   shouldCollapseToPill?: () => boolean
+  showLiveIsland?: () => boolean
+  islandMode?: () => IslandPresentation
+  onPresentationChange?: (presentation: IslandPresentation) => void
+  onFocusSession?: (source: string, conversationId: number) => void
+  onStopSession?: (sessionId: string) => void
+  onRefreshSessions?: () => void
+  onOpenSettings?: () => void
   theme?: () => 'system' | 'light' | 'dark'
   language?: () => string
   pillUrl?: () => string
@@ -62,7 +87,14 @@ interface DisplayRect {
   height: number
 }
 
-function defaultWorkArea(): DisplayRect {
+interface DisplayGeometry {
+  bounds: DisplayRect
+  workArea: DisplayRect
+  notchWidth: number
+  notchHeight: number
+}
+
+function defaultDisplayRect(): DisplayRect {
   try {
     const primary = screen?.getPrimaryDisplay?.()
     if (primary?.workArea) return primary.workArea
@@ -72,21 +104,28 @@ function defaultWorkArea(): DisplayRect {
   return { x: 0, y: 0, width: 1440, height: 900 }
 }
 
-function workAreaFor(bounds?: HudBounds): DisplayRect {
+function displayFor(bounds?: HudBounds): { bounds: DisplayRect; workArea: DisplayRect } {
   try {
-    if (bounds && screen?.getDisplayMatching) {
-      const display = screen.getDisplayMatching({
-        x: Math.round(bounds.x),
-        y: Math.round(bounds.y),
-        width: Math.max(1, Math.round(bounds.width)),
-        height: Math.max(1, Math.round(bounds.height))
-      })
-      if (display?.workArea) return display.workArea
+    const matched =
+      bounds && screen?.getDisplayMatching
+        ? screen.getDisplayMatching({
+            x: Math.round(bounds.x),
+            y: Math.round(bounds.y),
+            width: Math.max(1, Math.round(bounds.width)),
+            height: Math.max(1, Math.round(bounds.height))
+          })
+        : screen?.getPrimaryDisplay?.()
+    if (matched?.workArea) {
+      return {
+        bounds: matched.bounds ?? matched.workArea,
+        workArea: matched.workArea
+      }
     }
   } catch {
-    // fall back to primary display
+    // fall back to default display
   }
-  return defaultWorkArea()
+  const fallback = defaultDisplayRect()
+  return { bounds: fallback, workArea: fallback }
 }
 
 function dockPosition(
@@ -120,12 +159,7 @@ function dockPosition(
   }
 }
 
-function pointNearRect(
-  px: number,
-  py: number,
-  rect: DisplayRect,
-  buffer: number
-): boolean {
+function pointNearRect(px: number, py: number, rect: DisplayRect, buffer: number): boolean {
   return (
     px >= rect.x - buffer &&
     px <= rect.x + rect.width + buffer &&
@@ -155,19 +189,102 @@ export class ComputerPillController {
   private currentView: ComputerPillView | null = null
   private currentBounds: DisplayRect | null = null
   private currentMaxHeight = COMPACT_HEIGHT
-  private activeArea: DisplayRect = defaultWorkArea()
+  private activeArea: DisplayRect = defaultDisplayRect()
+  private activeDisplayBounds: DisplayRect = defaultDisplayRect()
+  private activeNotchWidth = 0
+  private activeNotchHeight = 0
+  private displayNotches: DisplayNotchInfo[] = []
   private currentDock: ComputerPillDock = 'top-center'
-  /** Where the user dragged the pill; it stays there until they dock it or it has to dodge. */
+  /** Active presentation: `'notch'` (docked to screen top edge) or `'floating'` (free pill). */
+  private presentation: IslandPresentation
+  /** Temporarily detached during Computer Use pointer dodging without overwriting user preference. */
+  private dodgedFromNotch = false
+  /** Where the user dragged the floating pill; stays there until snapped, docked, or dodged. */
   private moved: { x: number; y: number } | null = null
+  private notchPullY = 0
+  private snappingPreview = false
+  private computerActive = false
+  private drawerExpanded = false
+  private pinned = false
+  private liveSessions: IslandSessionItem[] = []
   private pendingPrompt: PendingPrompt | null = null
   private stashedWindows = new Set<BrowserWindow>()
   private stashedMain = false
   private restoreTimer?: NodeJS.Timeout
 
-  constructor(private readonly host: ComputerPillHost) {}
+  constructor(private readonly host: ComputerPillHost) {
+    // Keep floating default when callers (such as unit tests) do not configure an island mode.
+    this.presentation = host.islandMode?.() ?? 'floating'
+  }
 
   isCollapsedModeEnabled(): boolean {
     return this.host.shouldCollapseToPill?.() ?? true
+  }
+
+  isLiveIslandEnabled(): boolean {
+    return this.host.showLiveIsland?.() ?? false
+  }
+
+  currentPresentation(): IslandPresentation {
+    return this.presentation
+  }
+
+  isDrawerExpanded(): boolean {
+    return this.drawerExpanded
+  }
+
+  setDisplayNotches(notches: DisplayNotchInfo[]): void {
+    this.displayNotches = Array.isArray(notches) ? notches : []
+    if (this.currentView && this.presentation === 'notch') {
+      this.refreshCurrentLayout()
+    }
+  }
+
+  setPreferredPresentation(presentation: IslandPresentation, persist = false): void {
+    if (presentation !== 'notch' && presentation !== 'floating') return
+    this.presentation = presentation
+    this.dodgedFromNotch = false
+    this.snappingPreview = false
+    this.notchPullY = 0
+    if (presentation === 'notch') {
+      this.moved = null
+    }
+    if (persist) {
+      this.host.onPresentationChange?.(presentation)
+    }
+    if (this.currentView) {
+      this.refreshCurrentLayout()
+    }
+  }
+
+  setLiveSessions(sessions: IslandSessionItem[]): void {
+    this.liveSessions = sessions
+    if (this.computerActive && this.currentView) {
+      this.currentView = {
+        ...this.currentView,
+        sessions: this.liveSessions
+      }
+      this.pushState()
+      return
+    }
+    if (!this.isLiveIslandEnabled()) {
+      if (this.currentView?.mode === 'sessions') {
+        this.hideWindowOnly()
+      }
+      return
+    }
+    if (sessions.length === 0) {
+      if (this.pinned && this.currentView?.mode === 'sessions') {
+        this.renderSessionsView()
+        return
+      }
+      this.drawerExpanded = false
+      if (this.currentView?.mode === 'sessions') {
+        this.hideWindowOnly()
+      }
+      return
+    }
+    this.renderSessionsView()
   }
 
   /**
@@ -267,7 +384,10 @@ export class ComputerPillController {
     const main = this.host.mainWindow()
     if (main) this.stashedWindows.delete(main)
     this.stashedMain = false
-    if (this.currentView && (this.currentView.mode === 'handoff' || this.currentView.mode === 'completed')) {
+    if (
+      this.currentView &&
+      (this.currentView.mode === 'handoff' || this.currentView.mode === 'completed')
+    ) {
       this.hide()
     }
   }
@@ -281,6 +401,8 @@ export class ComputerPillController {
   }): void {
     clearTimeout(this.restoreTimer)
     this.settlePrompt(0)
+    this.computerActive = true
+    this.drawerExpanded = false
     this.updateView(
       {
         mode: 'executing',
@@ -309,6 +431,8 @@ export class ComputerPillController {
   }): void {
     clearTimeout(this.restoreTimer)
     this.settlePrompt(0)
+    this.computerActive = true
+    this.drawerExpanded = false
     this.updateView(
       {
         mode: 'handoff',
@@ -338,6 +462,8 @@ export class ComputerPillController {
   }): void {
     clearTimeout(this.restoreTimer)
     this.settlePrompt(0)
+    this.computerActive = true
+    this.drawerExpanded = false
     const delay = opts.delayMs ?? 900
     if (delay <= 0 || !this.pillWindow || this.pillWindow.isDestroyed?.()) {
       this.hide(true)
@@ -372,6 +498,8 @@ export class ComputerPillController {
     expiresAtMs?: number
     targetBounds?: HudBounds
   }): Promise<{ response: number }> {
+    this.computerActive = true
+    this.drawerExpanded = false
     return this.openPrompt(
       {
         mode: 'lease_prompt',
@@ -399,6 +527,8 @@ export class ComputerPillController {
     expiresAtMs: number
     targetBounds?: HudBounds
   }): Promise<{ response: number }> {
+    this.computerActive = true
+    this.drawerExpanded = false
     return this.openPrompt(
       {
         mode: 'confirming',
@@ -453,13 +583,22 @@ export class ComputerPillController {
     const covers = (rect: DisplayRect) =>
       points.some(({ x, y }) => pointNearRect(x, y, rect, DODGE_BUFFER_PX))
     if (!this.currentBounds || !covers(this.currentBounds)) return false
-    const { width, height } = this.currentBounds
+    const width = this.presentation === 'notch' ? COMPACT_WIDTH : this.currentBounds.width
+    const height = this.presentation === 'notch' ? COMPACT_HEIGHT : this.currentBounds.height
     for (const dock of DODGE_DOCKS) {
       const rect = { ...dockPosition(this.activeArea, width, height, dock), width, height }
       if (covers(rect)) continue
+      if (this.presentation === 'notch') {
+        this.presentation = 'floating'
+        this.dodgedFromNotch = true
+      }
       this.currentDock = dock
       this.moved = null
       this.applyBounds(rect)
+      if (this.currentView) {
+        this.currentView = this.decorateView(this.currentView)
+        this.pushState()
+      }
       return true
     }
     return false
@@ -492,48 +631,28 @@ export class ComputerPillController {
         }
         break
       case 'resize':
-        if (
-          this.currentBounds &&
-          this.pendingPrompt &&
-          action.promptId === this.pendingPrompt.id &&
-          Number.isFinite(action.height)
-        ) {
-          const height = Math.max(
-            COMPACT_HEIGHT,
-            Math.min(Math.ceil(action.height), this.currentMaxHeight)
-          )
-          if (height !== this.currentBounds.height) {
-            const { width } = this.currentBounds
-            const pos = this.moved
-              ? clampRectToArea(this.moved.x, this.moved.y, width, height, this.activeArea)
-              : dockPosition(this.activeArea, width, height, this.currentDock)
-            this.applyBounds({ x: pos.x, y: pos.y, width, height })
-          }
-        }
+        this.handleResize(action)
+        break
+      case 'drag_start':
+        this.notchPullY = 0
+        this.snappingPreview = false
+        break
+      case 'drag_end':
+        this.handleDragEnd()
         break
       case 'move_by':
-        if (
-          this.currentBounds &&
-          Number.isFinite(action.dx) &&
-          Number.isFinite(action.dy)
-        ) {
-          this.moved = clampRectToArea(
-            this.currentBounds.x + action.dx,
-            this.currentBounds.y + action.dy,
-            this.currentBounds.width,
-            this.currentBounds.height,
-            this.activeArea
-          )
-          this.applyBounds({ ...this.currentBounds, ...this.moved })
-        }
+        this.handleMoveBy(action.dx, action.dy)
         break
       case 'dock':
         if (
           this.currentBounds &&
           ['top-center', 'top-left', 'top-right', 'bottom-center'].includes(action.position)
         ) {
+          this.presentation = 'floating'
+          this.dodgedFromNotch = false
           this.currentDock = action.position
           this.moved = null
+          this.snappingPreview = false
           const pos = dockPosition(
             this.activeArea,
             this.currentBounds.width,
@@ -541,6 +660,60 @@ export class ComputerPillController {
             action.position
           )
           this.applyBounds({ ...this.currentBounds, x: pos.x, y: pos.y })
+          if (this.currentView) {
+            this.currentView = this.decorateView(this.currentView)
+            this.pushState()
+          }
+        }
+        break
+      case 'toggle_drawer':
+        if (this.currentView && (this.currentView.mode === 'sessions' || this.currentView.mode === 'executing')) {
+          const next = typeof action.expanded === 'boolean' ? action.expanded : !this.drawerExpanded
+          this.drawerExpanded = next
+          if (!next) this.pinned = false
+          this.refreshCurrentLayout()
+        }
+        break
+      case 'toggle_pin':
+        this.pinned = !this.pinned
+        if (this.pinned) this.drawerExpanded = true
+        if (this.currentView) {
+          this.refreshCurrentLayout()
+        }
+        break
+      case 'set_presentation':
+        this.setPreferredPresentation(action.presentation, true)
+        break
+      case 'focus_session':
+        if (typeof action.source === 'string' && action.source.trim()) {
+          if (!this.pinned && this.currentView?.mode === 'sessions') {
+            this.drawerExpanded = false
+            this.refreshCurrentLayout()
+          }
+          this.openMainWindow()
+          this.host.onFocusSession?.(action.source, Number(action.conversationId) || 0)
+        }
+        break
+      case 'stop_session':
+        if (typeof action.sessionId === 'string' && action.sessionId.trim()) {
+          this.host.onStopSession?.(action.sessionId)
+        }
+        break
+      case 'refresh_sessions':
+        this.host.onRefreshSessions?.()
+        break
+      case 'open_settings':
+        this.openMainWindow()
+        this.host.onOpenSettings?.()
+        break
+      case 'set_mouse_passthrough':
+        if (
+          process.platform !== 'darwin' &&
+          this.pillWindow &&
+          !this.pillWindow.isDestroyed?.() &&
+          typeof this.pillWindow.setIgnoreMouseEvents === 'function'
+        ) {
+          this.pillWindow.setIgnoreMouseEvents(Boolean(action.ignore), { forward: true })
         }
         break
     }
@@ -549,19 +722,27 @@ export class ComputerPillController {
   hide(restoreWindows = true): void {
     clearTimeout(this.restoreTimer)
     this.settlePrompt(0)
-    this.currentView = null
-    this.currentBounds = null
-    if (this.pillWindow && !this.pillWindow.isDestroyed?.()) {
-      this.pillWindow.hide?.()
+    this.computerActive = false
+    if (this.dodgedFromNotch) {
+      this.presentation = 'notch'
+      this.dodgedFromNotch = false
     }
     if (restoreWindows) {
       this.restoreDesktopWindows()
     }
+    if (this.isLiveIslandEnabled() && (this.liveSessions.length > 0 || this.pinned)) {
+      this.renderSessionsView()
+      return
+    }
+    this.hideWindowOnly()
   }
 
   dispose(): void {
     clearTimeout(this.restoreTimer)
     this.settlePrompt(0)
+    this.computerActive = false
+    this.drawerExpanded = false
+    this.pinned = false
     this.currentView = null
     this.currentBounds = null
     this.ready = false
@@ -571,6 +752,283 @@ export class ComputerPillController {
     this.pillWindow = null
     this.stashedWindows.clear()
     this.stashedMain = false
+  }
+
+  private hideWindowOnly(): void {
+    clearTimeout(this.restoreTimer)
+    this.settlePrompt(0)
+    this.currentView = null
+    this.currentBounds = null
+    this.snappingPreview = false
+    if (this.pillWindow && !this.pillWindow.isDestroyed?.()) {
+      this.pillWindow.hide?.()
+    }
+  }
+
+  private handleResize(action: Extract<ComputerPillAction, { action: 'resize' }>): void {
+    if (!this.currentBounds || !Number.isFinite(action.height)) return
+    const validPrompt =
+      this.pendingPrompt !== null && action.promptId === this.pendingPrompt.id
+    const validDrawer = Boolean(action.drawer) && this.drawerExpanded
+    if (!validPrompt && !validDrawer) return
+
+    const minHeight = this.presentation === 'notch' ? Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) + 2 : COMPACT_HEIGHT
+    const height = Math.max(minHeight, Math.min(Math.ceil(action.height), this.currentMaxHeight))
+    if (height === this.currentBounds.height) return
+
+    const { width } = this.currentBounds
+    const pos = this.placeRect(width, height)
+    this.applyBounds({ x: pos.x, y: pos.y, width, height })
+  }
+
+  private handleMoveBy(dx: number, dy: number): void {
+    if (!this.currentBounds || !Number.isFinite(dx) || !Number.isFinite(dy)) return
+
+    if (this.presentation === 'notch') {
+      this.notchPullY = Math.max(0, this.notchPullY + dy)
+      if (this.notchPullY < DETACH_THRESHOLD_PX) {
+        // Magnetic hold at the top edge until the user deliberately pulls down past the threshold.
+        return
+      }
+      // Pop out of the notch into a free-floating pill!
+      const prevCenterX = this.currentBounds.x + this.currentBounds.width / 2
+      this.presentation = 'floating'
+      this.dodgedFromNotch = false
+      this.notchPullY = 0
+      this.snappingPreview = false
+      this.host.onPresentationChange?.('floating')
+
+      const { width, height } = this.targetSizeForCurrentView()
+      const detachedY = Math.max(this.activeArea.y + 8, this.activeDisplayBounds.y + DETACH_THRESHOLD_PX)
+      this.moved = clampRectToArea(
+        prevCenterX - width / 2 + dx,
+        detachedY,
+        width,
+        height,
+        this.activeArea
+      )
+      this.currentMaxHeight = height
+      this.applyBounds({ ...this.moved, width, height })
+      if (this.currentView) {
+        this.currentView = this.decorateView(this.currentView)
+        this.pushState()
+      }
+      return
+    }
+
+    const { width, height } = this.currentBounds
+    const rawX = this.currentBounds.x + dx
+    const rawY = this.currentBounds.y + dy
+    const minY = this.activeDisplayBounds.y
+    const maxX = this.activeArea.x + Math.max(0, this.activeArea.width - width)
+    const maxY = this.activeArea.y + Math.max(0, this.activeArea.height - height)
+    const clampedX = Math.round(Math.max(this.activeArea.x, Math.min(rawX, maxX)))
+    const clampedY = Math.round(Math.max(minY, Math.min(rawY, maxY)))
+
+    const displayCenterX = this.activeDisplayBounds.x + this.activeDisplayBounds.width / 2
+    const centerDist = Math.abs(clampedX + width / 2 - displayCenterX)
+    const topBarInset = Math.max(0, this.activeArea.y - this.activeDisplayBounds.y)
+    const snapZoneY = this.activeDisplayBounds.y + Math.max(20, topBarInset + 10)
+    const nearNotch = clampedY <= snapZoneY && centerDist <= SNAP_CENTER_TOLERANCE_PX
+
+    // Push all the way against the very top center -> snap immediately into Dynamic Island.
+    if (clampedY <= this.activeDisplayBounds.y + 4 && centerDist <= 180) {
+      this.snapToNotch(true)
+      return
+    }
+
+    this.moved = { x: clampedX, y: clampedY }
+    this.applyBounds({ x: clampedX, y: clampedY, width, height })
+    if (this.snappingPreview !== nearNotch) {
+      this.snappingPreview = nearNotch
+      if (this.currentView) {
+        this.currentView = this.decorateView(this.currentView)
+        this.pushState()
+      }
+    }
+  }
+
+  private handleDragEnd(): void {
+    this.notchPullY = 0
+    if (this.presentation === 'floating' && this.snappingPreview) {
+      this.snapToNotch(true)
+      return
+    }
+    this.snappingPreview = false
+    // Keep a released floating pill out of the macOS menu bar strip if the user dropped it high up.
+    if (this.presentation === 'floating' && this.moved && this.currentBounds) {
+      const safe = clampRectToArea(
+        this.moved.x,
+        this.moved.y,
+        this.currentBounds.width,
+        this.currentBounds.height,
+        this.activeArea
+      )
+      if (safe.x !== this.moved.x || safe.y !== this.moved.y) {
+        this.moved = safe
+        this.applyBounds({ ...this.currentBounds, ...safe })
+      }
+    }
+  }
+
+  private snapToNotch(persist: boolean): void {
+    this.presentation = 'notch'
+    this.dodgedFromNotch = false
+    this.moved = null
+    this.notchPullY = 0
+    this.snappingPreview = false
+    if (persist) {
+      this.host.onPresentationChange?.('notch')
+    }
+    if (this.currentView) {
+      this.refreshCurrentLayout()
+    }
+  }
+
+  private renderSessionsView(): void {
+    const copy = computerPillCopy(this.language())
+    const primary = this.liveSessions[0]
+    let title = copy.noActiveSessions
+    let subtitle = ''
+    let accent: ComputerPillAccent = 'background'
+    if (primary) {
+      const phaseLabel =
+        primary.phase === 'waiting_approval'
+          ? copy.waitingApproval
+          : primary.phase === 'thinking'
+            ? copy.thinking
+            : copy.working
+      title = primary.detail ? `${phaseLabel} · ${primary.detail}` : phaseLabel
+      subtitle = primary.title
+      accent =
+        primary.phase === 'waiting_approval'
+          ? 'warning'
+          : primary.phase === 'working' || primary.phase === 'computer_use'
+            ? 'foreground'
+            : 'background'
+    }
+    const baseView: ComputerPillView = {
+      mode: 'sessions',
+      theme: this.theme(),
+      language: this.language(),
+      title,
+      subtitle,
+      accent,
+      hotkey: ''
+    }
+    const { width, height } = this.targetSizeForView(baseView)
+    this.updateView(baseView, width, height)
+  }
+
+  private refreshCurrentLayout(): void {
+    if (!this.currentView) return
+    const { width, height } = this.targetSizeForView(this.currentView)
+    this.updateView(this.currentView, width, height)
+  }
+
+  private targetSizeForCurrentView(): { width: number; height: number } {
+    return this.currentView
+      ? this.targetSizeForView(this.currentView)
+      : { width: COMPACT_WIDTH, height: COMPACT_HEIGHT }
+  }
+
+  private targetSizeForView(view: ComputerPillView): { width: number; height: number } {
+    const isPrompt = view.mode === 'lease_prompt' || view.mode === 'confirming'
+    if (isPrompt) {
+      const height =
+        view.mode === 'lease_prompt'
+          ? 220 + (view.leaseOptions?.length ?? 1) * 40 + SHADOW_PAD_Y
+          : (view.preview ? 278 : 200) + SHADOW_PAD_Y
+      if (this.presentation === 'notch') {
+        const notchPad = Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight)
+        return {
+          width: Math.max(CARD_WIDTH, DRAWER_NOTCH_MIN_WIDTH),
+          height: Math.min(DRAWER_MAX_HEIGHT, height + notchPad - 12)
+        }
+      }
+      return { width: CARD_WIDTH, height }
+    }
+
+    if (this.drawerExpanded && (view.mode === 'sessions' || view.mode === 'executing')) {
+      const count = Math.max(1, Math.min(this.liveSessions.length, 4))
+      const topBar = this.presentation === 'notch' ? Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) + 8 : 48
+      const estHeight = Math.min(DRAWER_MAX_HEIGHT, topBar + count * 82 + 64 + SHADOW_PAD_Y)
+      if (this.presentation === 'notch') {
+        const notchClearance = this.activeNotchWidth > 0 ? this.activeNotchWidth + 240 + EAR_PAD_X * 2 : 0
+        const width = Math.min(
+          Math.max(320, this.activeDisplayBounds.width - 40),
+          Math.max(DRAWER_NOTCH_MIN_WIDTH, notchClearance)
+        )
+        return { width, height: estHeight }
+      }
+      return { width: DRAWER_FLOATING_WIDTH, height: estHeight }
+    }
+
+    if (this.presentation === 'notch') {
+      const notchH = Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) + 2
+      const width =
+        this.activeNotchWidth > 0
+          ? Math.min(
+              Math.max(340, this.activeDisplayBounds.width - 40),
+              this.activeNotchWidth + NOTCH_WING_WIDTH * 2 + EAR_PAD_X * 2
+            )
+          : 368 + EAR_PAD_X * 2
+      return { width, height: notchH }
+    }
+
+    if (view.mode === 'handoff') return { width: COMPACT_WIDTH + 24, height: COMPACT_HEIGHT }
+    if (view.mode === 'completed') return { width: COMPACT_WIDTH + 16, height: COMPACT_HEIGHT }
+    return { width: COMPACT_WIDTH, height: COMPACT_HEIGHT }
+  }
+
+  private resolveDisplayGeometry(targetBounds?: HudBounds): DisplayGeometry {
+    const { bounds, workArea } = displayFor(targetBounds)
+    let notchWidth = 0
+    let notchHeight = 0
+    if (process.platform === 'darwin') {
+      const matched = this.displayNotches.find(
+        (d) =>
+          Math.abs(d.width - bounds.width) <= 2 &&
+          Math.abs(d.height - bounds.height) <= 2 &&
+          Math.abs(d.originX - bounds.x) <= 2
+      )
+      if (matched && matched.notchTop > 0) {
+        notchHeight = Math.round(matched.notchTop)
+        notchWidth = Math.round(matched.notchWidth)
+      } else {
+        const topInset = workArea.y - bounds.y
+        if (topInset >= 30) {
+          notchHeight = Math.round(topInset)
+          notchWidth = 196
+        }
+      }
+    }
+    return { bounds, workArea, notchWidth, notchHeight }
+  }
+
+  private placeRect(width: number, height: number): { x: number; y: number } {
+    if (this.presentation === 'notch') {
+      return {
+        x: Math.round(this.activeDisplayBounds.x + (this.activeDisplayBounds.width - width) / 2),
+        y: Math.round(this.activeDisplayBounds.y)
+      }
+    }
+    return this.moved
+      ? clampRectToArea(this.moved.x, this.moved.y, width, height, this.activeArea)
+      : dockPosition(this.activeArea, width, height, this.currentDock)
+  }
+
+  private decorateView(view: ComputerPillView): ComputerPillView {
+    return {
+      ...view,
+      presentation: this.presentation,
+      notchWidth: this.presentation === 'notch' ? this.activeNotchWidth : 0,
+      notchHeight: this.presentation === 'notch' ? Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) : 0,
+      drawerExpanded: this.drawerExpanded,
+      pinned: this.pinned,
+      snappingPreview: this.snappingPreview,
+      sessions: this.liveSessions
+    }
   }
 
   /** Answers the open card, if any; `0` declines. */
@@ -596,14 +1054,22 @@ export class ComputerPillController {
     height: number,
     targetBounds?: HudBounds
   ): void {
-    this.currentView = view
-    this.currentMaxHeight = height
     // A step that names no window leaves the pill on the display it is on.
-    if (targetBounds || !this.currentBounds) this.activeArea = workAreaFor(targetBounds)
-    const pos = this.moved
-      ? clampRectToArea(this.moved.x, this.moved.y, width, height, this.activeArea)
-      : dockPosition(this.activeArea, width, height, this.currentDock)
-    const nextBounds: DisplayRect = { x: pos.x, y: pos.y, width, height }
+    if (targetBounds || !this.currentBounds) {
+      const geo = this.resolveDisplayGeometry(targetBounds)
+      this.activeArea = geo.workArea
+      this.activeDisplayBounds = geo.bounds
+      this.activeNotchWidth = geo.notchWidth
+      this.activeNotchHeight = geo.notchHeight
+    }
+
+    const sized =
+      this.presentation === 'notch' ? this.targetSizeForView(view) : { width, height }
+    this.currentView = this.decorateView(view)
+    this.currentMaxHeight = sized.height
+
+    const pos = this.placeRect(sized.width, sized.height)
+    const nextBounds: DisplayRect = { x: pos.x, y: pos.y, width: sized.width, height: sized.height }
     const win = this.ensureWindow(nextBounds)
     this.applyBounds(nextBounds)
     if (win && !win.isDestroyed?.() && !win.isVisible?.()) {
@@ -645,14 +1111,15 @@ export class ComputerPillController {
     const bounds =
       initialBounds ??
       (() => {
-        const area = defaultWorkArea()
+        const area = defaultDisplayRect()
         const pos = dockPosition(area, COMPACT_WIDTH, COMPACT_HEIGHT, this.currentDock)
         return { x: pos.x, y: pos.y, width: COMPACT_WIDTH, height: COMPACT_HEIGHT }
       })()
 
     try {
       // The window outlives a task, hidden. It must stay closable: `quitAndInstall` waits for
-      // every window to close.
+      // every window to close. `enableLargerThanScreen` + `roundedCorners: false` allow flush
+      // `y = 0` positioning inside the macOS menu bar / hardware notch region.
       const win = new BrowserWindow({
         x: bounds.x,
         y: bounds.y,
@@ -668,6 +1135,8 @@ export class ComputerPillController {
         focusable: false,
         skipTaskbar: true,
         hasShadow: false,
+        roundedCorners: false,
+        enableLargerThanScreen: true,
         alwaysOnTop: true,
         show: false,
         ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
@@ -684,7 +1153,7 @@ export class ComputerPillController {
       }
       this.pillWindow = win
       this.ready = false
-      win.setAlwaysOnTop?.(true, 'screen-saver')
+      win.setAlwaysOnTop?.(true, 'screen-saver', 1)
       // Without the skip, macOS turns Anda into an accessory app: no Dock icon or menu bar. A
       // panel floats over full-screen apps anyway.
       win.setVisibleOnAllWorkspaces?.(true, {

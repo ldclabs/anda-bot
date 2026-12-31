@@ -34,6 +34,7 @@ import type { WorkspaceFileRequest } from '../shared/workbench'
 import { TerminalService } from './terminal'
 import { BrowserService } from './browser'
 import { ComputerService } from './computer'
+import type { IslandSessionItem, IslandSessionPhase } from '../shared/computer'
 import { DesktopUpdater } from './updater'
 import type { Bootstrap, DaemonView, NativeEvent, Preferences } from '../shared/contract'
 import {
@@ -120,6 +121,9 @@ let pendingInstall: McpInstallLink | null = null
 let rendererReady = false
 let pendingMenuAction: MenuAction | null = null
 let reconnectTimer: NodeJS.Timeout | undefined
+let liveSessionsDebounce: NodeJS.Timeout | undefined
+let liveSessionsPoll: NodeJS.Timeout | undefined
+let liveSessionsInFlight = false
 const firstReconnectDelay = 10_000
 let reconnectDelay = firstReconnectDelay
 const notificationTimes = new Map<string, number>()
@@ -356,6 +360,9 @@ app.on('before-quit', (event) => {
   computer?.dispose()
   browser?.destroy()
   clearTimeout(reconnectTimer)
+  clearTimeout(liveSessionsDebounce)
+  clearInterval(liveSessionsPoll)
+  liveSessionsPoll = undefined
   daemon?.disconnect()
   if (stateLoaded) {
     event.preventDefault()
@@ -373,6 +380,9 @@ app.on('window-all-closed', () => {
 // window (or running computer helper) would keep the update waiting.
 autoUpdater.on('before-quit-for-update', () => {
   quitting = true
+  clearTimeout(liveSessionsDebounce)
+  clearInterval(liveSessionsPoll)
+  liveSessionsPoll = undefined
   updater?.stop()
   computer?.dispose()
 })
@@ -649,6 +659,8 @@ function validatePreferences(patch: Partial<Preferences>): void {
     'betaUpdates',
     'launchAtLogin',
     'computerCollapseToPill',
+    'islandMode',
+    'islandLiveSessions',
     'sidebarWidth',
     'workbench',
     'detachedPanels',
@@ -664,6 +676,10 @@ function validatePreferences(patch: Partial<Preferences>): void {
     throw new Error('Invalid beta update preference')
   if ('computerCollapseToPill' in patch && typeof patch.computerCollapseToPill !== 'boolean')
     throw new Error('Invalid computer pill preference')
+  if (patch.islandMode !== undefined && !['notch', 'floating'].includes(patch.islandMode))
+    throw new Error('Invalid island mode preference')
+  if ('islandLiveSessions' in patch && typeof patch.islandLiveSessions !== 'boolean')
+    throw new Error('Invalid live sessions island preference')
   if (patch.workbench !== undefined && !validWorkbench(patch.workbench))
     throw new Error('Invalid workbench layout')
   if (patch.detachedPanels !== undefined && !validDetached(patch.detachedPanels))
@@ -771,8 +787,15 @@ async function setup(): Promise<void> {
           ?.registerPayload()
           .then((payload) => (payload ? daemon.registerComputerHelper(payload) : undefined))
           .catch(() => {})
+      } else if (process.platform === 'darwin' && store.state.preferences.islandLiveSessions) {
+        // Read display notch geometry once even when Computer Use is disabled.
+        void computer?.doctor().catch(() => {})
       }
+      scheduleLiveSessionsRefresh(0)
     } else if (!state.connected) {
+      clearTimeout(liveSessionsDebounce)
+      clearInterval(liveSessionsPoll)
+      liveSessionsPoll = undefined
       computer?.setDaemonEnabled(false)
       void computer?.onDaemonDisconnected().catch(() => {})
     }
@@ -787,9 +810,68 @@ async function setup(): Promise<void> {
   })
   void persistUiLanguage(store.state.preferences.language).catch(() => {})
   nativeTheme.themeSource = store.state.preferences.theme
-  daemon.on('state', (value) => emit({ type: 'state', value }))
+  daemon.on('state', (value) => {
+    emit({ type: 'state', value })
+    scheduleLiveSessionsRefresh(120)
+  })
   daemon.on('voice-asr-delta', (value) => emit({ type: 'voice-asr-delta', value }))
   daemon.on('submissions', (value) => emit({ type: 'submissions', value }))
+  const toSessionPhase = (raw: string): IslandSessionPhase => {
+    if (raw === 'thinking' || raw === 'waiting_approval' || raw === 'computer_use') return raw
+    return 'working'
+  }
+  const refreshLiveSessions = async (): Promise<void> => {
+    if (quitting || liveSessionsInFlight || !computer || !daemon?.view.connected || !daemon.view.liveEvents) {
+      return
+    }
+    if (!store.state.preferences.islandLiveSessions) {
+      clearInterval(liveSessionsPoll)
+      liveSessionsPoll = undefined
+      computer.updateLiveSessions([])
+      return
+    }
+    liveSessionsInFlight = true
+    try {
+      const raw = await daemon.listLiveSessions()
+      const chatTitles = new Map(
+        store.state.preferences.chats
+          .filter((chat) => chat.title.trim())
+          .map((chat) => [chat.source, chat.title.trim()])
+      )
+      const items: IslandSessionItem[] = raw.map((s) => ({
+        sessionId: s.sessionId,
+        source: s.source,
+        conversationId: s.conversationId,
+        title: chatTitles.get(s.source) || s.title || s.source,
+        phase: toSessionPhase(s.phase),
+        detail: s.detail,
+        model: s.model,
+        startedAtMs: s.startedAtMs,
+        activeAtMs: s.activeAtMs,
+        contextTokens: s.contextTokens,
+        contextWindow: s.contextWindow,
+        totalTokens: s.totalTokens,
+        hasGoal: s.hasGoal,
+        backgroundTaskCount: s.backgroundTaskCount
+      }))
+      computer.updateLiveSessions(items)
+      // Poll gently only while sessions are actively running; zero polling when idle.
+      if (items.length > 0 && !liveSessionsPoll) {
+        liveSessionsPoll = setInterval(() => void refreshLiveSessions(), 2_500)
+        liveSessionsPoll.unref?.()
+      } else if (items.length === 0 && liveSessionsPoll) {
+        clearInterval(liveSessionsPoll)
+        liveSessionsPoll = undefined
+      }
+    } finally {
+      liveSessionsInFlight = false
+    }
+  }
+  const scheduleLiveSessionsRefresh = (delayMs: number): void => {
+    clearTimeout(liveSessionsDebounce)
+    liveSessionsDebounce = setTimeout(() => void refreshLiveSessions(), delayMs)
+    liveSessionsDebounce.unref?.()
+  }
   const workbenchWorkspace = (path: string) => authorizeWorkspace(path, store.state.preferences)
   git = new GitService(join(app.getPath('userData'), 'workbench'), workbenchWorkspace)
   terminals = new TerminalService(
@@ -813,6 +895,31 @@ async function setup(): Promise<void> {
       panelWindows: () => panels?.all ?? [],
       showMainWindow: show,
       shouldCollapseToPill: () => store.state.preferences.computerCollapseToPill,
+      showLiveIsland: () => store.state.preferences.islandLiveSessions,
+      islandMode: () => store.state.preferences.islandMode,
+      onPresentationChange: (islandMode) => {
+        if (store.state.preferences.islandMode === islandMode) return
+        store.state.preferences = { ...store.state.preferences, islandMode }
+        void store.save().catch(() => {})
+        broadcast({ type: 'preferences', value: { islandMode } })
+      },
+      onFocusSession: (source) => {
+        if (rendererReady) emit({ type: 'navigate', value: source })
+        else pendingNavigation = source
+      },
+      onStopSession: (sessionId) => {
+        void daemon
+          .stopLiveSession(sessionId)
+          .then(() => scheduleLiveSessionsRefresh(80))
+          .catch(() => {})
+      },
+      onRefreshSessions: () => {
+        scheduleLiveSessionsRefresh(0)
+      },
+      onOpenSettings: () => {
+        if (rendererReady) emit({ type: 'menu', value: 'settings' })
+        else pendingMenuAction = 'settings'
+      },
       theme: () => store.state.preferences.theme,
       language: () => store.state.preferences.language,
       pillUrl: computerPillPage
@@ -1033,6 +1140,12 @@ async function setup(): Promise<void> {
     if (patch.language) {
       await persistUiLanguage(patch.language).catch(() => {})
       refreshTray()
+    }
+    if (patch.islandMode) {
+      computer?.setIslandMode(patch.islandMode)
+    }
+    if (patch.islandLiveSessions !== undefined || patch.language || patch.theme) {
+      scheduleLiveSessionsRefresh(0)
     }
   })
   handleFrom('anda:panel', (sender, request: PanelRequest) => {

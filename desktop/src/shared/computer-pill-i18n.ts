@@ -7,6 +7,9 @@ export interface ComputerPillCopy {
   langTag: string
   dir: 'ltr' | 'rtl'
   running: string
+  thinking: string
+  working: string
+  waitingApproval: string
   selectWindowTitle: string
   connectingTo: (app: string) => string
   operatingApp: (app: string) => string
@@ -25,6 +28,20 @@ export interface ComputerPillCopy {
   denyAndStop: string
   approveOnce: string
   allow: string
+  sessionsCount: (count: number) => string
+  noActiveSessions: string
+  expandDrawer: string
+  collapseDrawer: string
+  pinDrawer: string
+  unpinDrawer: string
+  snapToNotch: string
+  detachToPill: string
+  snappedToNotch: string
+  detachedToPill: string
+  refresh: string
+  settings: string
+  stopSession: string
+  openSession: string
   dragHandle: string
   movedLeft: string
   movedRight: string
@@ -39,6 +56,9 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     langTag: 'en',
     dir: 'ltr',
     running: 'Running',
+    thinking: 'Thinking',
+    working: 'Working',
+    waitingApproval: 'Approval',
     selectWindowTitle: 'Allow Anda to operate a window?',
     connectingTo: (app) => `Connecting to ${app}`,
     operatingApp: (app) => `Operating ${app}`,
@@ -57,7 +77,21 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     denyAndStop: 'Deny & Stop',
     approveOnce: 'Approve Once',
     allow: 'Allow',
-    dragHandle: 'Move Anda status bar. Drag, use arrow keys, or click to cycle dock position.',
+    sessionsCount: (n) => (n === 1 ? '1 session' : `${n} sessions`),
+    noActiveSessions: 'No active sessions',
+    expandDrawer: 'Show active sessions',
+    collapseDrawer: 'Collapse',
+    pinDrawer: 'Keep expanded',
+    unpinDrawer: 'Unpin drawer',
+    snapToNotch: 'Dock to top island',
+    detachToPill: 'Detach as floating pill',
+    snappedToNotch: 'Docked to top island',
+    detachedToPill: 'Detached as floating pill',
+    refresh: 'Refresh sessions',
+    settings: 'Settings',
+    stopSession: 'Stop session',
+    openSession: 'Open conversation',
+    dragHandle: 'Move Anda bar. Drag to top edge for Dynamic Island or click to toggle sessions.',
     movedLeft: 'Status bar moved left',
     movedRight: 'Status bar moved right',
     movedUp: 'Status bar moved up',
@@ -74,6 +108,9 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     langTag: 'zh-Hans',
     dir: 'ltr',
     running: '正在执行',
+    thinking: '思考中',
+    working: '执行中',
+    waitingApproval: '待审批',
     selectWindowTitle: '选择要操作的窗口',
     connectingTo: (app) => `正在连接 ${app}`,
     operatingApp: (app) => `正在操作 ${app}`,
@@ -92,7 +129,21 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     denyAndStop: '拒绝并停止',
     approveOnce: '批准一次',
     allow: '允许',
-    dragHandle: '拖动或使用方向键移动 Anda 状态条，单击切换停靠位置',
+    sessionsCount: (n) => `${n} 个会话`,
+    noActiveSessions: '暂无运行中的会话',
+    expandDrawer: '展开运行中的会话',
+    collapseDrawer: '收起',
+    pinDrawer: '固定展开',
+    unpinDrawer: '取消固定',
+    snapToNotch: '吸附为顶部灵动岛',
+    detachToPill: '脱离为悬浮胶囊',
+    snappedToNotch: '已吸附为顶部灵动岛',
+    detachedToPill: '已脱离为悬浮胶囊',
+    refresh: '刷新会话',
+    settings: '设置',
+    stopSession: '停止会话',
+    openSession: '打开对话',
+    dragHandle: '拖动到顶部吸附为灵动岛，向下拖离变为悬浮胶囊，单击展开会话',
     movedLeft: '状态条已向左移动',
     movedRight: '状态条已向右移动',
     movedUp: '状态条已向上移动',
@@ -109,6 +160,9 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     langTag: 'fr',
     dir: 'ltr',
     running: 'En cours',
+    thinking: 'Réflexion',
+    working: 'En action',
+    waitingApproval: 'Approbation',
     selectWindowTitle: 'Autoriser Anda à contrôler une fenêtre ?',
     connectingTo: (app) => `Connexion à ${app}`,
     operatingApp: (app) => `Action dans ${app}`,
@@ -127,8 +181,22 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     denyAndStop: 'Refuser et arrêter',
     approveOnce: 'Autoriser une fois',
     allow: 'Autoriser',
+    sessionsCount: (n) => (n === 1 ? '1 session' : `${n} sessions`),
+    noActiveSessions: 'Aucune session active',
+    expandDrawer: 'Afficher les sessions actives',
+    collapseDrawer: 'Réduire',
+    pinDrawer: 'Garder ouvert',
+    unpinDrawer: 'Détacher',
+    snapToNotch: 'Ancrer en haut',
+    detachToPill: 'Détacher en pilule flottante',
+    snappedToNotch: 'Ancré en îlot supérieur',
+    detachedToPill: 'Détaché en pilule flottante',
+    refresh: 'Actualiser les sessions',
+    settings: 'Paramètres',
+    stopSession: 'Arrêter la session',
+    openSession: 'Ouvrir la conversation',
     dragHandle:
-      "Déplacer la barre d'état Anda. Glissez, utilisez les flèches ou cliquez pour changer l'ancrage.",
+      'Déplacer la barre Anda. Glissez en haut pour ancrer ou cliquez pour afficher les sessions.',
     movedLeft: "Barre d'état déplacée à gauche",
     movedRight: "Barre d'état déplacée à droite",
     movedUp: "Barre d'état déplacée vers le haut",
@@ -145,6 +213,9 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     langTag: 'es',
     dir: 'ltr',
     running: 'En ejecución',
+    thinking: 'Pensando',
+    working: 'Trabajando',
+    waitingApproval: 'Aprobación',
     selectWindowTitle: '¿Permitir que Anda opere una ventana?',
     connectingTo: (app) => `Conectando con ${app}`,
     operatingApp: (app) => `Operando en ${app}`,
@@ -163,8 +234,22 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     denyAndStop: 'Denegar y detener',
     approveOnce: 'Aprobar una vez',
     allow: 'Permitir',
+    sessionsCount: (n) => (n === 1 ? '1 sesión' : `${n} sesiones`),
+    noActiveSessions: 'Sin sesiones activas',
+    expandDrawer: 'Mostrar sesiones activas',
+    collapseDrawer: 'Contraer',
+    pinDrawer: 'Fijar abierto',
+    unpinDrawer: 'Desfijar',
+    snapToNotch: 'Acoplar arriba como isla',
+    detachToPill: 'Separar como cápsula flotante',
+    snappedToNotch: 'Acoplado arriba como isla',
+    detachedToPill: 'Separado como cápsula flotante',
+    refresh: 'Actualizar sesiones',
+    settings: 'Ajustes',
+    stopSession: 'Detener sesión',
+    openSession: 'Abrir conversación',
     dragHandle:
-      'Mover la barra de estado de Anda. Arrastra, usa las flechas o haz clic para cambiar el anclaje.',
+      'Mover barra de Anda. Arrastra arriba para acoplar como isla o haz clic para ver sesiones.',
     movedLeft: 'Barra de estado movida a la izquierda',
     movedRight: 'Barra de estado movida a la derecha',
     movedUp: 'Barra de estado movida hacia arriba',
@@ -181,6 +266,9 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     langTag: 'ru',
     dir: 'ltr',
     running: 'Выполняется',
+    thinking: 'Думает',
+    working: 'В работе',
+    waitingApproval: 'Одобрение',
     selectWindowTitle: 'Разрешить Anda управлять окном?',
     connectingTo: (app) => `Подключение к ${app}`,
     operatingApp: (app) => `Работа в ${app}`,
@@ -199,8 +287,22 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     denyAndStop: 'Отклонить и остановить',
     approveOnce: 'Разрешить один раз',
     allow: 'Разрешить',
+    sessionsCount: (n) => `${n} сесс.`,
+    noActiveSessions: 'Нет активных сессий',
+    expandDrawer: 'Показать активные сессии',
+    collapseDrawer: 'Свернуть',
+    pinDrawer: 'Закрепить',
+    unpinDrawer: 'Открепить',
+    snapToNotch: 'Прикрепить к верхнему краю',
+    detachToPill: 'Открепить как плавающую капсулу',
+    snappedToNotch: 'Закреплено у верхнего края',
+    detachedToPill: 'Откреплено как капсула',
+    refresh: 'Обновить сессии',
+    settings: 'Настройки',
+    stopSession: 'Остановить сессию',
+    openSession: 'Открыть диалог',
     dragHandle:
-      'Переместить панель состояния Anda. Перетащите, используйте стрелки или нажмите для смены позиции.',
+      'Переместить панель Anda. Потяните к верху для острова или нажмите для списка сессий.',
     movedLeft: 'Панель состояния сдвинута влево',
     movedRight: 'Панель состояния сдвинута вправо',
     movedUp: 'Панель состояния сдвинута вверх',
@@ -217,6 +319,9 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     langTag: 'ar',
     dir: 'rtl',
     running: 'جارٍ التنفيذ',
+    thinking: 'يفكر',
+    working: 'يعمل',
+    waitingApproval: 'موافقة',
     selectWindowTitle: 'هل تسمح لـ Anda بالتحكم في نافذة؟',
     connectingTo: (app) => `جارٍ الاتصال بـ ${app}`,
     operatingApp: (app) => `جارٍ العمل في ${app}`,
@@ -235,8 +340,22 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     denyAndStop: 'رفض وإيقاف',
     approveOnce: 'موافقة مرة واحدة',
     allow: 'سماح',
+    sessionsCount: (n) => (n === 1 ? 'جلسة واحدة' : `${n} جلسات`),
+    noActiveSessions: 'لا توجد جلسات نشطة',
+    expandDrawer: 'عرض الجلسات النشطة',
+    collapseDrawer: 'طي',
+    pinDrawer: 'تثبيت مفتوحًا',
+    unpinDrawer: 'إلغاء التثبيت',
+    snapToNotch: 'تثبيت كجزيرة علوية',
+    detachToPill: 'فصل ككبسولة عائمة',
+    snappedToNotch: 'تم التثبيت كجزيرة علوية',
+    detachedToPill: 'تم الفصل ككبسولة عائمة',
+    refresh: 'تحديث الجلسات',
+    settings: 'الإعدادات',
+    stopSession: 'إيقاف الجلسة',
+    openSession: 'فتح المحادثة',
     dragHandle:
-      'تحريك شريط حالة Anda. اسحب أو استخدم مفاتيح الأسهم أو انقر لتبديل موضع التثبيت.',
+      'تحريك شريط Anda. اسحب للحافة العلوية للتثبيت كجزيرة أو انقر لعرض الجلسات.',
     movedLeft: 'تم تحريك شريط الحالة لليسار',
     movedRight: 'تم تحريك شريط الحالة لليمين',
     movedUp: 'تم تحريك شريط الحالة للأعلى',

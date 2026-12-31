@@ -120,6 +120,44 @@ pub struct SubmissionRead {
     pub request_id: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct LiveSessionSnapshot {
+    pub session_id: String,
+    pub source: String,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub conversation_id: u64,
+    pub title: String,
+    // `"thinking"` | `"working"` | `"waiting_approval"` | `"computer_use"`
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub model: Option<String>,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub started_at_ms: u64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub active_at_ms: u64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub context_tokens: u64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub context_window: u64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub total_tokens: u64,
+    pub has_goal: bool,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub background_task_count: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStopRequest {
+    pub session_id: String,
+}
+
 pub struct AppEvents {
     pub instance: String,
     callers: Mutex<HashMap<String, watch::Sender<u64>>>,
@@ -458,6 +496,7 @@ mod tests {
             ComputerGrantSubmit::decl(&config),
             AppSubmit::decl(&config),
             SubmissionRead::decl(&config),
+            LiveSessionSnapshot::decl(&config),
         ];
         let generated = format!(
             "// Generated from engine/app_protocol.rs. Run ANDA_EXPORT_PROTOCOL=1 RUST_MIN_STACK=16777216 cargo test -p anda_bot desktop_protocol_types --bin anda.\n{}\n",

@@ -11,6 +11,17 @@ export interface PickableWindow extends ComputerWindowSelection {
   bounds?: ComputerWindowBounds
 }
 
+export interface DisplayNotchInfo {
+  index: number
+  originX: number
+  originY: number
+  width: number
+  height: number
+  backingScale: number
+  notchTop: number
+  notchWidth: number
+}
+
 export interface ComputerDoctorReport {
   available: boolean
   platform: string
@@ -18,6 +29,7 @@ export interface ComputerDoctorReport {
   accessibilityGranted: boolean | null
   screenRecordingGranted: boolean | null
   capabilities?: Record<string, unknown> | null
+  displays?: DisplayNotchInfo[]
   error?: string
 }
 
@@ -58,6 +70,7 @@ export type ComputerUiRequest =
 
 export type ComputerPillMode =
   | 'hidden'
+  | 'sessions'
   | 'lease_prompt'
   | 'executing'
   | 'confirming'
@@ -67,6 +80,28 @@ export type ComputerPillMode =
 export type ComputerPillAccent = 'background' | 'foreground' | 'warning'
 
 export type ComputerPillDock = 'top-center' | 'top-left' | 'top-right' | 'bottom-center'
+
+export type IslandPresentation = 'notch' | 'floating'
+
+export type IslandSessionPhase = 'thinking' | 'working' | 'waiting_approval' | 'computer_use'
+
+export interface IslandSessionItem {
+  sessionId: string
+  source: string
+  conversationId: number
+  title: string
+  phase: IslandSessionPhase
+  detail?: string
+  model?: string
+  startedAtMs: number
+  activeAtMs: number
+  contextTokens: number
+  contextWindow: number
+  totalTokens: number
+  hasGoal: boolean
+  backgroundTaskCount: number
+  isComputerUse?: boolean
+}
 
 export interface ComputerPillWindowOption {
   index: number
@@ -83,6 +118,13 @@ export interface ComputerPillView {
   subtitle: string
   accent: ComputerPillAccent
   hotkey: string
+  presentation?: IslandPresentation
+  notchWidth?: number
+  notchHeight?: number
+  drawerExpanded?: boolean
+  pinned?: boolean
+  snappingPreview?: boolean
+  sessions?: IslandSessionItem[]
   promptId?: string
   leaseOptions?: ComputerPillWindowOption[]
   detail?: string
@@ -95,9 +137,19 @@ export type ComputerPillAction =
   | { action: 'stop' }
   | { action: 'expand_main' }
   | { action: 'resolve_prompt'; promptId: string; response: number }
-  | { action: 'resize'; promptId: string; height: number }
+  | { action: 'resize'; promptId?: string; drawer?: boolean; height: number }
+  | { action: 'drag_start' }
+  | { action: 'drag_end' }
   | { action: 'move_by'; dx: number; dy: number }
   | { action: 'dock'; position: ComputerPillDock }
+  | { action: 'toggle_drawer'; expanded?: boolean }
+  | { action: 'toggle_pin' }
+  | { action: 'set_presentation'; presentation: IslandPresentation }
+  | { action: 'focus_session'; source: string; conversationId: number }
+  | { action: 'stop_session'; sessionId: string }
+  | { action: 'refresh_sessions' }
+  | { action: 'open_settings' }
+  | { action: 'set_mouse_passthrough'; ignore: boolean }
 
 export interface ComputerPillBridge {
   invoke(action: ComputerPillAction): Promise<void>

@@ -250,7 +250,10 @@ const en = {
   computerStopNow: 'Stop active window task',
   computerCollapseToPill: 'Collapse window to floating pill bar',
   computerCollapseToPillHint:
-    'Automatically hide the main window into a compact top status pill while operating native apps.'
+    'Automatically hide the main window into a compact top status pill while operating native apps.',
+  islandLiveSessions: 'Dynamic Island for running sessions',
+  islandLiveSessionsHint:
+    'Show a top island or floating pill while sessions are running. Drag to the top edge to dock as an island, or pull down to float.'
 }
 export type Label = keyof typeof en
 /** Each update operation's dialog title and the heading while it runs. */
@@ -505,7 +508,9 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerScreenRecording: '屏幕录制权限',
     computerStopNow: '停止当前窗口操作',
     computerCollapseToPill: '操作窗口时收起为顶部灵动胶囊条',
-    computerCollapseToPillHint: '执行桌面操作期间自动隐藏主窗口，仅保留顶部紧凑状态条与一键停止按钮。'
+    computerCollapseToPillHint: '执行桌面操作期间自动隐藏主窗口，仅保留顶部紧凑状态条与一键停止按钮。',
+    islandLiveSessions: '会话灵动岛 / 悬浮胶囊',
+    islandLiveSessionsHint: '有会话在后台运行时显示顶部灵动岛或悬浮胶囊；拖至屏幕顶部吸附为灵动岛，向下拖离变为悬浮胶囊。'
   },
   fr: {
     ...modelSetupMessages.fr!,
@@ -761,7 +766,10 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerStopNow: 'Arrêter la tâche fenêtre',
     computerCollapseToPill: 'Réduire la fenêtre en barre flottante',
     computerCollapseToPillHint:
-      'Masquer automatiquement la fenêtre principale dans une pilule compacte en haut de l’écran pendant l’automatisation.'
+      'Masquer automatiquement la fenêtre principale dans une pilule compacte en haut de l’écran pendant l’automatisation.',
+    islandLiveSessions: 'Îlot dynamique pour les sessions actives',
+    islandLiveSessionsHint:
+      'Afficher un îlot supérieur ou une pilule flottante pendant les sessions en cours. Glissez en haut pour ancrer ou tirez vers le bas pour détacher.'
   },
   es: {
     ...modelSetupMessages.es!,
@@ -1016,7 +1024,10 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerStopNow: 'Detener tarea de ventana',
     computerCollapseToPill: 'Contraer ventana en barra flotante',
     computerCollapseToPillHint:
-      'Ocultar automáticamente la ventana principal en una cápsula superior compacta al operar aplicaciones nativas.'
+      'Ocultar automáticamente la ventana principal en una cápsula superior compacta al operar aplicaciones nativas.',
+    islandLiveSessions: 'Isla dinámica para sesiones activas',
+    islandLiveSessionsHint:
+      'Mostrar una isla superior o cápsula flotante mientras hay sesiones activas. Arrastra al borde superior para acoplar o tira hacia abajo para flotar.'
   },
   ru: {
     ...modelSetupMessages.ru!,
@@ -1269,7 +1280,10 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerStopNow: 'Остановить задачу окна',
     computerCollapseToPill: 'Сворачивать окно в плавающую полосу',
     computerCollapseToPillHint:
-      'Автоматически скрывать главное окно в компактную верхнюю капсулу во время управления окнами.'
+      'Автоматически скрывать главное окно в компактную верхнюю капсулу во время управления окнами.',
+    islandLiveSessions: 'Динамический остров для активных сессий',
+    islandLiveSessionsHint:
+      'Показывать верхний остров или плавающую капсулу во время работы сессий. Потяните к верху для закрепления или вниз для открепления.'
   },
   ar: {
     ...modelSetupMessages.ar!,
@@ -1518,7 +1532,10 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerStopNow: 'إيقاف مهمة النافذة النشطة',
     computerCollapseToPill: 'طي النافذة إلى شريط علوي عائم',
     computerCollapseToPillHint:
-      'إخفاء النافذة الرئيسية تلقائيًا في كبسولة حالة علوية مدمجة أثناء تشغيل التطبيقات الأصلية.'
+      'إخفاء النافذة الرئيسية تلقائيًا في كبسولة حالة علوية مدمجة أثناء تشغيل التطبيقات الأصلية.',
+    islandLiveSessions: 'جزيرة ديناميكية للجلسات النشطة',
+    islandLiveSessionsHint:
+      'إظهار جزيرة علوية أو كبسولة عائمة أثناء تشغيل الجلسات. اسحب إلى الحافة العلوية للتثبيت أو اسحب للأسفل للفصل.'
   }
 }
 export function label(language: string, key: Label): string {

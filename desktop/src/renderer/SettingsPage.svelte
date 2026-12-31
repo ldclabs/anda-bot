@@ -169,6 +169,16 @@
       <div class="setting-row">
         <span>{t('language')}</span><LocaleSwitcher {client} />
       </div>
+      <div class="setting-row">
+        <span class="setting-label"
+          ><span>{t('islandLiveSessions')}</span><small>{t('islandLiveSessionsHint')}</small></span
+        >
+        {@render toggle(
+          client.preferences.islandLiveSessions,
+          t('islandLiveSessions'),
+          (islandLiveSessions) => preference({ islandLiveSessions })
+        )}
+      </div>
     </div>
   {:else if category === 'runtime'}<div class="settings-page">
       <h1>{t('runtime')}</h1>

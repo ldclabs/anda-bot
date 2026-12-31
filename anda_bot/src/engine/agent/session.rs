@@ -33,6 +33,52 @@ use crate::engine::{
 };
 use crate::util::request_meta::{keys, request_meta_extra_as};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLivePhase {
+    #[default]
+    Idle,
+    Thinking,
+    Working,
+    WaitingApproval,
+}
+
+impl SessionLivePhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Thinking => "thinking",
+            Self::Working => "working",
+            Self::WaitingApproval => "waiting_approval",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct LiveActivityUpdate {
+    pub phase: SessionLivePhase,
+    pub title: Option<String>,
+    pub detail: Option<String>,
+    pub model: Option<String>,
+    pub context_tokens: u64,
+    pub context_window: u64,
+    pub total_tokens: u64,
+    pub now_ms: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct SessionLiveActivity {
+    pub phase: SessionLivePhase,
+    pub title: Option<String>,
+    pub detail: Option<String>,
+    pub model: Option<String>,
+    pub started_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub context_tokens: u64,
+    pub context_window: u64,
+    pub total_tokens: u64,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SessionSummary {
     pub id: String,
@@ -104,6 +150,7 @@ pub(super) struct Session {
     // Mirrors CompletionRunner::is_idle of this session's runner; the runner
     // is owned by the session task, so the idle monitor reads this flag.
     pub(super) runner_idle: AtomicBool,
+    pub(super) live_activity: Arc<RwLock<SessionLiveActivity>>,
     pub(super) formation_context: Option<InputContext>,
 }
 
@@ -599,6 +646,137 @@ impl Session {
         Some(delta)
     }
 
+    pub(super) fn set_live_state(&self, update: LiveActivityUpdate) -> bool {
+        let mut live = self.live_activity.write();
+        let changed = live.phase != update.phase
+            || live.detail != update.detail
+            || live.model != update.model;
+        if update.phase == SessionLivePhase::Idle {
+            live.phase = SessionLivePhase::Idle;
+            live.detail = None;
+            live.started_at_ms = 0;
+        } else {
+            if live.started_at_ms == 0 {
+                live.started_at_ms = update.now_ms;
+            }
+            live.phase = update.phase;
+            if update.detail.is_some() {
+                live.detail = update.detail;
+            } else if update.phase == SessionLivePhase::Thinking {
+                live.detail = None;
+            }
+        }
+        if update.title.is_some() {
+            live.title = update.title;
+        }
+        if update.model.is_some() {
+            live.model = update.model;
+        }
+        if update.context_tokens > 0 || update.context_window > 0 {
+            live.context_tokens = update.context_tokens;
+            live.context_window = update.context_window;
+        }
+        if update.total_tokens > 0 {
+            live.total_tokens = update.total_tokens;
+        }
+        live.updated_at_ms = update.now_ms;
+        changed
+    }
+
+    pub(super) fn set_live_idle(&self, now_ms: u64) -> bool {
+        let mut live = self.live_activity.write();
+        let changed = live.phase != SessionLivePhase::Idle;
+        live.phase = SessionLivePhase::Idle;
+        live.detail = None;
+        live.started_at_ms = 0;
+        live.updated_at_ms = now_ms;
+        changed
+    }
+
+    pub(super) fn set_live_detail(
+        &self,
+        phase: Option<SessionLivePhase>,
+        detail: Option<String>,
+        now_ms: u64,
+    ) -> bool {
+        let mut live = self.live_activity.write();
+        let next_phase = phase.unwrap_or(live.phase);
+        let changed = live.phase != next_phase || live.detail != detail;
+        if next_phase != SessionLivePhase::Idle && live.started_at_ms == 0 {
+            live.started_at_ms = now_ms;
+        }
+        live.phase = next_phase;
+        live.detail = detail;
+        live.updated_at_ms = now_ms;
+        changed
+    }
+
+    pub(super) fn live_snapshot(
+        &self,
+        now_ms: u64,
+    ) -> Option<crate::engine::app_protocol::LiveSessionSnapshot> {
+        let bg_count = self.running_background_task_count() as u64;
+        let is_idle = self.is_idle();
+        let live = self.live_activity.read().clone();
+        let effective_phase = if live.phase != SessionLivePhase::Idle {
+            live.phase
+        } else if !is_idle {
+            if bg_count > 0 {
+                SessionLivePhase::Working
+            } else {
+                SessionLivePhase::Thinking
+            }
+        } else {
+            return None;
+        };
+        let active_at = self
+            .active_at
+            .load(Ordering::SeqCst)
+            .max(live.updated_at_ms);
+        let started_at = if live.started_at_ms > 0 {
+            live.started_at_ms
+        } else if active_at > 0 {
+            active_at
+        } else {
+            now_ms
+        };
+        let fallback_detail = if live.detail.is_some() {
+            live.detail
+        } else if bg_count > 0 {
+            self.background_tasks
+                .read()
+                .values()
+                .find(|task| !task.stopped)
+                .map(|task| {
+                    task.tool_name
+                        .clone()
+                        .unwrap_or_else(|| task.agent_name.clone())
+                })
+        } else {
+            None
+        };
+        let title = live
+            .title
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.source_key.clone());
+        Some(crate::engine::app_protocol::LiveSessionSnapshot {
+            session_id: self.id.to_string(),
+            source: self.source_key.clone(),
+            conversation_id: self.conversation_id.load(Ordering::SeqCst),
+            title,
+            phase: effective_phase.as_str().to_string(),
+            detail: fallback_detail,
+            model: live.model,
+            started_at_ms: started_at,
+            active_at_ms: active_at,
+            context_tokens: live.context_tokens,
+            context_window: live.context_window,
+            total_tokens: live.total_tokens,
+            has_goal: self.goal.read().is_some(),
+            background_task_count: bg_count,
+        })
+    }
+
     pub(super) fn summary(&self, now_ms: u64) -> SessionSummary {
         let active_at = self.active_at.load(Ordering::SeqCst);
         SessionSummary {
@@ -1061,6 +1239,7 @@ mod tests {
             finish_when_idle: AtomicBool::new(false),
             idle_wake: tokio::sync::Notify::new(),
             runner_idle: AtomicBool::new(false),
+            live_activity: Default::default(),
             formation_context: None,
         };
 
@@ -1167,6 +1346,7 @@ mod tests {
             finish_when_idle: AtomicBool::new(false),
             idle_wake: tokio::sync::Notify::new(),
             runner_idle: AtomicBool::new(true),
+            live_activity: Default::default(),
             formation_context: Some(InputContext {
                 counterparty: Some("user".to_string()),
                 agent: Some("anda_bot".to_string()),
@@ -1175,6 +1355,63 @@ mod tests {
             }),
         };
         (session, rx)
+    }
+
+    #[test]
+    fn session_live_snapshot_tracks_phases_and_clears_on_idle() {
+        let (session, _rx) = test_session();
+        // Idle session with no live activity is omitted from the Dynamic Island feed.
+        assert!(session.live_snapshot(1_000).is_none());
+
+        assert!(session.set_live_state(LiveActivityUpdate {
+            phase: SessionLivePhase::Thinking,
+            title: Some("Render a voice waveform".to_string()),
+            detail: None,
+            model: Some("chatgpt:acct:gpt-5.2".to_string()),
+            context_tokens: 42_000,
+            context_window: 100_000,
+            total_tokens: 18_400,
+            now_ms: 1_000,
+        }));
+        let snap = session.live_snapshot(2_000).expect("thinking snapshot");
+        assert_eq!(snap.phase, "thinking");
+        assert_eq!(snap.title, "Render a voice waveform");
+        assert_eq!(snap.started_at_ms, 1_000);
+        assert_eq!(snap.context_tokens, 42_000);
+        assert_eq!(snap.context_window, 100_000);
+        assert_eq!(snap.total_tokens, 18_400);
+
+        // Moving to Working preserves started_at_ms and sets tool detail.
+        assert!(session.set_live_state(LiveActivityUpdate {
+            phase: SessionLivePhase::Working,
+            title: None,
+            detail: Some("shell".to_string()),
+            model: None,
+            context_tokens: 0,
+            context_window: 0,
+            total_tokens: 21_500,
+            now_ms: 5_000,
+        }));
+        let working = session.live_snapshot(6_000).expect("working snapshot");
+        assert_eq!(working.phase, "working");
+        assert_eq!(working.detail.as_deref(), Some("shell"));
+        assert_eq!(working.started_at_ms, 1_000);
+        assert_eq!(working.model.as_deref(), Some("chatgpt:acct:gpt-5.2"));
+        assert_eq!(working.total_tokens, 21_500);
+
+        // Waiting approval overrides phase + detail cleanly.
+        assert!(session.set_live_detail(
+            Some(SessionLivePhase::WaitingApproval),
+            Some("Run cargo test".to_string()),
+            7_000,
+        ));
+        let waiting = session.live_snapshot(7_500).expect("approval snapshot");
+        assert_eq!(waiting.phase, "waiting_approval");
+        assert_eq!(waiting.detail.as_deref(), Some("Run cargo test"));
+
+        // Returning to idle clears live_activity and removes the session from active feed.
+        assert!(session.set_live_idle(9_000));
+        assert!(session.live_snapshot(9_500).is_none());
     }
 
     #[test]

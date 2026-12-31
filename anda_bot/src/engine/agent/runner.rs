@@ -521,7 +521,81 @@ impl SessionRunner {
     }
 
     fn apply_action_event(&mut self, event: ActionEvent) -> bool {
+        let now_ms = unix_ms();
+        match &event {
+            ActionEvent::Add(message) => {
+                let title = message.content.iter().find_map(|part| match part {
+                    ContentPart::Action { name, payload, .. } => payload
+                        .get("title")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| Some(name.clone())),
+                    _ => None,
+                });
+                if self.session.set_live_detail(
+                    Some(super::session::SessionLivePhase::WaitingApproval),
+                    title,
+                    now_ms,
+                ) {
+                    self.assistant.events().changed(&self.session.caller);
+                }
+            }
+            ActionEvent::Resolve { .. } => {
+                if self.session.set_live_detail(
+                    Some(super::session::SessionLivePhase::Working),
+                    None,
+                    now_ms,
+                ) {
+                    self.assistant.events().changed(&self.session.caller);
+                }
+            }
+            ActionEvent::Plan(steps) => {
+                if let Some(active) = steps
+                    .iter()
+                    .find(|step| step.status == plan::PlanStatus::InProgress)
+                {
+                    let detail = clip_live_text(&active.content, 64);
+                    if self.session.set_live_detail(None, Some(detail), now_ms) {
+                        self.assistant.events().changed(&self.session.caller);
+                    }
+                }
+            }
+        }
         apply_action_event_to_conversation(&mut self.conversation, event)
+    }
+
+    fn sync_live_activity(
+        &self,
+        phase: super::session::SessionLivePhase,
+        detail: Option<String>,
+        now_ms: u64,
+    ) {
+        let title = conversation_display_title(&self.conversation);
+        let model = {
+            let name = self.runner.model().model_name();
+            (!name.is_empty()).then_some(name)
+        };
+        let context = ContextUsage::of(&self.conversation).unwrap_or_default();
+        let total_tokens = self
+            .conversation
+            .usage
+            .input_tokens
+            .saturating_add(self.conversation.usage.output_tokens);
+        if self
+            .session
+            .set_live_state(super::session::LiveActivityUpdate {
+                phase,
+                title,
+                detail,
+                model,
+                context_tokens: context.tokens,
+                context_window: context.window,
+                total_tokens,
+                now_ms,
+            })
+        {
+            self.assistant.events().changed(&self.session.caller);
+        }
     }
 
     /// Synchronizes `self.conversation.messages` with the runner's
@@ -620,6 +694,7 @@ impl SessionRunner {
         for event in self.session.actions.cancel_pending() {
             self.apply_action_event(event);
         }
+        self.session.set_live_idle(unix_ms());
         self.collect_artifacts();
         self.persist_tools_usage_snapshot(tools_usage_snapshot)
             .await;
@@ -651,6 +726,7 @@ impl SessionRunner {
         self.conversation.status = ConversationStatus::Idle;
         self.record_usage(output.usage);
         self.conversation.updated_at = now_ms;
+        self.session.set_live_idle(now_ms);
         self.persist_conversation_state().await?;
         #[cfg(feature = "code-mode")]
         self.acknowledge_code_mode_runs().await;
@@ -668,6 +744,7 @@ impl SessionRunner {
         for event in self.session.actions.cancel_pending() {
             self.apply_action_event(event);
         }
+        self.session.set_live_idle(unix_ms());
         self.collect_artifacts();
         self.conversation.failed_reason = Some(reason);
         self.conversation.status = ConversationStatus::Failed;
@@ -1418,6 +1495,16 @@ impl SessionRunner {
             self.runner.steer_content(steer_batch);
         }
 
+        if has_request {
+            let has_bg = self.session.has_running_background_tasks();
+            let phase = if has_bg {
+                super::session::SessionLivePhase::Working
+            } else {
+                super::session::SessionLivePhase::Thinking
+            };
+            self.sync_live_activity(phase, None, now_ms);
+        }
+
         self.runner
             .set_text_observer(self.speech.as_ref().map(SpokenReply::observer));
         let next_result = self.next_with_action_events().await?;
@@ -1610,6 +1697,18 @@ impl SessionRunner {
 
                 // Keep the idle monitor in sync throughout the wait. A goal
                 // follow-up queued above already has work to do.
+                if is_idle && !has_background_tasks {
+                    if self.session.set_live_idle(now_ms) {
+                        self.assistant.events().changed(&self.session.caller);
+                    }
+                } else {
+                    let phase = if has_background_tasks {
+                        super::session::SessionLivePhase::Working
+                    } else {
+                        super::session::SessionLivePhase::Thinking
+                    };
+                    self.sync_live_activity(phase, None, now_ms);
+                }
                 self.session.runner_idle.store(is_idle, Ordering::SeqCst);
                 self.wait_for_input = is_idle;
                 return Ok(true);
@@ -1658,6 +1757,18 @@ impl SessionRunner {
                 self.record_usage(res.usage);
                 self.conversation.updated_at = now_ms;
                 self.conversation.failed_reason = res.failed_reason.take();
+                if terminal && !self.session.has_running_background_tasks() {
+                    self.session.set_live_idle(now_ms);
+                } else {
+                    let tool_detail = res.tool_calls.last().map(|call| call.name.clone());
+                    let phase =
+                        if tool_detail.is_some() || self.session.has_running_background_tasks() {
+                            super::session::SessionLivePhase::Working
+                        } else {
+                            super::session::SessionLivePhase::Thinking
+                        };
+                    self.sync_live_activity(phase, tool_detail, now_ms);
+                }
                 if self.conversation.status == ConversationStatus::Failed {
                     self.session.stop_failed_turn(party);
                     if party == Party::Owner {
@@ -2014,6 +2125,43 @@ fn should_continue_session_runner_after_stop(
         status,
         ConversationStatus::Cancelled | ConversationStatus::Failed
     ) && (has_pending_inputs || has_background_tasks)
+}
+
+fn clip_live_text(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let mut out = String::new();
+    for (idx, ch) in trimmed.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn conversation_display_title(conversation: &Conversation) -> Option<String> {
+    for value in &conversation.messages {
+        let Ok(msg) = serde_json::from_value::<Message>(value.clone()) else {
+            continue;
+        };
+        if msg.role != "user" {
+            continue;
+        }
+        for part in msg.content {
+            if let ContentPart::Text { text } = part {
+                let candidate = clip_live_text(&text, 64);
+                if !candidate.is_empty() && !candidate.starts_with("<system") {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn apply_action_event_to_conversation(conversation: &mut Conversation, event: ActionEvent) -> bool {
@@ -2433,6 +2581,7 @@ mod tests {
             finish_when_idle: AtomicBool::new(false),
             idle_wake: tokio::sync::Notify::new(),
             runner_idle: AtomicBool::new(false),
+            live_activity: Default::default(),
             formation_context: Some(InputContext {
                 counterparty: Some("caller".to_string()),
                 agent: Some(AndaBot::NAME.to_string()),

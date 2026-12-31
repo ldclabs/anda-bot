@@ -12,6 +12,7 @@ import type {
   AppInitialize,
   AppSubmit,
   ComputerGrantSubmit,
+  LiveSessionSnapshot,
   SubmissionReceipt
 } from '../shared/app-protocol'
 import type { DaemonView, PendingSubmission } from '../shared/contract'
@@ -704,6 +705,26 @@ export class DaemonClient extends EventEmitter {
   computerNotifyStopped(leaseId: string | null, reason: string): void {
     if (!this.appTransport || this.socket?.readyState !== WebSocket.OPEN) return
     void this.request('computer/stopped', { leaseId, reason }).catch(() => {})
+  }
+  async listLiveSessions(): Promise<LiveSessionSnapshot[]> {
+    if (!this.appTransport || this.socket?.readyState !== WebSocket.OPEN) return []
+    try {
+      const reply = (await this.request('sessions/live', {})) as {
+        sessions?: LiveSessionSnapshot[]
+      }
+      return Array.isArray(reply?.sessions) ? reply.sessions : []
+    } catch {
+      return []
+    }
+  }
+  async stopLiveSession(sessionId: string): Promise<boolean> {
+    if (!this.appTransport || this.socket?.readyState !== WebSocket.OPEN) return false
+    try {
+      const reply = (await this.request('sessions/stop', { sessionId })) as { stopped?: boolean }
+      return reply?.stopped === true
+    } catch {
+      return false
+    }
   }
   private async reconcileSubmissions(): Promise<void> {
     if (!this.appTransport) return

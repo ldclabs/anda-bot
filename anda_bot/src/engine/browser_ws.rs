@@ -596,6 +596,25 @@ async fn dispatch_browser_ws_request(
             Ok(json!({ "revoked": revoked }))
         }
         "chat/submit" if state.app_protocol => boxed(handle_app_submit(params, connection)).await,
+        "sessions/live" if state.app_protocol => {
+            let sessions = state
+                .bot
+                .as_ref()
+                .map(|bot| bot.live_sessions_for_caller(&connection.caller))
+                .unwrap_or_default();
+            Ok(json!({ "sessions": sessions }))
+        }
+        "sessions/stop" if state.app_protocol => {
+            let args: super::app_protocol::SessionStopRequest =
+                serde_json::from_value(params).map_err(|e| e.to_string())?;
+            let stopped = match state.bot.as_ref() {
+                Some(bot) => {
+                    boxed(bot.stop_live_session(connection.caller, &args.session_id)).await
+                }
+                None => false,
+            };
+            Ok(json!({ "stopped": stopped }))
+        }
         "submission/read" if state.app_protocol => {
             let args: SubmissionRead = serde_json::from_value(params).map_err(|e| e.to_string())?;
             let receipt = state

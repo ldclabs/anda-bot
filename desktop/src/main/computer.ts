@@ -39,6 +39,9 @@ import type {
   ComputerPillAction,
   ComputerUiRequest,
   ComputerUiState,
+  DisplayNotchInfo,
+  IslandPresentation,
+  IslandSessionItem,
   PickableWindow
 } from '../shared/computer'
 import { ComputerHud } from './computer-hud'
@@ -146,6 +149,14 @@ export class ComputerService {
     return this.pill
   }
 
+  updateLiveSessions(sessions: IslandSessionItem[]): void {
+    this.pill.setLiveSessions(sessions)
+  }
+
+  setIslandMode(mode: IslandPresentation): void {
+    this.pill.setPreferredPresentation(mode, false)
+  }
+
   state(): ComputerUiState {
     return {
       enabled: this.enabledOnDaemon,
@@ -173,6 +184,7 @@ export class ComputerService {
   }
 
   async onDaemonDisconnected(): Promise<void> {
+    this.pill.setLiveSessions([])
     await this.stopHelperLocally('connection_closed')
   }
 
@@ -287,6 +299,7 @@ export class ComputerService {
         capabilities?: Record<string, unknown>
         accessibilityGranted?: boolean
         screenRecordingGranted?: boolean
+        displays?: DisplayNotchInfo[]
       }
       this.helperReady = true
       this.capabilities = reply.capabilities ?? null
@@ -294,6 +307,9 @@ export class ComputerService {
         typeof reply.accessibilityGranted === 'boolean' ? reply.accessibilityGranted : null
       this.screenRecordingGranted =
         typeof reply.screenRecordingGranted === 'boolean' ? reply.screenRecordingGranted : null
+      if (Array.isArray(reply.displays)) {
+        this.pill.setDisplayNotches(reply.displays)
+      }
       this.lastError = null
       this.emitState(this.state())
       return {
@@ -302,7 +318,8 @@ export class ComputerService {
         helperPath,
         accessibilityGranted: this.accessibilityGranted,
         screenRecordingGranted: this.screenRecordingGranted,
-        capabilities: this.capabilities
+        capabilities: this.capabilities,
+        displays: reply.displays
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)

@@ -460,6 +460,7 @@ impl AndaBot {
             ),
             idle_wake: tokio::sync::Notify::new(),
             runner_idle: AtomicBool::new(false),
+            live_activity: Default::default(),
             formation_context: Some(InputContext {
                 counterparty: Some(formation_counterparty),
                 agent: Some(AndaBot::NAME.to_string()),
@@ -662,6 +663,51 @@ impl AndaBot {
             .into_iter()
             .map(|session| session.summary(now_ms))
             .collect()
+    }
+
+    /// Returns caller-scoped active sessions currently running or awaiting approval.
+    pub(crate) fn live_sessions_for_caller(
+        &self,
+        caller: &Principal,
+    ) -> Vec<super::app_protocol::LiveSessionSnapshot> {
+        let caller_id = caller.to_string();
+        let now_ms = unix_ms();
+        self.active_sessions()
+            .into_iter()
+            .filter(|session| session.caller == caller_id)
+            .filter_map(|session| session.live_snapshot(now_ms))
+            .collect()
+    }
+
+    /// Stops one live session owned by `caller`, mirroring `/stop` without needing
+    /// to open its chat tab first.
+    pub(crate) async fn stop_live_session(&self, caller: Principal, session_id: &str) -> bool {
+        let caller_id = caller.to_string();
+        let session = self.with_live_sessions(|sessions| {
+            sessions
+                .values()
+                .find(|session| {
+                    !session.sender.is_closed()
+                        && session.caller == caller_id
+                        && session.id.to_string() == session_id
+                })
+                .cloned()
+        });
+        let Some(session) = session else {
+            return false;
+        };
+        let input = ConversationInput {
+            command: PromptCommand::Stop {
+                reason: "Stopped from Anda Dynamic Island".to_string(),
+            },
+            ..Default::default()
+        };
+        if session.sender.send(input).await.is_err() {
+            self.detach_session(&session.id);
+            return false;
+        }
+        session.control.request();
+        true
     }
 
     fn session_state_by_id(&self, session_id: &str, now_ms: u64) -> Option<SessionState> {
