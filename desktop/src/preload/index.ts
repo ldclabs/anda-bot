@@ -23,6 +23,7 @@ const api: DesktopBridge = {
   chooseWorkspace: () => ipcRenderer.invoke('anda:workspace'),
   chooseBinary: () => ipcRenderer.invoke('anda:binary'),
   notify: (source, title, body) => ipcRenderer.invoke('anda:notify', source, title, body),
+  reportIslandVoice: (state) => ipcRenderer.invoke('anda:island-voice', state),
   acknowledgeSubmission: (id) => ipcRenderer.invoke('anda:submission:acknowledge', id),
   readSubmission: (id) => ipcRenderer.invoke('anda:submission:read', id),
   openExternal: (url) => ipcRenderer.invoke('anda:external', url),

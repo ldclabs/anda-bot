@@ -259,7 +259,10 @@ const en = {
     'Automatically open the live sessions drawer after pausing the pointer over the bar.',
   islandPresentation: 'Floating bar style',
   islandPresentationNotch: 'Top Dynamic Island',
-  islandPresentationFloating: 'Floating pill'
+  islandPresentationFloating: 'Floating pill',
+  islandVoiceShortcut: 'Global shortcut for island voice',
+  islandVoiceShortcutHint:
+    'Press Cmd/Ctrl+Shift+Space anywhere to talk to Anda from the Dynamic Island (microphone stays off until triggered).'
 }
 export type Label = keyof typeof en
 /** Each update operation's dialog title and the heading while it runs. */
@@ -521,7 +524,9 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     islandHoverExpandHint: '指针在状态条上停留片刻后自动展开会话与审批面板，移开后自动收起（固定时除外）。',
     islandPresentation: '灵动状态条形态',
     islandPresentationNotch: '顶部灵动岛',
-    islandPresentationFloating: '悬浮胶囊'
+    islandPresentationFloating: '悬浮胶囊',
+    islandVoiceShortcut: '灵动岛全局语音快捷键',
+    islandVoiceShortcutHint: '在任意界面按 Cmd/Ctrl+Shift+Space 直接唤起灵动岛语音对话（默认不开麦，仅主动触发时录音）。'
   },
   fr: {
     ...modelSetupMessages.fr!,
@@ -786,7 +791,10 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
       'Ouvrir automatiquement la liste des sessions et approbations en maintenant le pointeur sur la barre.',
     islandPresentation: 'Style de la barre flottante',
     islandPresentationNotch: 'Îlot supérieur',
-    islandPresentationFloating: 'Pilule flottante'
+    islandPresentationFloating: 'Pilule flottante',
+    islandVoiceShortcut: 'Raccourci global vocal de l’îlot',
+    islandVoiceShortcutHint:
+      'Appuyez sur Cmd/Ctrl+Maj+Espace pour parler à Anda depuis l’îlot dynamique (le micro reste coupé par défaut).'
   },
   es: {
     ...modelSetupMessages.es!,
@@ -1050,7 +1058,10 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
       'Abrir automáticamente el panel de sesiones y aprobaciones al pausar el puntero sobre la barra.',
     islandPresentation: 'Estilo de la barra flotante',
     islandPresentationNotch: 'Isla superior',
-    islandPresentationFloating: 'Cápsula flotante'
+    islandPresentationFloating: 'Cápsula flotante',
+    islandVoiceShortcut: 'Atajo global de voz en la isla',
+    islandVoiceShortcutHint:
+      'Pulsa Cmd/Ctrl+Mayús+Espacio para hablar con Anda desde la isla dinámica (el micrófono permanece apagado por defecto).'
   },
   ru: {
     ...modelSetupMessages.ru!,
@@ -1312,7 +1323,10 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
       'Автоматически раскрывать панель сессий и подтверждений при задержке курсора на полосе.',
     islandPresentation: 'Режим плавающей панели',
     islandPresentationNotch: 'Верхний остров',
-    islandPresentationFloating: 'Плавающая капсула'
+    islandPresentationFloating: 'Плавающая капсула',
+    islandVoiceShortcut: 'Глобальная клавиша голоса на острове',
+    islandVoiceShortcutHint:
+      'Нажмите Cmd/Ctrl+Shift+Пробел для голосового ввода через остров (микрофон выключен по умолчанию).'
   },
   ar: {
     ...modelSetupMessages.ar!,
@@ -1570,7 +1584,10 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
       'فتح لوحة الجلسات والموافقات تلقائيًا عند توقف المؤشر فوق الشريط.',
     islandPresentation: 'نمط الشريط العائم',
     islandPresentationNotch: 'جزيرة علوية',
-    islandPresentationFloating: 'كبسولة عائمة'
+    islandPresentationFloating: 'كبسولة عائمة',
+    islandVoiceShortcut: 'اختصار عالمي للصوت في الجزيرة',
+    islandVoiceShortcutHint:
+      'اضغط Cmd/Ctrl+Shift+Space للتحدث مع Anda عبر الجزيرة الديناميكية (يبقى الميكروفون مغلقًا افتراضيًا).'
   }
 }
 export function label(language: string, key: Label): string {

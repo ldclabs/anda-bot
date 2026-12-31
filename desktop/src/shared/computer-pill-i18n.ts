@@ -46,6 +46,15 @@ export interface ComputerPillCopy {
   settings: string
   stopSession: string
   openSession: string
+  voiceStart: string
+  voiceStop: string
+  voiceCancel: string
+  voiceListening: string
+  voiceProcessing: string
+  voiceSpeaking: string
+  voiceHandsFree: string
+  voiceConfigure: string
+  voiceUnavailable: string
   dragHandle: string
   movedLeft: string
   movedRight: string
@@ -99,6 +108,15 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     settings: 'Settings',
     stopSession: 'Stop session',
     openSession: 'Open conversation',
+    voiceStart: 'Voice input',
+    voiceStop: 'Finish speaking',
+    voiceCancel: 'Cancel voice',
+    voiceListening: 'Listening',
+    voiceProcessing: 'Transcribing…',
+    voiceSpeaking: 'Speaking',
+    voiceHandsFree: 'Hands-free',
+    voiceConfigure: 'Configure voice',
+    voiceUnavailable: 'Voice transcription is not configured',
     dragHandle: 'Move Anda bar. Drag to top edge for Dynamic Island or click to toggle sessions.',
     movedLeft: 'Status bar moved left',
     movedRight: 'Status bar moved right',
@@ -155,6 +173,15 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     settings: '设置',
     stopSession: '停止会话',
     openSession: '打开对话',
+    voiceStart: '语音对话',
+    voiceStop: '说完发送',
+    voiceCancel: '取消语音',
+    voiceListening: '正在聆听',
+    voiceProcessing: '正在识别…',
+    voiceSpeaking: '正在播报',
+    voiceHandsFree: '免提连麦',
+    voiceConfigure: '配置语音服务',
+    voiceUnavailable: '尚未配置语音识别服务',
     dragHandle: '拖动到顶部吸附为灵动岛，向下拖离变为悬浮胶囊，单击展开会话',
     movedLeft: '状态条已向左移动',
     movedRight: '状态条已向右移动',
@@ -211,6 +238,15 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     settings: 'Paramètres',
     stopSession: 'Arrêter la session',
     openSession: 'Ouvrir la conversation',
+    voiceStart: 'Entrée vocale',
+    voiceStop: 'Terminer et envoyer',
+    voiceCancel: 'Annuler la voix',
+    voiceListening: 'Écoute',
+    voiceProcessing: 'Transcription…',
+    voiceSpeaking: 'Lecture vocale',
+    voiceHandsFree: 'Mains libres',
+    voiceConfigure: 'Configurer la voix',
+    voiceUnavailable: 'La transcription vocale n’est pas configurée',
     dragHandle:
       'Déplacer la barre Anda. Glissez en haut pour ancrer ou cliquez pour afficher les sessions.',
     movedLeft: "Barre d'état déplacée à gauche",
@@ -268,6 +304,15 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     settings: 'Ajustes',
     stopSession: 'Detener sesión',
     openSession: 'Abrir conversación',
+    voiceStart: 'Entrada de voz',
+    voiceStop: 'Terminar y enviar',
+    voiceCancel: 'Cancelar voz',
+    voiceListening: 'Escuchando',
+    voiceProcessing: 'Transcribiendo…',
+    voiceSpeaking: 'Hablando',
+    voiceHandsFree: 'Manos libres',
+    voiceConfigure: 'Configurar voz',
+    voiceUnavailable: 'La transcripción de voz no está configurada',
     dragHandle:
       'Mover barra de Anda. Arrastra arriba para acoplar como isla o haz clic para ver sesiones.',
     movedLeft: 'Barra de estado movida a la izquierda',
@@ -325,6 +370,15 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     settings: 'Настройки',
     stopSession: 'Остановить сессию',
     openSession: 'Открыть диалог',
+    voiceStart: 'Голосовой ввод',
+    voiceStop: 'Завершить и отправить',
+    voiceCancel: 'Отменить голос',
+    voiceListening: 'Слушаю',
+    voiceProcessing: 'Распознавание…',
+    voiceSpeaking: 'Озвучивание',
+    voiceHandsFree: 'Без рук',
+    voiceConfigure: 'Настроить голос',
+    voiceUnavailable: 'Распознавание речи не настроено',
     dragHandle:
       'Переместить панель Anda. Потяните к верху для острова или нажмите для списка сессий.',
     movedLeft: 'Панель состояния сдвинута влево',
@@ -382,6 +436,15 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     settings: 'الإعدادات',
     stopSession: 'إيقاف الجلسة',
     openSession: 'فتح المحادثة',
+    voiceStart: 'إدخال صوتي',
+    voiceStop: 'إنهاء وإرسال',
+    voiceCancel: 'إلغاء الصوت',
+    voiceListening: 'جارٍ الاستماع',
+    voiceProcessing: 'جارٍ النسخ…',
+    voiceSpeaking: 'جارٍ التحدث',
+    voiceHandsFree: 'تحدث حر',
+    voiceConfigure: 'إعداد الصوت',
+    voiceUnavailable: 'لم يتم إعداد تحويل الصوت إلى نص',
     dragHandle:
       'تحريك شريط Anda. اسحب للحافة العلوية للتثبيت كجزيرة أو انقر لعرض الجلسات.',
     movedLeft: 'تم تحريك شريط الحالة لليسار',

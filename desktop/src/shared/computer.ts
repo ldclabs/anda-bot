@@ -77,11 +77,25 @@ export type ComputerUiRequest =
 export type ComputerPillMode =
   | 'hidden'
   | 'sessions'
+  | 'voice'
   | 'lease_prompt'
   | 'executing'
   | 'confirming'
   | 'handoff'
   | 'completed'
+
+export type IslandVoicePhase = 'idle' | 'listening' | 'processing' | 'speaking' | 'error'
+
+export interface IslandVoiceState {
+  available: boolean
+  phase: IslandVoicePhase
+  continuous: boolean
+  /** Normalized microphone or playback amplitude in `[0..1]`. */
+  level: number
+  transcript?: string
+  error?: string
+  shortcut?: string
+}
 
 export type ComputerPillAccent = 'background' | 'foreground' | 'warning'
 
@@ -117,6 +131,7 @@ export interface ComputerPillView {
   hoverExpand?: boolean
   snappingPreview?: boolean
   sessions?: IslandSessionItem[]
+  voice?: IslandVoiceState
   promptId?: string
   leaseOptions?: ComputerPillWindowOption[]
   detail?: string
@@ -149,6 +164,9 @@ export type ComputerPillAction =
     }
   | { action: 'refresh_sessions' }
   | { action: 'open_settings' }
+  | { action: 'voice_toggle'; continuous?: boolean }
+  | { action: 'voice_cancel' }
+  | { action: 'voice_configure' }
   | { action: 'set_mouse_passthrough'; ignore: boolean }
 
 export interface ComputerPillBridge {

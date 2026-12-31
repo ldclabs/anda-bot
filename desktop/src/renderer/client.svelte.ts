@@ -6,6 +6,8 @@ import { BookmarksApi } from '$lib/anda/client/bookmarks.svelte'
 import { QuickPrompts } from '$lib/anda/client/quick-prompts.svelte'
 import { ResourceCache } from '$lib/anda/client/resources'
 import { VoiceSession } from '$lib/anda/client/voice-session.svelte'
+import { IslandVoiceController } from './island-voice.svelte'
+import { computerPillCopy } from '../shared/computer-pill-i18n'
 import { parsePromptCommand } from '$lib/anda/client/commands'
 import type { ComposerQuote } from '$lib/anda/chat/quotes'
 import { workspaceFromCliSource } from '$lib/anda/client/workspace'
@@ -87,6 +89,8 @@ export class DesktopClient extends EventTarget implements DaemonApi {
   readonly voice = new VoiceSession(this, {
     send: async () => ({ result: { available: false } as never })
   })
+  readonly islandVoice: IslandVoiceController
+  voiceConfigRequested = $state(0)
   readonly quickPrompts = new QuickPrompts(
     {
       get: (keys) => window.anda.storageGet(keys),
@@ -110,6 +114,27 @@ export class DesktopClient extends EventTarget implements DaemonApi {
   private asrDeltaListeners = new Set<(id: string, text: string) => void>()
   private prefWrites: Promise<unknown> = Promise.resolve()
   private seenStatuses = new Map<string, string>()
+
+  constructor() {
+    super()
+    this.islandVoice = new IslandVoiceController({
+      authorized: () => this.authorized,
+      capabilities: () => this.voice.capabilities,
+      speaking: () => this.voice.speaking,
+      refreshCapabilities: () => this.voice.refreshCapabilities(),
+      openSpeechInput: (signal, caption) => this.voice.openTranscription(signal, caption),
+      warmSpeechInput: () => this.voice.warmTranscription(),
+      stopSpeaking: () => this.voice.stopSpeaking(),
+      duckSpeaking: () => this.voice.duckSpeaking(),
+      unduckSpeaking: () => this.voice.unduckSpeaking(),
+      playCommitCue: () => this.voice.playCommitCue(),
+      sendVoiceTurn: (recording) => this.sendVoiceTurn(recording),
+      report: (state) => {
+        void window.anda?.reportIslandVoice?.(state).catch(() => {})
+      },
+      unavailableMessage: () => computerPillCopy(this.preferences.language).voiceUnavailable
+    })
+  }
   private receiptRecovery: Promise<void> = Promise.resolve()
   private activeSubmissions = new Set<string>()
   private channelSwitchEpoch = 0
@@ -285,6 +310,13 @@ export class DesktopClient extends EventTarget implements DaemonApi {
         const delta = event.value as { id?: unknown; text?: unknown } | undefined
         if (typeof delta?.id === 'string' && typeof delta?.text === 'string') {
           for (const listener of this.asrDeltaListeners) listener(delta.id, delta.text)
+        }
+      } else if (event.type === 'island-voice') {
+        const cmd = (event.value as { command?: unknown } | undefined)?.command
+        if (cmd === 'configure') {
+          this.voiceConfigRequested++
+        } else if (cmd === 'toggle' || cmd === 'continuous' || cmd === 'cancel') {
+          void this.islandVoice.handleCommand(cmd)
         }
       } else if (event.type === 'submissions') {
         this.pending = event.value as PendingSubmission[]
@@ -740,6 +772,7 @@ export class DesktopClient extends EventTarget implements DaemonApi {
     await window.anda.storageSet({ andaBookmarkJumpRequest: null, andaPromptDraftRequest: null })
   }
   dispose(): void {
+    this.islandVoice.dispose()
     this.voice.dispose()
     this.asrDeltaListeners.clear()
     clearTimeout(this.eventRefresh)

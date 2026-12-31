@@ -7,6 +7,7 @@ import {
   nativeImage,
   ipcMain,
   dialog,
+  globalShortcut,
   Notification,
   shell,
   nativeTheme,
@@ -34,7 +35,11 @@ import type { WorkspaceFileRequest } from '../shared/workbench'
 import { TerminalService } from './terminal'
 import { BrowserService } from './browser'
 import { ComputerService } from './computer'
-import type { IslandSessionItem, IslandSessionPhase } from '../shared/computer'
+import type {
+  IslandSessionItem,
+  IslandSessionPhase,
+  IslandVoiceState
+} from '../shared/computer'
 import { DesktopUpdater } from './updater'
 import type { Bootstrap, DaemonView, NativeEvent, Preferences } from '../shared/contract'
 import {
@@ -120,6 +125,10 @@ let pendingNavigation: string | null = null
 let pendingInstall: McpInstallLink | null = null
 let rendererReady = false
 let pendingMenuAction: MenuAction | null = null
+let pendingVoiceCommand: 'toggle' | 'continuous' | 'cancel' | null = null
+let pendingVoiceConfig = false
+let voiceShortcutRegistered = false
+const ISLAND_VOICE_HOTKEY = 'CommandOrControl+Shift+Space'
 let reconnectTimer: NodeJS.Timeout | undefined
 let liveSessionsDebounce: NodeJS.Timeout | undefined
 let liveSessionsPoll: NodeJS.Timeout | undefined
@@ -356,6 +365,7 @@ app.on('before-quit', (event) => {
     return
   }
   quitting = true
+  unregisterVoiceShortcut()
   updater?.stop()
   computer?.dispose()
   browser?.destroy()
@@ -380,6 +390,7 @@ app.on('window-all-closed', () => {
 // window (or running computer helper) would keep the update waiting.
 autoUpdater.on('before-quit-for-update', () => {
   quitting = true
+  unregisterVoiceShortcut()
   clearTimeout(liveSessionsDebounce)
   clearInterval(liveSessionsPoll)
   liveSessionsPoll = undefined
@@ -663,6 +674,7 @@ function validatePreferences(patch: Partial<Preferences>): void {
     'islandLiveSessions',
     'islandHoverExpand',
     'islandPinned',
+    'islandVoiceShortcut',
     'sidebarWidth',
     'workbench',
     'detachedPanels',
@@ -686,6 +698,8 @@ function validatePreferences(patch: Partial<Preferences>): void {
     throw new Error('Invalid island hover expand preference')
   if ('islandPinned' in patch && typeof patch.islandPinned !== 'boolean')
     throw new Error('Invalid island pinned preference')
+  if ('islandVoiceShortcut' in patch && typeof patch.islandVoiceShortcut !== 'boolean')
+    throw new Error('Invalid island voice shortcut preference')
   if (patch.workbench !== undefined && !validWorkbench(patch.workbench))
     throw new Error('Invalid workbench layout')
   if (patch.detachedPanels !== undefined && !validDetached(patch.detachedPanels))
@@ -744,6 +758,46 @@ async function bootstrap(): Promise<Bootstrap> {
     updateRequested,
     fullScreen: window?.isFullScreen() ?? false,
     panelWindows: panels?.tabs ?? []
+  }
+}
+
+function unregisterVoiceShortcut(): void {
+  if (!voiceShortcutRegistered) return
+  try {
+    globalShortcut.unregister(ISLAND_VOICE_HOTKEY)
+  } catch {
+    // ignore
+  }
+  voiceShortcutRegistered = false
+}
+
+function dispatchIslandVoice(command: 'toggle' | 'continuous' | 'cancel'): void {
+  if (quitting || !stateLoaded) return
+  if (!window) createWindow()
+  if (command !== 'cancel' && window && !window.isDestroyed()) {
+    window.webContents.setBackgroundThrottling(false)
+  }
+  if (rendererReady) {
+    emit({ type: 'island-voice', value: { command } })
+  } else {
+    pendingVoiceCommand = command
+  }
+}
+
+function syncVoiceShortcut(): void {
+  if (testMode || !stateLoaded || quitting) return
+  const enabled = Boolean(store.state.preferences.islandVoiceShortcut)
+  if (!enabled) {
+    unregisterVoiceShortcut()
+    return
+  }
+  if (voiceShortcutRegistered) return
+  try {
+    voiceShortcutRegistered = globalShortcut.register(ISLAND_VOICE_HOTKEY, () => {
+      dispatchIslandVoice('toggle')
+    })
+  } catch {
+    voiceShortcutRegistered = false
   }
 }
 
@@ -930,6 +984,16 @@ async function setup(): Promise<void> {
         if (rendererReady) emit({ type: 'menu', value: 'settings' })
         else pendingMenuAction = 'settings'
       },
+      onVoiceToggle: (continuous) => {
+        dispatchIslandVoice(continuous ? 'continuous' : 'toggle')
+      },
+      onVoiceCancel: () => {
+        dispatchIslandVoice('cancel')
+      },
+      onVoiceConfigure: () => {
+        if (rendererReady) emit({ type: 'island-voice', value: { command: 'configure' } })
+        else pendingVoiceConfig = true
+      },
       theme: () => store.state.preferences.theme,
       language: () => store.state.preferences.language,
       pillUrl: computerPillPage
@@ -1076,6 +1140,33 @@ async function setup(): Promise<void> {
       emit({ type: 'mcp-install', value: pendingInstall })
       pendingInstall = null
     }
+    if (pendingVoiceConfig) {
+      emit({ type: 'island-voice', value: { command: 'configure' } })
+      pendingVoiceConfig = false
+    }
+    if (pendingVoiceCommand) {
+      emit({ type: 'island-voice', value: { command: pendingVoiceCommand } })
+      pendingVoiceCommand = null
+    }
+  })
+  handleFrom('anda:island-voice', (sender, raw: IslandVoiceState) => {
+    if (sender.panel) throw new Error('Untrusted IPC sender')
+    if (quitting || !raw || typeof raw !== 'object') return
+    const phase = ['idle', 'listening', 'processing', 'speaking', 'error'].includes(raw.phase)
+      ? raw.phase
+      : 'idle'
+    if (window && !window.isDestroyed()) {
+      window.webContents.setBackgroundThrottling(phase === 'idle')
+    }
+    computer?.updateVoiceState({
+      available: Boolean(raw.available),
+      phase,
+      continuous: Boolean(raw.continuous),
+      level: typeof raw.level === 'number' && Number.isFinite(raw.level) ? raw.level : 0,
+      transcript: typeof raw.transcript === 'string' ? raw.transcript.slice(0, 400) : undefined,
+      error: typeof raw.error === 'string' ? raw.error.slice(0, 240) : undefined,
+      shortcut: store.state.preferences.islandVoiceShortcut ? ISLAND_VOICE_HOTKEY : undefined
+    })
   })
   handle('anda:connect', () => connectNow())
   handle('anda:control', async (action) => {
@@ -1160,9 +1251,13 @@ async function setup(): Promise<void> {
     if (patch.islandPinned !== undefined) {
       computer?.pillController().setPreferredPinned(patch.islandPinned, false)
     }
+    if (patch.islandVoiceShortcut !== undefined) {
+      syncVoiceShortcut()
+    }
     if (
       patch.islandLiveSessions !== undefined ||
       patch.islandHoverExpand !== undefined ||
+      patch.islandVoiceShortcut !== undefined ||
       patch.language ||
       patch.theme
     ) {
@@ -1409,6 +1504,7 @@ async function setup(): Promise<void> {
   powerMonitor.on('resume', () => {
     if (!daemon.manuallyStopped) void connectNow(false)
   })
+  syncVoiceShortcut()
   // The tray owns the service at login, before any window asks for it.
   if (!daemon.manuallyStopped) void connectNow()
   if (process.platform !== 'darwin')

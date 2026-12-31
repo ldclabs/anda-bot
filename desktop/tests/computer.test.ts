@@ -814,6 +814,15 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
       expect(copy.alwaysAllow.length).toBeGreaterThan(0)
       expect(copy.pendingCount(2)).toContain('2')
       expect(copy.answerInChat.length).toBeGreaterThan(0)
+      expect(copy.voiceStart.length).toBeGreaterThan(0)
+      expect(copy.voiceStop.length).toBeGreaterThan(0)
+      expect(copy.voiceCancel.length).toBeGreaterThan(0)
+      expect(copy.voiceListening.length).toBeGreaterThan(0)
+      expect(copy.voiceProcessing.length).toBeGreaterThan(0)
+      expect(copy.voiceSpeaking.length).toBeGreaterThan(0)
+      expect(copy.voiceHandsFree.length).toBeGreaterThan(0)
+      expect(copy.voiceConfigure.length).toBeGreaterThan(0)
+      expect(copy.voiceUnavailable.length).toBeGreaterThan(0)
       expect(copy.connectingTo('Notes')).toContain('Notes')
       expect(copy.handoffSubtitle('Notes')).toContain('Notes')
     }
@@ -1350,6 +1359,104 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
       }
     } finally {
       Object.defineProperty(process, 'platform', platform)
+      await anda.dispose()
+    }
+  })
+
+  test('explicit island voice mode stays hidden at rest, streams levels/captions, routes controls, and returns to sessions', async () => {
+    const toggled: boolean[] = []
+    let cancelled = 0
+    let configured = 0
+    const anda = await pillFixture({
+      host: {
+        ...islandHost,
+        onVoiceToggle: (continuous) => toggled.push(continuous),
+        onVoiceCancel: () => {
+          cancelled++
+        },
+        onVoiceConfigure: () => {
+          configured++
+        }
+      }
+    })
+    try {
+      const pill = anda.service.pillController()
+      // Idle voice reports keep the island hidden until explicitly triggered.
+      anda.service.updateVoiceState({
+        available: true,
+        phase: 'idle',
+        continuous: false,
+        level: 0
+      })
+      expect(pill.bounds()).toBeNull()
+
+      // Explicit voice start wakes the island without stealing main-window focus.
+      anda.service.updateVoiceState({
+        available: true,
+        phase: 'listening',
+        continuous: false,
+        level: 0.35,
+        shortcut: 'CommandOrControl+Shift+Space'
+      })
+      expect(anda.pillWindow().visible).toBe(true)
+      expect(anda.main.focus).not.toHaveBeenCalled()
+      expect(anda.view()).toMatchObject({
+        mode: 'voice',
+        title: 'Listening',
+        voice: { phase: 'listening', level: 0.35 }
+      })
+
+      // Live amplitude ticks fast-path without re-invoking setBounds on every audio frame.
+      const setBoundsSpy = vi.spyOn(anda.pillWindow(), 'setBounds')
+      anda.service.updateVoiceState({
+        available: true,
+        phase: 'listening',
+        continuous: false,
+        level: 0.85,
+        shortcut: 'CommandOrControl+Shift+Space'
+      })
+      expect(setBoundsSpy).not.toHaveBeenCalled()
+      expect(anda.view().voice?.level).toBe(0.85)
+
+      // Streaming transcript expands cleanly to show live captions and allows resize fitting.
+      anda.service.updateVoiceState({
+        available: true,
+        phase: 'listening',
+        continuous: false,
+        level: 0.6,
+        transcript: 'Summarize today’s meetings',
+        shortcut: 'CommandOrControl+Shift+Space'
+      })
+      expect(setBoundsSpy).toHaveBeenCalled()
+      expect(pill.bounds()!.height).toBeGreaterThan(100)
+      anda.service.handlePillAction({ action: 'resize', drawer: true, height: 148 })
+      expect(pill.bounds()!.height).toBe(148)
+
+      // Voice controls route cleanly to host callbacks.
+      anda.service.handlePillAction({ action: 'voice_toggle' })
+      anda.service.handlePillAction({ action: 'voice_toggle', continuous: true })
+      anda.service.handlePillAction({ action: 'voice_cancel' })
+      anda.service.handlePillAction({ action: 'voice_configure' })
+      expect(toggled).toEqual([false, true])
+      expect(cancelled).toBe(1)
+      expect(configured).toBe(1)
+      expect(anda.main.show).toHaveBeenCalledTimes(1)
+
+      // Returning to idle falls back cleanly to active sessions when present, or hides when empty.
+      anda.service.updateLiveSessions([liveSession('s-voice')])
+      expect(anda.view().mode).toBe('voice')
+      anda.service.updateVoiceState({
+        available: true,
+        phase: 'idle',
+        continuous: false,
+        level: 0
+      })
+      expect(anda.view().mode).toBe('sessions')
+      expect(anda.pillWindow().visible).toBe(true)
+
+      anda.service.updateLiveSessions([])
+      expect(anda.pillWindow().visible).toBe(false)
+    } finally {
       await anda.dispose()
     }
   })

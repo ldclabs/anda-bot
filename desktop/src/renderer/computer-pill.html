@@ -14,6 +14,7 @@
         color-scheme: light dark;
         --notch-width: 0px;
         --notch-height: 36px;
+        --voice-level: 0;
 
         --pill-bg-light: rgba(246, 246, 249, 0.92);
         --pill-bg-dark: rgba(12, 13, 18, 0.94);
@@ -119,7 +120,8 @@
 
       /* Dynamic Island docked to top notch/bezel is always obsidian black to fuse with hardware. */
       :root[data-presentation='notch'],
-      :root[data-mode='sessions'] {
+      :root[data-mode='sessions'],
+      :root[data-mode='voice'] {
         --pill-bg: #000000;
         --pill-border: rgba(255, 255, 255, 0.1);
         --pill-inner: rgba(255, 255, 255, 0.06);
@@ -409,6 +411,150 @@
         animation-duration: 1.45s;
       }
 
+      .orb[data-tone='listening'] {
+        background:
+          radial-gradient(circle at 50% 48%, rgba(110, 231, 183, 0.98) 0%, rgba(16, 185, 129, 0.72) 48%, rgba(6, 36, 28, 0.96) 100%);
+        box-shadow:
+          inset 0 0 7px rgba(209, 250, 229, 0.8),
+          0 0 calc(10px + var(--voice-level) * 14px) rgba(52, 211, 153, calc(0.42 + var(--voice-level) * 0.45));
+        transform: scale(calc(1 + var(--voice-level) * 0.14));
+        transition: transform 70ms ease-out, box-shadow 70ms ease-out;
+      }
+
+      .orb[data-tone='listening']::after {
+        border-color: rgba(52, 211, 153, calc(0.45 + var(--voice-level) * 0.45));
+        animation-duration: 1.2s;
+      }
+
+      .orb[data-tone='speaking'] {
+        background:
+          radial-gradient(circle at 50% 48%, rgba(165, 243, 252, 0.98) 0%, rgba(56, 189, 248, 0.7) 48%, rgba(14, 24, 48, 0.96) 100%);
+        box-shadow:
+          inset 0 0 7px rgba(224, 242, 254, 0.8),
+          0 0 14px rgba(56, 189, 248, 0.58);
+      }
+
+      .orb[data-tone='speaking']::after {
+        border-color: rgba(125, 211, 252, 0.56);
+        animation-duration: 1.4s;
+      }
+
+      /* Live 5-bar reactive voice equalizer */
+      .voice-bars {
+        display: inline-flex;
+        align-items: center;
+        gap: 2.5px;
+        height: 18px;
+        padding-inline: 4px;
+      }
+
+      .voice-bar {
+        width: 2.5px;
+        height: 14px;
+        border-radius: 9999px;
+        background: #34d399;
+        transform-origin: center;
+        transform: scaleY(0.24);
+        transition: transform 75ms ease-out;
+      }
+
+      .voice-bars[data-phase='listening'] .voice-bar:nth-child(1) {
+        transform: scaleY(calc(0.24 + var(--voice-level) * 0.52));
+      }
+      .voice-bars[data-phase='listening'] .voice-bar:nth-child(2) {
+        transform: scaleY(calc(0.32 + var(--voice-level) * 0.78));
+      }
+      .voice-bars[data-phase='listening'] .voice-bar:nth-child(3) {
+        transform: scaleY(calc(0.38 + var(--voice-level) * 0.92));
+      }
+      .voice-bars[data-phase='listening'] .voice-bar:nth-child(4) {
+        transform: scaleY(calc(0.3 + var(--voice-level) * 0.72));
+      }
+      .voice-bars[data-phase='listening'] .voice-bar:nth-child(5) {
+        transform: scaleY(calc(0.22 + var(--voice-level) * 0.48));
+      }
+
+      .voice-bars[data-phase='speaking'] .voice-bar {
+        background: #38bdf8;
+        animation: voice-speak-bar 900ms ease-in-out infinite;
+      }
+      .voice-bars[data-phase='speaking'] .voice-bar:nth-child(2) {
+        animation-delay: 120ms;
+      }
+      .voice-bars[data-phase='speaking'] .voice-bar:nth-child(3) {
+        animation-delay: 240ms;
+      }
+      .voice-bars[data-phase='speaking'] .voice-bar:nth-child(4) {
+        animation-delay: 360ms;
+      }
+      .voice-bars[data-phase='speaking'] .voice-bar:nth-child(5) {
+        animation-delay: 480ms;
+      }
+
+      @keyframes voice-speak-bar {
+        0%,
+        100% {
+          transform: scaleY(0.26);
+        }
+        50% {
+          transform: scaleY(0.95);
+        }
+      }
+
+      .voice-panel {
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+      }
+
+      .voice-transcript {
+        margin: 0;
+        padding: 9px 11px;
+        border-radius: 12px;
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        font-size: 12.5px;
+        line-height: 1.42;
+        color: #f8fafc;
+        max-height: 82px;
+        overflow-y: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+
+      .voice-transcript.placeholder {
+        color: rgba(148, 163, 184, 0.85);
+      }
+
+      .voice-error {
+        margin: 0;
+        padding: 8px 10px;
+        border-radius: 11px;
+        background: rgba(245, 158, 11, 0.14);
+        border: 1px solid rgba(251, 191, 36, 0.34);
+        font-size: 12px;
+        line-height: 1.4;
+        color: #fef3c7;
+      }
+
+      .voice-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .voice-footer-btns {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .icon-btn.mic-live {
+        background: rgba(16, 185, 129, 0.28);
+        color: #6ee7b7;
+      }
+
       .pill[data-mode='completed'] .orb::after,
       .pill[data-mode='completed'] .orb::before {
         animation: none;
@@ -456,10 +602,13 @@
 
       @media (prefers-reduced-motion: reduce) {
         .orb::after,
-        .orb::before {
+        .orb::before,
+        .voice-bar {
           animation: none;
         }
         .pill,
+        .orb,
+        .voice-bar,
         .drawer-body {
           transition: none;
         }
@@ -496,12 +645,14 @@
         overflow-wrap: anywhere;
       }
 
-      /* In compact sessions pill/notch, render a crisp single-line status just like QuotaView. */
-      .pill[data-mode='sessions']:not(.expanded) .subtitle {
+      /* In compact sessions/voice pill/notch, render a crisp single-line status. */
+      .pill[data-mode='sessions']:not(.expanded) .subtitle,
+      .pill[data-mode='voice']:not(.expanded) .subtitle {
         display: none;
       }
 
-      .pill[data-mode='sessions']:not(.expanded) .title {
+      .pill[data-mode='sessions']:not(.expanded) .title,
+      .pill[data-mode='voice']:not(.expanded) .title {
         font-size: 12.5px;
         font-weight: 500;
         letter-spacing: -0.01em;

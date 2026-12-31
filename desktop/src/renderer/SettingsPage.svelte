@@ -204,6 +204,16 @@
           )}
         </div>
       {/if}
+      <div class="setting-row">
+        <span class="setting-label"
+          ><span>{t('islandVoiceShortcut')}</span><small>{t('islandVoiceShortcutHint')}</small></span
+        >
+        {@render toggle(
+          client.preferences.islandVoiceShortcut,
+          t('islandVoiceShortcut'),
+          (islandVoiceShortcut) => preference({ islandVoiceShortcut })
+        )}
+      </div>
     </div>
   {:else if category === 'runtime'}<div class="settings-page">
       <h1>{t('runtime')}</h1>

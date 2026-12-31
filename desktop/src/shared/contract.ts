@@ -39,6 +39,8 @@ export interface Preferences {
   islandHoverExpand: boolean
   /** Keep the Dynamic Island session drawer pinned open across updates. */
   islandPinned: boolean
+  /** Register a global hotkey (Cmd/Ctrl+Shift+Space) for explicit island voice input. */
+  islandVoiceShortcut: boolean
   /** Sidebar width in CSS pixels, set by dragging its edge. */
   sidebarWidth: number
   /** How the chat and the open workbench panels tile the main window. */
@@ -67,6 +69,7 @@ export const defaultPreferences: Preferences = {
   islandLiveSessions: true,
   islandHoverExpand: true,
   islandPinned: false,
+  islandVoiceShortcut: true,
   sidebarWidth: 242,
   workbench: defaultWorkbench,
   detachedPanels: [],
@@ -137,6 +140,7 @@ export interface NativeEvent {
     | 'submissions'
     | 'state'
     | 'voice-asr-delta'
+    | 'island-voice'
     | 'terminal'
     | 'browser'
     | 'browser-reveal'
@@ -173,6 +177,7 @@ export interface DesktopBridge {
   chooseWorkspace(): Promise<string | null>
   chooseBinary(): Promise<DaemonView>
   notify(source: string, title: string, body: string): Promise<void>
+  reportIslandVoice(state: import('./computer').IslandVoiceState): Promise<void>
   acknowledgeSubmission(id: string): Promise<void>
   readSubmission(id: string): Promise<SubmissionReceipt | null>
   openExternal(url: string): Promise<void>

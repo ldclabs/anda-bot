@@ -893,6 +893,9 @@
     client.view = 'settings'
     settingsCategory = 'config'
   }
+  $effect(() => {
+    if (client.voiceConfigRequested > 0) openAgentConfig('transcription')
+  })
   function resetHistorySearch() {
     searchRequest++
     searchResults = []

@@ -42,6 +42,7 @@ import type {
   DisplayNotchInfo,
   IslandPresentation,
   IslandSessionItem,
+  IslandVoiceState,
   PickableWindow
 } from '../shared/computer'
 import { ComputerHud } from './computer-hud'
@@ -157,6 +158,10 @@ export class ComputerService {
     this.pill.setPreferredPresentation(mode, false)
   }
 
+  updateVoiceState(voice: IslandVoiceState): void {
+    this.pill.setVoiceState(voice)
+  }
+
   state(): ComputerUiState {
     return {
       enabled: this.enabledOnDaemon,
@@ -185,6 +190,7 @@ export class ComputerService {
 
   async onDaemonDisconnected(): Promise<void> {
     this.pill.setLiveSessions([])
+    this.pill.setVoiceState({ available: false, phase: 'idle', continuous: false, level: 0 })
     await this.stopHelperLocally('connection_closed')
   }
 

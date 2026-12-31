@@ -16,7 +16,8 @@ import type {
   ComputerPillDock,
   ComputerPillView,
   IslandSessionItem,
-  IslandSessionPhase
+  IslandSessionPhase,
+  IslandVoiceState
 } from '../shared/computer'
 import { computerPillCopy } from '../shared/computer-pill-i18n'
 import { loadMessages } from './messages'
@@ -91,6 +92,7 @@ let mousePassthrough: boolean | null = null
 /** What the body shows; it is built anew only when this changes. */
 let shownBody = ''
 let drawer: Drawer | null = null
+let voicePanel: VoicePanel | null = null
 /** The language asked for and the one whose chat messages are loaded. */
 let wantedMessages = ''
 let loadedMessages = ''
@@ -186,6 +188,11 @@ const SETTINGS_SVG =
   'M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.1 7.1 0 0 0-1.62-.94l-.36-2.54a.49.49 0 0 0-.49-.42h-3.84a.49.49 0 0 0-.49.42l-.36 2.54c-.58.23-1.12.54-1.62.94l-2.39-.96a.5.5 0 0 0-.6.22L2.71 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32a.5.5 0 0 0 .6.22l2.39-.96c.5.4 1.04.71 1.62.94l.36 2.54c.05.24.25.42.49.42h3.84c.24 0 .44-.18.49-.42l.36-2.54c.58-.23 1.12-.54 1.62-.94l2.39.96a.5.5 0 0 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58ZM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2Z'
 const DOCK_TOP_SVG = 'M4 4h16v3H4V4Zm3 6h10a3 3 0 0 1 3 3v3a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-3a3 3 0 0 1 3-3Z'
 const DETACH_SVG = 'M5 9h14a3 3 0 0 1 3 3v2a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3v-2a3 3 0 0 1 3-3Z'
+const MIC_SVG =
+  'M12 14a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5a3 3 0 0 0 3 3Zm5-3a1 1 0 1 1 2 0 7 7 0 0 1-6 6.93V21h3v2H8v-2h3v-3.07A7 7 0 0 1 5 11a1 1 0 1 1 2 0 5 5 0 0 0 10 0Z'
+const CLOSE_SVG =
+  'M18.3 5.71 12 12l6.3 6.29-1.41 1.42L10.59 13.4 4.29 19.7 2.88 18.29 9.17 12 2.88 5.71 4.29 4.29 10.59 10.59l6.3-6.3 1.41 1.42Z'
+const CHECK_SVG = 'M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2Z'
 
 let shownActions = ''
 
@@ -213,6 +220,14 @@ function clearHoverTimers(): void {
   hoverCloseTimer = undefined
 }
 
+function makeVoiceBars(phase: 'listening' | 'speaking'): HTMLElement {
+  const wrap = element('div', 'voice-bars')
+  wrap.dataset.phase = phase
+  wrap.setAttribute('aria-hidden', 'true')
+  for (let i = 0; i < 5; i++) wrap.appendChild(element('span', 'voice-bar'))
+  return wrap
+}
+
 /**
  * Header right-side controls. Kept stable across step updates so clicking Stop
  * never drops between pointerdown and pointerup.
@@ -223,6 +238,7 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
   const pendingTotal = totalPendingApprovals(state)
   const expanded = Boolean(state.drawerExpanded)
   const ended = state.mode === 'handoff' || state.mode === 'completed'
+  const voicePhase = state.voice?.phase ?? 'idle'
   const key = [
     state.mode,
     presentation,
@@ -230,6 +246,8 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
     Boolean(state.pinned),
     sessions.length,
     pendingTotal,
+    voicePhase,
+    Boolean(state.voice?.continuous),
     currentCopy.locale,
     hotkey
   ].join('|')
@@ -237,6 +255,35 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
   shownActions = key
 
   actionsEl.replaceChildren()
+
+  if (state.mode === 'voice') {
+    if (voicePhase === 'listening' || voicePhase === 'speaking') {
+      actionsEl.appendChild(makeVoiceBars(voicePhase))
+    }
+    if (voicePhase === 'listening') {
+      actionsEl.appendChild(
+        iconButton(
+          currentCopy.voiceStop,
+          CHECK_SVG,
+          'icon-btn mic-live',
+          () => void bridge?.invoke({ action: 'voice_toggle' }),
+          hotkey ? `${currentCopy.voiceStop} · ${hotkey}` : currentCopy.voiceStop,
+          13
+        )
+      )
+    }
+    actionsEl.appendChild(
+      iconButton(
+        currentCopy.voiceCancel,
+        CLOSE_SVG,
+        'icon-btn stop',
+        () => void bridge?.invoke({ action: 'voice_cancel' }),
+        currentCopy.voiceCancel,
+        13
+      )
+    )
+    return
+  }
 
   if (expanded && (state.mode === 'sessions' || state.mode === 'executing')) {
     const nextPres = presentation === 'notch' ? 'floating' : 'notch'
@@ -291,6 +338,19 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
     countSpan.textContent =
       pendingTotal > 0 ? currentCopy.pendingCount(pendingTotal) : currentCopy.sessionsCount(sessions.length)
     actionsEl.appendChild(countSpan)
+    if (presentation === 'floating') {
+      const micHint = hotkey ? `${currentCopy.voiceStart} · ${hotkey}` : currentCopy.voiceStart
+      actionsEl.appendChild(
+        iconButton(
+          currentCopy.voiceStart,
+          MIC_SVG,
+          'icon-btn',
+          () => void bridge?.invoke({ action: 'voice_toggle' }),
+          micHint,
+          13
+        )
+      )
+    }
     return
   }
 
@@ -343,6 +403,79 @@ interface SessionEntry {
   update: (item: IslandSessionItem) => void
 }
 
+interface VoicePanel {
+  transcript: HTMLElement
+  error: HTMLElement
+  configureBtn: HTMLButtonElement
+  handsFreeBtn: HTMLButtonElement
+  doneBtn: HTMLButtonElement
+  hint: HTMLElement
+}
+
+function openVoicePanel(): VoicePanel {
+  const root = element('div', 'voice-panel')
+  const transcript = element('p', 'voice-transcript')
+  const error = element('p', 'voice-error')
+  error.hidden = true
+
+  const footer = element('div', 'voice-footer')
+  const hint = element('span', 'hotkey-hint')
+  const btns = element('div', 'voice-footer-btns')
+
+  const configureBtn = element('button', 'action-btn primary', currentCopy.voiceConfigure) as HTMLButtonElement
+  configureBtn.type = 'button'
+  configureBtn.hidden = true
+  configureBtn.addEventListener('click', () => void bridge?.invoke({ action: 'voice_configure' }))
+
+  const handsFreeBtn = element('button', 'action-btn', currentCopy.voiceHandsFree) as HTMLButtonElement
+  handsFreeBtn.type = 'button'
+  handsFreeBtn.addEventListener('click', () =>
+    void bridge?.invoke({ action: 'voice_toggle', continuous: true })
+  )
+
+  const doneBtn = element('button', 'action-btn primary', currentCopy.voiceStop) as HTMLButtonElement
+  doneBtn.type = 'button'
+  doneBtn.addEventListener('click', () => void bridge?.invoke({ action: 'voice_toggle' }))
+
+  btns.append(configureBtn, handsFreeBtn, doneBtn)
+  footer.append(hint, btns)
+  root.append(transcript, error, footer)
+  bodyEl.appendChild(root)
+  return { transcript, error, configureBtn, handsFreeBtn, doneBtn, hint }
+}
+
+function updateVoicePanel(panel: VoicePanel, voice: IslandVoiceState, hotkey: string): void {
+  if (voice.phase === 'error' && voice.error) {
+    panel.transcript.hidden = true
+    panel.error.hidden = false
+    panel.error.textContent = voice.error
+    panel.configureBtn.hidden = voice.available
+    panel.handsFreeBtn.hidden = true
+    panel.doneBtn.hidden = true
+    panel.hint.textContent = ''
+    return
+  }
+  panel.error.hidden = true
+  panel.configureBtn.hidden = true
+  panel.transcript.hidden = false
+  if (voice.transcript) {
+    panel.transcript.classList.remove('placeholder')
+    panel.transcript.textContent = voice.transcript
+  } else {
+    panel.transcript.classList.add('placeholder')
+    panel.transcript.textContent =
+      voice.phase === 'speaking'
+        ? currentCopy.voiceSpeaking
+        : voice.phase === 'processing'
+          ? currentCopy.voiceProcessing
+          : currentCopy.voiceListening
+  }
+  panel.handsFreeBtn.hidden = voice.phase === 'processing'
+  panel.handsFreeBtn.classList.toggle('primary', voice.continuous)
+  panel.doneBtn.hidden = voice.phase !== 'listening' || voice.continuous
+  panel.hint.textContent = hotkey
+}
+
 function openDrawer(): Drawer {
   const list = element('div', 'session-list')
   const empty = element('div', 'empty-sessions', currentCopy.noActiveSessions)
@@ -353,6 +486,14 @@ function openDrawer(): Drawer {
   const right = element('div', 'drawer-footer-right')
   right.append(
     phases,
+    iconButton(
+      currentCopy.voiceStart,
+      MIC_SVG,
+      'icon-btn',
+      () => void bridge?.invoke({ action: 'voice_toggle' }),
+      currentCopy.voiceStart,
+      13
+    ),
     iconButton(
       currentCopy.refresh,
       REFRESH_SVG,
@@ -627,8 +768,14 @@ function scheduleCardResize(): void {
       (currentState.mode === 'lease_prompt' || currentState.mode === 'confirming') &&
       Boolean(currentState.promptId)
     const isDrawer =
-      Boolean(currentState.drawerExpanded) &&
-      (currentState.mode === 'sessions' || currentState.mode === 'executing')
+      (Boolean(currentState.drawerExpanded) &&
+        (currentState.mode === 'sessions' || currentState.mode === 'executing')) ||
+      (currentState.mode === 'voice' &&
+        Boolean(
+          currentState.voice?.transcript ||
+            currentState.voice?.error ||
+            currentState.voice?.continuous
+        ))
     if (!isPrompt && !isDrawer) return
 
     const detailEl = bodyEl.querySelector<HTMLElement>('.detail')
@@ -688,8 +835,11 @@ function render(state: ComputerPillView): void {
   const notchHeight = presentation === 'notch' ? Math.max(36, state.notchHeight ?? 36) : 36
   const showsDrawer =
     Boolean(state.drawerExpanded) && (state.mode === 'sessions' || state.mode === 'executing')
+  const showsVoiceBody =
+    state.mode === 'voice' &&
+    Boolean(state.voice?.transcript || state.voice?.error || state.voice?.continuous)
   const isPrompt = state.mode === 'lease_prompt' || state.mode === 'confirming'
-  const expanded = isPrompt || showsDrawer
+  const expanded = isPrompt || showsDrawer || showsVoiceBody
 
   document.documentElement.lang = currentCopy.langTag
   document.documentElement.dir = currentCopy.dir
@@ -699,6 +849,10 @@ function render(state: ComputerPillView): void {
   document.documentElement.dataset.hasNotch = notchWidth > 0 ? 'true' : 'false'
   document.documentElement.style.setProperty('--notch-width', `${notchWidth}px`)
   document.documentElement.style.setProperty('--notch-height', `${notchHeight}px`)
+  document.documentElement.style.setProperty(
+    '--voice-level',
+    String(Math.max(0, Math.min(1, state.voice?.level ?? 0)))
+  )
 
   dragHandle.setAttribute('aria-label', currentCopy.dragHandle)
   dragHandle.setAttribute('aria-expanded', expanded ? 'true' : 'false')
@@ -711,7 +865,19 @@ function render(state: ComputerPillView): void {
   pill.dataset.snapping = state.snappingPreview ? 'true' : 'false'
 
   headerOrb.dataset.tone =
-    state.accent === 'warning' ? 'warning' : state.accent === 'foreground' ? 'working' : 'thinking'
+    state.mode === 'voice'
+      ? state.voice?.phase === 'listening'
+        ? 'listening'
+        : state.voice?.phase === 'speaking'
+          ? 'speaking'
+          : state.voice?.phase === 'error'
+            ? 'warning'
+            : 'thinking'
+      : state.accent === 'warning'
+        ? 'warning'
+        : state.accent === 'foreground'
+          ? 'working'
+          : 'thinking'
 
   if (showsDrawer && state.mode === 'sessions') {
     const sessions = state.sessions ?? []
@@ -733,18 +899,26 @@ function render(state: ComputerPillView): void {
 
   renderActions(state, hotkey)
 
-  const body = showsDrawer ? 'drawer' : isPrompt ? `prompt ${state.promptId}` : ''
+  const body = showsDrawer
+    ? 'drawer'
+    : showsVoiceBody
+      ? 'voice'
+      : isPrompt
+        ? `prompt ${state.promptId}`
+        : ''
   const bodyKey = body && [body, currentCopy.locale, loadedMessages].join('|')
   if (bodyKey !== shownBody) {
     shownBody = bodyKey
     bodyEl.replaceChildren()
     drawer = showsDrawer ? openDrawer() : null
+    voicePanel = showsVoiceBody ? openVoicePanel() : null
     if (isPrompt) renderPrompt(state, hotkey)
   }
   bodyEl.hidden = !expanded
   if (drawer) updateDrawer(drawer, state.sessions ?? [])
+  if (voicePanel && state.voice) updateVoicePanel(voicePanel, state.voice, hotkey)
   syncElapsedTicker(showsDrawer && (state.sessions?.length ?? 0) > 0)
-  lastReportedResizeKey = ''
+  if (!showsVoiceBody) lastReportedResizeKey = ''
   if (expanded) scheduleCardResize()
 }
 
@@ -897,6 +1071,14 @@ dragHandle.addEventListener('click', () => {
   if (suppressClick) {
     suppressClick = false
     window.clearTimeout(suppressClickTimer)
+    return
+  }
+  if (currentState?.mode === 'voice') {
+    if (currentState.voice?.phase === 'listening') {
+      void bridge?.invoke({ action: 'voice_toggle' })
+    } else if (currentState.voice?.phase === 'speaking') {
+      void bridge?.invoke({ action: 'voice_cancel' })
+    }
     return
   }
   if (currentState?.mode === 'sessions') {

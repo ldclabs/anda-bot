@@ -30,7 +30,8 @@ import type {
   ComputerPillWindowOption,
   DisplayNotchInfo,
   IslandPresentation,
-  IslandSessionItem
+  IslandSessionItem,
+  IslandVoiceState
 } from '../shared/computer'
 import { computerPillCopy } from '../shared/computer-pill-i18n'
 import type { HudBounds } from './computer-hud'
@@ -78,6 +79,9 @@ export interface ComputerPillHost {
   }) => Promise<boolean>
   onRefreshSessions?: () => void
   onOpenSettings?: () => void
+  onVoiceToggle?: (continuous: boolean) => void
+  onVoiceCancel?: () => void
+  onVoiceConfigure?: () => void
   theme?: () => 'system' | 'light' | 'dark'
   language?: () => string
   pillUrl?: () => string
@@ -224,6 +228,12 @@ export class ComputerPillController {
   private pinned = false
   private surfacedApprovalIds = new Set<string>()
   private liveSessions: IslandSessionItem[] = []
+  private voiceState: IslandVoiceState = {
+    available: false,
+    phase: 'idle',
+    continuous: false,
+    level: 0
+  }
   private pendingPrompt: PendingPrompt | null = null
   private stashedWindows = new Set<BrowserWindow>()
   private stashedMain = false
@@ -288,6 +298,54 @@ export class ComputerPillController {
     this.refreshOrHideEmpty()
   }
 
+  setVoiceState(voice: IslandVoiceState): void {
+    const prevPhase = this.voiceState.phase
+    const prevHasBody = this.voiceHasBody(this.voiceState)
+    this.voiceState = {
+      available: Boolean(voice.available),
+      phase: voice.phase,
+      continuous: Boolean(voice.continuous),
+      level: Number.isFinite(voice.level) ? Math.max(0, Math.min(1, voice.level)) : 0,
+      transcript: voice.transcript,
+      error: voice.error,
+      shortcut: voice.shortcut
+    }
+    if (this.computerActive && this.currentView) {
+      this.currentView = this.decorateView(this.currentView)
+      this.pushState()
+      return
+    }
+    if (this.voiceState.phase !== 'idle') {
+      const nextHasBody = this.voiceHasBody(this.voiceState)
+      // Fast-path live amplitude and caption ticks without calling setBounds on every audio frame.
+      if (
+        this.currentView?.mode === 'voice' &&
+        prevPhase === this.voiceState.phase &&
+        prevHasBody === nextHasBody &&
+        this.currentBounds
+      ) {
+        this.currentView = this.buildVoiceView()
+        this.pushState()
+        return
+      }
+      this.renderVoiceView()
+      return
+    }
+    if (this.currentView?.mode === 'voice') {
+      this.drawerExpanded = this.pinned || this.autoExpandedForApproval
+      if (this.isLiveIslandEnabled() && (this.liveSessions.length > 0 || this.pinned)) {
+        this.renderSessionsView()
+      } else {
+        this.hideWindowOnly()
+      }
+      return
+    }
+    if (this.currentView) {
+      this.currentView = this.decorateView(this.currentView)
+      this.pushState()
+    }
+  }
+
   setLiveSessions(sessions: IslandSessionItem[]): void {
     this.liveSessions = sessions
     const approvalIds = sessions.flatMap((s) => (s.pendingActions ?? []).map((a) => a.actionId))
@@ -310,6 +368,11 @@ export class ComputerPillController {
 
     if (this.computerActive && this.currentView) {
       this.refreshCurrentLayout()
+      return
+    }
+    if (this.voiceState.phase !== 'idle' && this.currentView?.mode === 'voice') {
+      this.currentView = this.decorateView(this.currentView)
+      this.pushState()
       return
     }
     if (!this.isLiveIslandEnabled()) {
@@ -754,6 +817,16 @@ export class ComputerPillController {
         this.openMainWindow()
         this.host.onOpenSettings?.()
         break
+      case 'voice_toggle':
+        this.host.onVoiceToggle?.(Boolean(action.continuous))
+        break
+      case 'voice_cancel':
+        this.host.onVoiceCancel?.()
+        break
+      case 'voice_configure':
+        this.openMainWindow()
+        this.host.onVoiceConfigure?.()
+        break
       case 'set_mouse_passthrough':
         // Only Windows needs it, and Linux never forwards the moves that would end it.
         if (
@@ -778,6 +851,10 @@ export class ComputerPillController {
     }
     if (restoreWindows) {
       this.restoreDesktopWindows()
+    }
+    if (this.voiceState.phase !== 'idle') {
+      this.renderVoiceView()
+      return
     }
     this.drawerExpanded = this.pinned || this.autoExpandedForApproval
     if (this.isLiveIslandEnabled() && (this.liveSessions.length > 0 || this.pinned)) {
@@ -819,7 +896,10 @@ export class ComputerPillController {
     if (!this.currentBounds || !Number.isFinite(action.height)) return
     const validPrompt =
       this.pendingPrompt !== null && action.promptId === this.pendingPrompt.id
-    const validDrawer = Boolean(action.drawer) && this.drawerExpanded
+    const validDrawer =
+      Boolean(action.drawer) &&
+      (this.drawerExpanded ||
+        (this.currentView?.mode === 'voice' && this.voiceHasBody(this.voiceState)))
     if (!validPrompt && !validDrawer) return
 
     const minHeight = this.presentation === 'notch' ? Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) + 2 : COMPACT_HEIGHT
@@ -930,6 +1010,45 @@ export class ComputerPillController {
     }
   }
 
+  private voiceHasBody(voice: IslandVoiceState): boolean {
+    return Boolean(voice.transcript || voice.error || voice.continuous)
+  }
+
+  private buildVoiceView(): ComputerPillView {
+    const copy = computerPillCopy(this.language())
+    const v = this.voiceState
+    const title =
+      v.phase === 'listening'
+        ? v.continuous
+          ? `${copy.voiceListening} · ${copy.voiceHandsFree}`
+          : copy.voiceListening
+        : v.phase === 'processing'
+          ? copy.voiceProcessing
+          : v.phase === 'speaking'
+            ? copy.voiceSpeaking
+            : copy.voiceUnavailable
+    const subtitle = v.error || v.transcript || ''
+    const accent: ComputerPillAccent =
+      v.phase === 'error'
+        ? 'warning'
+        : v.phase === 'listening' || v.phase === 'speaking'
+          ? 'foreground'
+          : 'background'
+    return this.decorateView({
+      mode: 'voice',
+      theme: this.theme(),
+      language: this.language(),
+      title,
+      subtitle,
+      accent,
+      hotkey: v.shortcut ?? ''
+    })
+  }
+
+  private renderVoiceView(): void {
+    this.updateView(this.buildVoiceView())
+  }
+
   private renderSessionsView(): void {
     const copy = computerPillCopy(this.language())
     const primary =
@@ -1005,6 +1124,40 @@ export class ComputerPillController {
         }
       }
       return { width: CARD_WIDTH, height }
+    }
+
+    if (view.mode === 'voice') {
+      if (this.voiceHasBody(this.voiceState)) {
+        const topBar =
+          this.presentation === 'notch'
+            ? Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) + 6
+            : 52
+        const height = topBar + (this.voiceState.error ? 116 : 104) + SHADOW_PAD_Y
+        if (this.presentation === 'notch') {
+          const notchClearance =
+            this.activeNotchWidth > 0 ? this.activeNotchWidth + 240 + EAR_PAD_X * 2 : 0
+          return {
+            width: Math.min(
+              Math.max(320, this.activeDisplayBounds.width - 40),
+              Math.max(DRAWER_NOTCH_MIN_WIDTH, notchClearance)
+            ),
+            height
+          }
+        }
+        return { width: DRAWER_FLOATING_WIDTH, height }
+      }
+      if (this.presentation === 'notch') {
+        const notchH = Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) + 2
+        const width =
+          this.activeNotchWidth > 0
+            ? Math.min(
+                Math.max(340, this.activeDisplayBounds.width - 40),
+                this.activeNotchWidth + NOTCH_WING_WIDTH * 2 + EAR_PAD_X * 2
+              )
+            : 368 + EAR_PAD_X * 2
+        return { width, height: notchH }
+      }
+      return { width: COMPACT_WIDTH, height: COMPACT_HEIGHT }
     }
 
     if (this.drawerOpen(view)) {
@@ -1095,7 +1248,8 @@ export class ComputerPillController {
       pinned: this.pinned,
       hoverExpand: this.host.hoverExpand?.() ?? true,
       snappingPreview: this.snappingPreview,
-      sessions: this.liveSessions
+      sessions: this.liveSessions,
+      voice: this.voiceState
     }
   }
 
@@ -1127,13 +1281,16 @@ export class ComputerPillController {
 
     const { width, height: fullHeight } = this.targetSizeForView(view)
     const drawer = this.drawerOpen(view)
+    const voiceBody = view.mode === 'voice' && this.voiceHasBody(this.voiceState)
     const shown = this.currentView
     // The page already fitted this card or drawer to its content: an update keeps that height.
     const fitted =
       shown?.presentation === this.presentation &&
       (drawer
         ? shown.drawerExpanded && (shown.mode === 'sessions' || shown.mode === 'executing')
-        : Boolean(shown.promptId) && shown.promptId === view.promptId)
+        : voiceBody
+          ? shown.mode === 'voice' && Boolean(shown.voice && this.voiceHasBody(shown.voice))
+          : Boolean(shown.promptId) && shown.promptId === view.promptId)
     const height = fitted && this.currentBounds ? this.currentBounds.height : fullHeight
     this.currentView = this.decorateView(view)
     this.currentMaxHeight = drawer ? DRAWER_MAX_HEIGHT : fullHeight
