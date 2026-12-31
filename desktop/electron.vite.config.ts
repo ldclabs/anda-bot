@@ -15,7 +15,13 @@ export default defineConfig({
   preload: {
     plugins: [externalizeDepsPlugin()],
     build: {
-      rollupOptions: { output: { format: 'cjs', entryFileNames: '[name].js' } }
+      rollupOptions: {
+        input: {
+          index: resolve('src/preload/index.ts'),
+          'computer-pill': resolve('src/preload/computer-pill.ts')
+        },
+        output: { format: 'cjs', entryFileNames: '[name].js' }
+      }
     }
   },
   renderer: {
@@ -29,7 +35,12 @@ export default defineConfig({
     },
     plugins: [tailwindcss(), svelte()],
     build: {
-      rollupOptions: { input: resolve('src/renderer/index.html') },
+      rollupOptions: {
+        input: {
+          index: resolve('src/renderer/index.html'),
+          'computer-pill': resolve('src/renderer/computer-pill.html')
+        }
+      },
       chunkSizeWarningLimit: 2000
     },
     server: { fs: { allow: [resolve('..')] } }

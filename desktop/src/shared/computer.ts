@@ -55,3 +55,50 @@ export type ComputerUiRequest =
   | { action: 'clear_grant' }
   | { action: 'stop' }
   | { action: 'open_privacy_settings'; kind: 'accessibility' | 'screen_recording' }
+
+export type ComputerPillMode =
+  | 'hidden'
+  | 'lease_prompt'
+  | 'executing'
+  | 'confirming'
+  | 'handoff'
+  | 'completed'
+
+export type ComputerPillAccent = 'background' | 'foreground' | 'warning' | 'success'
+
+export type ComputerPillDock = 'top-center' | 'top-left' | 'top-right' | 'bottom-center'
+
+export interface ComputerPillWindowOption {
+  index: number
+  appName: string
+  title: string
+  appId: string
+}
+
+export interface ComputerPillView {
+  mode: ComputerPillMode
+  theme: 'system' | 'light' | 'dark'
+  language: string
+  title: string
+  subtitle: string
+  accent: ComputerPillAccent
+  hotkey: string
+  promptId?: string
+  leaseOptions?: ComputerPillWindowOption[]
+  detail?: string
+  preview?: string
+  expiresAtMs?: number
+}
+
+export type ComputerPillAction =
+  | { action: 'ready' }
+  | { action: 'stop' }
+  | { action: 'expand_main' }
+  | { action: 'resolve_prompt'; promptId: string; response: number }
+  | { action: 'move_by'; dx: number; dy: number }
+  | { action: 'dock'; position: ComputerPillDock }
+
+export interface ComputerPillBridge {
+  invoke(action: ComputerPillAction): Promise<void>
+  onState(listener: (state: ComputerPillView) => void): () => void
+}

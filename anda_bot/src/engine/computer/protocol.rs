@@ -712,6 +712,7 @@ pub enum ConfirmDecision {
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
     UserCompleted,
+    UserHandoff,
     UserEmergencyStop,
     HumanTakeover,
     SessionCancelled,

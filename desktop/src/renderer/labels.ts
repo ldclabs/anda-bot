@@ -247,7 +247,10 @@ const en = {
   computerCheckPermissions: 'Check permissions',
   computerAccessibility: 'Accessibility',
   computerScreenRecording: 'Screen Recording',
-  computerStopNow: 'Stop active window task'
+  computerStopNow: 'Stop active window task',
+  computerCollapseToPill: 'Collapse window to floating pill bar',
+  computerCollapseToPillHint:
+    'Automatically hide the main window into a compact top status pill while operating native apps.'
 }
 export type Label = keyof typeof en
 /** Each update operation's dialog title and the heading while it runs. */
@@ -500,7 +503,9 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerCheckPermissions: '检查权限',
     computerAccessibility: '辅助功能权限',
     computerScreenRecording: '屏幕录制权限',
-    computerStopNow: '停止当前窗口操作'
+    computerStopNow: '停止当前窗口操作',
+    computerCollapseToPill: '操作窗口时收起为顶部灵动胶囊条',
+    computerCollapseToPillHint: '执行桌面操作期间自动隐藏主窗口，仅保留顶部紧凑状态条与一键停止按钮。'
   },
   fr: {
     ...modelSetupMessages.fr!,
@@ -753,7 +758,10 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerCheckPermissions: 'Vérifier les permissions',
     computerAccessibility: 'Accessibilité',
     computerScreenRecording: 'Enregistrement d’écran',
-    computerStopNow: 'Arrêter la tâche fenêtre'
+    computerStopNow: 'Arrêter la tâche fenêtre',
+    computerCollapseToPill: 'Réduire la fenêtre en barre flottante',
+    computerCollapseToPillHint:
+      'Masquer automatiquement la fenêtre principale dans une pilule compacte en haut de l’écran pendant l’automatisation.'
   },
   es: {
     ...modelSetupMessages.es!,
@@ -1005,7 +1013,10 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerCheckPermissions: 'Comprobar permisos',
     computerAccessibility: 'Accesibilidad',
     computerScreenRecording: 'Grabación de pantalla',
-    computerStopNow: 'Detener tarea de ventana'
+    computerStopNow: 'Detener tarea de ventana',
+    computerCollapseToPill: 'Contraer ventana en barra flotante',
+    computerCollapseToPillHint:
+      'Ocultar automáticamente la ventana principal en una cápsula superior compacta al operar aplicaciones nativas.'
   },
   ru: {
     ...modelSetupMessages.ru!,
@@ -1255,7 +1266,10 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerCheckPermissions: 'Проверить разрешения',
     computerAccessibility: 'Универсальный доступ',
     computerScreenRecording: 'Запись экрана',
-    computerStopNow: 'Остановить задачу окна'
+    computerStopNow: 'Остановить задачу окна',
+    computerCollapseToPill: 'Сворачивать окно в плавающую полосу',
+    computerCollapseToPillHint:
+      'Автоматически скрывать главное окно в компактную верхнюю капсулу во время управления окнами.'
   },
   ar: {
     ...modelSetupMessages.ar!,
@@ -1501,7 +1515,10 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerCheckPermissions: 'التحقق من الأذونات',
     computerAccessibility: 'إمكانية الوصول',
     computerScreenRecording: 'تسجيل الشاشة',
-    computerStopNow: 'إيقاف مهمة النافذة النشطة'
+    computerStopNow: 'إيقاف مهمة النافذة النشطة',
+    computerCollapseToPill: 'طي النافذة إلى شريط علوي عائم',
+    computerCollapseToPillHint:
+      'إخفاء النافذة الرئيسية تلقائيًا في كبسولة حالة علوية مدمجة أثناء تشغيل التطبيقات الأصلية.'
   }
 }
 export function label(language: string, key: Label): string {

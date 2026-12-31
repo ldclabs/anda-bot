@@ -1,0 +1,531 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; object-src 'none'; base-uri 'none'"
+    />
+    <title>Anda Computer Use</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --pill-bg-light: rgba(246, 246, 249, 0.9);
+        --pill-bg-dark: rgba(24, 26, 34, 0.88);
+        --pill-border-light: rgba(15, 23, 42, 0.12);
+        --pill-border-dark: rgba(248, 250, 252, 0.15);
+        --pill-inner-light: rgba(255, 255, 255, 0.72);
+        --pill-inner-dark: rgba(255, 255, 255, 0.08);
+        --pill-shadow-light: 0 10px 28px rgba(15, 23, 42, 0.18), 0 2px 6px rgba(15, 23, 42, 0.08);
+        --pill-shadow-dark: 0 12px 32px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
+        --text-primary-light: #111827;
+        --text-primary-dark: #f8fafc;
+        --text-muted-light: #4b5563;
+        --text-muted-dark: #94a3b8;
+        --surface-subtle-light: rgba(15, 23, 42, 0.06);
+        --surface-subtle-dark: rgba(248, 250, 252, 0.09);
+        --surface-hover-light: rgba(15, 23, 42, 0.11);
+        --surface-hover-dark: rgba(248, 250, 252, 0.16);
+        --stop-bg-light: rgba(15, 23, 42, 0.09);
+        --stop-bg-dark: rgba(248, 250, 252, 0.14);
+        --stop-bg-hover-light: rgba(220, 38, 38, 0.16);
+        --stop-bg-hover-dark: rgba(239, 68, 68, 0.28);
+        --stop-fg-light: #111827;
+        --stop-fg-dark: #f8fafc;
+        --stop-fg-hover-light: #b91c1c;
+        --stop-fg-hover-dark: #fca5a5;
+        --primary-bg-light: #111827;
+        --primary-bg-dark: #f8fafc;
+        --primary-fg-light: #f8fafc;
+        --primary-fg-dark: #0f172a;
+        --focus-ring-light: #0284c7;
+        --focus-ring-dark: #38bdf8;
+        --warn-border-light: rgba(217, 119, 6, 0.45);
+        --warn-border-dark: rgba(251, 191, 36, 0.45);
+        --success-border-light: rgba(5, 150, 105, 0.4);
+        --success-border-dark: rgba(52, 211, 153, 0.4);
+
+        --pill-bg: var(--pill-bg-light);
+        --pill-border: var(--pill-border-light);
+        --pill-inner: var(--pill-inner-light);
+        --pill-shadow: var(--pill-shadow-light);
+        --text-primary: var(--text-primary-light);
+        --text-muted: var(--text-muted-light);
+        --surface-subtle: var(--surface-subtle-light);
+        --surface-hover: var(--surface-hover-light);
+        --stop-bg: var(--stop-bg-light);
+        --stop-bg-hover: var(--stop-bg-hover-light);
+        --stop-fg: var(--stop-fg-light);
+        --stop-fg-hover: var(--stop-fg-hover-light);
+        --primary-bg: var(--primary-bg-light);
+        --primary-fg: var(--primary-fg-light);
+        --focus-ring: var(--focus-ring-light);
+        --warn-border: var(--warn-border-light);
+        --success-border: var(--success-border-light);
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --pill-bg: var(--pill-bg-dark);
+          --pill-border: var(--pill-border-dark);
+          --pill-inner: var(--pill-inner-dark);
+          --pill-shadow: var(--pill-shadow-dark);
+          --text-primary: var(--text-primary-dark);
+          --text-muted: var(--text-muted-dark);
+          --surface-subtle: var(--surface-subtle-dark);
+          --surface-hover: var(--surface-hover-dark);
+          --stop-bg: var(--stop-bg-dark);
+          --stop-bg-hover: var(--stop-bg-hover-dark);
+          --stop-fg: var(--stop-fg-dark);
+          --stop-fg-hover: var(--stop-fg-hover-dark);
+          --primary-bg: var(--primary-bg-dark);
+          --primary-fg: var(--primary-fg-dark);
+          --focus-ring: var(--focus-ring-dark);
+          --warn-border: var(--warn-border-dark);
+          --success-border: var(--success-border-dark);
+        }
+      }
+
+      @supports (color: light-dark(white, black)) {
+        :root {
+          --pill-bg: light-dark(var(--pill-bg-light), var(--pill-bg-dark));
+          --pill-border: light-dark(var(--pill-border-light), var(--pill-border-dark));
+          --pill-inner: light-dark(var(--pill-inner-light), var(--pill-inner-dark));
+          --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
+          --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+          --surface-subtle: light-dark(var(--surface-subtle-light), var(--surface-subtle-dark));
+          --surface-hover: light-dark(var(--surface-hover-light), var(--surface-hover-dark));
+          --stop-bg: light-dark(var(--stop-bg-light), var(--stop-bg-dark));
+          --stop-bg-hover: light-dark(var(--stop-bg-hover-light), var(--stop-bg-hover-dark));
+          --stop-fg: light-dark(var(--stop-fg-light), var(--stop-fg-dark));
+          --stop-fg-hover: light-dark(var(--stop-fg-hover-light), var(--stop-fg-hover-dark));
+          --primary-bg: light-dark(var(--primary-bg-light), var(--primary-bg-dark));
+          --primary-fg: light-dark(var(--primary-fg-light), var(--primary-fg-dark));
+          --focus-ring: light-dark(var(--focus-ring-light), var(--focus-ring-dark));
+          --warn-border: light-dark(var(--warn-border-light), var(--warn-border-dark));
+          --success-border: light-dark(var(--success-border-light), var(--success-border-dark));
+        }
+      }
+
+      :root[data-theme='light'] {
+        color-scheme: light;
+        --pill-shadow: var(--pill-shadow-light);
+      }
+
+      :root[data-theme='dark'] {
+        color-scheme: dark;
+        --pill-shadow: var(--pill-shadow-dark);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: transparent;
+        font-family:
+          -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+        color: var(--text-primary);
+        -webkit-font-smoothing: antialiased;
+      }
+
+      main {
+        width: 100%;
+        height: 100%;
+        padding: 10px 12px 14px;
+        display: flex;
+        align-items: flex-start;
+        justify-content: center;
+      }
+
+      .pill {
+        width: 100%;
+        background: var(--pill-bg);
+        backdrop-filter: blur(24px) saturate(170%);
+        -webkit-backdrop-filter: blur(24px) saturate(170%);
+        border: 1px solid var(--pill-border);
+        border-radius: 9999px;
+        box-shadow:
+          inset 0 1px 0 var(--pill-inner),
+          var(--pill-shadow);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        transition:
+          border-radius 160ms ease,
+          border-color 160ms ease;
+      }
+
+      .pill.expanded {
+        border-radius: 22px;
+      }
+
+      .pill[data-accent='warning'] {
+        border-color: var(--warn-border);
+      }
+
+      .pill[data-accent='success'] {
+        border-color: var(--success-border);
+      }
+
+      .header {
+        min-height: 54px;
+        padding: 8px 10px 8px 12px;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .drag-handle {
+        flex: 1 1 auto;
+        min-width: 0;
+        min-block-size: 36px;
+        padding: 2px 4px;
+        border: 0;
+        border-radius: 14px;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        text-align: start;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        cursor: grab;
+        touch-action: none;
+        -webkit-user-select: none;
+        user-select: none;
+      }
+
+      .drag-handle.dragging {
+        cursor: grabbing;
+      }
+
+      .orb {
+        position: relative;
+        flex: 0 0 32px;
+        width: 32px;
+        height: 32px;
+        border-radius: 9999px;
+        display: grid;
+        place-items: center;
+        background: radial-gradient(circle at 30% 25%, #7dd3fc 0%, #6366f1 55%, #4f46e5 100%);
+        color: #ffffff;
+        box-shadow: 0 2px 8px rgba(99, 102, 241, 0.35);
+      }
+
+      .pill[data-accent='foreground'] .orb,
+      .pill[data-accent='warning'] .orb {
+        background: radial-gradient(circle at 30% 25%, #fde68a 0%, #f59e0b 55%, #d97706 100%);
+        box-shadow: 0 2px 8px rgba(245, 158, 11, 0.38);
+      }
+
+      .pill[data-accent='success'] .orb {
+        background: radial-gradient(circle at 30% 25%, #6ee7b7 0%, #10b981 55%, #059669 100%);
+        box-shadow: 0 2px 8px rgba(16, 185, 129, 0.35);
+      }
+
+      .orb::after {
+        content: '';
+        position: absolute;
+        inset: -3px;
+        border-radius: 9999px;
+        border: 1.5px solid rgba(99, 102, 241, 0.45);
+        animation: orb-pulse 1.8s ease-out infinite;
+      }
+
+      .pill[data-accent='foreground'] .orb::after,
+      .pill[data-accent='warning'] .orb::after {
+        border-color: rgba(245, 158, 11, 0.5);
+      }
+
+      .pill[data-accent='success'] .orb::after,
+      .pill[data-mode='completed'] .orb::after {
+        animation: none;
+        opacity: 0;
+      }
+
+      @keyframes orb-pulse {
+        0% {
+          transform: scale(0.92);
+          opacity: 0.7;
+        }
+        100% {
+          transform: scale(1.24);
+          opacity: 0;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .orb::after {
+          animation: none;
+          opacity: 0.35;
+        }
+        .pill {
+          transition: none;
+        }
+      }
+
+      .copy {
+        flex: 1 1 auto;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+      }
+
+      .title {
+        font-size: 13px;
+        font-weight: 600;
+        line-height: 1.25;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .subtitle {
+        font-size: 11.5px;
+        line-height: 1.25;
+        color: var(--text-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .actions {
+        flex: 0 0 auto;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .icon-btn {
+        min-inline-size: 32px;
+        min-block-size: 32px;
+        padding: 0;
+        border: 0;
+        border-radius: 9999px;
+        background: var(--surface-subtle);
+        color: var(--text-primary);
+        display: inline-grid;
+        place-items: center;
+        cursor: pointer;
+        transition:
+          background-color 120ms ease,
+          color 120ms ease;
+      }
+
+      .icon-btn:hover {
+        background: var(--surface-hover);
+      }
+
+      .icon-btn.stop {
+        background: var(--stop-bg);
+        color: var(--stop-fg);
+      }
+
+      .icon-btn.stop:hover {
+        background: var(--stop-bg-hover);
+        color: var(--stop-fg-hover);
+      }
+
+      .text-pill-btn {
+        min-inline-size: 28px;
+        min-block-size: 30px;
+        padding: 0 11px;
+        border: 0;
+        border-radius: 9999px;
+        background: var(--primary-bg);
+        color: var(--primary-fg);
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+
+      .body {
+        padding: 0 14px 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .body[hidden] {
+        display: none;
+      }
+
+      .detail {
+        margin: 0;
+        font-size: 12px;
+        line-height: 1.45;
+        color: var(--text-muted);
+        white-space: pre-line;
+      }
+
+      .preview {
+        margin: 0;
+        padding: 8px 10px;
+        border-radius: 10px;
+        background: var(--surface-subtle);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11.5px;
+        line-height: 1.4;
+        max-height: 68px;
+        overflow: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+
+      .window-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .window-btn {
+        width: 100%;
+        min-block-size: 34px;
+        padding: 7px 11px;
+        border: 1px solid var(--pill-border);
+        border-radius: 12px;
+        background: var(--surface-subtle);
+        color: var(--text-primary);
+        font: inherit;
+        font-size: 12.5px;
+        text-align: start;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        cursor: pointer;
+      }
+
+      .window-btn:hover {
+        background: var(--surface-hover);
+      }
+
+      .window-btn.recommended {
+        background: var(--primary-bg);
+        color: var(--primary-fg);
+        border-color: transparent;
+      }
+
+      .window-btn-label {
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        font-weight: 500;
+      }
+
+      .window-btn-badge {
+        flex: 0 0 auto;
+        font-size: 11px;
+        opacity: 0.78;
+      }
+
+      .card-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding-top: 2px;
+      }
+
+      .hotkey-hint {
+        font-size: 11px;
+        color: var(--text-muted);
+      }
+
+      .footer-buttons {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .btn {
+        min-inline-size: 64px;
+        min-block-size: 30px;
+        padding: 0 12px;
+        border: 1px solid var(--pill-border);
+        border-radius: 10px;
+        background: var(--surface-subtle);
+        color: var(--text-primary);
+        font: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+
+      .btn:hover {
+        background: var(--surface-hover);
+      }
+
+      .btn.primary {
+        background: var(--primary-bg);
+        color: var(--primary-fg);
+        border-color: transparent;
+      }
+
+      .btn.danger:hover {
+        background: var(--stop-bg-hover);
+        color: var(--stop-fg-hover);
+      }
+
+      :where(button):focus-visible {
+        outline: 2px solid var(--focus-ring);
+        outline-offset: 2px;
+      }
+
+      .visually-hidden:where(:not(:focus-within, :active)) {
+        position: absolute !important;
+        clip-path: inset(50%) !important;
+        overflow: hidden !important;
+        width: 1px !important;
+        height: 1px !important;
+        margin: -1px !important;
+        padding: 0 !important;
+        border: 0 !important;
+        white-space: nowrap !important;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <section class="pill" id="pill" data-mode="executing" data-accent="background" aria-label="Anda Computer Use">
+        <div class="header">
+          <button
+            type="button"
+            class="drag-handle"
+            id="drag-handle"
+            aria-label="Move Anda bar. Drag or use arrow keys to reposition."
+          >
+            <span class="orb" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                  d="M12 3.5 19.5 19.5H15.8L14.2 15.8H9.8L8.2 19.5H4.5L12 3.5ZM12 9.4 10.6 13H13.4L12 9.4Z"
+                  fill="currentColor"
+                />
+              </svg>
+            </span>
+            <span class="copy">
+              <span class="title" id="pill-title"></span>
+              <span class="subtitle" id="pill-subtitle"></span>
+            </span>
+          </button>
+          <div class="actions" id="pill-actions"></div>
+        </div>
+        <div class="body" id="pill-body" hidden></div>
+      </section>
+      <div class="visually-hidden" id="live-status" aria-live="polite"></div>
+    </main>
+    <script type="module" src="./computer-pill.ts"></script>
+  </body>
+</html>

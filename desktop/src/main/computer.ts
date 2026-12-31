@@ -36,11 +36,13 @@ import type {
 import type {
   ActiveComputerLeaseView,
   ComputerDoctorReport,
+  ComputerPillAction,
   ComputerUiRequest,
   ComputerUiState,
   PickableWindow
 } from '../shared/computer'
 import { ComputerHud } from './computer-hud'
+import { ComputerPillController, type ComputerPillHost } from './computer-pill'
 
 const WAL_TTL_MS = 24 * 60 * 60 * 1000
 const MAX_FRAME_BYTES = 8 * 1024 * 1024
@@ -95,18 +97,27 @@ export class ComputerService {
   private activeLease: LeaseMeta | null = null
   private activeLeaseView: ActiveComputerLeaseView | null = null
   private hud = new ComputerHud()
+  private pill: ComputerPillController
   private walDir: string
   private shortcutRegistered = false
   private leaseTimer?: NodeJS.Timeout
   private generation = 0
+  private pillLanguage: () => string
 
   constructor(
     private readonly home: string,
     private readonly mainWindow: () => BrowserWindow | null,
     private readonly emitState: (state: ComputerUiState) => void,
-    private readonly notifyDaemonStopped: (leaseId: string | null, reason: string) => void
+    private readonly notifyDaemonStopped: (leaseId: string | null, reason: string) => void,
+    pillHost?: Partial<Omit<ComputerPillHost, 'mainWindow' | 'onStop'>>
   ) {
     this.walDir = join(home, 'computer-receipts')
+    this.pillLanguage = pillHost?.language ?? (() => 'en')
+    this.pill = new ComputerPillController({
+      ...pillHost,
+      mainWindow,
+      onStop: () => void this.emergencyStop('user_emergency_stop')
+    })
     void this.pruneExpiredWal()
 
     powerMonitor.on('lock-screen', () => {
@@ -115,6 +126,22 @@ export class ComputerService {
     powerMonitor.on('suspend', () => {
       void this.emergencyStop('screen_locked')
     })
+  }
+
+  pillWebContentsId(): number | null {
+    return this.pill.webContentsId()
+  }
+
+  handlePillAction(action: ComputerPillAction): void {
+    this.pill.handleAction(action)
+  }
+
+  onMainWindowRevealed(): void {
+    this.pill.onMainWindowRevealed()
+  }
+
+  pillController(): ComputerPillController {
+    return this.pill
   }
 
   state(): ComputerUiState {
@@ -306,6 +333,7 @@ export class ComputerService {
     clearTimeout(this.leaseTimer)
     this.unregisterEmergencyShortcut()
     this.hud.hide()
+    this.pill.dispose()
     if (this.helper) {
       this.helper.kill()
       this.helper = null
@@ -347,19 +375,48 @@ export class ComputerService {
       'Deny',
       ...top.map((w) => `${w.appName}${w.title ? ` — ${w.title.slice(0, 36)}` : ''}`)
     ]
-    const choice = await this.ask({
-      type: 'question',
-      title: 'Anda Computer Use — Select Window',
-      message: `Allow Anda to operate a window?`,
-      detail: `Goal: ${goal}\nScope: ${scope}\nModality: ${modality}\nModels: ${models}\nPress ${hotkey} anytime to stop immediately.`,
-      buttons,
-      defaultId: 0,
-      cancelId: 0
-    })
-    if (generation !== this.generation || this.activeLease)
+    const detail = `Goal: ${goal}\nScope: ${scope} · Modality: ${modality}${models ? `\nModels: ${models}` : ''}`
+    const zh = this.isZh()
+    let choice: { response: number }
+    if (this.pill.supportsInlinePrompts()) {
+      this.pill.stashDesktopWindows()
+      choice = await this.pill.promptLease({
+        title: zh ? '选择要操作的窗口' : 'Allow Anda to operate a window?',
+        subtitle: goal.slice(0, 72),
+        detail,
+        hotkey,
+        options: top.map((w, idx) => ({
+          index: idx + 1,
+          appName: w.appName,
+          title: w.title.slice(0, 44),
+          appId: w.appId
+        })),
+        targetBounds: top[0]?.bounds
+      })
+    } else {
+      choice = await this.ask({
+        type: 'question',
+        title: 'Anda Computer Use — Select Window',
+        message: `Allow Anda to operate a window?`,
+        detail: `${detail}\nPress ${hotkey} anytime to stop immediately.`,
+        buttons,
+        defaultId: 0,
+        cancelId: 0
+      })
+    }
+    if (generation !== this.generation || this.activeLease) {
+      this.pill.hide(true)
       throw new Error('Window request cancelled')
-    if (choice.response === 0) throw new Error('User declined Computer Use window lease.')
+    }
+    if (choice.response === 0) {
+      this.pill.hide(true)
+      throw new Error('User declined Computer Use window lease.')
+    }
     const picked = top[choice.response - 1]
+    if (!picked) {
+      this.pill.hide(true)
+      throw new Error('Invalid window choice')
+    }
     const grant: ComputerGrantSubmit = {
       grantId: randomUUID(),
       target: String(params.target || 'host_window'),
@@ -376,6 +433,15 @@ export class ComputerService {
       scope,
       modality,
       localOnly: false
+    }
+    if (this.pill.isCollapsedModeEnabled()) {
+      this.pill.showExecuting({
+        title: zh ? '正在执行' : 'Running',
+        subtitle: zh ? `正在连接 ${picked.appName}` : `Connecting to ${picked.appName}`,
+        accent: scope === 'interactive_input' ? 'foreground' : 'background',
+        hotkey,
+        targetBounds: picked.bounds
+      })
     }
     // The daemon checks policy and acquires exclusivity before its first observation.
     this.lastConsumedGrant = grant
@@ -453,7 +519,20 @@ export class ComputerService {
       // The Windows helper reports physical pixels; Electron places windows in DIPs.
       this.activeLease.bounds =
         process.platform === 'win32' ? screen.screenToDipRect(null, bounds) : bounds
-      this.hud.show(this.activeLease.bounds, win.appName, 'Observing...', this.activeLease.hotkey)
+      const observingLabel = this.isZh() ? '正在观察窗口' : 'Observing...'
+      const minimalHud = this.pill.isCollapsedModeEnabled()
+      this.hud.show(this.activeLease.bounds, win.appName, observingLabel, this.activeLease.hotkey, {
+        minimal: minimalHud
+      })
+      if (minimalHud) {
+        this.pill.showExecuting({
+          title: this.isZh() ? '正在执行' : 'Running',
+          subtitle: this.isZh() ? `正在观察 ${win.appName}` : `Observing ${win.appName}`,
+          accent: this.activeLease.scope === 'interactive_input' ? 'foreground' : 'background',
+          hotkey: this.activeLease.hotkey,
+          targetBounds: this.activeLease.bounds
+        })
+      }
     }
     return result
   }
@@ -504,7 +583,7 @@ export class ComputerService {
     const win = this.leasedWindow(params)
     const lease = this.activeLease!
     const steps = Array.isArray(params.steps)
-      ? (params.steps as Array<{ intent?: string; op?: string }>)
+      ? (params.steps as Array<{ intent?: string; op?: string; x?: number; y?: number }>)
       : []
     const foreground = steps.some(
       (s) => !['ax_set_value', 'ax_press', 'ax_select'].includes(s.op ?? '')
@@ -542,19 +621,51 @@ export class ComputerService {
     })
 
     this.leasedWindow(params)
-    const stepLabel = steps[0]?.intent || 'Executing step'
+    const stepLabel = steps[0]?.intent || (this.isZh() ? '正在执行操作' : 'Executing step')
     if (this.activeLeaseView) {
       this.activeLeaseView = { ...this.activeLeaseView, currentStep: stepLabel }
       this.emitState(this.state())
     }
+    const pointerStep = steps.find(
+      (s) =>
+        ['click', 'double_click', 'right_click', 'hover', 'scroll'].includes(s.op ?? '') &&
+        typeof s.x === 'number' &&
+        typeof s.y === 'number'
+    )
+    const minimalHud = this.pill.isCollapsedModeEnabled()
     if (this.activeLease?.bounds) {
-      this.hud.show(this.activeLease.bounds, win.appName, stepLabel, lease.hotkey)
+      if (pointerStep && typeof pointerStep.x === 'number' && typeof pointerStep.y === 'number') {
+        const sx = this.activeLease.bounds.x + (this.activeLease.bounds.width * pointerStep.x) / 1000
+        const sy = this.activeLease.bounds.y + (this.activeLease.bounds.height * pointerStep.y) / 1000
+        this.pill.dodgePointIfNeeded(sx, sy, this.activeLease.bounds)
+      }
+      this.hud.show(this.activeLease.bounds, win.appName, stepLabel, lease.hotkey, {
+        minimal: minimalHud,
+        pulse:
+          pointerStep && typeof pointerStep.x === 'number' && typeof pointerStep.y === 'number'
+            ? { xNorm: pointerStep.x, yNorm: pointerStep.y }
+            : undefined
+      })
+    }
+    if (minimalHud) {
+      this.pill.showExecuting({
+        title: this.isZh() ? '正在执行' : 'Running',
+        subtitle: `${win.appName} · ${stepLabel}`,
+        accent: foreground ? 'foreground' : 'background',
+        hotkey: lease.hotkey,
+        targetBounds: this.activeLease?.bounds
+      })
     }
 
     try {
       const receipt = (await this.callHelper(
         'apply',
-        { ...params, window: win, hudWindowId: this.hud.windowId() },
+        {
+          ...params,
+          window: win,
+          hudWindowId: this.hud.windowId(),
+          pillWindowId: this.pill.windowId()
+        },
         Number(params.settleTimeoutMs || 1500) + 15_000
       )) as { state?: string; rejectCode?: string; executedSteps?: number }
       const stateVal =
@@ -614,19 +725,54 @@ export class ComputerService {
     if (!confirmation.observationId || !confirmation.digest || !Number.isSafeInteger(layoutEpoch))
       throw new Error('Invalid confirmation identity')
     this.activeLease!.confirmation = confirmation
-    const choice = await this.ask({
-      type: 'warning',
-      title: 'Confirm Computer Use Action',
-      message: intent,
-      detail: `${riskReason}${preview}`,
-      buttons: ['Deny & Stop', 'Approve Once'],
-      defaultId: 0,
-      cancelId: 0
-    })
+    const lease = this.activeLease!
+    const win = lease.windows[Number(params.windowSlot)]
+    let choice: { response: number }
+    if (this.pill.supportsInlinePrompts()) {
+      choice = await this.pill.promptConfirm({
+        title: this.isZh() ? '确认高危操作' : 'Confirm Computer Use Action',
+        subtitle: win ? `${win.appName} · ${intent}` : intent,
+        detail: riskReason,
+        preview: typeof params.valuePreview === 'string' ? params.valuePreview : undefined,
+        hotkey: lease.hotkey,
+        expiresAtMs: Number(params.expiresAtMs),
+        targetBounds: lease.bounds
+      })
+    } else {
+      choice = await this.ask({
+        type: 'warning',
+        title: 'Confirm Computer Use Action',
+        message: intent,
+        detail: `${riskReason}${preview}`,
+        buttons: ['Deny & Stop', 'Approve Once'],
+        defaultId: 0,
+        cancelId: 0
+      })
+    }
     this.leasedWindow(params)
-    if (expired()) return { decision: 'expired' }
+    if (expired()) {
+      if (this.pill.isCollapsedModeEnabled()) {
+        this.pill.showExecuting({
+          title: this.isZh() ? '确认已超时' : 'Confirmation expired',
+          subtitle: win?.appName || 'Window',
+          accent: 'warning',
+          hotkey: lease.hotkey,
+          targetBounds: lease.bounds
+        })
+      }
+      return { decision: 'expired' }
+    }
     if (choice.response === 1) {
       confirmation.approved = true
+      if (this.pill.isCollapsedModeEnabled()) {
+        this.pill.showExecuting({
+          title: this.isZh() ? '正在执行' : 'Running',
+          subtitle: win ? `${win.appName} · ${intent}` : intent,
+          accent: 'foreground',
+          hotkey: lease.hotkey,
+          targetBounds: lease.bounds
+        })
+      }
       return { decision: 'approved', confirmed_layout_epoch: layoutEpoch }
     }
     return { decision: 'denied', reason: 'User declined confirmation prompt' }
@@ -657,12 +803,25 @@ export class ComputerService {
       scope,
       modality
     }
+    this.pill.stashDesktopWindows()
+    if (this.pill.isCollapsedModeEnabled()) {
+      this.pill.showExecuting({
+        title: this.isZh() ? '正在执行' : 'Running',
+        subtitle: this.isZh()
+          ? `正在操作 ${this.activeLeaseView.appName}`
+          : `Operating ${this.activeLeaseView.appName}`,
+        accent: scope === 'interactive_input' ? 'foreground' : 'background',
+        hotkey
+      })
+    }
     this.emitState(this.state())
   }
 
   private async stopHelperLocally(reason: string, activeOnly = false): Promise<void> {
     this.generation++
     clearTimeout(this.leaseTimer)
+    const previousLease = this.activeLease
+    const previousView = this.activeLeaseView
     // A new submission can already have a grant when the previous lease ends.
     if (!activeOnly) {
       this.lastConsumedGrant = null
@@ -674,10 +833,40 @@ export class ComputerService {
     this.activeLeaseView = null
     if (this.helper) {
       // Never queue an emergency stop behind a blocking native operation.
-      if (reason !== 'user_completed') this.helper.kill()
+      if (reason !== 'user_completed' && reason !== 'user_handoff') this.helper.kill()
       else await this.callHelper('stop', {}, 2_000).catch(() => {})
     }
+    const appName = previousView?.appName || previousLease?.windows[0]?.appName || 'Window'
+    const hotkey = previousLease?.hotkey ?? EMERGENCY_HOTKEY
+    if (reason === 'user_handoff' && this.pill.isCollapsedModeEnabled()) {
+      // Keep main window stashed so it does not cover the target window's Send/Save button.
+      this.pill.showHandoff({
+        title: this.isZh() ? '等待你完成最后一步' : 'Ready for your confirmation',
+        subtitle: this.isZh()
+          ? `请在 ${appName} 中手动确认提交`
+          : `Finish the final step in ${appName}`,
+        hotkey,
+        targetBounds: previousLease?.bounds
+      })
+    } else if (
+      reason === 'user_completed' &&
+      this.pill.isCollapsedModeEnabled() &&
+      this.pill.hasStashedMainWindow()
+    ) {
+      this.pill.showCompletedAndRestore({
+        title: this.isZh() ? '已完成' : 'Completed',
+        subtitle: appName,
+        hotkey,
+        targetBounds: previousLease?.bounds
+      })
+    } else {
+      this.pill.hide(true)
+    }
     this.emitState(this.state())
+  }
+
+  private isZh(): boolean {
+    return this.pillLanguage().toLowerCase().startsWith('zh')
   }
 
   private registerEmergencyShortcut(hotkey: string): void {

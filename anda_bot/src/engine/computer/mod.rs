@@ -492,7 +492,16 @@ impl Tool<BaseCtx> for ComputerTaskTool {
             })
             .await;
 
-            let reason = lease.revoke_reason().unwrap_or(StopReason::UserCompleted);
+            let reason = lease.revoke_reason().unwrap_or_else(|| {
+                if outcome
+                    .as_ref()
+                    .is_ok_and(|o| o.status == subagent::ComputerTaskStatus::NeedsUser)
+                {
+                    StopReason::UserHandoff
+                } else {
+                    StopReason::UserCompleted
+                }
+            });
             leases.release_lease(&lease.lease_id, reason);
             let _ = driver.stop(&lease, reason).await;
             cleanup.stopped = true;

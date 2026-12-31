@@ -296,6 +296,7 @@ function show(): void {
   window?.webContents.focus()
   window?.show()
   window?.focus()
+  computer?.onMainWindowRevealed()
 }
 function navigate(raw: string): void {
   const install = mcpInstallLink(raw)
@@ -452,6 +453,12 @@ function guardContents(contents: Electron.WebContents): void {
 function rendererPage(panel?: PanelTab): string {
   const base = rendererUrl && !app.isPackaged ? rendererUrl : applicationUrl
   return panel ? `${base}?panel=${panel}` : base
+}
+function computerPillPage(): string {
+  if (rendererUrl && !app.isPackaged) {
+    return `${rendererUrl.replace(/\/$/, '')}/computer-pill.html`
+  }
+  return 'anda-app://app/computer-pill.html'
 }
 /**
  * A panel's own window, at the place it had last time; one torn off the main
@@ -640,6 +647,7 @@ function validatePreferences(patch: Partial<Preferences>): void {
     'notifications',
     'betaUpdates',
     'launchAtLogin',
+    'computerCollapseToPill',
     'sidebarWidth',
     'workbench',
     'detachedPanels',
@@ -653,6 +661,8 @@ function validatePreferences(patch: Partial<Preferences>): void {
   if (Object.keys(patch).some((key) => !allowed.has(key))) throw new Error('Unknown preference')
   if ('betaUpdates' in patch && typeof patch.betaUpdates !== 'boolean')
     throw new Error('Invalid beta update preference')
+  if ('computerCollapseToPill' in patch && typeof patch.computerCollapseToPill !== 'boolean')
+    throw new Error('Invalid computer pill preference')
   if (patch.workbench !== undefined && !validWorkbench(patch.workbench))
     throw new Error('Invalid workbench layout')
   if (patch.detachedPanels !== undefined && !validDetached(patch.detachedPanels))
@@ -797,8 +807,28 @@ async function setup(): Promise<void> {
     home,
     () => window,
     (value) => broadcast({ type: 'computer', value }),
-    (leaseId, reason) => daemon.computerNotifyStopped(leaseId, reason)
+    (leaseId, reason) => daemon.computerNotifyStopped(leaseId, reason),
+    {
+      panelWindows: () => panels?.all ?? [],
+      showMainWindow: show,
+      shouldCollapseToPill: () => store.state.preferences.computerCollapseToPill,
+      theme: () => store.state.preferences.theme,
+      language: () => store.state.preferences.language,
+      pillUrl: computerPillPage
+    }
   )
+  ipcMain.handle('anda:computer-pill', (event, action) => {
+    const pillId = computer?.pillWebContentsId()
+    if (!pillId || event.sender.id !== pillId || event.senderFrame !== event.sender.mainFrame) {
+      throw new Error('Untrusted IPC sender')
+    }
+    const current = new URL(event.senderFrame.url)
+    const expected = new URL(computerPillPage())
+    if (current.protocol !== expected.protocol || current.origin !== expected.origin) {
+      throw new Error('Untrusted application origin')
+    }
+    computer.handlePillAction(action)
+  })
   daemon.setComputerGrantProvider(() => computer.consumeStagedGrant())
   daemon.on('computer-disconnected', () => {
     void computer.onDaemonDisconnected().catch(() => {})

@@ -218,6 +218,18 @@
       </div>
       <h2>{t('computerUse')}</h2>
       <p class="muted">{t('computerUseHint')}</p>
+      <div class="setting-row">
+        <span class="setting-label"
+          ><span>{t('computerCollapseToPill')}</span><small
+            >{t('computerCollapseToPillHint')}</small
+          ></span
+        >
+        {@render toggle(
+          client.preferences.computerCollapseToPill,
+          t('computerCollapseToPill'),
+          (computerCollapseToPill) => preference({ computerCollapseToPill })
+        )}
+      </div>
       <div class="settings-buttons">
         <button disabled={computerChecking} onclick={() => void checkComputerPermissions()}
           >{t('computerCheckPermissions')}</button

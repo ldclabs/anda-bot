@@ -42,6 +42,7 @@ export class DesktopStore {
         {}) as Partial<Preferences> & { panelWidth?: unknown }
       const preferences = { ...defaultPreferences, ...stored }
       preferences.betaUpdates = stored.betaUpdates === true
+      preferences.computerCollapseToPill = stored.computerCollapseToPill !== false
       preferences.panelsHidden = stored.panelsHidden === true
       preferences.detachedPanels = validDetached(stored.detachedPanels) ? stored.detachedPanels : []
       preferences.workbench = readWorkbench(stored.workbench, preferences.detachedPanels)

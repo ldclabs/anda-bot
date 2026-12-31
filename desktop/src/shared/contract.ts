@@ -29,6 +29,8 @@ export interface Preferences {
   notifications: boolean
   betaUpdates: boolean
   launchAtLogin: boolean
+  /** Collapse the desktop window into a floating top pill during Computer Use. */
+  computerCollapseToPill: boolean
   /** Sidebar width in CSS pixels, set by dragging its edge. */
   sidebarWidth: number
   /** How the chat and the open workbench panels tile the main window. */
@@ -52,6 +54,7 @@ export const defaultPreferences: Preferences = {
   notifications: true,
   betaUpdates: false,
   launchAtLogin: false,
+  computerCollapseToPill: true,
   sidebarWidth: 242,
   workbench: defaultWorkbench,
   detachedPanels: [],
