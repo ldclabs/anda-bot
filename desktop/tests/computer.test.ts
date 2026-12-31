@@ -538,10 +538,18 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
     ).mockImplementation(async (op: string) => {
       if (op === 'list_windows')
         return [{ windowId: '7', appId: 'app.notes', appName: 'Notes', title: 'Note', pid: 70 }]
-      if (op === 'observe')
+      if (op === 'observe') {
+        // The Windows helper reports physical pixels; the mocked screenToDipRect divides by 1.5.
+        const scale = process.platform === 'win32' ? 1.5 : 1
         return {
-          transform: { windowOriginX: 0, windowOriginY: 0, windowWidth: 1440, windowHeight: 900 }
+          transform: {
+            windowOriginX: 0,
+            windowOriginY: 0,
+            windowWidth: 1440 * scale,
+            windowHeight: 900 * scale
+          }
         }
+      }
       return { state: 'verified', executedSteps: 1 }
     })
     const view = () => created[0]!.states.at(-1)!
