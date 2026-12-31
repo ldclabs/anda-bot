@@ -163,6 +163,7 @@ async fn create_with_models(
             models,
             http_client: new_reqwest_client(),
             runtime_config: config,
+            auto_sleep: Default::default(),
         },
     )
     .await
@@ -573,6 +574,7 @@ async fn startup_rejects_unsupported_channel_adapters_and_missing_secrets() {
                 models: brain_models(),
                 http_client: new_reqwest_client(),
                 runtime_config: Some(config),
+                auto_sleep: Default::default(),
             },
         )
         .await;
@@ -634,6 +636,7 @@ async fn learning_http_bindings_probe_separate_services_but_do_not_run_without_s
             models: brain_models(),
             http_client: new_reqwest_client(),
             runtime_config: Some(config),
+            auto_sleep: Default::default(),
         },
         |name| match name {
             "WORKFLOW_EXECUTOR_TOKEN" => Some("test-executor".into()),
@@ -683,6 +686,7 @@ async fn lean_build_rejects_learning_configuration() {
             models: brain_models(),
             http_client: new_reqwest_client(),
             runtime_config: Some(config),
+            auto_sleep: Default::default(),
         },
     )
     .await;
@@ -713,6 +717,7 @@ async fn real_structured_recall_and_tool_keep_off_graph_delivery_association() {
             models,
             http_client: new_reqwest_client(),
             runtime_config: Some(runtime_config(std::slice::from_ref(&key), None)),
+            auto_sleep: Default::default(),
         },
     )
     .await
@@ -2338,6 +2343,119 @@ async fn agent_notes_are_the_agents_statements_and_stay_verifiable_by_the_owner(
             .unwrap_err()
             .to_string(),
         "note_not_found"
+    );
+    space.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_briefing_uses_model_free_resume_and_choice_partitioning_works() {
+    let keys = [
+        Ed25519Key::new([98; 32]),
+        Ed25519Key::new([99; 32]),
+        Ed25519Key::new([100; 32]),
+    ];
+    let config = runtime_config(&keys, None);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let brain = Brain::new(
+        store.clone(),
+        BrainConfig {
+            managers: keys.iter().map(Ed25519Key::pubkey).collect(),
+            // No model configured: proves session_briefing is completely model-free.
+            models: Arc::new(Models::default()),
+            http_client: new_reqwest_client(),
+            runtime_config: Some(config.clone()),
+            auto_sleep: Default::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let space = brain.state.load_space("anda_bot", true).await.unwrap();
+    let journal = crate::brain::Journal::new(store);
+    let host = Host::new(brain.state.clone(), Some(&config))
+        .unwrap()
+        .with_journal(journal);
+    let owner = keys[0].id().to_string();
+
+    // Empty Space yields no briefing noise.
+    assert!(host.session_briefing(&owner).await.unwrap().is_none());
+
+    // Add a WorkingState, a constraint Insight, and two Choice preferences of
+    // distinct immutable kinds (KIP 3907db7 `functional_by: "object_kind"`).
+    let created = command(
+        &space,
+        r#"MUTATE {
+            CREATE CONCEPT ?owner {TYPE "Person" NAME "Owner" SET FIELDS {key: :owner}}
+            CREATE CONCEPT ?ws {
+                TYPE "WorkingState"
+                NAME "Active migration"
+                SET ATTRIBUTES {summary: "Migrating Anda Bot to KIP 2.0 0.17/0.18 stack", basis_seq: 1}
+            }
+            CREATE CONCEPT ?rule {
+                TYPE "Insight"
+                NAME "Keep backups before DB upgrades"
+                SET ATTRIBUTES {insight_class: "constraint", summary: "Always back up ~/.anda before upgrading Brain"}
+            }
+            CREATE CONCEPT ?editor {
+                TYPE "Choice"
+                NAME "Neovim"
+                SET ATTRIBUTES {kind: "editor"}
+            }
+            CREATE CONCEPT ?theme {
+                TYPE "Choice"
+                NAME "Dark mode"
+                SET ATTRIBUTES {kind: "theme"}
+            }
+            ASSERT ?p_editor (?owner, "prefers", ?editor) {by: ?owner, mode: "stated"}
+            ASSERT ?p_theme (?owner, "prefers", ?theme) {by: ?owner, mode: "stated"}
+        }"#,
+        json!({"owner": owner}),
+    )
+    .await;
+    let owner_id = created["handles"]["owner"].as_str().unwrap();
+    let editor_id = created["handles"]["editor"].as_str().unwrap();
+    let theme_id = created["handles"]["theme"].as_str().unwrap();
+
+    // Verify `BELIEF SLOT` returns object `{id}` values and partitions `Choice` by `kind`.
+    let slot_editor = command(
+        &space,
+        r#"FIND(?s.status, ?s.accepted_values) WHERE { ?s BELIEF SLOT (:owner, "prefers", "editor") } WITH EPISTEMIC {policy: "kip:memory-default", purpose: "answer_user", risk: "low"}"#,
+        json!({"owner": {"id": owner_id}}),
+    )
+    .await;
+    assert_eq!(slot_editor[0][0], "accepted", "{slot_editor}");
+    assert_eq!(
+        slot_editor[0][1],
+        json!([{"id": editor_id}]),
+        "{slot_editor}"
+    );
+    let slot_theme = command(
+        &space,
+        r#"FIND(?s.status, ?s.accepted_values) WHERE { ?s BELIEF SLOT (:owner, "prefers", "theme") } WITH EPISTEMIC {policy: "kip:memory-default", purpose: "answer_user", risk: "low"}"#,
+        json!({"owner": {"id": owner_id}}),
+    )
+    .await;
+    assert_eq!(slot_theme[0][0], "accepted", "{slot_theme}");
+    assert_eq!(slot_theme[0][1], json!([{"id": theme_id}]), "{slot_theme}");
+
+    let briefing = host
+        .session_briefing(&owner)
+        .await
+        .unwrap()
+        .expect("non-empty Space produces model-free resume briefing");
+    assert!(briefing.contains("Active context:"), "{briefing}");
+    assert!(
+        briefing.contains("Always back up ~/.anda before upgrading Brain")
+            || briefing.contains("Keep backups before DB upgrades"),
+        "{briefing}"
+    );
+    assert!(
+        briefing.contains("Active migration")
+            || briefing.contains("Migrating Anda Bot to KIP 2.0 0.17/0.18 stack"),
+        "{briefing}"
+    );
+    assert!(
+        briefing.contains("Neovim") || briefing.contains("Dark mode"),
+        "{briefing}"
     );
     space.close().await.unwrap();
 }

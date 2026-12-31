@@ -56,6 +56,20 @@ impl CompletionFeaturesDyn for LiveBrainCompleter {
         }
     }
 
+    fn count_inline_media(&self, history: &[Json]) -> usize {
+        self.0
+            .get_model()
+            .map_or(0, |model| model.completer.count_inline_media(history))
+    }
+
+    fn prune_oldest_inline_media(&self, history: &mut Vec<Json>, max_evict: usize) -> usize {
+        self.0.get_model().map_or(0, |model| {
+            model
+                .completer
+                .prune_oldest_inline_media(history, max_evict)
+        })
+    }
+
     fn prune_stale_tool_outputs(
         &self,
         history: &mut Vec<Json>,
@@ -96,6 +110,7 @@ pub struct BrainConfig {
     pub http_client: reqwest::Client,
     pub models: Arc<Models>,
     pub runtime_config: Option<anda_brain::runtime_api::config::RuntimeConfig>,
+    pub auto_sleep: anda_brain::space::AutoSleepConfig,
 }
 
 pub struct Brain {
@@ -156,7 +171,8 @@ impl Brain {
         // serves the Bot's one Space to the Bot's own trusted users, so they
         // keep working without a re-export; signature, expiry, subject and
         // scope are still verified.
-        .with_audience_free_cwt();
+        .with_audience_free_cwt()
+        .with_auto_sleep(cfg.auto_sleep);
 
         if let Some(runtime_config) = cfg.runtime_config {
             app_state = app_state.with_runtime_config(runtime_config, resolve_secret)?;
@@ -199,11 +215,37 @@ impl Brain {
 
     pub fn into_router(self) -> Router<()> {
         let app: Router<()> = Router::new()
+            .route("/health", routing::get(get_health))
             .route("/v1/{space_id}/info", routing::get(get_info))
             .route("/v1/{space_id}/status", routing::get(get_info))
             .route(
                 "/v1/{space_id}/formation_status",
                 routing::get(get_formation_status),
+            )
+            .route("/v1/{space_id}/memory", routing::post(post_memory))
+            .route(
+                "/v1/{space_id}/memory/sources",
+                routing::post(post_memory_source),
+            )
+            .route(
+                "/v1/{space_id}/memory/sources/{source_ref}",
+                routing::get(get_memory_source),
+            )
+            .route(
+                "/v1/{space_id}/memory/receipts/{receipt_ref}",
+                routing::get(get_memory_receipt),
+            )
+            .route(
+                "/v1/{space_id}/memory/plans/{plan_ref}",
+                routing::get(get_memory_plan),
+            )
+            .route(
+                "/v1/{space_id}/memory/attention",
+                routing::get(get_memory_attention),
+            )
+            .route(
+                "/v1/{space_id}/memory_status",
+                routing::get(get_memory_status),
             )
             .route("/v1/{space_id}/formation", routing::post(post_formation))
             .route("/v1/{space_id}/recall", routing::post(post_recall))
@@ -353,6 +395,7 @@ mod tests {
                 http_client: new_reqwest_client(),
                 models: brain_models(),
                 runtime_config: None,
+                auto_sleep: Default::default(),
             },
         )
         .await
@@ -373,6 +416,7 @@ mod tests {
                 http_client: new_reqwest_client(),
                 models: brain_models(),
                 runtime_config: None,
+                auto_sleep: Default::default(),
             },
         )
         .await
@@ -421,6 +465,7 @@ mod tests {
                 http_client: new_reqwest_client(),
                 models: brain_models(),
                 runtime_config: None,
+                auto_sleep: Default::default(),
             },
         )
         .await
@@ -601,6 +646,7 @@ mod tests {
                 http_client: new_reqwest_client(),
                 models: brain_models(),
                 runtime_config: None,
+                auto_sleep: Default::default(),
             },
         )
         .await
@@ -651,5 +697,126 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out_v2.content, "model-v2");
+    }
+
+    #[test]
+    fn live_brain_completer_forwards_inline_media_window_hooks() {
+        struct MediaCompleter;
+        impl CompletionFeaturesDyn for MediaCompleter {
+            fn model_name(&self) -> String {
+                "media".into()
+            }
+            fn completion(&self, _: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
+                Box::pin(futures::future::ready(Ok(AgentOutput::default())))
+            }
+            fn count_inline_media(&self, history: &[Json]) -> usize {
+                history.len() * 2
+            }
+            fn prune_oldest_inline_media(
+                &self,
+                history: &mut Vec<Json>,
+                max_evict: usize,
+            ) -> usize {
+                let removed = history.len().min(max_evict);
+                history.drain(..removed);
+                removed
+            }
+        }
+
+        let source = Arc::new(Models::default());
+        source.set_model(Model::new(Arc::new(MediaCompleter)));
+        let live = live_brain_models(source).get_model().unwrap();
+        let mut history = vec![
+            serde_json::json!("a"),
+            serde_json::json!("b"),
+            serde_json::json!("c"),
+        ];
+        assert_eq!(live.completer.count_inline_media(&history), 6);
+        assert_eq!(live.completer.prune_oldest_inline_media(&mut history, 2), 2);
+        assert_eq!(history, vec![serde_json::json!("c")]);
+    }
+
+    #[tokio::test]
+    async fn embedded_brain_router_serves_health_and_memory_interface_routes() {
+        let key = Ed25519Key::new([29; 32]);
+        let brain = Brain::new(
+            Arc::new(InMemory::new()),
+            BrainConfig {
+                managers: vec![key.pubkey()],
+                http_client: new_reqwest_client(),
+                models: Arc::new(Models::default()),
+                runtime_config: None,
+                auto_sleep: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut claims =
+            crate::identity::expiring_claims(std::time::Duration::from_secs(60)).unwrap();
+        claims.audience = Some("*".into());
+        claims
+            .extra
+            .insert(crate::identity::iana::CWTClaimScope, "*");
+        let token = key.sign_cwt(claims).unwrap();
+        let space = brain
+            .state
+            .load_space(config::ANDA_BOT_SPACE_ID, true)
+            .await
+            .unwrap();
+        let base_url = crate::test_support::spawn_http_mock(brain.into_router()).await;
+        let http = new_reqwest_client();
+
+        let health: serde_json::Value = http
+            .get(format!("{base_url}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["name"], config::APP_NAME);
+        assert_eq!(health["version"], config::APP_VERSION);
+
+        // Model-free `recall({ mode: "resume" })` works on a Space with no model.
+        let resume: serde_json::Value = http
+            .post(format!("{base_url}/v1/anda_bot/memory"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "kip_memory": "2.0",
+                "operation": "recall",
+                "input": { "mode": "resume", "detail": "brief" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resume["status"], "succeeded", "{resume}");
+        assert!(resume["result"]["basis_ref"].is_string());
+
+        // `stage` via `/v1/{space_id}/memory` captures a source and returns a handle.
+        let staged: serde_json::Value = http
+            .post(format!("{base_url}/v1/anda_bot/memory"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "kip_memory": "2.0",
+                "operation": "stage",
+                "idempotency_key": "stage-route-test-1",
+                "input": {
+                    "content": "Prefer concise release notes.",
+                    "kind": "message"
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(staged["status"], "succeeded", "{staged}");
+        assert!(staged["result"]["source_ref"].is_string());
+        space.close().await.unwrap();
     }
 }

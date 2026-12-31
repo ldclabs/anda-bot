@@ -525,6 +525,7 @@ mod tests {
                 http_client: http_client.clone(),
                 models: Arc::new(anda_engine::model::Models::default()),
                 runtime_config: None,
+                auto_sleep: Default::default(),
             },
         )
         .await

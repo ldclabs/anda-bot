@@ -114,11 +114,16 @@ bearer_token_env_var = "ANDA_MEMORY_TOKEN"
 
 ## 可选原生运行时
 
-通过 `brain.runtime_config` 指定可信 JSON/YAML，路径相对配置目录解析；`BRAIN_RUNTIME_CONFIG` 优先。重启后在首次加载 Space 前安装绑定。浏览器记忆待办及 TUI `/brain inbox`、`/brain status`、`/brain formation <id>` 保留真实调用者身份。读取不授予执行权限，回答重试须保留相同事件键和正文。Recall 收据只证明交付，Formation 接受不等于完成。`learning` 与 `mib` 独立；语义求值、utility、trust、自动学习均需显式原生配置与权限。现有 IM 发送接口不是自动动作适配器；MIB persistent 不宣称 normal/ungated 学习或完整计量。每个 Formation 窗口都是带持久回执的 observe 意图，中断的提交会重放同一回执，不会把窗口整理两次。`recall_memory` 会先短暂等待本对话尚未处理完的窗口，并说明哪些仍在处理。`brain_attention` 还会返回你上次查看以来到期的承诺和已触发的 Watch；`brain_feedback` 把助手的自述记录为带归属的证据，而不是评分。
+通过 `brain.runtime_config` 指定可信 JSON/YAML，路径相对配置目录解析；`BRAIN_RUNTIME_CONFIG` 优先。重启后在首次加载 Space 前安装绑定。浏览器记忆待办及 TUI `/brain inbox`、`/brain status`、`/brain formation <id>` 保留真实调用者身份。读取不授予执行权限，回答重试须保留相同事件键和正文。Recall 收据只证明交付，Formation 接受不等于完成。`learning` 与 `mib` 独立；语义求值、utility、trust、自动学习均需显式原生配置与权限。现有 IM 发送接口不是自动动作适配器；MIB persistent 不宣称 normal/ungated 学习或完整计量。每个 Formation 窗口都是带持久回执的 observe 意图，中断的提交会重放同一回执，不会把窗口整理两次。`recall_memory` 会先短暂等待本对话尚未处理完的窗口，并说明哪些仍在处理。新会话以不调用模型的确定性 `resume` 简报开始，合并待处理 attention 以及当前范围内的工作状态、约束、未完成承诺、洞察、技能与核心实体认知。本地守护进程默认在 8 次 Formation 或空闲 90 秒后自动触发后台 Maintenance 巩固（可通过 `brain.auto_sleep` 调整或关闭）。`brain_attention` 还会返回你上次查看以来到期的承诺和已触发的 Watch；`brain_feedback` 把助手的自述记录为带归属的证据，而不是评分。
 
 ```yaml
 brain:
   runtime_config: brain-runtime.yaml
+  # 可选：调整或关闭后台自动睡眠维护巩固。
+  auto_sleep:
+    enabled: true
+    formations_threshold: 8
+    idle_seconds: 90
 ```
 
 旧浏览器令牌无需重新导出即可继续使用：运行时请求保留原用户身份，内嵌 Brain 接受未指定 audience 的令牌，并照常校验签名和有效期。

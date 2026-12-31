@@ -419,6 +419,7 @@ impl Daemon {
             Arc::new(engine::brain_models_from(models.as_ref()).ok_or("No model found for brain")?);
         let brain_cfg = brain::BrainConfig {
             runtime_config: self.cfg.brain.load_runtime_config(&self.home).await?,
+            auto_sleep: self.cfg.brain.auto_sleep_config(),
             managers: brain_managers,
             models: brain_models.clone(),
             http_client: outer_http_client.clone(),

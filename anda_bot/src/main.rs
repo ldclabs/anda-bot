@@ -1002,6 +1002,7 @@ mod tests {
                 models: std::sync::Arc::new(anda_engine::model::Models::default()),
                 http_client: crate::util::http_client::new_reqwest_client(),
                 runtime_config: None,
+                auto_sleep: Default::default(),
             },
         )
         .await

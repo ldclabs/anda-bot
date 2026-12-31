@@ -67,9 +67,9 @@ The repository also contains:
 - The package uses Rust edition 2024 and workspace-managed dependencies.
 - Put shared dependency versions in the root `Cargo.toml`, then reference them
   from `anda_bot/Cargo.toml`.
-- Source builds track the KIP 2.0 stack (Brain 0.15 with its Memory Interface
-  and `autonomous` runtime, DB 0.15, Nexus 0.17, KIP 0.16, Core 0.19, Engine
-  0.22). Move Brain, Nexus and DB together: a mismatch compiles two copies.
+- Source builds track the KIP 2.0 stack (Brain 0.16 with its Memory Interface
+  and `autonomous` runtime, DB 0.15, Nexus 0.18, KIP 0.17, Core 0.19, Engine
+  0.23). Move Brain, Nexus and DB together: a mismatch compiles two copies.
   These crates resolve from crates.io. When using local Cargo patches for
   development, verify with `cargo metadata` that Brain, Engine and the server
   share the same types.

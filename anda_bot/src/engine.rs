@@ -170,6 +170,9 @@ pub(crate) async fn plan_access(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    if request.uri().path() == "/health" {
+        return next.run(request).await;
+    }
     if uses_chatgpt_plan(&state.models) {
         let caller = verify_trusted_user(&state.auth, request.headers(), unix_ms());
         if !matches!(caller, Ok(caller) if caller == state.owner || caller == state.auth.default_engine)

@@ -4,6 +4,13 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+### Changed
+
+- Synced the embedded KIP 2.0 stack to `anda_brain` 0.16, `anda_engine` / `anda_engine_server` 0.23, `anda_cognitive_nexus` 0.18, `anda_kip` 0.17 (KIP `3907db7`), and `mimalloc` 3.7.3. Back up `~/.anda` before upgrading: first open installs the updated `cognitive-memory@2.0.0` schema package revision (`sha256:d28de430…`), after which older releases cannot reopen the store.
+- New sessions now start from a deterministic, model-free `recall({ mode: "resume" })` briefing (`KIP2-MIF-022`) combining pending memory attention with in-scope working state, constraints, open commitments, insights, skills, and core entity beliefs; the attention cursor advances only when every returned attention item fits in the briefing.
+- Enabled periodic background Maintenance auto-sleep (`AutoSleepConfig::local_daemon_default()`) in the local daemon, configurable or disableable via `brain.auto_sleep` in `config.yaml`.
+- Exposed `GET /health` and the Brain Memory Interface HTTP endpoints (`/v1/{space_id}/memory`, `/sources`, `/receipts/{receipt_ref}`, `/plans/{plan_ref}`, `/attention`, `/v1/{space_id}/memory_status`) on the embedded Brain router, rejected host-only `CONTROL` operations at the HTTP KIP boundary, and forwarded inline-media window pruning hooks through `LiveBrainCompleter`.
+
 ## [0.17.1] — 2026-12-25
 
 ### Added

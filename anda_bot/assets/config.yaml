@@ -376,3 +376,9 @@ channels: {}
 # See brain-runtime.example.yaml; no runtime bindings are installed by default.
 brain:
   runtime_config: null
+  # Periodic background Maintenance consolidation (defaults to 8 formations or 90s idle).
+  # Set `enabled: false` to use Brain's standard 21/42/168 cadence only.
+  # auto_sleep:
+  #   enabled: true
+  #   formations_threshold: 8
+  #   idle_seconds: 90

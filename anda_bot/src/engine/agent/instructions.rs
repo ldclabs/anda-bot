@@ -257,9 +257,11 @@ impl AndaBot {
             user_profile: &user_profile,
             local_date: &local_date,
         });
-        // A new session starts from the memory attention raised since the
-        // last one (MI §4): due commitments and fired watches. It is the
-        // owner's memory, so an external sender never gets it.
+        // A new session starts from a deterministic, model-free `resume`
+        // briefing (MI §4, MIF-022): attention raised since the last session
+        // plus in-scope working state, constraints, commitments, insights and
+        // core beliefs. It is the owner's memory, so an external sender never
+        // gets it.
         if memory_briefing
             && policy.may_read()
             && !external

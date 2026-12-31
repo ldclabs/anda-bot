@@ -76,6 +76,24 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct BrainSettings {
     pub runtime_config: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_sleep: Option<BrainAutoSleepSettings>,
+}
+
+/// Optional periodic background Maintenance scheduling for the embedded local
+/// Brain daemon. Omitting `auto_sleep` uses `AutoSleepConfig::local_daemon_default()`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct BrainAutoSleepSettings {
+    /// Set to `false` to disable auto-sleep and use Brain's standard `21 / 42 / 168` cadence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Unmaintained Formation count that triggers background Maintenance (`0` disables the count override).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formations_threshold: Option<u64>,
+    /// Quiet period in seconds after the latest Formation before background Maintenance (`0` disables the idle window).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -123,6 +141,26 @@ impl BrainSettings {
             }
             None => Ok(None),
         }
+    }
+
+    pub fn auto_sleep_config(&self) -> anda_brain::space::AutoSleepConfig {
+        use anda_brain::space::AutoSleepConfig;
+        use std::time::Duration;
+
+        let Some(settings) = &self.auto_sleep else {
+            return AutoSleepConfig::local_daemon_default();
+        };
+        if settings.enabled == Some(false) {
+            return AutoSleepConfig::default();
+        }
+        let mut config = AutoSleepConfig::local_daemon_default();
+        if let Some(formations) = settings.formations_threshold {
+            config.formations_threshold = (formations > 0).then_some(formations);
+        }
+        if let Some(idle_seconds) = settings.idle_seconds {
+            config.idle_window = (idle_seconds > 0).then(|| Duration::from_secs(idle_seconds));
+        }
+        config
     }
 }
 
@@ -556,6 +594,44 @@ mod tests {
         );
         assert_eq!(Config::default().brain.runtime_config_path(dir, None), None);
         assert!(Config::from_contents("brain:\n  runtime_confgi: typo.yaml\n").is_err());
+    }
+
+    #[test]
+    fn brain_auto_sleep_defaults_and_overrides() {
+        use anda_brain::space::AutoSleepConfig;
+        use std::time::Duration;
+
+        assert_eq!(
+            Config::default().brain.auto_sleep_config(),
+            AutoSleepConfig::local_daemon_default()
+        );
+
+        let disabled = Config::from_contents("brain:\n  auto_sleep:\n    enabled: false\n")
+            .unwrap()
+            .brain
+            .auto_sleep_config();
+        assert_eq!(disabled, AutoSleepConfig::default());
+        assert!(!disabled.is_enabled());
+
+        let custom = Config::from_contents(
+            "brain:\n  auto_sleep:\n    formations_threshold: 4\n    idle_seconds: 120\n",
+        )
+        .unwrap()
+        .brain
+        .auto_sleep_config();
+        assert_eq!(custom.formations_threshold, Some(4));
+        assert_eq!(custom.idle_window, Some(Duration::from_secs(120)));
+
+        let count_only = Config::from_contents(
+            "brain:\n  auto_sleep:\n    formations_threshold: 6\n    idle_seconds: 0\n",
+        )
+        .unwrap()
+        .brain
+        .auto_sleep_config();
+        assert_eq!(count_only.formations_threshold, Some(6));
+        assert_eq!(count_only.idle_window, None);
+
+        assert!(Config::from_contents("brain:\n  auto_sleep:\n    unknown: 1\n").is_err());
     }
 
     #[test]

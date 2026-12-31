@@ -1,12 +1,19 @@
 //! The Brain HTTP/tool contract is KipArgs, not the native KIP envelope.
 use anda_core::BoxError;
 use anda_engine::memory::{KipArgs, KipOperation};
-use anda_kip::Request;
+use anda_kip::{Command, CommandType, Request};
 
 /// Preserve supported fields and refuse native-only options instead of silently
 /// dropping execution constraints at the transport boundary.
 pub fn http_kip_args(request: Request) -> Result<KipArgs, BoxError> {
     request.validate()?;
+    if request.operations.iter().any(|op| {
+        op.control.is_some()
+            || op.language == Some(CommandType::Control)
+            || matches!(op.ast, Some(Command::Control(_)))
+    }) {
+        return Err("Brain HTTP does not support host-only CONTROL operations".into());
+    }
     if request.request_id.is_some()
         || request.space.is_some()
         || request.compatibility_profile.is_some()
@@ -41,6 +48,7 @@ pub fn http_kip_args(request: Request) -> Result<KipArgs, BoxError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anda_kip::{ControlOperation, Operation};
     use serde_json::json;
 
     #[test]
@@ -79,5 +87,31 @@ mod tests {
             serde_json::from_value::<KipArgs>(json!({"kip":"2.0","command":"DESCRIBE PRIMER"}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn host_only_control_operations_are_rejected() {
+        let control_request = Request {
+            operations: vec![Operation::control(ControlOperation::ReadExposures {
+                after_seq: None,
+                limit: Some(10),
+                cursor: None,
+            })],
+            ..Default::default()
+        };
+        assert!(http_kip_args(control_request).is_err());
+
+        let control_ast = Request {
+            operations: vec![Operation {
+                ast: Some(Command::Control(ControlOperation::ReadExposures {
+                    after_seq: None,
+                    limit: Some(10),
+                    cursor: None,
+                })),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(http_kip_args(control_ast).is_err());
     }
 }

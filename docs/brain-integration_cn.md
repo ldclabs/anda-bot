@@ -1,6 +1,6 @@
 # Brain 运行时集成
 
-Anda Bot 内嵌基于 KIP 2.0（`cognitive-memory@2.0.0`）的 Brain 0.13，并通过它的 Memory Interface 绑定（`memory_basic`）接入：Formation 窗口是带持久回执的 observe 意图，recall 会等待本对话自己的回执，记忆 attention 有保存的游标。不配置运行时时，普通 Formation、Recall、Maintenance 继续工作。持久待办、独立观察、语义求值、utility、trust 和原生学习分别配置；编译、安装绑定、启用自动运行、机制测试与真实业务收益是不同状态。
+Anda Bot 内嵌基于 KIP 2.0（`cognitive-memory@2.0.0`，KIP `3907db7`）的 Brain 0.16，并通过它的 Memory Interface 绑定（`memory_basic`）接入：Formation 窗口是带持久回执的 observe 意图，recall 会等待本对话自己的回执，新会话以不调用模型的确定性 `resume` 简报开始，记忆 attention 有保存的游标。不配置运行时时，普通 Formation、Recall、Maintenance 继续工作（本地守护进程默认开启自动睡眠维护，每 8 次 Formation 或空闲 90 秒后在后台巩固，可通过 `brain.auto_sleep` 调整或关闭）。持久待办、独立观察、语义求值、utility、trust 和原生学习分别配置；编译、安装绑定、启用自动运行、机制测试与真实业务收益是不同状态。
 
 ## 先使用日常记忆
 
@@ -37,7 +37,7 @@ anda agent run --memory-mode off --prompt '只使用这个新对话的信息帮�
 
 普通和结构化 Recall 共用可复用、禁用自动重试的 HTTP 传输。失败响应可能发生在模型任务已接受之后，因此重新搜索必须显式发起。变更确认保留版本冲突、过期等具体错误；接受结果不明时，仍核对原生回执后才报告成功。
 
-源码构建从 crates.io 使用 Brain 0.15、DB 0.15、Nexus 0.17、KIP 0.16、Core 0.19 和 Engine 0.22。`Cargo.lock` 中每个 crate 只有一个类型身份。DB 0.15 无需迁移即可打开所有旧库，但写入的格式旧版本无法读取：升级前请停止 Anda 并备份其主目录，需要回退时恢复该备份。首次打开会转换文本索引，耗时更长。0.12.0 的数据库是 KIP 1.x，首次启动时自动迁移。开发构建在 2.1.0 草案（Brain 0.12.1 / Nexus 0.13.4）下写入的数据库不能被原地打开，需先迁移到新库（见 Brain 的草案 Space 迁移），旧库保留只读以便回退。软件回滚不能简单覆盖旧数据库而丢失当前来源排除信息。
+源码构建从 crates.io 使用 Brain 0.16、DB 0.15、Nexus 0.18、KIP 0.17、Core 0.19 和 Engine 0.23。`Cargo.lock` 中每个 crate 只有一个类型身份。Nexus 0.18 / Brain 0.16 首次打开会安装新版 `cognitive-memory@2.0.0` schema 包修订（`sha256:d28de430…`）；存储格式保持在 DB 0.15，无需迁移即可打开旧库，但写入后旧版本无法再打开：升级前请停止 Anda 并备份其主目录，需要回退时恢复该备份。从 0.15 之前的库首次打开会转换文本索引，耗时更长。0.12.0 的数据库是 KIP 1.x，首次启动时自动迁移（迁移的声明带有 `mode: "imported"`，基线策略下需 `include_imported: true`）。开发构建在 2.1.0 草案（Brain 0.12.1 / Nexus 0.13.4）下写入的数据库不能被原地打开，需先迁移到新库（见 Brain 的草案 Space 迁移），旧库保留只读以便回退。软件回滚不能简单覆盖旧数据库而丢失当前来源排除信息。
 
 删除和误记修复会在受理前校验预览；过期或已丢弃的预览须重新审阅，删除还会检查完整原生范围是否变化。已受理的操作保留原操作身份用于恢复。Formation 重试会复用首次尝试保存的来源时间，因此 runner 传入较晚时间也不会改变暂存来源和输入摘要。
 
@@ -81,11 +81,11 @@ brain:
 
 ## Recall 与 Formation 收据
 
-Brain HTTP KIP 使用应用参数：`command`，或带 `execution` 的 `operations`，以及 `parameters`、`read`、顶层 `dry_run`。响应仍为 KIP 2.0，同时检查请求级和 operation 级状态。原生 Rust 信封在统一边界转换；无法表达的请求元数据、preconditions、deadline、extensions 明确拒绝，不静默丢弃。
+Brain HTTP KIP 使用应用参数：`command`，或带 `execution` 的 `operations`，以及 `parameters`、`read`、顶层 `dry_run`；仅宿主可用的 `CONTROL` 操作会在 HTTP/工具边界被拒绝（`InvalidRequestEnvelope`）。响应仍为 KIP 2.0，同时检查请求级和 operation 级状态。原生 Rust 信封在统一边界转换；无法表达的请求元数据、preconditions、deadline、extensions 明确拒绝，不静默丢弃。内嵌 Brain HTTP 路由同时提供 `GET /health` 及 Memory Interface 端点（`/v1/{space_id}/memory`、`/sources`、`/receipts/{receipt_ref}`、`/plans/{plan_ref}`、`/attention` 与 `/v1/{space_id}/memory_status`），支持 `stage`、`status` 与不调用模型的 `recall({ mode: "resume" })`。
 
 `recall_memory` 支持可空 `budget`，包含 Brain 固定 tokenizer、`max_tokens`、`context_tokens`。null 保持兼容。保留完整记忆包和不足状态，不通过 artifacts 或收据追加记忆。失败有明确错误标记，保留直接及嵌套计量，嵌套值不重复加总；缺失账单仍是不完整。
 
-`recall_memory` 召回前最多等待 20 秒，等本对话自己尚未完成的 Formation 回执（Memory Interface 处理屏障）。仍在处理或已失败的回执会在答案前以说明列出（预算结果包保持不变）；只有成功的召回已计入的回执才从本对话的会话中清除。新会话以所有者上次会话以来提起的记忆 attention 作为系统上下文中的数据段开始，外部 IM 发送者不会收到。这是不调用模型的 `attention` 读取：完整的 `resume` 召回需要查询并运行 Recall 模型，因此不会在每个会话自动执行。
+`recall_memory` 召回前最多等待 20 秒，等本对话自己尚未完成的 Formation 回执（Memory Interface 处理屏障）。仍在处理或已失败的回执会在答案前以说明列出（预算结果包保持不变）；只有成功的召回已计入的回执才从本对话的会话中清除。新会话以不调用模型的确定性 `resume` 简报（`KIP2-MIF-022`）开始，合并所有者上次游标以来提起的记忆 attention（到期承诺与已触发 Watch）以及当前范围内的工作状态、约束、未完成承诺、洞察、技能与核心实体认知，作为系统上下文中的有界数据段注入；外部 IM 发送者不会收到。此过程不调用规划模型，空 Space 不注入内容，且仅当返回的全部 attention 条目都纳入简报时才推进 attention 游标。
 
 现有 DB 对象存储中的 `bot-brain/v1/` 宿主日志保留 Recall 交付身份、Brain conversation/receipt、Bot conversation/turn 及可明确对应的模型 tool-call ID。并行重复参数无法区分时不猜测关联。收据仅证明交付；普通检索不改变 utility、trust 或执行权限，legacy trace 不证明贡献。
 
