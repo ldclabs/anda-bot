@@ -64,6 +64,13 @@ function copyFor(lang: string): PillCopy {
   }
 }
 
+/** Electron's `CommandOrControl+Shift+Escape`, as the keyboard spells it. */
+function hotkeyLabel(accelerator: string): string {
+  return accelerator
+    .replace(/CommandOrControl|CmdOrCtrl/, navigator.platform.startsWith('Mac') ? 'Cmd' : 'Ctrl')
+    .replace('Escape', 'Esc')
+}
+
 const pill = document.getElementById('pill') as HTMLElement
 const dragHandle = document.getElementById('drag-handle') as HTMLButtonElement
 const titleEl = document.getElementById('pill-title') as HTMLElement
@@ -122,25 +129,20 @@ const EXPAND_SVG =
   'M14 4h6v6h-2V7.41l-5.29 5.3-1.42-1.42L16.59 6H14V4ZM5 7h5v2H7v8h8v-3h2v5H5V7Z'
 const STOP_SVG = 'M7 7h10v10H7V7Z'
 
-function render(state: ComputerPillView): void {
-  currentState = state
-  currentCopy = copyFor(state.language)
+let shownActions = ''
 
-  const langTag = state.language.toLowerCase().startsWith('zh') ? 'zh-Hans' : 'en'
-  document.documentElement.lang = langTag
-  document.documentElement.dataset.theme = state.theme
-  dragHandle.setAttribute('aria-label', currentCopy.dragHandle)
-
-  const expanded = state.mode === 'lease_prompt' || state.mode === 'confirming'
-  pill.classList.toggle('expanded', expanded)
-  pill.dataset.mode = state.mode
-  pill.dataset.accent = state.accent
-
-  titleEl.textContent = state.title
-  subtitleEl.textContent = state.subtitle
+/**
+ * The header's buttons. They stay in place while a step update leaves them the same: replacing
+ * one between press and release would lose the click, and one of them is Stop.
+ */
+function renderActions(state: ComputerPillView, hotkey: string): void {
+  const ended = state.mode === 'handoff' || state.mode === 'completed'
+  const actions = `${ended} ${state.language} ${hotkey}`
+  if (actions === shownActions) return
+  shownActions = actions
 
   actionsEl.replaceChildren()
-  if (state.mode === 'handoff' || state.mode === 'completed') {
+  if (ended) {
     const expandBtn = document.createElement('button')
     expandBtn.type = 'button'
     expandBtn.className = 'text-pill-btn'
@@ -159,14 +161,34 @@ function render(state: ComputerPillView): void {
     )
     actionsEl.appendChild(
       iconButton(
-        `${currentCopy.stop} (${state.hotkey})`,
+        `${currentCopy.stop} (${hotkey})`,
         STOP_SVG,
         'icon-btn stop',
         () => void bridge?.invoke({ action: 'stop' }),
-        `${currentCopy.stop} · ${state.hotkey}`
+        `${currentCopy.stop} · ${hotkey}`
       )
     )
   }
+}
+
+function render(state: ComputerPillView): void {
+  currentState = state
+  currentCopy = copyFor(state.language)
+  const hotkey = hotkeyLabel(state.hotkey)
+
+  const langTag = state.language.toLowerCase().startsWith('zh') ? 'zh-Hans' : 'en'
+  document.documentElement.lang = langTag
+  document.documentElement.dataset.theme = state.theme
+  dragHandle.setAttribute('aria-label', currentCopy.dragHandle)
+
+  const expanded = state.mode === 'lease_prompt' || state.mode === 'confirming'
+  pill.classList.toggle('expanded', expanded)
+  pill.dataset.mode = state.mode
+  pill.dataset.accent = state.accent
+
+  titleEl.textContent = state.title
+  subtitleEl.textContent = state.subtitle
+  renderActions(state, hotkey)
 
   bodyEl.replaceChildren()
   if (!expanded) {
@@ -217,7 +239,7 @@ function render(state: ComputerPillView): void {
     footer.className = 'card-footer'
     const hint = document.createElement('span')
     hint.className = 'hotkey-hint'
-    hint.textContent = `${state.hotkey} · ${currentCopy.stop}`
+    hint.textContent = `${hotkey} · ${currentCopy.stop}`
     const denyBtn = document.createElement('button')
     denyBtn.type = 'button'
     denyBtn.className = 'btn danger'
@@ -235,7 +257,7 @@ function render(state: ComputerPillView): void {
     footer.className = 'card-footer'
     const hint = document.createElement('span')
     hint.className = 'hotkey-hint'
-    hint.textContent = state.hotkey
+    hint.textContent = hotkey
     const btns = document.createElement('div')
     btns.className = 'footer-buttons'
 
@@ -300,12 +322,15 @@ dragHandle.addEventListener('pointermove', (event) => {
 
 dragHandle.addEventListener('lostpointercapture', () => {
   pointerDown = false
-  dragging = false
   dragHandle.classList.remove('dragging')
 })
 
 dragHandle.addEventListener('click', () => {
-  if (dragging) return
+  // Releasing a drag also clicks, once the capture is gone. That click must not dock the bar.
+  if (dragging) {
+    dragging = false
+    return
+  }
   dockIndex = (dockIndex + 1) % dockOrder.length
   const next = dockOrder[dockIndex]!
   void bridge?.invoke({ action: 'dock', position: next })

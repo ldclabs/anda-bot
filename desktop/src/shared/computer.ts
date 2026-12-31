@@ -64,7 +64,7 @@ export type ComputerPillMode =
   | 'handoff'
   | 'completed'
 
-export type ComputerPillAccent = 'background' | 'foreground' | 'warning' | 'success'
+export type ComputerPillAccent = 'background' | 'foreground' | 'warning'
 
 export type ComputerPillDock = 'top-center' | 'top-left' | 'top-right' | 'bottom-center'
 

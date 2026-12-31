@@ -47,6 +47,7 @@ import { ComputerPillController, type ComputerPillHost } from './computer-pill'
 const WAL_TTL_MS = 24 * 60 * 60 * 1000
 const MAX_FRAME_BYTES = 8 * 1024 * 1024
 const EMERGENCY_HOTKEY = 'CommandOrControl+Shift+Escape'
+const POINTER_OPS = ['click', 'double_click', 'right_click', 'hover', 'scroll']
 
 interface WalRecord {
   leaseId: string
@@ -254,7 +255,9 @@ export class ComputerService {
           return { stopped: true }
         }
         if (params.leaseId === this.lastConsumedGrant?.grantId) {
+          // The lease never became active here: the pill still says it is connecting.
           this.lastConsumedGrant = null
+          if (!this.activeLease) this.pill.hide()
           return { stopped: true }
         }
         return { stopped: false }
@@ -391,6 +394,9 @@ export class ComputerService {
           title: w.title.slice(0, 44),
           appId: w.appId
         })),
+        expiresAtMs: Number.isSafeInteger(params.expiresAtMs)
+          ? Number(params.expiresAtMs)
+          : undefined,
         targetBounds: top[0]?.bounds
       })
     } else {
@@ -483,12 +489,12 @@ export class ComputerService {
       const expiresAtMs = Number(params.expiresAtMs)
       if (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= Date.now())
         throw new Error('Expired lease')
-      this.lastConsumedGrant = null
       this.activateLocalLease(
         grant,
         expiresAtMs,
         String(params.emergencyHotkey || EMERGENCY_HOTKEY)
       )
+      this.lastConsumedGrant = null
     }
     const win = this.leasedWindow(params)
     const modality = this.activeLease!.modality
@@ -626,34 +632,32 @@ export class ComputerService {
       this.activeLeaseView = { ...this.activeLeaseView, currentStep: stepLabel }
       this.emitState(this.state())
     }
-    const pointerStep = steps.find(
-      (s) =>
-        ['click', 'double_click', 'right_click', 'hover', 'scroll'].includes(s.op ?? '') &&
-        typeof s.x === 'number' &&
-        typeof s.y === 'number'
-    )
+    // Helpers scroll in the middle of the window when a step has no coordinates.
+    const pointerTargets = steps
+      .filter((s) => POINTER_OPS.includes(s.op ?? ''))
+      .map((s) => ({ xNorm: s.x ?? 500, yNorm: s.y ?? 500 }))
     const minimalHud = this.pill.isCollapsedModeEnabled()
-    if (this.activeLease?.bounds) {
-      if (pointerStep && typeof pointerStep.x === 'number' && typeof pointerStep.y === 'number') {
-        const sx = this.activeLease.bounds.x + (this.activeLease.bounds.width * pointerStep.x) / 1000
-        const sy = this.activeLease.bounds.y + (this.activeLease.bounds.height * pointerStep.y) / 1000
-        this.pill.dodgePointIfNeeded(sx, sy, this.activeLease.bounds)
-      }
-      this.hud.show(this.activeLease.bounds, win.appName, stepLabel, lease.hotkey, {
-        minimal: minimalHud,
-        pulse:
-          pointerStep && typeof pointerStep.x === 'number' && typeof pointerStep.y === 'number'
-            ? { xNorm: pointerStep.x, yNorm: pointerStep.y }
-            : undefined
-      })
-    }
+    const bounds = lease.bounds
     if (minimalHud) {
       this.pill.showExecuting({
         title: this.isZh() ? '正在执行' : 'Running',
         subtitle: `${win.appName} · ${stepLabel}`,
         accent: foreground ? 'foreground' : 'background',
         hotkey: lease.hotkey,
-        targetBounds: this.activeLease?.bounds
+        targetBounds: bounds
+      })
+    }
+    if (bounds) {
+      // Once the pill is where this step puts it, clear it off every point of the batch.
+      this.pill.dodgePoints(
+        pointerTargets.map(({ xNorm, yNorm }) => ({
+          x: bounds.x + (bounds.width * xNorm) / 1000,
+          y: bounds.y + (bounds.height * yNorm) / 1000
+        }))
+      )
+      this.hud.show(bounds, win.appName, stepLabel, lease.hotkey, {
+        minimal: minimalHud,
+        pulse: pointerTargets[0]
       })
     }
 
@@ -663,8 +667,7 @@ export class ComputerService {
         {
           ...params,
           window: win,
-          hudWindowId: this.hud.windowId(),
-          pillWindowId: this.pill.windowId()
+          hudWindowId: this.hud.windowId()
         },
         Number(params.settleTimeoutMs || 1500) + 15_000
       )) as { state?: string; rejectCode?: string; executedSteps?: number }
@@ -839,12 +842,11 @@ export class ComputerService {
     const appName = previousView?.appName || previousLease?.windows[0]?.appName || 'Window'
     const hotkey = previousLease?.hotkey ?? EMERGENCY_HOTKEY
     if (reason === 'user_handoff' && this.pill.isCollapsedModeEnabled()) {
-      // Keep main window stashed so it does not cover the target window's Send/Save button.
+      // Keep the main window stashed so it does not cover the target window. The task may have
+      // stopped anywhere, not only at a final Send or Save, so do not ask to submit.
       this.pill.showHandoff({
-        title: this.isZh() ? '等待你完成最后一步' : 'Ready for your confirmation',
-        subtitle: this.isZh()
-          ? `请在 ${appName} 中手动确认提交`
-          : `Finish the final step in ${appName}`,
+        title: this.isZh() ? '需要你接手' : 'Over to you',
+        subtitle: this.isZh() ? `请在 ${appName} 中继续` : `Continue in ${appName}`,
         hotkey,
         targetBounds: previousLease?.bounds
       })
@@ -854,7 +856,7 @@ export class ComputerService {
       this.pill.hasStashedMainWindow()
     ) {
       this.pill.showCompletedAndRestore({
-        title: this.isZh() ? '已完成' : 'Completed',
+        title: this.isZh() ? '任务已结束' : 'Task ended',
         subtitle: appName,
         hotkey,
         targetBounds: previousLease?.bounds

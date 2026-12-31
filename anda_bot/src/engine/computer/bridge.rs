@@ -13,6 +13,7 @@ use std::{
 };
 
 use anda_core::Principal;
+use anda_engine::unix_ms;
 use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
@@ -115,6 +116,9 @@ pub trait ComputerDriver: Send + Sync {
     ) -> Result<ConfirmDecision, String>;
 
     async fn stop(&self, lease: &ComputerLease, reason: StopReason) -> Result<(), String>;
+
+    /// Tells the driver that an approved grant did not become a lease.
+    async fn discard_grant(&self, _connection_id: u64, _caller: Principal, _grant_id: &str) {}
 }
 
 struct DesktopConnection {
@@ -277,6 +281,26 @@ impl ComputerBridge {
             })
     }
 
+    async fn send_stop(
+        &self,
+        connection_id: u64,
+        caller: Principal,
+        lease_id: &str,
+        reason: StopReason,
+    ) {
+        if let Ok(sender) = self.connection_by_id(connection_id, caller) {
+            let _ = self
+                .call_connection(
+                    connection_id,
+                    sender,
+                    "computer/stop",
+                    json!({ "leaseId": lease_id, "reason": reason }),
+                    Duration::from_secs(5),
+                )
+                .await;
+        }
+    }
+
     async fn call_connection(
         &self,
         connection_id: u64,
@@ -392,6 +416,8 @@ impl ComputerDriver for ComputerBridge {
         };
         let mut params = serde_json::to_value(&req).map_err(|e| e.to_string())?;
         params["emergencyHotkey"] = json!(self.leases.config().safety.emergency_hotkey);
+        // Desktop hides its windows behind the prompt, so it must know when nobody waits for it.
+        params["expiresAtMs"] = json!(unix_ms() + LEASE_PROMPT_TIMEOUT.as_millis() as u64);
         let value = self
             .call_connection(
                 connection_id,
@@ -487,18 +513,14 @@ impl ComputerDriver for ComputerBridge {
     }
 
     async fn stop(&self, lease: &ComputerLease, reason: StopReason) -> Result<(), String> {
-        if let Ok(sender) = self.connection_by_id(lease.ws_connection_id, lease.owner) {
-            let _ = self
-                .call_connection(
-                    lease.ws_connection_id,
-                    sender,
-                    "computer/stop",
-                    json!({ "leaseId": lease.lease_id, "reason": reason }),
-                    Duration::from_secs(5),
-                )
-                .await;
-        }
+        self.send_stop(lease.ws_connection_id, lease.owner, &lease.lease_id, reason)
+            .await;
         Ok(())
+    }
+
+    async fn discard_grant(&self, connection_id: u64, caller: Principal, grant_id: &str) {
+        self.send_stop(connection_id, caller, grant_id, StopReason::PolicyViolation)
+            .await;
     }
 }
 
@@ -758,7 +780,6 @@ pub mod fake {
         OcrVirtualNode, ReceiptState, RejectCode, UiDiff, UiNode, UiSnapshot, VerificationEvidence,
         sha256_hex,
     };
-    use anda_engine::unix_ms;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
     #[derive(Clone, Debug, Default)]

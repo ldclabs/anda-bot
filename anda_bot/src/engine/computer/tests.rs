@@ -1324,6 +1324,115 @@ fn computer_scope_and_loopback_are_checked_for_the_actual_destination() {
     assert!(lease.revoked.is_cancelled());
 }
 
+fn connect_desktop(
+    bridge: &ComputerBridge,
+    id: u64,
+) -> tokio::sync::mpsc::Receiver<super::ComputerWsCommand> {
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    bridge
+        .register_connection(
+            id,
+            test_owner(),
+            tx,
+            ComputerRegisterArgs {
+                capabilities: ComputerHelperCapabilities {
+                    protocol_version: 1,
+                    ..Default::default()
+                },
+                accessibility_granted: Some(true),
+                screen_recording_granted: Some(false),
+                warnings: vec![],
+            },
+        )
+        .unwrap();
+    rx
+}
+
+/// Runs a host-window task submitted from Desktop connection `connection_id`.
+fn spawn_desktop_task(
+    runtime: ComputerRuntime,
+    connection_id: u64,
+) -> tokio::task::JoinHandle<serde_json::Value> {
+    let mut meta = RequestMeta::default();
+    meta.extra
+        .insert(keys::SOURCE.into(), json!("desktop:example"));
+    meta.extra.insert(
+        super::INTERNAL_COMPUTER_GRANT_TOKEN_KEY.into(),
+        json!(super::DesktopOrigin {
+            connection_id,
+            request_id: "submission".into(),
+            token: None,
+        }),
+    );
+    let ctx = EngineBuilder::new()
+        .mock_ctx()
+        .base
+        .with_caller(test_owner());
+    ctx.set_state(SessionRequestMeta::new(meta));
+    tokio::spawn(async move {
+        let output = ComputerTaskTool::new(runtime)
+            .call(
+                ctx,
+                super::ComputerTaskArgs {
+                    goal: "edit".into(),
+                    target: "host_window".into(),
+                    app_hint: None,
+                    required_scope: LeaseScope::BackgroundEdit,
+                    inputs: vec![],
+                    stop_before_commit: true,
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+        serde_json::to_value(output.output).unwrap()
+    })
+}
+
+async fn receive_command(
+    rx: &mut tokio::sync::mpsc::Receiver<super::ComputerWsCommand>,
+) -> super::ComputerWsCommand {
+    tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn computer_grant_refused_by_policy_is_handed_back_to_desktop() {
+    let models = Arc::new(Models::default());
+    models.set_model(ScriptedComputerModel::into_model(vec![]));
+    let runtime = make_runtime(enabled_cfg(), models);
+    let bridge = runtime.bridge.clone();
+    let mut desktop = connect_desktop(&bridge, 15);
+    let asked_at = anda_engine::unix_ms();
+    let task = spawn_desktop_task(runtime, 15);
+
+    let prompt = receive_command(&mut desktop).await;
+    assert_eq!(prompt.method, "computer/request_lease");
+    let expires_at = prompt.params["expiresAtMs"].as_u64().unwrap();
+    assert!((asked_at + 180_000..=anda_engine::unix_ms() + 180_000).contains(&expires_at));
+
+    let mut terminal =
+        FakeComputerDriver::text_editor(ComputerTargetKind::HostWindow).window_selection();
+    terminal.app_id = "com.apple.Terminal".into();
+    terminal.app_name = "Terminal".into();
+    let respond = |id, result| assert!(bridge.try_complete_ws_response(15, id, Some(result), None));
+    respond(
+        prompt.rpc_id,
+        json!({"grantId":"grant-15","target":"host_window","windows":[terminal],
+        "scope":"background_edit","modality":"ax_only","localOnly":false}),
+    );
+    // Desktop waits for a first observation that never comes, so it has to hear about it.
+    let stop = receive_command(&mut desktop).await;
+    assert_eq!(stop.method, "computer/stop");
+    assert_eq!(stop.params["leaseId"], "grant-15");
+    respond(stop.rpc_id, json!({"stopped":true}));
+    let result = task.await.unwrap();
+    assert_eq!(result["error"]["code"], "lease_activation_failed");
+    assert!(bridge.leases().active_summaries().is_empty());
+}
+
 #[tokio::test]
 async fn computer_desktop_submission_routes_and_stops_an_inflight_write() {
     let models = Arc::new(Models::default());
@@ -1341,70 +1450,10 @@ async fn computer_desktop_submission_routes_and_stops_an_inflight_write() {
     ]));
     let runtime = make_runtime(enabled_cfg(), models);
     let bridge = runtime.bridge.clone();
-    let connect = |id| {
-        let (tx, rx) = tokio::sync::mpsc::channel(8);
-        bridge
-            .register_connection(
-                id,
-                test_owner(),
-                tx,
-                ComputerRegisterArgs {
-                    capabilities: ComputerHelperCapabilities {
-                        protocol_version: 1,
-                        ..Default::default()
-                    },
-                    accessibility_granted: Some(true),
-                    screen_recording_granted: Some(false),
-                    warnings: vec![],
-                },
-            )
-            .unwrap();
-        rx
-    };
-    let mut original = connect(15);
-    let mut other = connect(16);
-    let mut meta = RequestMeta::default();
-    meta.extra
-        .insert(keys::SOURCE.into(), json!("desktop:example"));
-    meta.extra.insert(
-        super::INTERNAL_COMPUTER_GRANT_TOKEN_KEY.into(),
-        json!(super::DesktopOrigin {
-            connection_id: 15,
-            request_id: "submission".into(),
-            token: None,
-        }),
-    );
-    let ctx = EngineBuilder::new()
-        .mock_ctx()
-        .base
-        .with_caller(test_owner());
-    ctx.set_state(SessionRequestMeta::new(meta));
-    let task = tokio::spawn(async move {
-        ComputerTaskTool::new(runtime)
-            .call(
-                ctx,
-                super::ComputerTaskArgs {
-                    goal: "edit".into(),
-                    target: "host_window".into(),
-                    app_hint: None,
-                    required_scope: LeaseScope::BackgroundEdit,
-                    inputs: vec![],
-                    stop_before_commit: true,
-                },
-                vec![],
-            )
-            .await
-            .unwrap()
-    });
-    async fn receive(
-        rx: &mut tokio::sync::mpsc::Receiver<super::ComputerWsCommand>,
-    ) -> super::ComputerWsCommand {
-        tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
-            .await
-            .unwrap()
-            .unwrap()
-    }
-    let prompt = receive(&mut original).await;
+    let mut original = connect_desktop(&bridge, 15);
+    let mut other = connect_desktop(&bridge, 16);
+    let task = spawn_desktop_task(runtime, 15);
+    let prompt = receive_command(&mut original).await;
     assert_eq!(prompt.method, "computer/request_lease");
     assert_eq!(prompt.params["requestId"], "submission");
     let fake = FakeComputerDriver::text_editor(ComputerTargetKind::HostWindow);
@@ -1414,7 +1463,7 @@ async fn computer_desktop_submission_routes_and_stops_an_inflight_write() {
         json!({"grantId":"grant-15","target":"host_window","windows":[fake.window_selection()],
         "scope":"background_edit","modality":"ax_only","localOnly":false}),
     );
-    let observe = receive(&mut original).await;
+    let observe = receive_command(&mut original).await;
     assert_eq!(observe.method, "computer/observe");
     assert_eq!(observe.params["leaseId"], "grant-15");
     assert_eq!(
@@ -1428,15 +1477,15 @@ async fn computer_desktop_submission_routes_and_stops_an_inflight_write() {
             "snapshot":fake.window_selection()
         }),
     );
-    let apply = receive(&mut original).await;
+    let apply = receive_command(&mut original).await;
     assert_eq!(apply.method, "computer/apply");
     assert_eq!(bridge.leases().revoke_all(StopReason::CliStop), 1);
-    let stop = receive(&mut original).await;
+    let stop = receive_command(&mut original).await;
     assert_eq!(stop.method, "computer/stop");
     assert_eq!(stop.params["reason"], "cli_stop");
     assert!(!bridge.try_complete_ws_response(15, apply.rpc_id, Some(json!({})), None));
     respond(stop.rpc_id, json!({"stopped":true}));
-    let result = serde_json::to_value(task.await.unwrap().output).unwrap();
+    let result = task.await.unwrap();
     assert_eq!(result["result"]["status"], "unknown");
     assert!(bridge.leases().active_summaries().is_empty());
     assert!(other.try_recv().is_err());

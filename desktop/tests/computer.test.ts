@@ -481,6 +481,263 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
     } as never)
   }
 
+  function fakeDesktopWindow(visible: boolean) {
+    const win = {
+      visible,
+      isDestroyed: () => false,
+      isVisible: () => win.visible,
+      isMinimized: () => false,
+      isFullScreen: () => false,
+      hide: vi.fn(() => {
+        win.visible = false
+      }),
+      show: vi.fn(() => {
+        win.visible = true
+      }),
+      showInactive: vi.fn(() => {
+        win.visible = true
+      }),
+      focus: vi.fn()
+    }
+    return win
+  }
+
+  /** Anda with a main window and one panel window, asked to operate a full-screen app. */
+  async function pillFixture({ mainVisible = true } = {}) {
+    const { BrowserWindow } = await import('electron')
+    const { created } = mockRealPillWindow()
+    await installPillWindowFactory(created)
+    const home = await mkdtemp(join(tmpdir(), 'anda-computer-pill-'))
+    const main = fakeDesktopWindow(mainVisible)
+    const panel = fakeDesktopWindow(true)
+    const service: ComputerService = new ComputerService(
+      home,
+      () => main as never,
+      () => {},
+      () => {},
+      {
+        panelWindows: () => [panel as never],
+        showMainWindow: () => {
+          main.show()
+          service.onMainWindowRevealed()
+        }
+      }
+    )
+    vi.spyOn(
+      service as unknown as { callHelper: (op: string) => Promise<unknown> },
+      'callHelper'
+    ).mockImplementation(async (op: string) => {
+      if (op === 'list_windows')
+        return [{ windowId: '7', appId: 'app.notes', appName: 'Notes', title: 'Note', pid: 70 }]
+      if (op === 'observe')
+        return {
+          transform: { windowOriginX: 0, windowOriginY: 0, windowWidth: 1440, windowHeight: 900 }
+        }
+      return { state: 'verified', executedSteps: 1 }
+    })
+    const view = () => created[0]!.states.at(-1)!
+    const request = async (params: Record<string, unknown> = {}) => {
+      const reply = service.handleDaemonRequest('computer/request_lease', {
+        target: 'host_window',
+        requiredScope: 'interactive_input',
+        requestedModality: 'ax_only',
+        goal: 'Write a note',
+        ...params
+      }) as Promise<{ grantId: string }>
+      reply.catch(() => {})
+      await vi.waitFor(() => expect(view().mode).toBe('lease_prompt'))
+      return { reply }
+    }
+    let seq = 0
+    return {
+      service,
+      main,
+      panel,
+      view,
+      pillWindow: () => created[0]!,
+      request,
+      approve: async () => {
+        const { reply } = await request()
+        service.handlePillAction({
+          action: 'resolve_prompt',
+          promptId: String(view().promptId),
+          response: 1
+        })
+        return (await reply).grantId
+      },
+      observe: (leaseId: string) =>
+        service.handleDaemonRequest('computer/observe', {
+          leaseId,
+          windowSlot: 0,
+          windowId: '7',
+          expiresAtMs: Date.now() + 60_000,
+          mode: 'ax'
+        }),
+      apply: (leaseId: string, steps: Array<Record<string, unknown>>) =>
+        service.handleDaemonRequest('computer/apply', {
+          leaseId,
+          epoch: 1,
+          seq: ++seq,
+          argsDigest: `d${seq}`,
+          windowSlot: 0,
+          windowId: '7',
+          allowForeground: true,
+          steps
+        }),
+      dispose: async () => {
+        service.dispose()
+        vi.mocked(BrowserWindow).mockReset()
+        await rm(home, { recursive: true, force: true })
+      }
+    }
+  }
+
+  test('brings the windows back when an approved task ends before its first observation', async () => {
+    const anda = await pillFixture()
+    try {
+      const leaseId = await anda.approve()
+      expect(anda.view()).toMatchObject({ mode: 'executing', subtitle: 'Connecting to Notes' })
+      expect([anda.main.visible, anda.panel.visible]).toEqual([false, false])
+
+      await anda.service.handleDaemonRequest('computer/stop', {
+        leaseId,
+        reason: 'session_cancelled'
+      })
+      expect(anda.pillWindow().visible).toBe(false)
+      expect([anda.main.visible, anda.panel.visible]).toEqual([true, true])
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  test('brings the windows back when the emergency shortcut is taken', async () => {
+    const { globalShortcut } = await import('electron')
+    const anda = await pillFixture()
+    try {
+      const leaseId = await anda.approve()
+      vi.mocked(globalShortcut.register).mockReturnValueOnce(false)
+      await expect(anda.observe(leaseId)).rejects.toThrow('Emergency shortcut unavailable')
+      expect(anda.main.visible).toBe(false)
+      await anda.service.handleDaemonRequest('computer/stop', { leaseId, reason: 'user_completed' })
+      expect(anda.pillWindow().visible).toBe(false)
+      expect([anda.main.visible, anda.panel.visible]).toEqual([true, true])
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  test('declines a window request by itself once the daemon stops waiting for it', async () => {
+    const anda = await pillFixture()
+    try {
+      const { reply } = await anda.request({ expiresAtMs: Date.now() + 20 })
+      expect(anda.main.hide).toHaveBeenCalledTimes(1)
+      await expect(reply).rejects.toThrow('declined')
+      expect(anda.pillWindow().visible).toBe(false)
+      expect([anda.main.visible, anda.panel.visible]).toEqual([true, true])
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  test('stays where the user dragged it and clears every pointer target of a batch', async () => {
+    const anda = await pillFixture()
+    try {
+      const leaseId = await anda.approve()
+      await anda.observe(leaseId)
+      const pill = anda.service.pillController()
+      const topCenter = pill.bounds()!
+
+      // Only the second click lands under the bar.
+      await anda.apply(leaseId, [
+        { op: 'click', x: 100, y: 500 },
+        { op: 'click', x: 500, y: 40 }
+      ])
+      const dodged = pill.bounds()!
+      expect(dodged.y).toBe(topCenter.y)
+      expect(dodged.x).toBeGreaterThan(720 + 20)
+
+      anda.service.handlePillAction({ action: 'move_by', dx: -500, dy: 400 })
+      const dragged = pill.bounds()!
+      expect(dragged).toEqual({ ...dodged, x: dodged.x - 500, y: dodged.y + 400 })
+      await anda.apply(leaseId, [{ op: 'click', x: 10, y: 990 }])
+      expect(pill.bounds()).toEqual(dragged)
+
+      // A scroll without coordinates happens in the middle of the window, under the dragged bar.
+      await anda.apply(leaseId, [{ op: 'scroll', scrollDy: -100 }])
+      expect(pill.bounds()).toEqual(dodged)
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  test('ends a task without claiming success or taking keyboard focus', async () => {
+    const anda = await pillFixture()
+    try {
+      const leaseId = await anda.approve()
+      await anda.observe(leaseId)
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      await anda.service.handleDaemonRequest('computer/stop', { leaseId, reason: 'user_completed' })
+      expect(anda.view()).toMatchObject({
+        mode: 'completed',
+        title: 'Task ended',
+        accent: 'background'
+      })
+      vi.advanceTimersByTime(900)
+      expect([anda.main.visible, anda.panel.visible]).toEqual([true, true])
+      expect(anda.main.show).not.toHaveBeenCalled()
+      expect(anda.main.focus).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+      await anda.dispose()
+    }
+  })
+
+  test('opens Anda from the pill even when its window was hidden before the task', async () => {
+    const anda = await pillFixture({ mainVisible: false })
+    try {
+      await anda.approve()
+      anda.service.handlePillAction({ action: 'expand_main' })
+      expect(anda.main.show).toHaveBeenCalledTimes(1)
+      expect(anda.panel.visible).toBe(true)
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  test('brings panel windows back when the user opens Anda from the Dock after a handoff', async () => {
+    const anda = await pillFixture()
+    try {
+      const leaseId = await anda.approve()
+      await anda.observe(leaseId)
+      await anda.service.handleDaemonRequest('computer/stop', { leaseId, reason: 'user_handoff' })
+      expect(anda.view()).toMatchObject({ mode: 'handoff', accent: 'warning' })
+      expect([anda.main.visible, anda.panel.visible]).toEqual([false, false])
+
+      anda.main.show()
+      anda.service.onMainWindowRevealed()
+      expect(anda.pillWindow().visible).toBe(false)
+      expect(anda.panel.visible).toBe(true)
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  test('keeps the hidden pill window closable and the app in the Dock', async () => {
+    const { BrowserWindow } = await import('electron')
+    const anda = await pillFixture()
+    try {
+      await anda.approve()
+      const options = vi.mocked(BrowserWindow).mock.calls.at(-1)![0]!
+      expect(options.closable).not.toBe(false)
+      expect(anda.pillWindow().setVisibleOnAllWorkspaces).toHaveBeenCalledWith(true, {
+        visibleOnFullScreen: true,
+        skipTransformProcessType: true
+      })
+    } finally {
+      await anda.dispose()
+    }
+  })
+
   test('runs inline lease & confirmation prompts inside the non-activating pill without stealing focus or opening MessageBox', async () => {
     const { app, dialog, BrowserWindow } = await import('electron')
     vi.mocked(app.focus).mockClear()

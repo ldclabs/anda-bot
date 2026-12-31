@@ -34,6 +34,9 @@ const DODGE_BUFFER_PX = 22
 const TOP_MARGIN_PX = 10
 const SIDE_MARGIN_PX = 16
 const BOTTOM_MARGIN_PX = 16
+// Lets a prompt outlive its deadline by a moment, so the caller sees it as expired.
+const PROMPT_EXPIRY_GRACE_MS = 50
+const DODGE_DOCKS: ComputerPillDock[] = ['top-right', 'top-left', 'bottom-center', 'top-center']
 
 export interface ComputerPillHost {
   mainWindow: () => BrowserWindow | null
@@ -49,6 +52,7 @@ export interface ComputerPillHost {
 interface PendingPrompt {
   id: string
   resolve: (value: { response: number }) => void
+  timer?: NodeJS.Timeout
 }
 
 interface DisplayRect {
@@ -152,6 +156,8 @@ export class ComputerPillController {
   private currentBounds: DisplayRect | null = null
   private activeArea: DisplayRect = defaultWorkArea()
   private currentDock: ComputerPillDock = 'top-center'
+  /** Where the user dragged the pill; it stays there until they dock it or it has to dodge. */
+  private moved: { x: number; y: number } | null = null
   private pendingPrompt: PendingPrompt | null = null
   private stashedWindows = new Set<BrowserWindow>()
   private stashedMain = false
@@ -183,12 +189,6 @@ export class ComputerPillController {
   webContentsId(): number | null {
     if (!this.pillWindow || this.pillWindow.isDestroyed?.()) return null
     return this.pillWindow.webContents?.id ?? null
-  }
-
-  windowId(): string | undefined {
-    if (!this.pillWindow || this.pillWindow.isDestroyed?.()) return undefined
-    if (typeof this.pillWindow.getMediaSourceId !== 'function') return undefined
-    return this.pillWindow.getMediaSourceId().split(':')[1]
   }
 
   bounds(): DisplayRect | null {
@@ -234,32 +234,30 @@ export class ComputerPillController {
     }
   }
 
-  /** Restores every window stashed at the start of this Computer Use task. */
+  /**
+   * Brings back every window stashed for this task without activating Anda: the user may be
+   * typing in another app when the task ends.
+   */
   restoreDesktopWindows(): void {
     clearTimeout(this.restoreTimer)
     const windows = [...this.stashedWindows]
-    const shouldRevealMain = this.stashedMain
     this.stashedWindows.clear()
     this.stashedMain = false
-
     for (const win of windows) {
-      if (win.isDestroyed?.()) continue
-      if (win === this.host.mainWindow()) continue
-      if (win.isMinimized?.()) win.restore?.()
-      win.showInactive?.()
+      if (!win.isDestroyed?.()) win.showInactive?.()
     }
+  }
 
-    if (shouldRevealMain) {
-      if (this.host.showMainWindow) {
-        this.host.showMainWindow()
-      } else {
-        const main = this.host.mainWindow()
-        if (main && !main.isDestroyed?.()) {
-          if (main.isMinimized?.()) main.restore?.()
-          main.show?.()
-          main.focus?.()
-        }
-      }
+  /** Opens Anda from the pill, also when its window was already hidden before the task. */
+  private openMainWindow(): void {
+    const main = this.host.mainWindow()
+    if (main) this.stashedWindows.delete(main)
+    this.restoreDesktopWindows()
+    if (this.host.showMainWindow) {
+      this.host.showMainWindow()
+    } else if (main && !main.isDestroyed?.()) {
+      main.show?.()
+      main.focus?.()
     }
   }
 
@@ -269,7 +267,7 @@ export class ComputerPillController {
     if (main) this.stashedWindows.delete(main)
     this.stashedMain = false
     if (this.currentView && (this.currentView.mode === 'handoff' || this.currentView.mode === 'completed')) {
-      this.hide(false)
+      this.hide()
     }
   }
 
@@ -281,7 +279,7 @@ export class ComputerPillController {
     targetBounds?: HudBounds
   }): void {
     clearTimeout(this.restoreTimer)
-    this.cancelPendingPrompt(0)
+    this.settlePrompt(0)
     this.updateView(
       {
         mode: 'executing',
@@ -300,8 +298,7 @@ export class ComputerPillController {
 
   /**
    * Handoff mode (`stop_before_commit` / `NeedsUser`): keep main window stashed so it
-   * does not cover the Send/Save button in the target app; let the user click Open Anda
-   * once they finish the final manual step.
+   * does not cover the target app; let the user click Open Anda once they are done there.
    */
   showHandoff(opts: {
     title: string
@@ -310,7 +307,7 @@ export class ComputerPillController {
     targetBounds?: HudBounds
   }): void {
     clearTimeout(this.restoreTimer)
-    this.cancelPendingPrompt(0)
+    this.settlePrompt(0)
     this.updateView(
       {
         mode: 'handoff',
@@ -318,7 +315,7 @@ export class ComputerPillController {
         language: this.language(),
         title: opts.title,
         subtitle: opts.subtitle,
-        accent: 'success',
+        accent: 'warning',
         hotkey: opts.hotkey
       },
       COMPACT_WIDTH + 24,
@@ -327,7 +324,10 @@ export class ComputerPillController {
     )
   }
 
-  /** Shows brief completion state on the pill, then hides it and restores stashed windows. */
+  /**
+   * Shows on the pill that the task ended, then hides it and restores stashed windows. The
+   * daemon does not say here whether the task succeeded, so the pill must not claim it.
+   */
   showCompletedAndRestore(opts: {
     title: string
     subtitle: string
@@ -336,7 +336,7 @@ export class ComputerPillController {
     targetBounds?: HudBounds
   }): void {
     clearTimeout(this.restoreTimer)
-    this.cancelPendingPrompt(0)
+    this.settlePrompt(0)
     const delay = opts.delayMs ?? 900
     if (delay <= 0 || !this.pillWindow || this.pillWindow.isDestroyed?.()) {
       this.hide(true)
@@ -349,7 +349,7 @@ export class ComputerPillController {
         language: this.language(),
         title: opts.title,
         subtitle: opts.subtitle,
-        accent: 'success',
+        accent: 'background',
         hotkey: opts.hotkey
       },
       COMPACT_WIDTH + 16,
@@ -368,12 +368,10 @@ export class ComputerPillController {
     detail: string
     hotkey: string
     options: ComputerPillWindowOption[]
+    expiresAtMs?: number
     targetBounds?: HudBounds
   }): Promise<{ response: number }> {
-    this.cancelPendingPrompt(0)
-    const promptId = randomUUID()
-    const cardHeight = 148 + Math.min(4, opts.options.length) * 42 + SHADOW_PAD_Y
-    this.updateView(
+    return this.openPrompt(
       {
         mode: 'lease_prompt',
         theme: this.theme(),
@@ -383,16 +381,12 @@ export class ComputerPillController {
         detail: opts.detail,
         accent: 'background',
         hotkey: opts.hotkey,
-        promptId,
-        leaseOptions: opts.options
+        leaseOptions: opts.options,
+        expiresAtMs: opts.expiresAtMs
       },
-      CARD_WIDTH,
-      cardHeight,
+      220 + opts.options.length * 40 + SHADOW_PAD_Y,
       opts.targetBounds
     )
-    return new Promise((resolve) => {
-      this.pendingPrompt = { id: promptId, resolve }
-    })
   }
 
   promptConfirm(opts: {
@@ -404,10 +398,7 @@ export class ComputerPillController {
     expiresAtMs: number
     targetBounds?: HudBounds
   }): Promise<{ response: number }> {
-    this.cancelPendingPrompt(0)
-    const promptId = randomUUID()
-    const cardHeight = (opts.preview ? 236 : 168) + SHADOW_PAD_Y
-    this.updateView(
+    return this.openPrompt(
       {
         mode: 'confirming',
         theme: this.theme(),
@@ -418,42 +409,56 @@ export class ComputerPillController {
         preview: opts.preview,
         accent: 'warning',
         hotkey: opts.hotkey,
-        promptId,
         expiresAtMs: opts.expiresAtMs
       },
-      CARD_WIDTH,
-      cardHeight,
+      (opts.preview ? 278 : 200) + SHADOW_PAD_Y,
       opts.targetBounds
     )
+  }
+
+  /**
+   * Shows a card and waits for its answer. The daemon stops waiting at `expiresAtMs`, so the
+   * card declines by itself then instead of keeping Anda's windows hidden. `height` leaves room
+   * for five or six lines of detail, which then scrolls; a shorter card leaves it transparent.
+   */
+  private openPrompt(
+    view: Omit<ComputerPillView, 'promptId'>,
+    height: number,
+    targetBounds?: HudBounds
+  ): Promise<{ response: number }> {
+    this.settlePrompt(0)
+    const id = randomUUID()
+    this.updateView({ ...view, promptId: id }, CARD_WIDTH, height, targetBounds)
     return new Promise((resolve) => {
-      this.pendingPrompt = { id: promptId, resolve }
+      const timer =
+        view.expiresAtMs === undefined
+          ? undefined
+          : setTimeout(
+              () => this.settlePrompt(0),
+              Math.max(0, view.expiresAtMs - Date.now()) + PROMPT_EXPIRY_GRACE_MS
+            )
+      timer?.unref?.()
+      this.pendingPrompt = { id, resolve, timer }
     })
   }
 
   /**
-   * Moves the pill out of the way before a foreground pointer click if `(screenX, screenY)`
-   * falls inside or near the pill rectangle so the pill never triggers `occluded_by_window`.
+   * Moves the pill away when any of `points` (screen coordinates of the next foreground
+   * steps) is inside or near it. The pill takes clicks, so covering one of them would fail
+   * the step with `occluded_by_window`.
    */
-  dodgePointIfNeeded(screenX: number, screenY: number, targetBounds?: HudBounds): boolean {
-    if (!this.currentBounds) return false
-    if (!pointNearRect(screenX, screenY, this.currentBounds, DODGE_BUFFER_PX)) return false
-
-    const area = targetBounds ? workAreaFor(targetBounds) : this.activeArea
+  dodgePoints(points: Array<{ x: number; y: number }>): boolean {
+    const covers = (rect: DisplayRect) =>
+      points.some(({ x, y }) => pointNearRect(x, y, rect, DODGE_BUFFER_PX))
+    if (!this.currentBounds || !covers(this.currentBounds)) return false
     const { width, height } = this.currentBounds
-    const candidates: ComputerPillDock[] = [
-      'top-right',
-      'top-left',
-      'bottom-center',
-      'top-center'
-    ]
-    for (const dock of candidates) {
-      const pos = dockPosition(area, width, height, dock)
-      const rect: DisplayRect = { x: pos.x, y: pos.y, width, height }
-      if (!pointNearRect(screenX, screenY, rect, DODGE_BUFFER_PX)) {
-        this.currentDock = dock
-        this.applyBounds(rect)
-        return true
-      }
+    for (const dock of DODGE_DOCKS) {
+      const rect = { ...dockPosition(this.activeArea, width, height, dock), width, height }
+      if (covers(rect)) continue
+      this.currentDock = dock
+      this.moved = null
+      this.applyBounds(rect)
+      return true
     }
     return false
   }
@@ -466,25 +471,22 @@ export class ComputerPillController {
         this.pushState()
         break
       case 'stop':
-        this.cancelPendingPrompt(0)
+        this.settlePrompt(0)
         this.host.onStop()
         break
       case 'expand_main':
-        this.restoreDesktopWindows()
+        this.openMainWindow()
         if (this.currentView?.mode === 'handoff' || this.currentView?.mode === 'completed') {
           this.hide(false)
         }
         break
       case 'resolve_prompt':
         if (
-          this.pendingPrompt &&
-          action.promptId === this.pendingPrompt.id &&
+          action.promptId === this.pendingPrompt?.id &&
           Number.isInteger(action.response) &&
           action.response >= 0
         ) {
-          const pending = this.pendingPrompt
-          this.pendingPrompt = null
-          pending.resolve({ response: action.response })
+          this.settlePrompt(action.response)
         }
         break
       case 'move_by':
@@ -493,18 +495,14 @@ export class ComputerPillController {
           Number.isFinite(action.dx) &&
           Number.isFinite(action.dy)
         ) {
-          const clamped = clampRectToArea(
+          this.moved = clampRectToArea(
             this.currentBounds.x + action.dx,
             this.currentBounds.y + action.dy,
             this.currentBounds.width,
             this.currentBounds.height,
             this.activeArea
           )
-          this.applyBounds({
-            ...this.currentBounds,
-            x: clamped.x,
-            y: clamped.y
-          })
+          this.applyBounds({ ...this.currentBounds, ...this.moved })
         }
         break
       case 'dock':
@@ -513,6 +511,7 @@ export class ComputerPillController {
           ['top-center', 'top-left', 'top-right', 'bottom-center'].includes(action.position)
         ) {
           this.currentDock = action.position
+          this.moved = null
           const pos = dockPosition(
             this.activeArea,
             this.currentBounds.width,
@@ -527,7 +526,7 @@ export class ComputerPillController {
 
   hide(restoreWindows = true): void {
     clearTimeout(this.restoreTimer)
-    this.cancelPendingPrompt(0)
+    this.settlePrompt(0)
     this.currentView = null
     this.currentBounds = null
     if (this.pillWindow && !this.pillWindow.isDestroyed?.()) {
@@ -540,7 +539,7 @@ export class ComputerPillController {
 
   dispose(): void {
     clearTimeout(this.restoreTimer)
-    this.cancelPendingPrompt(0)
+    this.settlePrompt(0)
     this.currentView = null
     this.currentBounds = null
     this.ready = false
@@ -552,10 +551,12 @@ export class ComputerPillController {
     this.stashedMain = false
   }
 
-  private cancelPendingPrompt(response: number): void {
-    if (!this.pendingPrompt) return
+  /** Answers the open card, if any; `0` declines. */
+  private settlePrompt(response: number): void {
     const pending = this.pendingPrompt
+    if (!pending) return
     this.pendingPrompt = null
+    clearTimeout(pending.timer)
     pending.resolve({ response })
   }
 
@@ -574,8 +575,11 @@ export class ComputerPillController {
     targetBounds?: HudBounds
   ): void {
     this.currentView = view
-    this.activeArea = workAreaFor(targetBounds)
-    const pos = dockPosition(this.activeArea, width, height, this.currentDock)
+    // A step that names no window leaves the pill on the display it is on.
+    if (targetBounds || !this.currentBounds) this.activeArea = workAreaFor(targetBounds)
+    const pos = this.moved
+      ? clampRectToArea(this.moved.x, this.moved.y, width, height, this.activeArea)
+      : dockPosition(this.activeArea, width, height, this.currentDock)
     const nextBounds: DisplayRect = { x: pos.x, y: pos.y, width, height }
     const win = this.ensureWindow(nextBounds)
     this.applyBounds(nextBounds)
@@ -624,6 +628,8 @@ export class ComputerPillController {
       })()
 
     try {
+      // The window outlives a task, hidden. It must stay closable: `quitAndInstall` waits for
+      // every window to close.
       const win = new BrowserWindow({
         x: bounds.x,
         y: bounds.y,
@@ -635,7 +641,6 @@ export class ComputerPillController {
         movable: false,
         minimizable: false,
         maximizable: false,
-        closable: false,
         fullscreenable: false,
         focusable: false,
         skipTaskbar: true,
@@ -657,7 +662,12 @@ export class ComputerPillController {
       this.pillWindow = win
       this.ready = false
       win.setAlwaysOnTop?.(true, 'screen-saver')
-      win.setVisibleOnAllWorkspaces?.(true, { visibleOnFullScreen: true })
+      // Without the skip, macOS turns Anda into an accessory app: no Dock icon or menu bar. A
+      // panel floats over full-screen apps anyway.
+      win.setVisibleOnAllWorkspaces?.(true, {
+        visibleOnFullScreen: true,
+        skipTransformProcessType: true
+      })
       win.webContents?.setWindowOpenHandler?.(() => ({ action: 'deny' }))
       win.webContents?.on?.('will-navigate', (event) => event.preventDefault())
       win.webContents?.once?.('did-finish-load', () => {
@@ -668,7 +678,7 @@ export class ComputerPillController {
         if (this.pillWindow === win) {
           this.pillWindow = null
           this.ready = false
-          this.cancelPendingPrompt(0)
+          this.settlePrompt(0)
         }
       })
       const url = this.host.pillUrl?.() ?? 'anda-app://app/computer-pill.html'

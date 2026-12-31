@@ -4,6 +4,10 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+### Added
+
+- While Computer Use works, Anda Desktop hides its own windows and floats a small bar over the desktop. The bar asks for the window and for confirmations, shows the current step, stops the task and opens Anda, without taking keyboard focus. **Settings → Runtime → Collapse window to floating pill bar** turns it off.
+
 ### Changed
 
 - Synced the embedded KIP 2.0 stack to `anda_brain` 0.16, `anda_engine` / `anda_engine_server` 0.23, `anda_cognitive_nexus` 0.18, `anda_kip` 0.17 (KIP `3907db7`), and `mimalloc` 3.7.3. Back up `~/.anda` before upgrading: first open installs the updated `cognitive-memory@2.0.0` schema package revision (`sha256:d28de430…`), after which older releases cannot reopen the store.

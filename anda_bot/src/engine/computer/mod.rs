@@ -429,6 +429,7 @@ impl Tool<BaseCtx> for ComputerTaskTool {
             }
             // A wider composer grant cannot elevate a read-only task.
             let scope = std::cmp::min(grant.scope, args.required_scope);
+            let grant_id = grant.grant_id.clone();
             let lease = match leases.activate_lease(
                 grant.grant_id,
                 ws_conn_id,
@@ -441,7 +442,13 @@ impl Tool<BaseCtx> for ComputerTaskTool {
                 grant.local_only,
             ) {
                 Ok(lease) => lease,
-                Err(err) => return Ok(err_output("lease_activation_failed", err)),
+                Err(err) => {
+                    // Desktop hid its windows for this grant and waits for the first observation.
+                    driver
+                        .discard_grant(ws_conn_id, *ctx.caller(), &grant_id)
+                        .await;
+                    return Ok(err_output("lease_activation_failed", err));
+                }
             };
 
             // Pin both planning and grounding for the duration of this lease.
