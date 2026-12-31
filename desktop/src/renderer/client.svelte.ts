@@ -90,6 +90,8 @@ export class DesktopClient extends EventTarget implements DaemonApi {
     send: async () => ({ result: { available: false } as never })
   })
   readonly islandVoice: IslandVoiceController
+  /** The voice turn the island started last, so it shows only its own replies. */
+  private islandTurn = -1
   voiceConfigRequested = $state(0)
   readonly quickPrompts = new QuickPrompts(
     {
@@ -120,7 +122,7 @@ export class DesktopClient extends EventTarget implements DaemonApi {
     this.islandVoice = new IslandVoiceController({
       authorized: () => this.authorized,
       capabilities: () => this.voice.capabilities,
-      speaking: () => this.voice.speaking,
+      speaking: () => this.voice.speaking && this.voice.isCurrent(this.islandTurn),
       refreshCapabilities: () => this.voice.refreshCapabilities(),
       openSpeechInput: (signal, caption) => this.voice.openTranscription(signal, caption),
       warmSpeechInput: () => this.voice.warmTranscription(),
@@ -128,11 +130,19 @@ export class DesktopClient extends EventTarget implements DaemonApi {
       duckSpeaking: () => this.voice.duckSpeaking(),
       unduckSpeaking: () => this.voice.unduckSpeaking(),
       playCommitCue: () => this.voice.playCommitCue(),
-      sendVoiceTurn: (recording) => this.sendVoiceTurn(recording),
+      sendVoiceTurn: (recording) => {
+        // An IM chat keeps its original sender and reply route: speak to a new chat instead.
+        if (this.readOnly) this.newChat()
+        this.islandTurn = this.voice.beginTurn()
+        return this.sendVoiceTurn(recording, this.islandTurn)
+      },
       report: (state) => {
         void window.anda?.reportIslandVoice?.(state).catch(() => {})
       },
-      unavailableMessage: () => computerPillCopy(this.preferences.language).voiceUnavailable
+      unavailableMessage: () => {
+        const copy = computerPillCopy(this.preferences.language)
+        return this.authorized ? copy.voiceUnavailable : copy.voiceOffline
+      }
     })
   }
   private receiptRecovery: Promise<void> = Promise.resolve()
@@ -279,6 +289,8 @@ export class DesktopClient extends EventTarget implements DaemonApi {
           Boolean(this.connection.instanceId) &&
           Boolean(previousInstance) &&
           this.connection.instanceId !== previousInstance
+        // Nothing can hear a microphone that stays open here.
+        if (was && !this.authorized) void this.islandVoice.handleCommand('cancel')
         if (this.authorized && (!was || daemonChanged))
           void this.refresh().catch((error) => this.fail(error))
       } else if (event.type === 'update') {
@@ -696,11 +708,13 @@ export class DesktopClient extends EventTarget implements DaemonApi {
   async setActiveModel(name: string): Promise<void> {
     this.modelState = await selectDaemonModel(this, name)
   }
-  async sendVoiceTurn(recording: VoiceRecordingInput): Promise<void> {
+  async sendVoiceTurn(
+    recording: VoiceRecordingInput,
+    turn = this.voice.beginTurn()
+  ): Promise<void> {
     // A first voice turn can outlive the selection and its unsaved workspace.
     const channel = this.activeChannel
     const workspace = this.workspace
-    const turn = this.voice.beginTurn()
     const text =
       recording.transcript?.trim() || (await this.voice.transcribe(recording)).text.trim()
     if (text && !recording.signal?.aborted) {

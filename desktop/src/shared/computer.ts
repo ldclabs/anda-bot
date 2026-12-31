@@ -87,12 +87,14 @@ export type ComputerPillMode =
 export type IslandVoicePhase = 'idle' | 'listening' | 'processing' | 'speaking' | 'error'
 
 export interface IslandVoiceState {
+  /** False when Anda is connected but has no speech recognition configured. */
   available: boolean
   phase: IslandVoicePhase
   continuous: boolean
   /** Normalized microphone or playback amplitude in `[0..1]`. */
   level: number
   transcript?: string
+  /** Why voice failed or, while listening, what went wrong with the last turn. */
   error?: string
   shortcut?: string
 }
@@ -168,6 +170,19 @@ export type ComputerPillAction =
   | { action: 'voice_cancel' }
   | { action: 'voice_configure' }
   | { action: 'set_mouse_passthrough'; ignore: boolean }
+
+/** Whether voice mode opens below its header: captions, an error, hands-free or an approval. */
+export function voicePanelOpen({
+  voice,
+  sessions = []
+}: Pick<ComputerPillView, 'voice' | 'sessions'>): boolean {
+  return Boolean(
+    voice?.transcript ||
+      voice?.error ||
+      voice?.continuous ||
+      sessions.some((session) => session.pendingActions?.length)
+  )
+}
 
 export interface ComputerPillBridge {
   /** Resolves to `false` when an approval or choice did not reach the daemon. */

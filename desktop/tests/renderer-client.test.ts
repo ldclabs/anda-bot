@@ -241,7 +241,13 @@ it('refreshes activeModel and voice capabilities after daemon restart and instan
   // Tray restart emits disconnected then connected with the daemon's default model.
   serverModel = 'gpt-6.2-astra'
   serverVoiceCaps = { transcription: ['wav', 'ogg'], tts: ['wav'] }
+  const { recorder } = client.islandVoice
+  recorder.stage = 'recording'
+  recorder.continuous = true
   listener?.({ type: 'connection', value: { ...baseDaemon, connected: false, liveEvents: false, instanceId: undefined } })
+  // The island must not keep the microphone open for a daemon that is gone.
+  expect(recorder.continuous).toBe(false)
+  expect(recorder.stage).toBe('idle')
   listener?.({ type: 'connection', value: { ...baseDaemon, instanceId: 'daemon-2' } })
   await vi.waitFor(() => {
     expect(client.modelState.activeModel).toBe('gpt-6.2-astra')

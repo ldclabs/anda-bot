@@ -7,7 +7,8 @@ All notable changes to Anda Bot.
 ### Added
 
 - While Computer Use works, Anda Desktop hides its own windows and floats a small bar over the desktop. The bar asks for the window and for confirmations, shows the current step, stops the task and opens Anda, without taking keyboard focus. **Settings → Runtime → Collapse window to floating pill bar** turns it off.
-- **Dynamic Island for running sessions** in **Settings → Runtime** (on by default) keeps that bar on screen while sessions run, at the top edge or floating. It lists the sessions with their current step, stops or opens one, and answers approvals and choices in place, with the same details as the card in the chat.
+- **Dynamic Island for running sessions** in **Settings → Appearance** (on by default) keeps that bar on screen while sessions run, at the top edge or floating. It lists the sessions with their current step, stops or opens one, and answers approvals and choices in place, with the same details as the card in the chat.
+- Talk to Anda from that bar: its microphone button or `Cmd/Ctrl+Shift+Space` records a message for the open chat, with live captions where the speech provider streams them, hands-free mode and spoken replies. The microphone stays off until then. **Settings → Appearance → Global shortcut for island voice** turns the shortcut off.
 
 ### Changed
 

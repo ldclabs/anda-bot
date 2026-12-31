@@ -445,7 +445,6 @@
         align-items: center;
         gap: 2.5px;
         height: 18px;
-        padding-inline: 4px;
       }
 
       .voice-bar {
@@ -502,6 +501,7 @@
       }
 
       .voice-panel {
+        flex: 0 0 auto;
         display: flex;
         flex-direction: column;
         gap: 9px;
@@ -777,6 +777,10 @@
         min-height: 0;
         overflow-y: auto;
         padding-inline-end: 1px;
+      }
+
+      .session-list[hidden] {
+        display: none;
       }
 
       .session-entry {

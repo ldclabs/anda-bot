@@ -33,6 +33,7 @@ import type {
   IslandSessionItem,
   IslandVoiceState
 } from '../shared/computer'
+import { voicePanelOpen } from '../shared/computer'
 import { computerPillCopy } from '../shared/computer-pill-i18n'
 import type { HudBounds } from './computer-hud'
 
@@ -299,8 +300,6 @@ export class ComputerPillController {
   }
 
   setVoiceState(voice: IslandVoiceState): void {
-    const prevPhase = this.voiceState.phase
-    const prevHasBody = this.voiceHasBody(this.voiceState)
     this.voiceState = {
       available: Boolean(voice.available),
       phase: voice.phase,
@@ -316,19 +315,19 @@ export class ComputerPillController {
       return
     }
     if (this.voiceState.phase !== 'idle') {
-      const nextHasBody = this.voiceHasBody(this.voiceState)
+      const shown = this.currentView
+      const next = this.buildVoiceView()
       // Fast-path live amplitude and caption ticks without calling setBounds on every audio frame.
       if (
-        this.currentView?.mode === 'voice' &&
-        prevPhase === this.voiceState.phase &&
-        prevHasBody === nextHasBody &&
-        this.currentBounds
+        shown?.mode === 'voice' &&
+        shown.voice?.phase === this.voiceState.phase &&
+        voicePanelOpen(shown) === voicePanelOpen(next)
       ) {
-        this.currentView = this.buildVoiceView()
+        this.currentView = next
         this.pushState()
         return
       }
-      this.renderVoiceView()
+      this.updateView(next)
       return
     }
     if (this.currentView?.mode === 'voice') {
@@ -370,9 +369,8 @@ export class ComputerPillController {
       this.refreshCurrentLayout()
       return
     }
-    if (this.voiceState.phase !== 'idle' && this.currentView?.mode === 'voice') {
-      this.currentView = this.decorateView(this.currentView)
-      this.pushState()
+    if (this.currentView?.mode === 'voice') {
+      this.refreshCurrentLayout()
       return
     }
     if (!this.isLiveIslandEnabled()) {
@@ -899,7 +897,7 @@ export class ComputerPillController {
     const validDrawer =
       Boolean(action.drawer) &&
       (this.drawerExpanded ||
-        (this.currentView?.mode === 'voice' && this.voiceHasBody(this.voiceState)))
+        (this.currentView?.mode === 'voice' && voicePanelOpen(this.currentView)))
     if (!validPrompt && !validDrawer) return
 
     const minHeight = this.presentation === 'notch' ? Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) + 2 : COMPACT_HEIGHT
@@ -1010,10 +1008,6 @@ export class ComputerPillController {
     }
   }
 
-  private voiceHasBody(voice: IslandVoiceState): boolean {
-    return Boolean(voice.transcript || voice.error || voice.continuous)
-  }
-
   private buildVoiceView(): ComputerPillView {
     const copy = computerPillCopy(this.language())
     const v = this.voiceState
@@ -1026,8 +1020,7 @@ export class ComputerPillController {
           ? copy.voiceProcessing
           : v.phase === 'speaking'
             ? copy.voiceSpeaking
-            : copy.voiceUnavailable
-    const subtitle = v.error || v.transcript || ''
+            : copy.voiceFailed
     const accent: ComputerPillAccent =
       v.phase === 'error'
         ? 'warning'
@@ -1039,7 +1032,7 @@ export class ComputerPillController {
       theme: this.theme(),
       language: this.language(),
       title,
-      subtitle,
+      subtitle: '',
       accent,
       hotkey: v.shortcut ?? ''
     })
@@ -1102,6 +1095,10 @@ export class ComputerPillController {
     return this.drawerExpanded && (view.mode === 'sessions' || view.mode === 'executing')
   }
 
+  private voicePanelOpen(): boolean {
+    return voicePanelOpen({ voice: this.voiceState, sessions: this.liveSessions })
+  }
+
   private targetSizeForCurrentView(): { width: number; height: number } {
     return this.currentView
       ? this.targetSizeForView(this.currentView)
@@ -1127,7 +1124,7 @@ export class ComputerPillController {
     }
 
     if (view.mode === 'voice') {
-      if (this.voiceHasBody(this.voiceState)) {
+      if (this.voicePanelOpen()) {
         const topBar =
           this.presentation === 'notch'
             ? Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) + 6
@@ -1281,19 +1278,19 @@ export class ComputerPillController {
 
     const { width, height: fullHeight } = this.targetSizeForView(view)
     const drawer = this.drawerOpen(view)
-    const voiceBody = view.mode === 'voice' && this.voiceHasBody(this.voiceState)
+    const voicePanel = view.mode === 'voice' && this.voicePanelOpen()
     const shown = this.currentView
     // The page already fitted this card or drawer to its content: an update keeps that height.
     const fitted =
       shown?.presentation === this.presentation &&
       (drawer
         ? shown.drawerExpanded && (shown.mode === 'sessions' || shown.mode === 'executing')
-        : voiceBody
-          ? shown.mode === 'voice' && Boolean(shown.voice && this.voiceHasBody(shown.voice))
+        : voicePanel
+          ? shown.mode === 'voice' && voicePanelOpen(shown)
           : Boolean(shown.promptId) && shown.promptId === view.promptId)
     const height = fitted && this.currentBounds ? this.currentBounds.height : fullHeight
     this.currentView = this.decorateView(view)
-    this.currentMaxHeight = drawer ? DRAWER_MAX_HEIGHT : fullHeight
+    this.currentMaxHeight = drawer || voicePanel ? DRAWER_MAX_HEIGHT : fullHeight
 
     const pos = this.placeRect(width, height)
     const nextBounds: DisplayRect = { x: pos.x, y: pos.y, width, height }

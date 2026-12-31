@@ -1,4 +1,5 @@
 import { VoiceRecorder } from '$lib/anda/composer/recorder.svelte'
+import { getMessage } from '$lib/i18n'
 import type { IslandVoicePhase, IslandVoiceState } from '../shared/computer'
 import type { VoiceCapabilities, VoiceRecordingInput } from '$lib/anda/client/types'
 import type { OpenSpeechInput } from '$lib/anda/client/live-transcription'
@@ -6,6 +7,7 @@ import type { OpenSpeechInput } from '$lib/anda/client/live-transcription'
 export interface IslandVoiceHost {
   authorized: () => boolean
   capabilities: () => VoiceCapabilities
+  /** Whether the reply to this controller's last turn is being read aloud. */
   speaking: () => boolean
   refreshCapabilities: () => Promise<VoiceCapabilities>
   openSpeechInput: OpenSpeechInput
@@ -38,14 +40,17 @@ export class IslandVoiceController {
   #lastLevelAt = 0
   #errorTimer: ReturnType<typeof setTimeout> | undefined
   #disposed = false
+  /** Cancelling aborts it, so words still being transcribed are not sent afterwards. */
+  #turn = new AbortController()
   #customError = $state('')
 
   constructor(host: IslandVoiceHost) {
     this.#host = host
     this.recorder = new VoiceRecorder({
       capabilities: () => host.capabilities(),
-      ttsEnabled: () => true,
-      send: (recording) => host.sendVoiceTurn(recording),
+      ttsEnabled: () => host.capabilities().daemonTts.length > 0,
+      send: (recording) =>
+        host.sendVoiceTurn({ ...recording, signal: recording.signal ?? this.#turn.signal }),
       interrupt: () => host.stopSpeaking(),
       duck: () => host.duckSpeaking(),
       unduck: () => host.unduckSpeaking(),
@@ -63,12 +68,21 @@ export class IslandVoiceController {
     })
   }
 
+  /** Whether this controller holds the microphone or still has a turn to send. */
+  get active(): boolean {
+    return this.recorder.continuous || this.recorder.stage !== 'idle'
+  }
+
   snapshot(): IslandVoiceState {
     const available =
-      this.#host.authorized() && this.#host.capabilities().transcription.length > 0
-    const error = (this.#customError || this.recorder.error).trim()
+      !this.#host.authorized() || this.#host.capabilities().transcription.length > 0
+    // A full recording waits here until it is sent or cancelled.
+    const full = this.recorder.stage === 'recorded'
+    const error = full
+      ? getMessage('voiceRecordingLimit')
+      : (this.#customError || this.recorder.error).trim()
     let phase: IslandVoicePhase = 'idle'
-    if (this.recorder.stage === 'recording') {
+    if (this.recorder.stage === 'recording' || full) {
       phase = 'listening'
     } else if (this.recorder.stage === 'processing') {
       phase = 'processing'
@@ -89,7 +103,7 @@ export class IslandVoiceController {
       continuous: this.recorder.continuous,
       level: Math.max(0, Math.min(1, Number.isFinite(rawLevel) ? rawLevel : 0)),
       transcript: this.recorder.transcript.trim() || undefined,
-      error: phase === 'error' ? error : undefined
+      error: error || undefined
     }
   }
 
@@ -97,6 +111,8 @@ export class IslandVoiceController {
     if (this.#disposed) return
     if (command === 'cancel') {
       this.#clearError()
+      this.#turn.abort()
+      this.#turn = new AbortController()
       this.#host.stopSpeaking()
       await this.recorder.cancel()
       this.#publish(this.snapshot(), true)
@@ -124,6 +140,12 @@ export class IslandVoiceController {
     }
 
     if (command === 'continuous') {
+      if (!this.recorder.continuous && this.recorder.stage !== 'idle') {
+        // What was said so far goes out as a turn of its own.
+        const { signal } = this.#turn
+        await this.recorder.stop()
+        if (signal.aborted || this.#disposed) return
+      }
       await this.recorder.toggleContinuous()
     } else {
       await this.recorder.toggle()

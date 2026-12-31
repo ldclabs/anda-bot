@@ -1644,7 +1644,7 @@
               onSteerQueued={(item) => void steerOrSendQueued(client.activeSource, item)}
               onClearQueue={() => messageQueue.clear(client.activeSource)}
               onStop={stopActiveTask}
-              voiceEnabled={pageVisible && client.authorized}
+              voiceEnabled={pageVisible && client.authorized && !client.islandVoice.active}
               browserSpeechEnabled={false}
               voiceAvailable={client.authorized &&
                 client.voice.capabilities.transcription.length > 0}

@@ -16,9 +16,9 @@ import type {
   ComputerPillDock,
   ComputerPillView,
   IslandSessionItem,
-  IslandSessionPhase,
-  IslandVoiceState
+  IslandSessionPhase
 } from '../shared/computer'
+import { voicePanelOpen } from '../shared/computer'
 import { computerPillCopy } from '../shared/computer-pill-i18n'
 import { loadMessages } from './messages'
 
@@ -71,6 +71,7 @@ function formatTokens(tokens: number): string {
 
 const pill = document.getElementById('pill') as HTMLElement
 const dragHandle = document.getElementById('drag-handle') as HTMLButtonElement
+const headerEl = document.getElementById('pill-header') as HTMLElement
 const headerOrb = document.getElementById('header-orb') as HTMLElement
 const titleEl = document.getElementById('pill-title') as HTMLElement
 const subtitleEl = document.getElementById('pill-subtitle') as HTMLElement
@@ -192,6 +193,8 @@ const MIC_SVG =
   'M12 14a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5a3 3 0 0 0 3 3Zm5-3a1 1 0 1 1 2 0 7 7 0 0 1-6 6.93V21h3v2H8v-2h3v-3.07A7 7 0 0 1 5 11a1 1 0 1 1 2 0 5 5 0 0 0 10 0Z'
 const CLOSE_SVG =
   'M18.3 5.71 12 12l6.3 6.29-1.41 1.42L10.59 13.4 4.29 19.7 2.88 18.29 9.17 12 2.88 5.71 4.29 4.29 10.59 10.59l6.3-6.3 1.41 1.42Z'
+const HANDS_FREE_SVG =
+  'M12 3a9 9 0 0 0-9 9v7a2 2 0 0 0 2 2h4v-8H5v-1a7 7 0 1 1 14 0v1h-4v8h4a2 2 0 0 0 2-2v-7a9 9 0 0 0-9-9Z'
 const CHECK_SVG = 'M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2Z'
 
 let shownActions = ''
@@ -239,6 +242,8 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
   const expanded = Boolean(state.drawerExpanded)
   const ended = state.mode === 'handoff' || state.mode === 'completed'
   const voicePhase = state.voice?.phase ?? 'idle'
+  const handsFree = Boolean(state.voice?.continuous)
+  const panelOpen = voicePanelOpen(state)
   const key = [
     state.mode,
     presentation,
@@ -247,7 +252,8 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
     sessions.length,
     pendingTotal,
     voicePhase,
-    Boolean(state.voice?.continuous),
+    handsFree,
+    panelOpen,
     currentCopy.locale,
     hotkey
   ].join('|')
@@ -260,7 +266,20 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
     if (voicePhase === 'listening' || voicePhase === 'speaking') {
       actionsEl.appendChild(makeVoiceBars(voicePhase))
     }
-    if (voicePhase === 'listening') {
+    // Hands-free sends each sentence by itself: finishing there would drop the last one.
+    if (voicePhase === 'listening' && !handsFree) {
+      if (!panelOpen) {
+        actionsEl.appendChild(
+          iconButton(
+            currentCopy.voiceHandsFree,
+            HANDS_FREE_SVG,
+            'icon-btn',
+            () => void bridge?.invoke({ action: 'voice_toggle', continuous: true }),
+            currentCopy.voiceHandsFree,
+            13
+          )
+        )
+      }
       actionsEl.appendChild(
         iconButton(
           currentCopy.voiceStop,
@@ -283,6 +302,21 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
       )
     )
     return
+  }
+
+  // An open microphone shows on every bar, with the way to end it.
+  if (voicePhase === 'listening') {
+    const label = handsFree ? currentCopy.voiceCancel : currentCopy.voiceStop
+    actionsEl.appendChild(
+      iconButton(
+        label,
+        MIC_SVG,
+        'icon-btn mic-live',
+        () => void bridge?.invoke({ action: handsFree ? 'voice_cancel' : 'voice_toggle' }),
+        label,
+        13
+      )
+    )
   }
 
   if (expanded && (state.mode === 'sessions' || state.mode === 'executing')) {
@@ -339,14 +373,13 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
       pendingTotal > 0 ? currentCopy.pendingCount(pendingTotal) : currentCopy.sessionsCount(sessions.length)
     actionsEl.appendChild(countSpan)
     if (presentation === 'floating') {
-      const micHint = hotkey ? `${currentCopy.voiceStart} · ${hotkey}` : currentCopy.voiceStart
       actionsEl.appendChild(
         iconButton(
           currentCopy.voiceStart,
           MIC_SVG,
           'icon-btn',
           () => void bridge?.invoke({ action: 'voice_toggle' }),
-          micHint,
+          currentCopy.voiceStart,
           13
         )
       )
@@ -410,6 +443,9 @@ interface VoicePanel {
   handsFreeBtn: HTMLButtonElement
   doneBtn: HTMLButtonElement
   hint: HTMLElement
+  /** The sessions waiting for an answer. */
+  list: HTMLElement
+  sessions: Map<string, SessionEntry>
 }
 
 function openVoicePanel(): VoicePanel {
@@ -439,41 +475,40 @@ function openVoicePanel(): VoicePanel {
 
   btns.append(configureBtn, handsFreeBtn, doneBtn)
   footer.append(hint, btns)
-  root.append(transcript, error, footer)
-  bodyEl.appendChild(root)
-  return { transcript, error, configureBtn, handsFreeBtn, doneBtn, hint }
+  root.append(error, transcript, footer)
+  const list = element('div', 'session-list')
+  bodyEl.append(root, list)
+  return { transcript, error, configureBtn, handsFreeBtn, doneBtn, hint, list, sessions: new Map() }
 }
 
-function updateVoicePanel(panel: VoicePanel, voice: IslandVoiceState, hotkey: string): void {
-  if (voice.phase === 'error' && voice.error) {
-    panel.transcript.hidden = true
-    panel.error.hidden = false
-    panel.error.textContent = voice.error
-    panel.configureBtn.hidden = voice.available
-    panel.handsFreeBtn.hidden = true
-    panel.doneBtn.hidden = true
-    panel.hint.textContent = ''
-    return
+function updateVoicePanel(panel: VoicePanel, state: ComputerPillView, hotkey: string): void {
+  const { phase = 'idle', transcript, error, continuous, available } = state.voice ?? {}
+  const failed = phase === 'error'
+  panel.error.hidden = !error
+  panel.error.textContent = error ?? ''
+  panel.configureBtn.hidden = !failed || Boolean(available)
+  panel.transcript.hidden = failed
+  const caption =
+    transcript ||
+    (phase === 'speaking'
+      ? currentCopy.voiceSpeaking
+      : phase === 'processing'
+        ? currentCopy.voiceProcessing
+        : currentCopy.voiceListening)
+  panel.transcript.classList.toggle('placeholder', !transcript)
+  if (panel.transcript.textContent !== caption) {
+    panel.transcript.textContent = caption
+    // Follow the words as they are spoken.
+    panel.transcript.scrollTop = panel.transcript.scrollHeight
   }
-  panel.error.hidden = true
-  panel.configureBtn.hidden = true
-  panel.transcript.hidden = false
-  if (voice.transcript) {
-    panel.transcript.classList.remove('placeholder')
-    panel.transcript.textContent = voice.transcript
-  } else {
-    panel.transcript.classList.add('placeholder')
-    panel.transcript.textContent =
-      voice.phase === 'speaking'
-        ? currentCopy.voiceSpeaking
-        : voice.phase === 'processing'
-          ? currentCopy.voiceProcessing
-          : currentCopy.voiceListening
-  }
-  panel.handsFreeBtn.hidden = voice.phase === 'processing'
-  panel.handsFreeBtn.classList.toggle('primary', voice.continuous)
-  panel.doneBtn.hidden = voice.phase !== 'listening' || voice.continuous
-  panel.hint.textContent = hotkey
+  panel.handsFreeBtn.hidden = failed || phase === 'processing'
+  panel.handsFreeBtn.classList.toggle('primary', Boolean(continuous))
+  panel.doneBtn.hidden = phase !== 'listening' || Boolean(continuous)
+  panel.hint.textContent = failed ? '' : hotkey
+
+  const waiting = (state.sessions ?? []).filter((session) => session.pendingActions?.length)
+  panel.list.hidden = waiting.length === 0
+  updateSessions(panel.list, panel.sessions, waiting)
 }
 
 function openDrawer(): Drawer {
@@ -539,6 +574,14 @@ function updateDrawer({ list, empty, count, phases, sessions }: Drawer, items: I
     .map(([n, label]) => `${n} ${label}`)
     .join(' · ')
 
+  updateSessions(list, sessions, items)
+}
+
+function updateSessions(
+  list: HTMLElement,
+  sessions: Map<string, SessionEntry>,
+  items: IslandSessionItem[]
+): void {
   const live = new Set(items.map((item) => item.sessionId))
   for (const [id, entry] of sessions) {
     if (live.has(id)) continue
@@ -759,6 +802,28 @@ function actionCard(action: PendingActionSnapshot, openChat: () => void): HTMLEl
   return box
 }
 
+/** The height that shows everything, however much of it the window shows now. */
+function naturalHeight(): number {
+  const style = getComputedStyle(bodyEl)
+  const children = [...bodyEl.children].filter(
+    (child): child is HTMLElement => child instanceof HTMLElement && !child.hidden
+  )
+  // Only these two give way when the window is short, and scroll.
+  const scrolled = children
+    .filter((child) => child.matches('.detail, .session-list'))
+    .reduce((sum, child) => sum + child.scrollHeight - child.clientHeight, 0)
+  return (
+    pill.offsetHeight -
+    pill.clientHeight +
+    headerEl.offsetHeight +
+    parseFloat(style.paddingTop) +
+    parseFloat(style.paddingBottom) +
+    parseFloat(style.rowGap) * Math.max(0, children.length - 1) +
+    children.reduce((sum, child) => sum + child.offsetHeight, 0) +
+    scrolled
+  )
+}
+
 function scheduleCardResize(): void {
   if (resizeFrame !== undefined) window.cancelAnimationFrame(resizeFrame)
   resizeFrame = window.requestAnimationFrame(() => {
@@ -770,25 +835,11 @@ function scheduleCardResize(): void {
     const isDrawer =
       (Boolean(currentState.drawerExpanded) &&
         (currentState.mode === 'sessions' || currentState.mode === 'executing')) ||
-      (currentState.mode === 'voice' &&
-        Boolean(
-          currentState.voice?.transcript ||
-            currentState.voice?.error ||
-            currentState.voice?.continuous
-        ))
+      (currentState.mode === 'voice' && voicePanelOpen(currentState))
     if (!isPrompt && !isDrawer) return
 
-    const detailEl = bodyEl.querySelector<HTMLElement>('.detail')
-    const listEl = bodyEl.querySelector<HTMLElement>('.session-list')
-    const pillOverflow = Math.max(0, pill.scrollHeight - pill.clientHeight)
-    const detailOverflow = detailEl
-      ? Math.max(0, detailEl.scrollHeight - detailEl.clientHeight)
-      : 0
-    const listOverflow = listEl ? Math.max(0, listEl.scrollHeight - listEl.clientHeight) : 0
     const padY = currentState.presentation === 'notch' ? NOTCH_PAD_Y : FLOATING_PAD_Y
-    const naturalHeight =
-      pill.getBoundingClientRect().height + pillOverflow + detailOverflow + listOverflow
-    const height = Math.ceil(naturalHeight) + padY
+    const height = Math.ceil(naturalHeight()) + padY
     const key = isPrompt
       ? `prompt:${currentState.promptId}:${height}`
       : `drawer:${currentState.presentation}:${(currentState.sessions ?? []).length}:${totalPendingApprovals(currentState)}:${height}`
@@ -835,9 +886,7 @@ function render(state: ComputerPillView): void {
   const notchHeight = presentation === 'notch' ? Math.max(36, state.notchHeight ?? 36) : 36
   const showsDrawer =
     Boolean(state.drawerExpanded) && (state.mode === 'sessions' || state.mode === 'executing')
-  const showsVoiceBody =
-    state.mode === 'voice' &&
-    Boolean(state.voice?.transcript || state.voice?.error || state.voice?.continuous)
+  const showsVoiceBody = state.mode === 'voice' && voicePanelOpen(state)
   const isPrompt = state.mode === 'lease_prompt' || state.mode === 'confirming'
   const expanded = isPrompt || showsDrawer || showsVoiceBody
 
@@ -916,7 +965,7 @@ function render(state: ComputerPillView): void {
   }
   bodyEl.hidden = !expanded
   if (drawer) updateDrawer(drawer, state.sessions ?? [])
-  if (voicePanel && state.voice) updateVoicePanel(voicePanel, state.voice, hotkey)
+  if (voicePanel) updateVoicePanel(voicePanel, state, hotkey)
   syncElapsedTicker(showsDrawer && (state.sessions?.length ?? 0) > 0)
   if (!showsVoiceBody) lastReportedResizeKey = ''
   if (expanded) scheduleCardResize()
@@ -1133,33 +1182,34 @@ dragHandle.addEventListener('keydown', (event) => {
 
 // Hover-expand intent: gently open after pausing on the bar, and auto-collapse when leaving
 // unless pinned, manually toggled, dragging, or holding unanswered approval cards.
-pill.addEventListener('pointerenter', () => {
-  window.clearTimeout(hoverCloseTimer)
-  hoverCloseTimer = undefined
-  if (
-    dragging ||
-    !currentState ||
-    currentState.mode !== 'sessions' ||
-    currentState.drawerExpanded ||
-    currentState.hoverExpand === false
-  ) {
-    return
-  }
+function canHoverOpen(): boolean {
+  return (
+    !dragging &&
+    currentState?.mode === 'sessions' &&
+    !currentState.drawerExpanded &&
+    currentState.hoverExpand !== false
+  )
+}
+
+/** Opens the drawer once the pointer rests on the bar, but not in place of a button under it. */
+function openOnRest(): void {
   window.clearTimeout(hoverOpenTimer)
   hoverOpenTimer = window.setTimeout(() => {
     hoverOpenTimer = undefined
-    if (
-      dragging ||
-      !currentState ||
-      currentState.mode !== 'sessions' ||
-      currentState.drawerExpanded ||
-      currentState.hoverExpand === false
-    ) {
-      return
-    }
+    if (!canHoverOpen() || actionsEl.querySelector('button:hover')) return
     openedByHover = true
     void bridge?.invoke({ action: 'toggle_drawer', expanded: true, source: 'hover' })
   }, HOVER_OPEN_DELAY_MS)
+}
+
+pill.addEventListener('pointerenter', () => {
+  window.clearTimeout(hoverCloseTimer)
+  hoverCloseTimer = undefined
+  if (canHoverOpen()) openOnRest()
+})
+
+pill.addEventListener('pointermove', () => {
+  if (hoverOpenTimer !== undefined) openOnRest()
 })
 
 pill.addEventListener('pointerleave', () => {

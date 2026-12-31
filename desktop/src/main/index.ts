@@ -40,6 +40,7 @@ import type {
   IslandSessionPhase,
   IslandVoiceState
 } from '../shared/computer'
+import { computerPillCopy } from '../shared/computer-pill-i18n'
 import { DesktopUpdater } from './updater'
 import type { Bootstrap, DaemonView, NativeEvent, Preferences } from '../shared/contract'
 import {
@@ -128,6 +129,7 @@ let pendingMenuAction: MenuAction | null = null
 let pendingVoiceCommand: 'toggle' | 'continuous' | 'cancel' | null = null
 let pendingVoiceConfig = false
 let voiceShortcutRegistered = false
+let voiceActive = false
 const ISLAND_VOICE_HOTKEY = 'CommandOrControl+Shift+Space'
 let reconnectTimer: NodeJS.Timeout | undefined
 let liveSessionsDebounce: NodeJS.Timeout | undefined
@@ -589,6 +591,7 @@ function createWindow(): void {
   })
   contents.on('render-process-gone', () => {
     rendererReady = false
+    resetIslandVoice()
     void dialog
       .showMessageBox({
         type: 'error',
@@ -771,12 +774,24 @@ function unregisterVoiceShortcut(): void {
   voiceShortcutRegistered = false
 }
 
+/** A hidden window is throttled, which would hold up speech input and playback. */
+function setVoiceActive(active: boolean): void {
+  if (active === voiceActive || !window || window.isDestroyed()) return
+  voiceActive = active
+  window.webContents.setBackgroundThrottling(!active)
+}
+
+/** The page that ran the voice session is gone: a stale one would stay on the bar. */
+function resetIslandVoice(): void {
+  setVoiceActive(false)
+  if (!quitting)
+    computer?.updateVoiceState({ available: false, phase: 'idle', continuous: false, level: 0 })
+}
+
 function dispatchIslandVoice(command: 'toggle' | 'continuous' | 'cancel'): void {
   if (quitting || !stateLoaded) return
   if (!window) createWindow()
-  if (command !== 'cancel' && window && !window.isDestroyed()) {
-    window.webContents.setBackgroundThrottling(false)
-  }
+  if (command !== 'cancel') setVoiceActive(true)
   if (rendererReady) {
     emit({ type: 'island-voice', value: { command } })
   } else {
@@ -1155,17 +1170,15 @@ async function setup(): Promise<void> {
     const phase = ['idle', 'listening', 'processing', 'speaking', 'error'].includes(raw.phase)
       ? raw.phase
       : 'idle'
-    if (window && !window.isDestroyed()) {
-      window.webContents.setBackgroundThrottling(phase === 'idle')
-    }
+    setVoiceActive(phase !== 'idle')
     computer?.updateVoiceState({
       available: Boolean(raw.available),
       phase,
       continuous: Boolean(raw.continuous),
       level: typeof raw.level === 'number' && Number.isFinite(raw.level) ? raw.level : 0,
-      transcript: typeof raw.transcript === 'string' ? raw.transcript.slice(0, 400) : undefined,
+      transcript: typeof raw.transcript === 'string' ? raw.transcript.slice(-400) : undefined,
       error: typeof raw.error === 'string' ? raw.error.slice(0, 240) : undefined,
-      shortcut: store.state.preferences.islandVoiceShortcut ? ISLAND_VOICE_HOTKEY : undefined
+      shortcut: voiceShortcutRegistered ? ISLAND_VOICE_HOTKEY : undefined
     })
   })
   handle('anda:connect', () => connectNow())
@@ -1253,6 +1266,14 @@ async function setup(): Promise<void> {
     }
     if (patch.islandVoiceShortcut !== undefined) {
       syncVoiceShortcut()
+      if (patch.islandVoiceShortcut && !voiceShortcutRegistered && !testMode) {
+        const key = ISLAND_VOICE_HOTKEY.replace(
+          'CommandOrControl',
+          process.platform === 'darwin' ? 'Cmd' : 'Ctrl'
+        )
+        const copy = computerPillCopy(store.state.preferences.language)
+        emit({ type: 'update', value: copy.voiceShortcutTaken(key) })
+      }
     }
     if (
       patch.islandLiveSessions !== undefined ||

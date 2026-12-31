@@ -1461,6 +1461,33 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
     }
   })
 
+  test('answers approvals and says what failed in voice mode', async () => {
+    const anda = await pillFixture({ host: islandHost })
+    try {
+      const pill = anda.service.pillController()
+      const voice = { available: true, phase: 'listening' as const, continuous: false, level: 0 }
+      anda.service.updateVoiceState(voice)
+      const compact = pill.bounds()!.height
+      // Hands-free can go on for long, and the agent waits for this answer meanwhile.
+      anda.service.updateLiveSessions([liveSession('s1', ['act-1'])])
+      expect(anda.view()).toMatchObject({
+        mode: 'voice',
+        sessions: [{ pendingActions: [{ actionId: 'act-1' }] }]
+      })
+      expect(pill.bounds()!.height).toBeGreaterThan(compact)
+      anda.service.handlePillAction({ action: 'resize', drawer: true, height: 430 })
+      anda.service.updateVoiceState({ ...voice, phase: 'processing' })
+      expect(pill.bounds()!.height).toBe(430)
+      anda.service.updateLiveSessions([liveSession('s1')])
+      expect(pill.bounds()!.height).toBe(compact)
+
+      anda.service.updateVoiceState({ ...voice, phase: 'error', error: 'No speech was recognized.' })
+      expect(anda.view()).toMatchObject({ title: 'Voice input failed' })
+    } finally {
+      await anda.dispose()
+    }
+  })
+
   test('runs inline lease & confirmation prompts inside the non-activating pill without stealing focus or opening MessageBox', async () => {
     const { app, dialog, BrowserWindow } = await import('electron')
     vi.mocked(app.focus).mockClear()

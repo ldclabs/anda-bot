@@ -55,6 +55,9 @@ export interface ComputerPillCopy {
   voiceHandsFree: string
   voiceConfigure: string
   voiceUnavailable: string
+  voiceFailed: string
+  voiceOffline: string
+  voiceShortcutTaken: (key: string) => string
   dragHandle: string
   movedLeft: string
   movedRight: string
@@ -117,6 +120,9 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     voiceHandsFree: 'Hands-free',
     voiceConfigure: 'Configure voice',
     voiceUnavailable: 'Voice transcription is not configured',
+    voiceFailed: 'Voice input failed',
+    voiceOffline: 'Anda is not connected',
+    voiceShortcutTaken: (key) => `Another app already uses ${key}`,
     dragHandle: 'Move Anda bar. Drag to top edge for Dynamic Island or click to toggle sessions.',
     movedLeft: 'Status bar moved left',
     movedRight: 'Status bar moved right',
@@ -182,6 +188,9 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     voiceHandsFree: '免提连麦',
     voiceConfigure: '配置语音服务',
     voiceUnavailable: '尚未配置语音识别服务',
+    voiceFailed: '语音输入失败',
+    voiceOffline: 'Anda 未连接',
+    voiceShortcutTaken: (key) => `${key} 已被其他应用占用`,
     dragHandle: '拖动到顶部吸附为灵动岛，向下拖离变为悬浮胶囊，单击展开会话',
     movedLeft: '状态条已向左移动',
     movedRight: '状态条已向右移动',
@@ -247,6 +256,9 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     voiceHandsFree: 'Mains libres',
     voiceConfigure: 'Configurer la voix',
     voiceUnavailable: 'La transcription vocale n’est pas configurée',
+    voiceFailed: 'Échec de l’entrée vocale',
+    voiceOffline: 'Anda n’est pas connecté',
+    voiceShortcutTaken: (key) => `${key} est déjà utilisé par une autre application`,
     dragHandle:
       'Déplacer la barre Anda. Glissez en haut pour ancrer ou cliquez pour afficher les sessions.',
     movedLeft: "Barre d'état déplacée à gauche",
@@ -313,6 +325,9 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     voiceHandsFree: 'Manos libres',
     voiceConfigure: 'Configurar voz',
     voiceUnavailable: 'La transcripción de voz no está configurada',
+    voiceFailed: 'Error en la entrada de voz',
+    voiceOffline: 'Anda no está conectado',
+    voiceShortcutTaken: (key) => `Otra aplicación ya usa ${key}`,
     dragHandle:
       'Mover barra de Anda. Arrastra arriba para acoplar como isla o haz clic para ver sesiones.',
     movedLeft: 'Barra de estado movida a la izquierda',
@@ -379,6 +394,9 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     voiceHandsFree: 'Без рук',
     voiceConfigure: 'Настроить голос',
     voiceUnavailable: 'Распознавание речи не настроено',
+    voiceFailed: 'Сбой голосового ввода',
+    voiceOffline: 'Нет подключения к Anda',
+    voiceShortcutTaken: (key) => `${key} уже занято другим приложением`,
     dragHandle:
       'Переместить панель Anda. Потяните к верху для острова или нажмите для списка сессий.',
     movedLeft: 'Панель состояния сдвинута влево',
@@ -445,6 +463,9 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     voiceHandsFree: 'تحدث حر',
     voiceConfigure: 'إعداد الصوت',
     voiceUnavailable: 'لم يتم إعداد تحويل الصوت إلى نص',
+    voiceFailed: 'تعذّر الإدخال الصوتي',
+    voiceOffline: 'Anda غير متصل',
+    voiceShortcutTaken: (key) => `يستخدم تطبيق آخر ${key} بالفعل`,
     dragHandle:
       'تحريك شريط Anda. اسحب للحافة العلوية للتثبيت كجزيرة أو انقر لعرض الجلسات.',
     movedLeft: 'تم تحريك شريط الحالة لليسار',
