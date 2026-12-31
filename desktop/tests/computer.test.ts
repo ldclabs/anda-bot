@@ -804,6 +804,10 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
       expect(copy.sessionsCount(3)).toContain('3')
       expect(copy.snapToNotch.length).toBeGreaterThan(0)
       expect(copy.detachToPill.length).toBeGreaterThan(0)
+      expect(copy.approve.length).toBeGreaterThan(0)
+      expect(copy.alwaysAllow.length).toBeGreaterThan(0)
+      expect(copy.pendingCount(2)).toContain('2')
+      expect(copy.answerInChat.length).toBeGreaterThan(0)
       expect(copy.connectingTo('Notes')).toContain('Notes')
       expect(copy.handoffSubtitle('Notes')).toContain('Notes')
     }
@@ -1036,6 +1040,123 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
       service.handlePillAction({ action: 'toggle_drawer', expanded: false })
       service.updateLiveSessions([])
       expect(pillWin.visible).toBe(false)
+    } finally {
+      service.dispose()
+      vi.mocked(BrowserWindow).mockReset()
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  test('auto-surfaces pending session approvals in the island, routes responses, and persists pin', async () => {
+    const { BrowserWindow } = await import('electron')
+    const { created } = mockRealPillWindow()
+    await installPillWindowFactory(created)
+    const home = await mkdtemp(join(tmpdir(), 'anda-island-approval-'))
+    const main = fakeDesktopWindow(true)
+    const responses: Array<Record<string, unknown>> = []
+    const pinnedChanges: boolean[] = []
+    const service = new ComputerService(
+      home,
+      () => main as never,
+      () => {},
+      () => {},
+      {
+        showLiveIsland: () => true,
+        islandMode: () => 'notch',
+        hoverExpand: () => false,
+        islandPinned: () => false,
+        onPinnedChange: (pinned) => pinnedChanges.push(pinned),
+        onRespondAction: (payload) => responses.push(payload)
+      }
+    )
+    const pill = service.pillController()
+    const baseSession = {
+      sessionId: 's-approve',
+      source: 'desktop:approve',
+      conversationId: 77,
+      title: 'Run release build',
+      phase: 'waiting_approval' as const,
+      detail: 'Approve shell command',
+      model: 'claude-opus-4-6',
+      startedAtMs: Date.now() - 10_000,
+      activeAtMs: Date.now(),
+      contextTokens: 30_000,
+      contextWindow: 200_000,
+      totalTokens: 9_000,
+      hasGoal: false,
+      backgroundTaskCount: 0,
+      pendingActions: [
+        {
+          actionId: 'act-1',
+          sessionId: 's-approve',
+          conversationId: 77,
+          kind: 'tool_approval',
+          title: 'Run shell command',
+          summary: 'Execute cargo test',
+          command: 'cargo test -p anda_bot',
+          approveLabel: 'Approve',
+          denyLabel: 'Deny',
+          rememberLabel: 'Always allow',
+          createdAtMs: Date.now() - 1_000
+        }
+      ]
+    }
+
+    try {
+      // New pending approval automatically opens the drawer once (without stealing focus).
+      service.updateLiveSessions([baseSession])
+      const pillWin = created[0]!
+      expect(pill.isDrawerExpanded()).toBe(true)
+      expect(pillWin.states.at(-1)).toMatchObject({
+        mode: 'sessions',
+        hoverExpand: false,
+        drawerExpanded: true
+      })
+      expect(main.focus).not.toHaveBeenCalled()
+
+      // Collapsing manually does not re-open on the next poll for the same approval ID.
+      service.handlePillAction({ action: 'toggle_drawer', expanded: false, source: 'click' })
+      expect(pill.isDrawerExpanded()).toBe(false)
+      service.updateLiveSessions([baseSession])
+      expect(pill.isDrawerExpanded()).toBe(false)
+
+      // Responding from the island routes approve/remember directly to daemon.
+      service.handlePillAction({
+        action: 'respond_action',
+        actionId: 'act-1',
+        conversationId: 77,
+        approve: true,
+        remember: true
+      })
+      expect(responses).toEqual([
+        {
+          actionId: 'act-1',
+          conversationId: 77,
+          approve: true,
+          remember: true,
+          choiceId: undefined
+        }
+      ])
+
+      // A second brand-new pending approval re-surfaces automatically, and collapses once resolved.
+      service.updateLiveSessions([
+        {
+          ...baseSession,
+          pendingActions: [{ ...baseSession.pendingActions[0]!, actionId: 'act-2' }]
+        }
+      ])
+      expect(pill.isDrawerExpanded()).toBe(true)
+      service.updateLiveSessions([
+        { ...baseSession, phase: 'working', pendingActions: [] }
+      ])
+      expect(pill.isDrawerExpanded()).toBe(false)
+
+      // Toggling pin persists via onPinnedChange.
+      service.handlePillAction({ action: 'toggle_pin' })
+      expect(pinnedChanges).toEqual([true])
+      expect(pill.isDrawerExpanded()).toBe(true)
+      service.handlePillAction({ action: 'toggle_drawer', expanded: false, source: 'click' })
+      expect(pinnedChanges).toEqual([true, false])
     } finally {
       service.dispose()
       vi.mocked(BrowserWindow).mockReset()

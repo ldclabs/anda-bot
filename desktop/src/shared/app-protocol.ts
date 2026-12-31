@@ -10,4 +10,6 @@ export type ModalityGrant = "ax_only" | "ax_and_local_ocr" | "ax_ocr_and_vision"
 export type ComputerGrantSubmit = { grantId: string, target: string, windows: Array<ComputerWindowSelection>, scope: LeaseScope, modality: ModalityGrant, localOnly: boolean, };
 export type AppSubmit = { requestId: string, input: unknown, computerGrant?: ComputerGrantSubmit, };
 export type SubmissionRead = { source: string, requestId: string, };
-export type LiveSessionSnapshot = { sessionId: string, source: string, conversationId: number, title: string, phase: string, detail?: string, model?: string, startedAtMs: number, activeAtMs: number, contextTokens: number, contextWindow: number, totalTokens: number, hasGoal: boolean, backgroundTaskCount: number, };
+export type PendingActionChoiceSnapshot = { id: string, label: string, description?: string, requiresInput: boolean, };
+export type PendingActionSnapshot = { actionId: string, sessionId: string, conversationId: number, kind: string, title: string, summary?: string, command?: string, approveLabel?: string, denyLabel?: string, rememberLabel?: string, choices?: Array<PendingActionChoiceSnapshot>, createdAtMs: number, };
+export type LiveSessionSnapshot = { sessionId: string, source: string, conversationId: number, title: string, phase: string, detail?: string, model?: string, startedAtMs: number, activeAtMs: number, contextTokens: number, contextWindow: number, totalTokens: number, hasGoal: boolean, backgroundTaskCount: number, pendingActions?: Array<PendingActionSnapshot>, };

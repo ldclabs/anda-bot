@@ -253,7 +253,13 @@ const en = {
     'Automatically hide the main window into a compact top status pill while operating native apps.',
   islandLiveSessions: 'Dynamic Island for running sessions',
   islandLiveSessionsHint:
-    'Show a top island or floating pill while sessions are running. Drag to the top edge to dock as an island, or pull down to float.'
+    'Show a top island or floating pill while sessions are running. Drag to the top edge to dock as an island, or pull down to float.',
+  islandHoverExpand: 'Expand Dynamic Island on hover',
+  islandHoverExpandHint:
+    'Automatically open the live sessions drawer after pausing the pointer over the bar.',
+  islandPresentation: 'Floating bar style',
+  islandPresentationNotch: 'Top Dynamic Island',
+  islandPresentationFloating: 'Floating pill'
 }
 export type Label = keyof typeof en
 /** Each update operation's dialog title and the heading while it runs. */
@@ -510,7 +516,12 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerCollapseToPill: '操作窗口时收起为顶部灵动胶囊条',
     computerCollapseToPillHint: '执行桌面操作期间自动隐藏主窗口，仅保留顶部紧凑状态条与一键停止按钮。',
     islandLiveSessions: '会话灵动岛 / 悬浮胶囊',
-    islandLiveSessionsHint: '有会话在后台运行时显示顶部灵动岛或悬浮胶囊；拖至屏幕顶部吸附为灵动岛，向下拖离变为悬浮胶囊。'
+    islandLiveSessionsHint: '有会话在后台运行时显示顶部灵动岛或悬浮胶囊；拖至屏幕顶部吸附为灵动岛，向下拖离变为悬浮胶囊。',
+    islandHoverExpand: '悬停自动展开灵动岛',
+    islandHoverExpandHint: '指针在状态条上停留片刻后自动展开会话与审批面板，移开后自动收起（固定时除外）。',
+    islandPresentation: '灵动状态条形态',
+    islandPresentationNotch: '顶部灵动岛',
+    islandPresentationFloating: '悬浮胶囊'
   },
   fr: {
     ...modelSetupMessages.fr!,
@@ -769,7 +780,13 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
       'Masquer automatiquement la fenêtre principale dans une pilule compacte en haut de l’écran pendant l’automatisation.',
     islandLiveSessions: 'Îlot dynamique pour les sessions actives',
     islandLiveSessionsHint:
-      'Afficher un îlot supérieur ou une pilule flottante pendant les sessions en cours. Glissez en haut pour ancrer ou tirez vers le bas pour détacher.'
+      'Afficher un îlot supérieur ou une pilule flottante pendant les sessions en cours. Glissez en haut pour ancrer ou tirez vers le bas pour détacher.',
+    islandHoverExpand: 'Déplier au survol',
+    islandHoverExpandHint:
+      'Ouvrir automatiquement la liste des sessions et approbations en maintenant le pointeur sur la barre.',
+    islandPresentation: 'Style de la barre flottante',
+    islandPresentationNotch: 'Îlot supérieur',
+    islandPresentationFloating: 'Pilule flottante'
   },
   es: {
     ...modelSetupMessages.es!,
@@ -1027,7 +1044,13 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
       'Ocultar automáticamente la ventana principal en una cápsula superior compacta al operar aplicaciones nativas.',
     islandLiveSessions: 'Isla dinámica para sesiones activas',
     islandLiveSessionsHint:
-      'Mostrar una isla superior o cápsula flotante mientras hay sesiones activas. Arrastra al borde superior para acoplar o tira hacia abajo para flotar.'
+      'Mostrar una isla superior o cápsula flotante mientras hay sesiones activas. Arrastra al borde superior para acoplar o tira hacia abajo para flotar.',
+    islandHoverExpand: 'Desplegar al pasar el cursor',
+    islandHoverExpandHint:
+      'Abrir automáticamente el panel de sesiones y aprobaciones al pausar el puntero sobre la barra.',
+    islandPresentation: 'Estilo de la barra flotante',
+    islandPresentationNotch: 'Isla superior',
+    islandPresentationFloating: 'Cápsula flotante'
   },
   ru: {
     ...modelSetupMessages.ru!,
@@ -1283,7 +1306,13 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
       'Автоматически скрывать главное окно в компактную верхнюю капсулу во время управления окнами.',
     islandLiveSessions: 'Динамический остров для активных сессий',
     islandLiveSessionsHint:
-      'Показывать верхний остров или плавающую капсулу во время работы сессий. Потяните к верху для закрепления или вниз для открепления.'
+      'Показывать верхний остров или плавающую капсулу во время работы сессий. Потяните к верху для закрепления или вниз для открепления.',
+    islandHoverExpand: 'Раскрывать при наведении',
+    islandHoverExpandHint:
+      'Автоматически раскрывать панель сессий и подтверждений при задержке курсора на полосе.',
+    islandPresentation: 'Режим плавающей панели',
+    islandPresentationNotch: 'Верхний остров',
+    islandPresentationFloating: 'Плавающая капсула'
   },
   ar: {
     ...modelSetupMessages.ar!,
@@ -1535,7 +1564,13 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
       'إخفاء النافذة الرئيسية تلقائيًا في كبسولة حالة علوية مدمجة أثناء تشغيل التطبيقات الأصلية.',
     islandLiveSessions: 'جزيرة ديناميكية للجلسات النشطة',
     islandLiveSessionsHint:
-      'إظهار جزيرة علوية أو كبسولة عائمة أثناء تشغيل الجلسات. اسحب إلى الحافة العلوية للتثبيت أو اسحب للأسفل للفصل.'
+      'إظهار جزيرة علوية أو كبسولة عائمة أثناء تشغيل الجلسات. اسحب إلى الحافة العلوية للتثبيت أو اسحب للأسفل للفصل.',
+    islandHoverExpand: 'توسيع عند التمرير بالمؤشر',
+    islandHoverExpandHint:
+      'فتح لوحة الجلسات والموافقات تلقائيًا عند توقف المؤشر فوق الشريط.',
+    islandPresentation: 'نمط الشريط العائم',
+    islandPresentationNotch: 'جزيرة علوية',
+    islandPresentationFloating: 'كبسولة عائمة'
   }
 }
 export function label(language: string, key: Label): string {

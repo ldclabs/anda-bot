@@ -35,6 +35,10 @@ export interface Preferences {
   islandMode: 'notch' | 'floating'
   /** Show the Dynamic Island / floating pill automatically when agent sessions are running. */
   islandLiveSessions: boolean
+  /** Expand the Dynamic Island session drawer on pointer hover after a short intent delay. */
+  islandHoverExpand: boolean
+  /** Keep the Dynamic Island session drawer pinned open across updates. */
+  islandPinned: boolean
   /** Sidebar width in CSS pixels, set by dragging its edge. */
   sidebarWidth: number
   /** How the chat and the open workbench panels tile the main window. */
@@ -61,6 +65,8 @@ export const defaultPreferences: Preferences = {
   computerCollapseToPill: true,
   islandMode: 'notch',
   islandLiveSessions: true,
+  islandHoverExpand: true,
+  islandPinned: false,
   sidebarWidth: 242,
   workbench: defaultWorkbench,
   detachedPanels: [],

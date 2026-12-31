@@ -123,6 +123,51 @@ pub struct SubmissionRead {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
+pub struct PendingActionChoiceSnapshot {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub requires_input: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct PendingActionSnapshot {
+    pub action_id: String,
+    pub session_id: String,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub conversation_id: u64,
+    // `"tool_approval"` | `"choice"`
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub approve_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub deny_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub remember_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<PendingActionChoiceSnapshot>,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
 pub struct LiveSessionSnapshot {
     pub session_id: String,
     pub source: String,
@@ -150,12 +195,30 @@ pub struct LiveSessionSnapshot {
     pub has_goal: bool,
     #[cfg_attr(test, ts(type = "number"))]
     pub background_task_count: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_actions: Vec<PendingActionSnapshot>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStopRequest {
     pub session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRespondActionRequest {
+    pub action_id: String,
+    #[serde(default)]
+    pub conversation_id: u64,
+    #[serde(default)]
+    pub approve: Option<bool>,
+    #[serde(default)]
+    pub remember: Option<bool>,
+    #[serde(default)]
+    pub choice_id: Option<String>,
+    #[serde(default)]
+    pub choice_text: Option<String>,
 }
 
 pub struct AppEvents {
@@ -496,6 +559,8 @@ mod tests {
             ComputerGrantSubmit::decl(&config),
             AppSubmit::decl(&config),
             SubmissionRead::decl(&config),
+            PendingActionChoiceSnapshot::decl(&config),
+            PendingActionSnapshot::decl(&config),
             LiveSessionSnapshot::decl(&config),
         ];
         let generated = format!(

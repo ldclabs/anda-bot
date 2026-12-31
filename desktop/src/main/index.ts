@@ -661,6 +661,8 @@ function validatePreferences(patch: Partial<Preferences>): void {
     'computerCollapseToPill',
     'islandMode',
     'islandLiveSessions',
+    'islandHoverExpand',
+    'islandPinned',
     'sidebarWidth',
     'workbench',
     'detachedPanels',
@@ -680,6 +682,10 @@ function validatePreferences(patch: Partial<Preferences>): void {
     throw new Error('Invalid island mode preference')
   if ('islandLiveSessions' in patch && typeof patch.islandLiveSessions !== 'boolean')
     throw new Error('Invalid live sessions island preference')
+  if ('islandHoverExpand' in patch && typeof patch.islandHoverExpand !== 'boolean')
+    throw new Error('Invalid island hover expand preference')
+  if ('islandPinned' in patch && typeof patch.islandPinned !== 'boolean')
+    throw new Error('Invalid island pinned preference')
   if (patch.workbench !== undefined && !validWorkbench(patch.workbench))
     throw new Error('Invalid workbench layout')
   if (patch.detachedPanels !== undefined && !validDetached(patch.detachedPanels))
@@ -852,7 +858,23 @@ async function setup(): Promise<void> {
         contextWindow: s.contextWindow,
         totalTokens: s.totalTokens,
         hasGoal: s.hasGoal,
-        backgroundTaskCount: s.backgroundTaskCount
+        backgroundTaskCount: s.backgroundTaskCount,
+        pendingActions: Array.isArray(s.pendingActions)
+          ? s.pendingActions.map((a) => ({
+              actionId: a.actionId,
+              sessionId: a.sessionId,
+              conversationId: a.conversationId,
+              kind: a.kind,
+              title: a.title,
+              summary: a.summary,
+              command: a.command,
+              approveLabel: a.approveLabel,
+              denyLabel: a.denyLabel,
+              rememberLabel: a.rememberLabel,
+              choices: a.choices,
+              createdAtMs: a.createdAtMs
+            }))
+          : []
       }))
       computer.updateLiveSessions(items)
       // Poll gently only while sessions are actively running; zero polling when idle.
@@ -897,11 +919,19 @@ async function setup(): Promise<void> {
       shouldCollapseToPill: () => store.state.preferences.computerCollapseToPill,
       showLiveIsland: () => store.state.preferences.islandLiveSessions,
       islandMode: () => store.state.preferences.islandMode,
+      hoverExpand: () => store.state.preferences.islandHoverExpand,
+      islandPinned: () => store.state.preferences.islandPinned,
       onPresentationChange: (islandMode) => {
         if (store.state.preferences.islandMode === islandMode) return
         store.state.preferences = { ...store.state.preferences, islandMode }
         void store.save().catch(() => {})
         broadcast({ type: 'preferences', value: { islandMode } })
+      },
+      onPinnedChange: (islandPinned) => {
+        if (store.state.preferences.islandPinned === islandPinned) return
+        store.state.preferences = { ...store.state.preferences, islandPinned }
+        void store.save().catch(() => {})
+        broadcast({ type: 'preferences', value: { islandPinned } })
       },
       onFocusSession: (source) => {
         if (rendererReady) emit({ type: 'navigate', value: source })
@@ -911,6 +941,12 @@ async function setup(): Promise<void> {
         void daemon
           .stopLiveSession(sessionId)
           .then(() => scheduleLiveSessionsRefresh(80))
+          .catch(() => {})
+      },
+      onRespondAction: (payload) => {
+        void daemon
+          .respondSessionAction(payload)
+          .then(() => scheduleLiveSessionsRefresh(60))
           .catch(() => {})
       },
       onRefreshSessions: () => {
@@ -1144,7 +1180,15 @@ async function setup(): Promise<void> {
     if (patch.islandMode) {
       computer?.setIslandMode(patch.islandMode)
     }
-    if (patch.islandLiveSessions !== undefined || patch.language || patch.theme) {
+    if (patch.islandPinned !== undefined) {
+      computer?.pillController().setPreferredPinned(patch.islandPinned, false)
+    }
+    if (
+      patch.islandLiveSessions !== undefined ||
+      patch.islandHoverExpand !== undefined ||
+      patch.language ||
+      patch.theme
+    ) {
       scheduleLiveSessionsRefresh(0)
     }
   })

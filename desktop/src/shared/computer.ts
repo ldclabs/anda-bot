@@ -85,6 +85,28 @@ export type IslandPresentation = 'notch' | 'floating'
 
 export type IslandSessionPhase = 'thinking' | 'working' | 'waiting_approval' | 'computer_use'
 
+export interface IslandPendingActionChoice {
+  id: string
+  label: string
+  description?: string
+  requiresInput: boolean
+}
+
+export interface IslandPendingAction {
+  actionId: string
+  sessionId: string
+  conversationId: number
+  kind: 'tool_approval' | 'choice' | string
+  title: string
+  summary?: string
+  command?: string
+  approveLabel?: string
+  denyLabel?: string
+  rememberLabel?: string
+  choices?: IslandPendingActionChoice[]
+  createdAtMs: number
+}
+
 export interface IslandSessionItem {
   sessionId: string
   source: string
@@ -101,6 +123,7 @@ export interface IslandSessionItem {
   hasGoal: boolean
   backgroundTaskCount: number
   isComputerUse?: boolean
+  pendingActions?: IslandPendingAction[]
 }
 
 export interface ComputerPillWindowOption {
@@ -123,6 +146,7 @@ export interface ComputerPillView {
   notchHeight?: number
   drawerExpanded?: boolean
   pinned?: boolean
+  hoverExpand?: boolean
   snappingPreview?: boolean
   sessions?: IslandSessionItem[]
   promptId?: string
@@ -142,11 +166,19 @@ export type ComputerPillAction =
   | { action: 'drag_end' }
   | { action: 'move_by'; dx: number; dy: number }
   | { action: 'dock'; position: ComputerPillDock }
-  | { action: 'toggle_drawer'; expanded?: boolean }
+  | { action: 'toggle_drawer'; expanded?: boolean; source?: 'click' | 'hover' }
   | { action: 'toggle_pin' }
   | { action: 'set_presentation'; presentation: IslandPresentation }
   | { action: 'focus_session'; source: string; conversationId: number }
   | { action: 'stop_session'; sessionId: string }
+  | {
+      action: 'respond_action'
+      actionId: string
+      conversationId: number
+      approve?: boolean
+      remember?: boolean
+      choiceId?: string
+    }
   | { action: 'refresh_sessions' }
   | { action: 'open_settings' }
   | { action: 'set_mouse_passthrough'; ignore: boolean }

@@ -55,6 +55,10 @@
     { value: 'light', label: t('light') },
     { value: 'dark', label: t('dark') }
   ])
+  const islandModeItems = $derived<{ value: Preferences['islandMode']; label: string }[]>([
+    { value: 'notch', label: t('islandPresentationNotch') },
+    { value: 'floating', label: t('islandPresentationFloating') }
+  ])
 
   async function preference(patch: Partial<Preferences>) {
     try {
@@ -179,6 +183,27 @@
           (islandLiveSessions) => preference({ islandLiveSessions })
         )}
       </div>
+      {#if client.preferences.islandLiveSessions}
+        <div class="setting-row">
+          <span>{t('islandPresentation')}</span><DropdownMenu
+            items={islandModeItems}
+            value={client.preferences.islandMode}
+            onSelect={(islandMode) => void preference({ islandMode })}
+            ariaLabel={t('islandPresentation')}
+            align="end"
+          />
+        </div>
+        <div class="setting-row">
+          <span class="setting-label"
+            ><span>{t('islandHoverExpand')}</span><small>{t('islandHoverExpandHint')}</small></span
+          >
+          {@render toggle(
+            client.preferences.islandHoverExpand,
+            t('islandHoverExpand'),
+            (islandHoverExpand) => preference({ islandHoverExpand })
+          )}
+        </div>
+      {/if}
     </div>
   {:else if category === 'runtime'}<div class="settings-page">
       <h1>{t('runtime')}</h1>

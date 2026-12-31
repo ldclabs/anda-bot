@@ -717,8 +717,11 @@ impl Session {
     ) -> Option<crate::engine::app_protocol::LiveSessionSnapshot> {
         let bg_count = self.running_background_task_count() as u64;
         let is_idle = self.is_idle();
+        let pending_actions = self.actions.pending_snapshots();
         let live = self.live_activity.read().clone();
-        let effective_phase = if live.phase != SessionLivePhase::Idle {
+        let effective_phase = if !pending_actions.is_empty() {
+            SessionLivePhase::WaitingApproval
+        } else if live.phase != SessionLivePhase::Idle {
             live.phase
         } else if !is_idle {
             if bg_count > 0 {
@@ -740,7 +743,9 @@ impl Session {
         } else {
             now_ms
         };
-        let fallback_detail = if live.detail.is_some() {
+        let fallback_detail = if let Some(first_action) = pending_actions.first() {
+            Some(first_action.title.clone())
+        } else if live.detail.is_some() {
             live.detail
         } else if bg_count > 0 {
             self.background_tasks
@@ -774,6 +779,7 @@ impl Session {
             total_tokens: live.total_tokens,
             has_goal: self.goal.read().is_some(),
             background_task_count: bg_count,
+            pending_actions,
         })
     }
 

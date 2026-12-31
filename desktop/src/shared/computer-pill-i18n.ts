@@ -27,8 +27,12 @@ export interface ComputerPillCopy {
   deny: string
   denyAndStop: string
   approveOnce: string
+  approve: string
+  alwaysAllow: string
   allow: string
   sessionsCount: (count: number) => string
+  pendingCount: (count: number) => string
+  answerInChat: string
   noActiveSessions: string
   expandDrawer: string
   collapseDrawer: string
@@ -76,8 +80,12 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     deny: 'Deny',
     denyAndStop: 'Deny & Stop',
     approveOnce: 'Approve Once',
+    approve: 'Approve',
+    alwaysAllow: 'Always allow',
     allow: 'Allow',
     sessionsCount: (n) => (n === 1 ? '1 session' : `${n} sessions`),
+    pendingCount: (n) => (n === 1 ? '1 pending' : `${n} pending`),
+    answerInChat: 'Reply in chat',
     noActiveSessions: 'No active sessions',
     expandDrawer: 'Show active sessions',
     collapseDrawer: 'Collapse',
@@ -128,8 +136,12 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     deny: '拒绝',
     denyAndStop: '拒绝并停止',
     approveOnce: '批准一次',
+    approve: '批准',
+    alwaysAllow: '总是允许',
     allow: '允许',
     sessionsCount: (n) => `${n} 个会话`,
+    pendingCount: (n) => `${n} 项待审批`,
+    answerInChat: '前往对话回复',
     noActiveSessions: '暂无运行中的会话',
     expandDrawer: '展开运行中的会话',
     collapseDrawer: '收起',
@@ -180,8 +192,12 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     deny: 'Refuser',
     denyAndStop: 'Refuser et arrêter',
     approveOnce: 'Autoriser une fois',
+    approve: 'Autoriser',
+    alwaysAllow: 'Toujours autoriser',
     allow: 'Autoriser',
     sessionsCount: (n) => (n === 1 ? '1 session' : `${n} sessions`),
+    pendingCount: (n) => `${n} en attente`,
+    answerInChat: 'Répondre dans le chat',
     noActiveSessions: 'Aucune session active',
     expandDrawer: 'Afficher les sessions actives',
     collapseDrawer: 'Réduire',
@@ -233,8 +249,12 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     deny: 'Denegar',
     denyAndStop: 'Denegar y detener',
     approveOnce: 'Aprobar una vez',
+    approve: 'Aprobar',
+    alwaysAllow: 'Permitir siempre',
     allow: 'Permitir',
     sessionsCount: (n) => (n === 1 ? '1 sesión' : `${n} sesiones`),
+    pendingCount: (n) => (n === 1 ? '1 pendiente' : `${n} pendientes`),
+    answerInChat: 'Responder en el chat',
     noActiveSessions: 'Sin sesiones activas',
     expandDrawer: 'Mostrar sesiones activas',
     collapseDrawer: 'Contraer',
@@ -286,8 +306,12 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     deny: 'Отклонить',
     denyAndStop: 'Отклонить и остановить',
     approveOnce: 'Разрешить один раз',
+    approve: 'Разрешить',
+    alwaysAllow: 'Всегда разрешать',
     allow: 'Разрешить',
     sessionsCount: (n) => `${n} сесс.`,
+    pendingCount: (n) => `${n} ждёт`,
+    answerInChat: 'Ответить в чате',
     noActiveSessions: 'Нет активных сессий',
     expandDrawer: 'Показать активные сессии',
     collapseDrawer: 'Свернуть',
@@ -339,8 +363,12 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     deny: 'رفض',
     denyAndStop: 'رفض وإيقاف',
     approveOnce: 'موافقة مرة واحدة',
+    approve: 'موافقة',
+    alwaysAllow: 'السماح دائمًا',
     allow: 'سماح',
     sessionsCount: (n) => (n === 1 ? 'جلسة واحدة' : `${n} جلسات`),
+    pendingCount: (n) => `${n} بانتظار الموافقة`,
+    answerInChat: 'الرد في المحادثة',
     noActiveSessions: 'لا توجد جلسات نشطة',
     expandDrawer: 'عرض الجلسات النشطة',
     collapseDrawer: 'طي',

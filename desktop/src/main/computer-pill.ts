@@ -45,7 +45,7 @@ const DRAWER_FLOATING_WIDTH = 432 + SHADOW_PAD_X
 const DRAWER_NOTCH_MIN_WIDTH = 448 + EAR_PAD_X * 2
 const NOTCH_WING_WIDTH = 138
 const NOTCH_MIN_HEIGHT = 36
-const DRAWER_MAX_HEIGHT = 480
+const DRAWER_MAX_HEIGHT = 520
 const DODGE_BUFFER_PX = 22
 const TOP_MARGIN_PX = 10
 const SIDE_MARGIN_PX = 16
@@ -63,9 +63,19 @@ export interface ComputerPillHost {
   shouldCollapseToPill?: () => boolean
   showLiveIsland?: () => boolean
   islandMode?: () => IslandPresentation
+  hoverExpand?: () => boolean
+  islandPinned?: () => boolean
   onPresentationChange?: (presentation: IslandPresentation) => void
+  onPinnedChange?: (pinned: boolean) => void
   onFocusSession?: (source: string, conversationId: number) => void
   onStopSession?: (sessionId: string) => void
+  onRespondAction?: (payload: {
+    actionId: string
+    conversationId: number
+    approve?: boolean
+    remember?: boolean
+    choiceId?: string
+  }) => void
   onRefreshSessions?: () => void
   onOpenSettings?: () => void
   theme?: () => 'system' | 'light' | 'dark'
@@ -205,7 +215,9 @@ export class ComputerPillController {
   private snappingPreview = false
   private computerActive = false
   private drawerExpanded = false
+  private autoExpandedForApproval = false
   private pinned = false
+  private surfacedApprovalIds = new Set<string>()
   private liveSessions: IslandSessionItem[] = []
   private pendingPrompt: PendingPrompt | null = null
   private stashedWindows = new Set<BrowserWindow>()
@@ -215,6 +227,8 @@ export class ComputerPillController {
   constructor(private readonly host: ComputerPillHost) {
     // Keep floating default when callers (such as unit tests) do not configure an island mode.
     this.presentation = host.islandMode?.() ?? 'floating'
+    this.pinned = host.islandPinned?.() ?? false
+    if (this.pinned) this.drawerExpanded = true
   }
 
   isCollapsedModeEnabled(): boolean {
@@ -257,8 +271,37 @@ export class ComputerPillController {
     }
   }
 
+  setPreferredPinned(pinned: boolean, persist = false): void {
+    this.pinned = Boolean(pinned)
+    if (this.pinned) {
+      this.drawerExpanded = true
+      this.autoExpandedForApproval = false
+    }
+    if (persist) {
+      this.host.onPinnedChange?.(this.pinned)
+    }
+    if (this.currentView) {
+      this.refreshCurrentLayout()
+    }
+  }
+
   setLiveSessions(sessions: IslandSessionItem[]): void {
     this.liveSessions = sessions
+    const activeApprovalIds = new Set<string>()
+    let hasNewApproval = false
+    for (const s of sessions) {
+      for (const action of s.pendingActions ?? []) {
+        activeApprovalIds.add(action.actionId)
+        if (!this.surfacedApprovalIds.has(action.actionId)) {
+          this.surfacedApprovalIds.add(action.actionId)
+          hasNewApproval = true
+        }
+      }
+    }
+    for (const id of [...this.surfacedApprovalIds]) {
+      if (!activeApprovalIds.has(id)) this.surfacedApprovalIds.delete(id)
+    }
+
     if (this.computerActive && this.currentView) {
       this.currentView = {
         ...this.currentView,
@@ -274,6 +317,7 @@ export class ComputerPillController {
       return
     }
     if (sessions.length === 0) {
+      this.autoExpandedForApproval = false
       if (this.pinned && this.currentView?.mode === 'sessions') {
         this.renderSessionsView()
         return
@@ -283,6 +327,16 @@ export class ComputerPillController {
         this.hideWindowOnly()
       }
       return
+    }
+    // Auto-surface new pending approvals once so the user can act without leaving their window.
+    if (hasNewApproval && !this.drawerExpanded) {
+      this.drawerExpanded = true
+      this.autoExpandedForApproval = true
+    } else if (activeApprovalIds.size === 0 && this.autoExpandedForApproval && !this.pinned) {
+      this.drawerExpanded = false
+      this.autoExpandedForApproval = false
+    } else if (this.pinned) {
+      this.drawerExpanded = true
     }
     this.renderSessionsView()
   }
@@ -667,19 +721,22 @@ export class ComputerPillController {
         }
         break
       case 'toggle_drawer':
-        if (this.currentView && (this.currentView.mode === 'sessions' || this.currentView.mode === 'executing')) {
+        if (
+          this.currentView &&
+          (this.currentView.mode === 'sessions' || this.currentView.mode === 'executing')
+        ) {
           const next = typeof action.expanded === 'boolean' ? action.expanded : !this.drawerExpanded
           this.drawerExpanded = next
-          if (!next) this.pinned = false
+          this.autoExpandedForApproval = false
+          if (!next && this.pinned) {
+            this.pinned = false
+            this.host.onPinnedChange?.(false)
+          }
           this.refreshCurrentLayout()
         }
         break
       case 'toggle_pin':
-        this.pinned = !this.pinned
-        if (this.pinned) this.drawerExpanded = true
-        if (this.currentView) {
-          this.refreshCurrentLayout()
-        }
+        this.setPreferredPinned(!this.pinned, true)
         break
       case 'set_presentation':
         this.setPreferredPresentation(action.presentation, true)
@@ -688,6 +745,7 @@ export class ComputerPillController {
         if (typeof action.source === 'string' && action.source.trim()) {
           if (!this.pinned && this.currentView?.mode === 'sessions') {
             this.drawerExpanded = false
+            this.autoExpandedForApproval = false
             this.refreshCurrentLayout()
           }
           this.openMainWindow()
@@ -697,6 +755,17 @@ export class ComputerPillController {
       case 'stop_session':
         if (typeof action.sessionId === 'string' && action.sessionId.trim()) {
           this.host.onStopSession?.(action.sessionId)
+        }
+        break
+      case 'respond_action':
+        if (typeof action.actionId === 'string' && action.actionId.trim()) {
+          this.host.onRespondAction?.({
+            actionId: action.actionId,
+            conversationId: Number(action.conversationId) || 0,
+            approve: typeof action.approve === 'boolean' ? action.approve : undefined,
+            remember: typeof action.remember === 'boolean' ? action.remember : undefined,
+            choiceId: typeof action.choiceId === 'string' ? action.choiceId : undefined
+          })
         }
         break
       case 'refresh_sessions':
@@ -951,8 +1020,18 @@ export class ComputerPillController {
 
     if (this.drawerExpanded && (view.mode === 'sessions' || view.mode === 'executing')) {
       const count = Math.max(1, Math.min(this.liveSessions.length, 4))
-      const topBar = this.presentation === 'notch' ? Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) + 8 : 48
-      const estHeight = Math.min(DRAWER_MAX_HEIGHT, topBar + count * 82 + 64 + SHADOW_PAD_Y)
+      const pendingExtra = this.liveSessions.reduce(
+        (acc, s) => acc + Math.min(2, s.pendingActions?.length ?? 0) * 116,
+        0
+      )
+      const topBar =
+        this.presentation === 'notch'
+          ? Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) + 8
+          : 48
+      const estHeight = Math.min(
+        DRAWER_MAX_HEIGHT,
+        topBar + count * 82 + pendingExtra + 64 + SHADOW_PAD_Y
+      )
       if (this.presentation === 'notch') {
         const notchClearance = this.activeNotchWidth > 0 ? this.activeNotchWidth + 240 + EAR_PAD_X * 2 : 0
         const width = Math.min(
@@ -1026,6 +1105,7 @@ export class ComputerPillController {
       notchHeight: this.presentation === 'notch' ? Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) : 0,
       drawerExpanded: this.drawerExpanded,
       pinned: this.pinned,
+      hoverExpand: this.host.hoverExpand?.() ?? true,
       snappingPreview: this.snappingPreview,
       sessions: this.liveSessions
     }

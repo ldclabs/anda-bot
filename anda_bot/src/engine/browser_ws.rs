@@ -615,6 +615,27 @@ async fn dispatch_browser_ws_request(
             };
             Ok(json!({ "stopped": stopped }))
         }
+        "sessions/respond_action" if state.app_protocol => {
+            let args: super::app_protocol::SessionRespondActionRequest =
+                serde_json::from_value(params).map_err(|e| e.to_string())?;
+            let bot = state.bot.as_ref().ok_or("Anda Bot is not available")?;
+            let caller = connection.caller.to_string();
+            let output = boxed(bot.action_runtime().respond(
+                &caller,
+                args.conversation_id,
+                super::ActionResponseArgs {
+                    action_id: args.action_id,
+                    approve: args.approve,
+                    choice_id: args.choice_id,
+                    choice_text: args.choice_text,
+                    remember: args.remember,
+                },
+            ))
+            .await
+            .map_err(|err| err.to_string())?;
+            state.events.changed(&caller);
+            to_json(output)
+        }
         "submission/read" if state.app_protocol => {
             let args: SubmissionRead = serde_json::from_value(params).map_err(|e| e.to_string())?;
             let receipt = state

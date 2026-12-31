@@ -217,6 +217,22 @@ impl ActionRuntime {
             .collect()
     }
 
+    pub(crate) fn pending_snapshots_for_session(
+        &self,
+        caller: &str,
+        session: &str,
+    ) -> Vec<crate::engine::app_protocol::PendingActionSnapshot> {
+        let mut items: Vec<_> = self
+            .pending
+            .lock()
+            .values()
+            .filter(|action| action.caller == caller && action.session == session)
+            .map(|action| action.snapshot.clone())
+            .collect();
+        items.sort_by_key(|item| (item.created_at_ms, item.action_id.clone()));
+        items
+    }
+
     pub(crate) async fn respond(
         &self,
         caller: &str,
@@ -290,6 +306,13 @@ impl ActionSession {
 
     pub(crate) fn cancel_pending(&self) -> Vec<ActionEvent> {
         self.runtime.cancel_session(&self.session_id)
+    }
+
+    pub(crate) fn pending_snapshots(
+        &self,
+    ) -> Vec<crate::engine::app_protocol::PendingActionSnapshot> {
+        self.runtime
+            .pending_snapshots_for_session(&self.caller, &self.session_id)
     }
 
     /// Release policy-dependent waits so their gates can decide again. This
@@ -595,6 +618,7 @@ impl ActionSession {
             PendingActionKind::Approval { mode, .. } => *mode,
             _ => None,
         };
+        let snapshot = pending_snapshot_from_payload(&payload);
         let message = action_message(kind.message_name(), payload.into_value());
         #[cfg(feature = "code-mode")]
         let site = ctx.get_state::<super::code_mode::CallSite>();
@@ -614,6 +638,7 @@ impl ActionSession {
             caller: self.caller.clone(),
             conversation,
             kind,
+            snapshot,
             event_sender: self.event_sender.clone(),
             tx,
         });
@@ -808,12 +833,62 @@ impl Drop for AbandonGuard<'_> {
     }
 }
 
+fn pending_snapshot_from_payload(
+    payload: &ActionPayload,
+) -> crate::engine::app_protocol::PendingActionSnapshot {
+    let summary = payload
+        .summary
+        .clone()
+        .or_else(|| payload.message.clone())
+        .filter(|s| !s.trim().is_empty());
+    let (approve_label, deny_label, remember_label) = match &payload.approval {
+        Some(labels) => (
+            (!labels.approve_label.is_empty()).then(|| labels.approve_label.clone()),
+            (!labels.deny_label.is_empty()).then(|| labels.deny_label.clone()),
+            labels.remember_label.clone(),
+        ),
+        None => (None, None, None),
+    };
+    let choices = payload
+        .choices
+        .as_ref()
+        .map(|items| {
+            items
+                .iter()
+                .map(
+                    |opt| crate::engine::app_protocol::PendingActionChoiceSnapshot {
+                        id: opt.id.clone(),
+                        label: opt.label.clone(),
+                        description: opt.description.clone(),
+                        requires_input: opt.input.is_some() || opt.url.is_some(),
+                    },
+                )
+                .collect()
+        })
+        .unwrap_or_default();
+    crate::engine::app_protocol::PendingActionSnapshot {
+        action_id: payload.id.clone(),
+        session_id: payload.session.clone(),
+        conversation_id: payload.conversation,
+        kind: payload.kind.clone(),
+        title: payload.title.clone(),
+        summary,
+        command: payload.command.clone(),
+        approve_label,
+        deny_label,
+        remember_label,
+        choices,
+        created_at_ms: payload.created_at,
+    }
+}
+
 struct PendingAction {
     session: String,
     action_id: String,
     caller: String,
     conversation: u64,
     kind: PendingActionKind,
+    snapshot: crate::engine::app_protocol::PendingActionSnapshot,
     event_sender: mpsc::Sender<ActionEvent>,
     tx: oneshot::Sender<ActionResponse>,
 }
@@ -2546,6 +2621,20 @@ mod tests {
                 approved_payload: json!({}),
                 rememberable: false,
             },
+            snapshot: crate::engine::app_protocol::PendingActionSnapshot {
+                action_id: "act_approval".to_string(),
+                session_id: "session_1".to_string(),
+                conversation_id: 9,
+                kind: "tool_approval".to_string(),
+                title: "Approve tool".to_string(),
+                summary: None,
+                command: None,
+                approve_label: None,
+                deny_label: None,
+                remember_label: None,
+                choices: Vec::new(),
+                created_at_ms: 1,
+            },
             event_sender: mpsc::channel(1).0,
             tx: approval_tx,
         });
@@ -2780,6 +2869,25 @@ mod tests {
                     url: None,
                 }],
             },
+            snapshot: crate::engine::app_protocol::PendingActionSnapshot {
+                action_id: action_id.clone(),
+                session_id: "test".to_string(),
+                conversation_id: 42,
+                kind: "choice".to_string(),
+                title: "Choose option".to_string(),
+                summary: None,
+                command: None,
+                approve_label: None,
+                deny_label: None,
+                remember_label: None,
+                choices: vec![crate::engine::app_protocol::PendingActionChoiceSnapshot {
+                    id: "a".to_string(),
+                    label: "Option A".to_string(),
+                    description: None,
+                    requires_input: false,
+                }],
+                created_at_ms: 2,
+            },
             event_sender,
             tx,
         });
@@ -2850,9 +2958,35 @@ mod tests {
                 approved_payload: json!({}),
                 rememberable: false,
             },
+            snapshot: crate::engine::app_protocol::PendingActionSnapshot {
+                action_id: "cancelled-action".into(),
+                session_id: "cancelled-session".into(),
+                conversation_id: 1,
+                kind: "tool_approval".into(),
+                title: "Run command".into(),
+                summary: Some("Approve shell command".into()),
+                command: Some("cargo test".into()),
+                approve_label: Some("Approve".into()),
+                deny_label: Some("Deny".into()),
+                remember_label: None,
+                choices: Vec::new(),
+                created_at_ms: 3,
+            },
             event_sender,
             tx,
         });
+        // Pending snapshots are strictly scoped by caller + session.
+        assert_eq!(
+            runtime
+                .pending_snapshots_for_session("caller", "cancelled-session")
+                .len(),
+            1
+        );
+        assert!(
+            runtime
+                .pending_snapshots_for_session("other-caller", "cancelled-session")
+                .is_empty()
+        );
         let events = runtime.cancel_session("cancelled-session");
         assert_eq!(events.len(), 1);
         assert_eq!(rx.await.unwrap().status, ActionStatus::Denied);

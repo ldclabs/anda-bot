@@ -726,6 +726,22 @@ export class DaemonClient extends EventEmitter {
       return false
     }
   }
+  async respondSessionAction(payload: {
+    actionId: string
+    conversationId: number
+    approve?: boolean
+    remember?: boolean
+    choiceId?: string
+    choiceText?: string
+  }): Promise<boolean> {
+    if (!this.appTransport || this.socket?.readyState !== WebSocket.OPEN) return false
+    try {
+      await this.request('sessions/respond_action', payload)
+      return true
+    } catch {
+      return false
+    }
+  }
   private async reconcileSubmissions(): Promise<void> {
     if (!this.appTransport) return
     let changed = false

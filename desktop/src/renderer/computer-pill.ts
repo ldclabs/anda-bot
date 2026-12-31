@@ -2,6 +2,7 @@ import type {
   ComputerPillBridge,
   ComputerPillDock,
   ComputerPillView,
+  IslandPendingAction,
   IslandSessionItem,
   IslandSessionPhase
 } from '../shared/computer'
@@ -16,6 +17,8 @@ declare global {
 // Matches `main` vertical padding in computer-pill.html (`floating`: 10 + 14 = 24, `notch`: 0 + 2 = 2).
 const FLOATING_PAD_Y = 24
 const NOTCH_PAD_Y = 2
+const HOVER_OPEN_DELAY_MS = 260
+const HOVER_CLOSE_DELAY_MS = 420
 
 /** Electron's `CommandOrControl+Shift+Escape`, as the keyboard spells it. */
 function hotkeyLabel(accelerator: string): string {
@@ -66,9 +69,13 @@ let currentState: ComputerPillView | null = null
 let currentCopy = computerPillCopy('en')
 let liveClearTimer: number | undefined
 let elapsedTimer: number | undefined
+let hoverOpenTimer: number | undefined
+let hoverCloseTimer: number | undefined
+let openedByHover = false
 let resizeFrame: number | undefined
 let lastReportedResizeKey = ''
 let mousePassthrough: boolean | null = null
+const pendingActionIds = new Set<string>()
 const dockOrder: ComputerPillDock[] = ['top-center', 'top-right', 'top-left', 'bottom-center']
 let dockIndex = 0
 
@@ -169,6 +176,18 @@ function phaseLabel(phase: IslandSessionPhase): string {
   return currentCopy.working
 }
 
+function totalPendingApprovals(state: ComputerPillView | null): number {
+  if (!state?.sessions) return 0
+  return state.sessions.reduce((sum, s) => sum + (s.pendingActions?.length ?? 0), 0)
+}
+
+function clearHoverTimers(): void {
+  window.clearTimeout(hoverOpenTimer)
+  window.clearTimeout(hoverCloseTimer)
+  hoverOpenTimer = undefined
+  hoverCloseTimer = undefined
+}
+
 /**
  * Header right-side controls. Kept stable across step updates so clicking Stop
  * never drops between pointerdown and pointerup.
@@ -176,6 +195,7 @@ function phaseLabel(phase: IslandSessionPhase): string {
 function renderActions(state: ComputerPillView, hotkey: string): void {
   const presentation = state.presentation ?? 'floating'
   const sessions = state.sessions ?? []
+  const pendingTotal = totalPendingApprovals(state)
   const drawer = Boolean(state.drawerExpanded)
   const ended = state.mode === 'handoff' || state.mode === 'completed'
   const key = [
@@ -184,6 +204,7 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
     drawer,
     Boolean(state.pinned),
     sessions.length,
+    pendingTotal,
     currentCopy.locale,
     hotkey
   ].join('|')
@@ -214,7 +235,10 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
         pinLabel,
         PIN_SVG,
         state.pinned ? 'icon-btn active' : 'icon-btn',
-        () => void bridge?.invoke({ action: 'toggle_pin' }),
+        () => {
+          openedByHover = false
+          void bridge?.invoke({ action: 'toggle_pin' })
+        },
         pinLabel,
         13
       )
@@ -224,7 +248,11 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
         currentCopy.collapseDrawer,
         CHEVRON_UP_SVG,
         'icon-btn',
-        () => void bridge?.invoke({ action: 'toggle_drawer', expanded: false }),
+        () => {
+          openedByHover = false
+          clearHoverTimers()
+          void bridge?.invoke({ action: 'toggle_drawer', expanded: false, source: 'click' })
+        },
         currentCopy.collapseDrawer,
         15
       )
@@ -234,8 +262,9 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
 
   if (state.mode === 'sessions') {
     const countSpan = document.createElement('span')
-    countSpan.className = 'wing-count'
-    countSpan.textContent = currentCopy.sessionsCount(sessions.length)
+    countSpan.className = pendingTotal > 0 ? 'wing-count pending' : 'wing-count'
+    countSpan.textContent =
+      pendingTotal > 0 ? currentCopy.pendingCount(pendingTotal) : currentCopy.sessionsCount(sessions.length)
     actionsEl.appendChild(countSpan)
     return
   }
@@ -285,7 +314,13 @@ function renderSessionDrawer(state: ComputerPillView): void {
     list.appendChild(empty)
   } else {
     for (const item of sessions) {
-      list.appendChild(buildSessionCard(item, nowMs))
+      const entry = document.createElement('div')
+      entry.className = 'session-entry'
+      entry.appendChild(buildSessionCard(item, nowMs))
+      for (const action of item.pendingActions ?? []) {
+        entry.appendChild(buildPendingActionCard(item, action))
+      }
+      list.appendChild(entry)
     }
   }
   bodyEl.appendChild(list)
@@ -448,6 +483,117 @@ function buildSessionCard(item: IslandSessionItem, nowMs: number): HTMLElement {
   return card
 }
 
+function buildPendingActionCard(
+  session: IslandSessionItem,
+  action: IslandPendingAction
+): HTMLElement {
+  const box = document.createElement('div')
+  box.className = 'action-card'
+  if (pendingActionIds.has(action.actionId)) {
+    box.setAttribute('aria-busy', 'true')
+  }
+
+  const title = document.createElement('div')
+  title.className = 'action-title'
+  title.textContent = action.title || currentCopy.waitingApproval
+  box.appendChild(title)
+
+  if (action.summary) {
+    const summary = document.createElement('p')
+    summary.className = 'action-summary'
+    summary.textContent = action.summary
+    box.appendChild(summary)
+  }
+
+  if (action.command) {
+    const cmd = document.createElement('pre')
+    cmd.className = 'action-cmd'
+    cmd.textContent = action.command
+    box.appendChild(cmd)
+  }
+
+  const submitAction = (payload: {
+    approve?: boolean
+    remember?: boolean
+    choiceId?: string
+  }) => {
+    if (pendingActionIds.has(action.actionId)) return
+    pendingActionIds.add(action.actionId)
+    box.setAttribute('aria-busy', 'true')
+    void bridge?.invoke({
+      action: 'respond_action',
+      actionId: action.actionId,
+      conversationId: action.conversationId,
+      ...payload
+    })
+  }
+
+  if (action.kind === 'choice' && action.choices && action.choices.length > 0) {
+    const choicesWrap = document.createElement('div')
+    choicesWrap.className = 'action-choice-list'
+    for (const opt of action.choices) {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = opt.requiresInput ? 'action-btn' : 'action-btn primary'
+      btn.textContent = opt.requiresInput ? `${opt.label} · ${currentCopy.answerInChat}` : opt.label
+      if (opt.description) btn.title = opt.description
+      btn.addEventListener('click', (event) => {
+        event.stopPropagation()
+        if (opt.requiresInput) {
+          void bridge?.invoke({
+            action: 'focus_session',
+            source: session.source,
+            conversationId: session.conversationId
+          })
+          return
+        }
+        submitAction({ choiceId: opt.id })
+      })
+      choicesWrap.appendChild(btn)
+    }
+    box.appendChild(choicesWrap)
+    return box
+  }
+
+  const btns = document.createElement('div')
+  btns.className = 'action-buttons'
+
+  const denyBtn = document.createElement('button')
+  denyBtn.type = 'button'
+  denyBtn.className = 'action-btn danger'
+  denyBtn.textContent = action.denyLabel || currentCopy.deny
+  denyBtn.addEventListener('click', (event) => {
+    event.stopPropagation()
+    submitAction({ approve: false })
+  })
+  btns.appendChild(denyBtn)
+
+  if (action.rememberLabel) {
+    const remBtn = document.createElement('button')
+    remBtn.type = 'button'
+    remBtn.className = 'action-btn'
+    remBtn.textContent = action.rememberLabel || currentCopy.alwaysAllow
+    remBtn.addEventListener('click', (event) => {
+      event.stopPropagation()
+      submitAction({ approve: true, remember: true })
+    })
+    btns.appendChild(remBtn)
+  }
+
+  const approveBtn = document.createElement('button')
+  approveBtn.type = 'button'
+  approveBtn.className = 'action-btn primary'
+  approveBtn.textContent = action.approveLabel || currentCopy.approve
+  approveBtn.addEventListener('click', (event) => {
+    event.stopPropagation()
+    submitAction({ approve: true })
+  })
+  btns.appendChild(approveBtn)
+
+  box.appendChild(btns)
+  return box
+}
+
 function scheduleCardResize(): void {
   if (resizeFrame !== undefined) window.cancelAnimationFrame(resizeFrame)
   resizeFrame = window.requestAnimationFrame(() => {
@@ -474,7 +620,7 @@ function scheduleCardResize(): void {
     const height = Math.ceil(naturalHeight) + padY
     const key = isPrompt
       ? `prompt:${currentState.promptId}:${height}`
-      : `drawer:${currentState.presentation}:${(currentState.sessions ?? []).length}:${height}`
+      : `drawer:${currentState.presentation}:${(currentState.sessions ?? []).length}:${totalPendingApprovals(currentState)}:${height}`
     if (height <= 0 || key === lastReportedResizeKey) return
     lastReportedResizeKey = key
     if (isPrompt && currentState.promptId) {
@@ -503,6 +649,17 @@ function syncElapsedTicker(active: boolean): void {
 function render(state: ComputerPillView): void {
   currentState = state
   currentCopy = computerPillCopy(state.language)
+  // Prune resolved action IDs so future approvals are never left busy.
+  const liveIds = new Set<string>()
+  for (const s of state.sessions ?? []) {
+    for (const a of s.pendingActions ?? []) liveIds.add(a.actionId)
+  }
+  for (const id of [...pendingActionIds]) {
+    if (!liveIds.has(id)) pendingActionIds.delete(id)
+  }
+  if (!state.drawerExpanded) {
+    openedByHover = false
+  }
   const hotkey = hotkeyLabel(state.hotkey)
   const presentation = state.presentation ?? 'floating'
   const notchWidth = presentation === 'notch' ? Math.max(0, state.notchWidth ?? 0) : 0
@@ -541,13 +698,16 @@ function render(state: ComputerPillView): void {
 
   if (drawer && state.mode === 'sessions') {
     const sessions = state.sessions ?? []
+    const pendingTotal = totalPendingApprovals(state)
     const workingCount = sessions.filter(
       (s) => s.phase === 'working' || s.phase === 'computer_use'
     ).length
     titleEl.textContent =
-      workingCount > 0
-        ? `${workingCount} ${currentCopy.working}`
-        : currentCopy.sessionsCount(sessions.length)
+      pendingTotal > 0
+        ? currentCopy.pendingCount(pendingTotal)
+        : workingCount > 0
+          ? `${workingCount} ${currentCopy.working}`
+          : currentCopy.sessionsCount(sessions.length)
     subtitleEl.textContent = ''
   } else {
     titleEl.textContent = state.title
@@ -726,11 +886,15 @@ dragHandle.addEventListener('click', () => {
     return
   }
   if (currentState?.mode === 'sessions') {
-    void bridge?.invoke({ action: 'toggle_drawer' })
+    openedByHover = false
+    clearHoverTimers()
+    void bridge?.invoke({ action: 'toggle_drawer', source: 'click' })
     return
   }
   if (currentState?.mode === 'executing' && (currentState.sessions?.length ?? 0) > 0) {
-    void bridge?.invoke({ action: 'toggle_drawer' })
+    openedByHover = false
+    clearHoverTimers()
+    void bridge?.invoke({ action: 'toggle_drawer', source: 'click' })
     return
   }
   dockIndex = (dockIndex + 1) % dockOrder.length
@@ -767,6 +931,69 @@ dragHandle.addEventListener('keydown', (event) => {
   event.preventDefault()
   void bridge?.invoke({ action: 'move_by', dx, dy })
   announce(note)
+})
+
+// Hover-expand intent: gently open after pausing on the bar, and auto-collapse when leaving
+// unless pinned, manually toggled, dragging, or holding unanswered approval cards.
+pill.addEventListener('pointerenter', () => {
+  window.clearTimeout(hoverCloseTimer)
+  hoverCloseTimer = undefined
+  if (
+    dragging ||
+    !currentState ||
+    currentState.mode !== 'sessions' ||
+    currentState.drawerExpanded ||
+    currentState.hoverExpand === false
+  ) {
+    return
+  }
+  window.clearTimeout(hoverOpenTimer)
+  hoverOpenTimer = window.setTimeout(() => {
+    hoverOpenTimer = undefined
+    if (
+      dragging ||
+      !currentState ||
+      currentState.mode !== 'sessions' ||
+      currentState.drawerExpanded ||
+      currentState.hoverExpand === false
+    ) {
+      return
+    }
+    openedByHover = true
+    void bridge?.invoke({ action: 'toggle_drawer', expanded: true, source: 'hover' })
+  }, HOVER_OPEN_DELAY_MS)
+})
+
+pill.addEventListener('pointerleave', () => {
+  window.clearTimeout(hoverOpenTimer)
+  hoverOpenTimer = undefined
+  if (
+    dragging ||
+    !openedByHover ||
+    !currentState ||
+    currentState.mode !== 'sessions' ||
+    !currentState.drawerExpanded ||
+    currentState.pinned ||
+    totalPendingApprovals(currentState) > 0
+  ) {
+    return
+  }
+  window.clearTimeout(hoverCloseTimer)
+  hoverCloseTimer = window.setTimeout(() => {
+    hoverCloseTimer = undefined
+    if (
+      dragging ||
+      !openedByHover ||
+      !currentState ||
+      !currentState.drawerExpanded ||
+      currentState.pinned ||
+      totalPendingApprovals(currentState) > 0
+    ) {
+      return
+    }
+    openedByHover = false
+    void bridge?.invoke({ action: 'toggle_drawer', expanded: false, source: 'hover' })
+  }, HOVER_CLOSE_DELAY_MS)
 })
 
 // On Windows/Linux, forward pointer hits in transparent exterior margins so underlying windows stay clickable.
