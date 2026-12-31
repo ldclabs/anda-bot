@@ -165,7 +165,7 @@ function createWebNavigationWaiter(
 ): TabLoadWatcher {
   const webNavigation = chromeApi.webNavigation
   if (!webNavigation) {
-    throw new Error('Chrome webNavigation API is unavailable; enable webNavigation permission')
+    throw new Error('Browser webNavigation API is unavailable; enable webNavigation permission')
   }
 
   const timeout = actionTimeoutMs(args)
@@ -501,7 +501,9 @@ function isInstantLoadUrl(url?: string): boolean {
     normalized.startsWith('about:') ||
     normalized.startsWith('blob:') ||
     normalized.startsWith('chrome:') ||
-    normalized.startsWith('chrome-extension:')
+    normalized.startsWith('chrome-extension:') ||
+    normalized.startsWith('edge:') ||
+    normalized.startsWith('extension:')
   )
 }
 

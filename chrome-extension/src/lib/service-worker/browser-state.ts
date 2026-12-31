@@ -108,7 +108,7 @@ export async function openDownload(
 
 function requireDownloads(chromeApi: ChromeApi): NonNullable<ChromeApi['downloads']> {
   if (!chromeApi.downloads) {
-    throw new Error('Chrome downloads API is unavailable; enable the downloads permission')
+    throw new Error('Browser downloads API is unavailable; enable the downloads permission')
   }
   return chromeApi.downloads
 }

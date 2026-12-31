@@ -449,7 +449,7 @@ async function getNavigationFrames(
   const webNavigation = chromeApi.webNavigation
   if (!webNavigation?.getAllFrames) {
     throw new Error(
-      'Chrome webNavigation frame API is unavailable; enable webNavigation permission'
+      'Browser webNavigation frame API is unavailable; enable webNavigation permission'
     )
   }
   const tab = await tabForAction(chromeApi, args)

@@ -86,7 +86,7 @@ async function withAttachedDebugger<T>(
   task: (target: AttachedDebuggerTarget) => Promise<T>
 ): Promise<T> {
   if (!chromeApi.debugger) {
-    throw new Error('Chrome debugger API is unavailable; enable the debugger permission')
+    throw new Error('Browser debugger API is unavailable; enable the debugger permission')
   }
 
   const target = { tabId }
@@ -569,7 +569,7 @@ async function waitForNetworkIdleWithAttachedDebugger(
 ): Promise<BrowserActionResult> {
   const event = chromeApi.debugger?.onEvent
   if (!event) {
-    throw new Error('Chrome debugger event API is unavailable; cannot wait for network idle')
+    throw new Error('Browser debugger event API is unavailable; cannot wait for network idle')
   }
 
   const inFlight = new Set<string>()

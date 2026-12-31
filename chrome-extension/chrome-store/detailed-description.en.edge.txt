@@ -14,7 +14,7 @@ Why install it
 Anda can receive the current tab title and URL as context, and when you allow it, use browser actions such as listing tabs, opening pages, switching tabs, navigating, reading page content, filling fields, clicking elements, scrolling, and taking screenshots. That makes it useful for research, documentation, form-heavy workflows, web app checks, and tasks where the browser is part of the work.
 
 2. Combine browser work with command-line capability
-Many tasks do not live only in the browser. Anda is especially useful when web context needs to meet your local tools: command-line programs, project files, logs, scripts, developer tools, and automation. The extension gives you a Edge side panel for talking to the same local agent that can also operate in your terminal.
+Many tasks do not live only in the browser. Anda is especially useful when web context needs to meet your local tools: command-line programs, project files, logs, scripts, developer tools, and automation. The extension gives you an Edge side panel for talking to the same local agent that can also operate in your terminal.
 
 3. Keep long tasks moving
 Anda Bot is built for long-horizon reasoning. Instead of treating every request as a single isolated answer, Anda can keep a goal active, compact context, call tools, coordinate subagents, and continue until there is evidence that the work is actually complete. This is useful for research, debugging, multi-step setup, document preparation, and recurring operational tasks.

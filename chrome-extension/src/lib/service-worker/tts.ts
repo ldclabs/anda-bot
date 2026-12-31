@@ -12,7 +12,7 @@ export async function speakWithChromeTts(chromeApi: ChromeApi, text: string): Pr
   }
   const tts = chromeApi.tts
   if (!tts?.speak) {
-    throw new Error('Chrome TTS is unavailable')
+    throw new Error('Browser TTS is unavailable')
   }
 
   tts.stop?.()
@@ -28,7 +28,7 @@ export async function speakWithChromeTts(chromeApi: ChromeApi, text: string): Pr
       if (ok) {
         resolve()
       } else {
-        reject(error || new Error('Chrome TTS failed'))
+        reject(error || new Error('Browser TTS failed'))
       }
     }
     timeout = setTimeout(() => settle(true), chromeTtsTimeoutMs(utterance))
@@ -46,9 +46,9 @@ export async function speakWithChromeTts(chromeApi: ChromeApi, text: string): Pr
             if (event.type === 'end') {
               settle(true)
             } else if (event.type === 'error') {
-              settle(false, new Error(event.errorMessage || 'Chrome TTS failed'))
+              settle(false, new Error(event.errorMessage || 'Browser TTS failed'))
             } else if (event.type === 'interrupted' || event.type === 'cancelled') {
-              settle(false, new Error(`Chrome TTS ${event.type}`))
+              settle(false, new Error(`Browser TTS ${event.type}`))
             }
           }
         },

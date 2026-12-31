@@ -35,7 +35,9 @@ export function getChromeApi(): ChromeApi {
     !chromeApi.scripting ||
     !chromeApi.i18n
   ) {
-    throw new Error('Chrome extension APIs are unavailable. Load the built extension in Chrome.')
+    throw new Error(
+      'Browser extension APIs are unavailable. Load the built extension in a supported browser.'
+    )
   }
   return chromeApi
 }
