@@ -13,17 +13,15 @@
       :root {
         color-scheme: light dark;
         --notch-width: 0px;
-        --notch-height: 36px;
+        --notch-height: 48px;
+        --floating-height: 54px;
+        --window-pad: 24px;
         --voice-level: 0;
 
-        --pill-bg-light: rgba(246, 246, 249, 0.92);
-        --pill-bg-dark: rgba(12, 13, 18, 0.94);
+        --pill-bg-light: #f6f6f9;
+        --pill-bg-dark: #0c0d12;
         --pill-border-light: rgba(15, 23, 42, 0.12);
         --pill-border-dark: rgba(255, 255, 255, 0.11);
-        --pill-inner-light: rgba(255, 255, 255, 0.72);
-        --pill-inner-dark: rgba(255, 255, 255, 0.08);
-        --pill-shadow-light: 0 10px 28px rgba(15, 23, 42, 0.18), 0 2px 6px rgba(15, 23, 42, 0.08);
-        --pill-shadow-dark: 0 14px 36px rgba(0, 0, 0, 0.56), 0 2px 10px rgba(0, 0, 0, 0.34);
         --text-primary-light: #111827;
         --text-primary-dark: #f8fafc;
         --text-muted-light: #4b5563;
@@ -51,8 +49,6 @@
 
         --pill-bg: var(--pill-bg-light);
         --pill-border: var(--pill-border-light);
-        --pill-inner: var(--pill-inner-light);
-        --pill-shadow: var(--pill-shadow-light);
         --text-primary: var(--text-primary-light);
         --text-muted: var(--text-muted-light);
         --surface-subtle: var(--surface-subtle-light);
@@ -71,8 +67,6 @@
         :root {
           --pill-bg: var(--pill-bg-dark);
           --pill-border: var(--pill-border-dark);
-          --pill-inner: var(--pill-inner-dark);
-          --pill-shadow: var(--pill-shadow-dark);
           --text-primary: var(--text-primary-dark);
           --text-muted: var(--text-muted-dark);
           --surface-subtle: var(--surface-subtle-dark);
@@ -92,7 +86,6 @@
         :root {
           --pill-bg: light-dark(var(--pill-bg-light), var(--pill-bg-dark));
           --pill-border: light-dark(var(--pill-border-light), var(--pill-border-dark));
-          --pill-inner: light-dark(var(--pill-inner-light), var(--pill-inner-dark));
           --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
           --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
           --surface-subtle: light-dark(var(--surface-subtle-light), var(--surface-subtle-dark));
@@ -110,12 +103,10 @@
 
       :root[data-theme='light'] {
         color-scheme: light;
-        --pill-shadow: var(--pill-shadow-light);
       }
 
       :root[data-theme='dark'] {
         color-scheme: dark;
-        --pill-shadow: var(--pill-shadow-dark);
       }
 
       /* Dynamic Island docked to top notch/bezel is always obsidian black to fuse with hardware. */
@@ -124,8 +115,6 @@
       :root[data-mode='voice'] {
         --pill-bg: #000000;
         --pill-border: rgba(255, 255, 255, 0.1);
-        --pill-inner: rgba(255, 255, 255, 0.06);
-        --pill-shadow: 0 14px 36px rgba(0, 0, 0, 0.52), 0 2px 10px rgba(0, 0, 0, 0.34);
         --text-primary: #f8fafc;
         --text-muted: #94a3b8;
         --surface-subtle: rgba(255, 255, 255, 0.08);
@@ -167,78 +156,29 @@
         justify-content: center;
       }
 
+      :root:not([data-presentation]) main {
+        visibility: hidden;
+      }
+
       :root[data-presentation='notch'] main {
-        padding: 0 16px 2px;
+        padding: 0 0 2px;
       }
 
-      /* A definite height: the pill's own `max-height` is a share of it. */
       .island-wrap {
-        position: relative;
         width: 100%;
-        height: 100%;
-        display: flex;
-        align-items: flex-start;
-        justify-content: center;
-      }
-
-      .ear {
-        display: none;
-        position: absolute;
-        top: 0;
-        width: 16px;
-        height: 16px;
-        color: #000000;
-        pointer-events: none;
-        flex: 0 0 auto;
-      }
-
-      .ear-left {
-        left: -15px;
-      }
-
-      .ear-right {
-        right: -15px;
-      }
-
-      :root[data-presentation='notch'] .ear {
-        display: block;
+        transform-origin: top center;
       }
 
       .pill {
         width: 100%;
-        max-height: 100%;
+        max-height: calc(100dvh - var(--window-pad));
         background: var(--pill-bg);
-        backdrop-filter: blur(24px) saturate(165%);
-        -webkit-backdrop-filter: blur(24px) saturate(165%);
-        border: 1px solid var(--pill-border);
-        border-radius: 9999px;
-        box-shadow:
-          inset 0 1px 0 var(--pill-inner),
-          var(--pill-shadow);
+        border-radius: calc(var(--floating-height) / 2);
+        /* Stay inside the transparent window's 10/12/14px margins, including at 2x. */
+        box-shadow: 0 2px 6px rgb(0 0 0 / 24%);
         display: flex;
         flex-direction: column;
         overflow: hidden;
-        transition:
-          border-radius 200ms cubic-bezier(0.22, 1, 0.36, 1),
-          border-color 160ms ease,
-          box-shadow 180ms ease;
-      }
-
-      :root[data-presentation='notch'] .pill {
-        background: #000000;
-        backdrop-filter: none;
-        -webkit-backdrop-filter: none;
-        border: 0;
-        border-radius: 0 0 18px 18px;
-        box-shadow: none;
-      }
-
-      :root[data-presentation='notch'] .pill.expanded {
-        background: linear-gradient(180deg, #000000 0%, #05070c 26%, rgba(16, 19, 28, 0.96) 100%);
-        border-radius: 0 0 24px 24px;
-        box-shadow:
-          inset 0 -1px 0 rgba(255, 255, 255, 0.08),
-          0 18px 44px rgba(0, 0, 0, 0.56);
       }
 
       .pill.expanded {
@@ -246,38 +186,45 @@
       }
 
       .pill[data-snapping='true'] {
-        border-color: rgba(56, 189, 248, 0.65);
-        box-shadow:
-          0 -3px 16px rgba(56, 189, 248, 0.36),
-          var(--pill-shadow);
+        box-shadow: inset 0 0 0 2px #38bdf8, 0 2px 6px rgb(0 0 0 / 24%);
       }
 
-      .pill[data-accent='warning']:not([data-presentation='notch']) {
-        border-color: var(--warn-border);
+      .pill[data-accent='warning'][data-presentation='floating'] {
+        box-shadow: inset 0 0 0 1px var(--warn-border), 0 2px 6px rgb(0 0 0 / 24%);
+      }
+
+      /* One contour: the top curves meet the sides tangentially with no overlapping seams. */
+      :root[data-presentation='notch'] .pill {
+        padding-inline: 16px;
+        border-radius: 0;
+        box-shadow: none;
+        clip-path: shape(
+          from 0 0,
+          hline to 100%,
+          curve to calc(100% - 16px) 16px with calc(100% - 12px) 0 / calc(100% - 16px) 4px,
+          vline to calc(100% - 24px),
+          curve to calc(100% - 40px) 100% with calc(100% - 16px) calc(100% - 6px) / calc(100% - 22px) 100%,
+          hline to 40px,
+          curve to 16px calc(100% - 24px) with 22px 100% / 16px calc(100% - 6px),
+          vline to 16px,
+          curve to 0 0 with 16px 4px / 12px 0,
+          close
+        );
       }
 
       .header {
         flex: 0 0 auto;
-        min-height: 52px;
-        padding-block: 7px;
+        min-height: var(--floating-height);
+        padding-block: 6px;
         padding-inline: 12px 10px;
         display: flex;
         align-items: center;
         gap: 10px;
       }
 
-      :root[data-presentation='notch'] .pill:not(.expanded) .header {
+      :root[data-presentation='notch'] .header {
         min-height: var(--notch-height);
-        height: var(--notch-height);
-        padding-block: 0;
-        padding-inline: 12px;
-        gap: 8px;
-      }
-
-      :root[data-presentation='notch'] .pill.expanded .header {
-        min-height: calc(var(--notch-height) + 6px);
-        padding-block: 4px;
-        padding-inline: 14px;
+        padding: 4px 14px;
         gap: 8px;
       }
 
@@ -323,12 +270,20 @@
         display: block;
       }
 
-      /* Equal wings keep the gap in the middle of the bar, where the camera is. */
-      :root[data-presentation='notch'][data-has-notch='true']
-        .pill:not(.prompt)
-        :is(.drag-handle, .actions) {
-        flex: 1 1 0;
+      /* Flex padding would shift the gap. Keep both camera wings exactly equal. */
+      :root[data-presentation='notch'][data-has-notch='true'] .pill:not(.prompt) .header {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) var(--notch-width) minmax(0, 1fr);
+      }
+
+      :root[data-presentation='notch'] .actions {
+        gap: 4px;
         min-width: 0;
+      }
+
+      :root[data-presentation='notch'] .pill.expanded .icon-btn {
+        min-inline-size: 24px;
+        min-block-size: 24px;
       }
 
       :root[data-presentation='notch'][data-has-notch='true'] .actions {
@@ -618,20 +573,6 @@
         }
       }
 
-      @media (prefers-reduced-motion: reduce) {
-        .orb::after,
-        .orb::before,
-        .voice-bar {
-          animation: none;
-        }
-        .pill,
-        .orb,
-        .voice-bar,
-        .drawer-body {
-          transition: none;
-        }
-      }
-
       .copy {
         flex: 1 1 auto;
         min-width: 0;
@@ -658,7 +599,9 @@
         text-overflow: ellipsis;
       }
 
-      .pill[data-mode='confirming'] .subtitle {
+      .pill.prompt .subtitle {
+        max-height: 4.5em;
+        overflow-y: auto;
         white-space: normal;
         overflow-wrap: anywhere;
       }
@@ -694,6 +637,13 @@
         display: flex;
         align-items: center;
         gap: 6px;
+      }
+
+      .wing-count,
+      .text-pill-btn {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
 
       .wing-count {
@@ -765,7 +715,7 @@
         display: flex;
         flex-direction: column;
         gap: 9px;
-        animation: drawer-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
+        animation: drawer-in 200ms cubic-bezier(0.22, 1, 0.36, 1);
       }
 
       @keyframes drawer-in {
@@ -1105,6 +1055,7 @@
       .detail {
         min-height: 18px;
         overflow-y: auto;
+        overflow-wrap: anywhere;
         margin: 0;
         font-size: 12px;
         line-height: 1.45;
@@ -1130,9 +1081,22 @@
         display: flex;
         flex-direction: column;
         gap: 6px;
+        /* Five 34px rows and four gaps. Keep the action buttons outside the scroll area. */
+        max-height: 194px;
+        overflow-y: auto;
+        scrollbar-width: thin;
+        overscroll-behavior: contain;
+      }
+
+      .window-selection:not([hidden]) {
+        display: flex;
+        gap: 12px;
+        color: var(--text-muted);
+        font-size: 12px;
       }
 
       .window-btn {
+        flex: none;
         width: 100%;
         min-block-size: 34px;
         padding: 7px 11px;
@@ -1150,14 +1114,20 @@
         cursor: pointer;
       }
 
-      .window-btn:hover {
+      .window-btn:hover:not(:disabled) {
         background: var(--surface-hover);
       }
 
-      .window-btn.recommended {
+      .window-btn.recommended,
+      .window-btn.recommended:hover:not(:disabled) {
         background: var(--primary-bg);
         color: var(--primary-fg);
         border-color: transparent;
+      }
+
+      .window-btn[aria-pressed='true'] {
+        background: color-mix(in srgb, var(--focus-ring) 12%, var(--pill-bg));
+        border-color: color-mix(in srgb, var(--focus-ring) 55%, transparent);
       }
 
       .window-btn-label {
@@ -1174,8 +1144,32 @@
         opacity: 0.78;
       }
 
+      .window-btn[aria-pressed] .window-btn-badge {
+        display: grid;
+        place-items: center;
+        width: 18px;
+        height: 18px;
+        border: 1px solid currentColor;
+        border-radius: 6px;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .window-btn[aria-pressed='true'] .window-btn-badge {
+        background: var(--focus-ring);
+        color: var(--pill-bg);
+        border-color: transparent;
+        opacity: 1;
+      }
+
+      .window-btn:disabled,
+      .btn:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+
       .card-footer {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
@@ -1189,6 +1183,7 @@
 
       .footer-buttons {
         display: flex;
+        margin-inline-start: auto;
         align-items: center;
         gap: 8px;
       }
@@ -1210,6 +1205,11 @@
 
       .btn:hover {
         background: var(--surface-hover);
+      }
+
+      .btn[aria-pressed='true'] {
+        border-color: var(--focus-ring);
+        color: var(--focus-ring);
       }
 
       .btn.primary {
@@ -1239,14 +1239,18 @@
         border: 0 !important;
         white-space: nowrap !important;
       }
+
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after {
+          animation: none !important;
+          transition: none !important;
+        }
+      }
     </style>
   </head>
   <body>
     <main>
       <div class="island-wrap" id="island-wrap">
-        <svg class="ear ear-left" viewBox="0 0 16 16" aria-hidden="true">
-          <path d="M16 0H0C8.837 0 16 7.163 16 16V0Z" fill="currentColor" />
-        </svg>
         <section
           class="pill"
           id="pill"
@@ -1272,9 +1276,6 @@
           </div>
           <div class="body" id="pill-body" hidden></div>
         </section>
-        <svg class="ear ear-right" viewBox="0 0 16 16" aria-hidden="true">
-          <path d="M0 0H16C7.163 0 0 7.163 0 16V0Z" fill="currentColor" />
-        </svg>
       </div>
       <div class="visually-hidden" id="live-status" aria-live="polite"></div>
     </main>

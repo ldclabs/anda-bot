@@ -416,7 +416,7 @@ impl ComputerDriver for ComputerBridge {
         };
         let mut params = serde_json::to_value(&req).map_err(|e| e.to_string())?;
         params["emergencyHotkey"] = json!(self.leases.config().safety.emergency_hotkey);
-        // Desktop hides its windows behind the prompt, so it must know when nobody waits for it.
+        // Dismiss the desktop picker when the daemon stops waiting for its answer.
         params["expiresAtMs"] = json!(unix_ms() + LEASE_PROMPT_TIMEOUT.as_millis() as u64);
         let value = self
             .call_connection(

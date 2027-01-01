@@ -1,3 +1,4 @@
+import type { LeaseScope, ModalityGrant } from './app-protocol'
 import type { ComputerPillDock } from './computer'
 
 export type ComputerPillLocale = 'en' | 'zh' | 'fr' | 'es' | 'ru' | 'ar'
@@ -12,6 +13,12 @@ export interface ComputerPillCopy {
   waitingApproval: string
   idleReady: string
   selectWindowTitle: string
+  selectMultiple: string
+  addWindow: string
+  moreWindows: string
+  scope: Record<LeaseScope, string>
+  modality: Record<ModalityGrant, string>
+  models: string
   connectingTo: (app: string) => string
   operatingApp: (app: string) => string
   observingLabel: string
@@ -78,6 +85,20 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     waitingApproval: 'Approval',
     idleReady: 'Ready',
     selectWindowTitle: 'Allow Anda to operate a window?',
+    selectMultiple: 'Select multiple',
+    addWindow: 'Choose another window',
+    moreWindows: 'More windows',
+    scope: {
+      observe_only: 'View only',
+      background_edit: 'Background control',
+      interactive_input: 'Keyboard and pointer control'
+    },
+    modality: {
+      ax_only: 'Accessibility only',
+      ax_and_local_ocr: 'Accessibility and local OCR',
+      ax_ocr_and_vision: 'Accessibility, local OCR and window images'
+    },
+    models: 'Models',
     connectingTo: (app) => `Connecting to ${app}`,
     operatingApp: (app) => `Operating ${app}`,
     observingLabel: 'Observing...',
@@ -147,6 +168,20 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     waitingApproval: '待审批',
     idleReady: '就绪',
     selectWindowTitle: '选择要操作的窗口',
+    selectMultiple: '多选窗口',
+    addWindow: '再选一个窗口',
+    moreWindows: '更多窗口',
+    scope: {
+      observe_only: '仅查看',
+      background_edit: '后台操作',
+      interactive_input: '键盘和鼠标操作'
+    },
+    modality: {
+      ax_only: '仅辅助功能',
+      ax_and_local_ocr: '辅助功能和本机文字识别',
+      ax_ocr_and_vision: '辅助功能、本机文字识别和窗口截图'
+    },
+    models: '模型',
     connectingTo: (app) => `正在连接 ${app}`,
     operatingApp: (app) => `正在操作 ${app}`,
     observingLabel: '正在观察窗口',
@@ -216,6 +251,20 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     waitingApproval: 'Approbation',
     idleReady: 'Prêt',
     selectWindowTitle: 'Autoriser Anda à contrôler une fenêtre ?',
+    selectMultiple: 'Sélection multiple',
+    addWindow: 'Choisir une autre fenêtre',
+    moreWindows: 'Autres fenêtres',
+    scope: {
+      observe_only: 'Lecture seule',
+      background_edit: 'Contrôle en arrière-plan',
+      interactive_input: 'Contrôle du clavier et de la souris'
+    },
+    modality: {
+      ax_only: 'Accessibilité uniquement',
+      ax_and_local_ocr: 'Accessibilité et OCR local',
+      ax_ocr_and_vision: 'Accessibilité, OCR local et captures de fenêtre'
+    },
+    models: 'Modèles',
     connectingTo: (app) => `Connexion à ${app}`,
     operatingApp: (app) => `Action dans ${app}`,
     observingLabel: 'Observation...',
@@ -286,6 +335,20 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     waitingApproval: 'Aprobación',
     idleReady: 'Listo',
     selectWindowTitle: '¿Permitir que Anda opere una ventana?',
+    selectMultiple: 'Selección múltiple',
+    addWindow: 'Elegir otra ventana',
+    moreWindows: 'Más ventanas',
+    scope: {
+      observe_only: 'Solo lectura',
+      background_edit: 'Control en segundo plano',
+      interactive_input: 'Control del teclado y el ratón'
+    },
+    modality: {
+      ax_only: 'Solo accesibilidad',
+      ax_and_local_ocr: 'Accesibilidad y OCR local',
+      ax_ocr_and_vision: 'Accesibilidad, OCR local y capturas de ventana'
+    },
+    models: 'Modelos',
     connectingTo: (app) => `Conectando con ${app}`,
     operatingApp: (app) => `Operando en ${app}`,
     observingLabel: 'Observando...',
@@ -356,6 +419,20 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     waitingApproval: 'Одобрение',
     idleReady: 'Готов',
     selectWindowTitle: 'Разрешить Anda управлять окном?',
+    selectMultiple: 'Выбрать несколько',
+    addWindow: 'Выбрать ещё одно окно',
+    moreWindows: 'Другие окна',
+    scope: {
+      observe_only: 'Только просмотр',
+      background_edit: 'Фоновое управление',
+      interactive_input: 'Управление клавиатурой и мышью'
+    },
+    modality: {
+      ax_only: 'Только универсальный доступ',
+      ax_and_local_ocr: 'Универсальный доступ и локальное распознавание текста',
+      ax_ocr_and_vision: 'Универсальный доступ, локальное распознавание текста и снимки окна'
+    },
+    models: 'Модели',
     connectingTo: (app) => `Подключение к ${app}`,
     operatingApp: (app) => `Работа в ${app}`,
     observingLabel: 'Наблюдение...',
@@ -426,6 +503,20 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     waitingApproval: 'موافقة',
     idleReady: 'جاهز',
     selectWindowTitle: 'هل تسمح لـ Anda بالتحكم في نافذة؟',
+    selectMultiple: 'تحديد متعدد',
+    addWindow: 'اختيار نافذة أخرى',
+    moreWindows: 'المزيد من النوافذ',
+    scope: {
+      observe_only: 'عرض فقط',
+      background_edit: 'التحكّم في الخلفية',
+      interactive_input: 'التحكّم بلوحة المفاتيح والمؤشر'
+    },
+    modality: {
+      ax_only: 'تسهيلات الاستخدام فقط',
+      ax_and_local_ocr: 'تسهيلات الاستخدام والتعرّف المحلي على النصوص',
+      ax_ocr_and_vision: 'تسهيلات الاستخدام والتعرّف المحلي على النصوص وصور النافذة'
+    },
+    models: 'النماذج',
     connectingTo: (app) => `جارٍ الاتصال بـ ${app}`,
     operatingApp: (app) => `جارٍ العمل في ${app}`,
     observingLabel: 'جارٍ المراقبة...',

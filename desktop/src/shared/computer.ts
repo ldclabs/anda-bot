@@ -17,6 +17,8 @@ export interface PickableWindow extends ComputerWindowSelection {
   bounds?: ComputerWindowBounds
 }
 
+export const MAX_LEASE_WINDOWS = 3
+
 export interface DisplayNotchInfo {
   index: number
   originX: number
@@ -33,7 +35,10 @@ export interface ComputerDoctorReport {
   platform: string
   helperPath: string | null
   accessibilityGranted: boolean | null
+  /** The capture process's preflight. Only this result authorizes a visual lease. */
   screenRecordingGranted: boolean | null
+  /** macOS can report a new grant to Desktop before its running helper sees it. */
+  desktopScreenRecordingGranted?: boolean
   capabilities?: Record<string, unknown> | null
   displays?: DisplayNotchInfo[]
   error?: string
@@ -41,6 +46,8 @@ export interface ComputerDoctorReport {
 
 export interface ActiveComputerLeaseView {
   leaseId: string
+  windowSlot: number
+  windowCount: number
   windowTitle: string
   appName: string
   scope: LeaseScope
@@ -105,6 +112,15 @@ export type ComputerPillDock = 'top-center' | 'top-left' | 'top-right' | 'bottom
 
 export type IslandPresentation = 'notch' | 'floating'
 
+// Logical pixels, shared by the window manager and the renderer's content measurement.
+export const PILL_LAYOUT = {
+  floatingPadY: 24,
+  floatingHeader: 54,
+  notchPadY: 2,
+  notchMinHeight: 48,
+  notchClearance: 12
+} as const
+
 export type IslandSessionPhase = 'thinking' | 'working' | 'waiting_approval' | 'computer_use'
 
 /** A running session as the daemon reports it, titled like its chat. */
@@ -115,6 +131,11 @@ export interface ComputerPillWindowOption {
   appName: string
   title: string
   appId: string
+}
+
+/** Only the window picker accepts multiple one-based option indices, in selection order. */
+export interface ComputerPillChoice {
+  response: number | number[]
 }
 
 export interface ComputerPillView {
@@ -145,7 +166,7 @@ export type ComputerPillAction =
   | { action: 'ready' }
   | { action: 'stop' }
   | { action: 'expand_main' }
-  | { action: 'resolve_prompt'; promptId: string; response: number }
+  | ({ action: 'resolve_prompt'; promptId: string } & ComputerPillChoice)
   | { action: 'resize'; promptId?: string; drawer?: boolean; height: number }
   | { action: 'drag_start' }
   | { action: 'drag_end' }

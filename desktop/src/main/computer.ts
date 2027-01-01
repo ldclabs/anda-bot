@@ -38,6 +38,8 @@ import type {
   ActiveComputerLeaseView,
   ComputerDoctorReport,
   ComputerPillAction,
+  ComputerPillChoice,
+  ComputerPillWindowOption,
   ComputerUiRequest,
   ComputerUiState,
   DisplayNotchInfo,
@@ -46,7 +48,8 @@ import type {
   IslandVoiceState,
   PickableWindow
 } from '../shared/computer'
-import { ComputerHud } from './computer-hud'
+import { MAX_LEASE_WINDOWS } from '../shared/computer'
+import { ComputerHud, type HudBounds } from './computer-hud'
 import { ComputerPillController, type ComputerPillHost } from './computer-pill'
 import { computerPillCopy } from '../shared/computer-pill-i18n'
 
@@ -55,10 +58,30 @@ const MAX_FRAME_BYTES = 8 * 1024 * 1024
 const EMERGENCY_HOTKEY = 'CommandOrControl+Shift+Escape'
 const POINTER_OPS = ['click', 'double_click', 'right_click', 'hover', 'scroll']
 
+function desktopScreenPermission(): boolean | undefined {
+  if (process.platform !== 'darwin') return
+  try {
+    const status = systemPreferences.getMediaAccessStatus('screen')
+    if (status === 'granted') return true
+    if (status === 'denied' || status === 'restricted') return false
+  } catch {
+    // The native preflight is still available on hosts without this Electron API.
+  }
+}
+
+function requireUnlockedScreen(): void {
+  // The desktop may have started after the last lock-screen event.
+  if (powerMonitor.getSystemIdleState(1) === 'locked')
+    throw new Error(
+      'Screen locked. Wait for the user to unlock the desktop before requesting a window.'
+    )
+}
+
 interface WalRecord {
   leaseId: string
   epoch: number
   seq: number
+  windowSlot?: number
   argsDigest: string
   state: 'dispatched' | 'verified' | 'rejected' | 'unknown'
   rejectCode?: string
@@ -74,6 +97,7 @@ interface HelperPending {
 
 interface LeaseMeta {
   confirmation?: {
+    windowId: string
     observationId: string
     layoutEpoch: number
     digest: string
@@ -86,7 +110,23 @@ interface LeaseMeta {
   windows: ComputerWindowSelection[]
   scope: LeaseScope
   modality: ModalityGrant
-  bounds?: { x: number; y: number; width: number; height: number }
+  bounds: Map<string, HudBounds>
+}
+
+function distinctWindows(windows: ComputerWindowSelection[]): boolean {
+  return (
+    windows.length > 0 &&
+    windows.length <= MAX_LEASE_WINDOWS &&
+    windows.every((w) => typeof w?.windowId === 'string' && w.windowId.length > 0) &&
+    new Set(windows.map((w) => w.windowId)).size === windows.length
+  )
+}
+
+function targetLabel(windows: ComputerWindowSelection[], slot: number): string {
+  const win = windows[slot]
+  if (windows.length === 1) return win.appName
+  const title = win.title && win.title !== win.appName ? ` · ${win.title}` : ''
+  return `${slot + 1}/${windows.length} · ${win.appName}${title}`
 }
 
 export class ComputerService {
@@ -94,14 +134,17 @@ export class ComputerService {
   private helperSeq = 0
   private helperPending = new Map<number, HelperPending>()
   private helperReady = false
+  private checking?: Promise<ComputerDoctorReport>
   private accessibilityGranted: boolean | null = null
   private screenRecordingGranted: boolean | null = null
-  private capabilities: Record<string, unknown> | null = null
+  private desktopScreenGranted?: boolean
   private lastError: string | null = null
   private enabledOnDaemon = false
   private stagedGrant: ComputerGrantSubmit | null = null
   private lastConsumedGrant: ComputerGrantSubmit | null = null
   private activeLease: LeaseMeta | null = null
+  private requestingLease = false
+  private lastWindowRequest?: { requestId: string; goal: string; appHint: string; grantId?: string }
   private activeLeaseView: ActiveComputerLeaseView | null = null
   private hud = new ComputerHud()
   private pill: ComputerPillController
@@ -204,15 +247,11 @@ export class ComputerService {
     await this.stopHelperLocally('connection_closed')
   }
 
-  async registerPayload(): Promise<Record<string, unknown> | null> {
-    const doc = await this.doctor()
-    if (!doc.available || !doc.capabilities) return null
-    return {
-      capabilities: doc.capabilities,
-      accessibilityGranted: doc.accessibilityGranted,
-      screenRecordingGranted: doc.screenRecordingGranted,
-      warnings: doc.error ? [doc.error] : []
-    }
+  /** Idle island layout has no dependency on Computer Use permissions. */
+  async refreshDisplayNotches(): Promise<void> {
+    if (process.platform !== 'darwin') return
+    const displays = await this.callHelper('displays', {}, 5_000)
+    if (Array.isArray(displays)) this.pill.setDisplayNotches(displays)
   }
 
   async handleUiRequest(request: ComputerUiRequest): Promise<unknown> {
@@ -226,11 +265,7 @@ export class ComputerService {
         return this.listPickableWindows()
       case 'prepare_grant': {
         if (request.target !== 'host_window') throw new Error('Virtual display unavailable')
-        if (
-          !Array.isArray(request.windows) ||
-          request.windows.length === 0 ||
-          request.windows.length > 3
-        )
+        if (!Array.isArray(request.windows) || !distinctWindows(request.windows))
           throw new Error('Select 1 to 3 windows for a Computer Use lease.')
         this.stagedGrant = {
           grantId: randomUUID(),
@@ -253,10 +288,12 @@ export class ComputerService {
       case 'open_privacy_settings':
         if (process.platform === 'darwin') {
           if (request.kind === 'screen_recording') {
-            if (this.screenRecordingGranted !== true) {
-              await this.callHelper('request_permission', { kind: 'screen_recording' }, 5_000).catch(
-                () => {}
-              )
+            if (this.screenRecordingGranted !== true && desktopScreenPermission() !== true) {
+              await this.callHelper(
+                'request_permission',
+                { kind: 'screen_recording' },
+                5_000
+              ).catch(() => {})
             }
             await shell.openExternal(
               'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'
@@ -264,7 +301,10 @@ export class ComputerService {
           } else {
             let prompted = false
             try {
-              if (typeof systemPreferences?.isTrustedAccessibilityClient === 'function') {
+              if (
+                this.accessibilityGranted !== true &&
+                typeof systemPreferences?.isTrustedAccessibilityClient === 'function'
+              ) {
                 if (!systemPreferences.isTrustedAccessibilityClient(false)) {
                   systemPreferences.isTrustedAccessibilityClient(true)
                 }
@@ -282,7 +322,6 @@ export class ComputerService {
               'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'
             )
           }
-          await this.doctor().catch(() => {})
         }
         return this.state()
       default:
@@ -295,8 +334,20 @@ export class ComputerService {
     switch (method) {
       case 'computer/status':
         return this.doctor()
-      case 'computer/request_lease':
-        return this.promptLeaseGrant(params)
+      case 'computer/request_lease': {
+        const connecting =
+          this.lastConsumedGrant &&
+          this.lastWindowRequest?.grantId === this.lastConsumedGrant.grantId
+        if (this.requestingLease || this.activeLease || connecting) {
+          throw new Error('A desktop window request or lease is already active')
+        }
+        this.requestingLease = true
+        try {
+          return await this.promptLeaseGrant(params)
+        } finally {
+          this.requestingLease = false
+        }
+      }
       case 'computer/observe':
         return this.handleObserve(params)
       case 'computer/apply':
@@ -321,8 +372,26 @@ export class ComputerService {
     }
   }
 
-  async doctor(opts?: { refreshHelper?: boolean }): Promise<ComputerDoctorReport> {
-    if (opts?.refreshHelper && !this.activeLease && this.helper && this.helperPending.size === 0) {
+  doctor(opts?: { refreshHelper?: boolean }): Promise<ComputerDoctorReport> {
+    // Startup, daemon diagnostics and Settings can all ask at once.
+    this.checking ??= this.checkPermissions(Boolean(opts?.refreshHelper)).finally(() => {
+      this.checking = undefined
+    })
+    return this.checking
+  }
+
+  private async checkPermissions(refresh: boolean): Promise<ComputerDoctorReport> {
+    const desktopScreenRecordingGranted = desktopScreenPermission()
+    const newlyGranted = desktopScreenRecordingGranted && !this.desktopScreenGranted
+    this.desktopScreenGranted = desktopScreenRecordingGranted
+    if (
+      (refresh || (newlyGranted && this.screenRecordingGranted === false)) &&
+      process.platform === 'darwin' &&
+      !this.activeLease &&
+      !this.lastConsumedGrant &&
+      this.helper &&
+      this.helperPending.size === 0
+    ) {
       // Respawn an idle helper so macOS re-reads freshly granted TCC permissions.
       const stale = this.helper
       this.helper = null
@@ -334,20 +403,8 @@ export class ComputerService {
       }
     }
     const helperPath = await this.resolveHelperPath()
-    if (!helperPath) {
-      this.helperReady = false
-      this.lastError = `Native helper binary not found for ${process.platform}`
-      this.emitState(this.state())
-      return {
-        available: false,
-        platform: process.platform,
-        helperPath: null,
-        accessibilityGranted: null,
-        screenRecordingGranted: null,
-        error: this.lastError
-      }
-    }
     try {
+      if (!helperPath) throw new Error(`Native helper binary not found for ${process.platform}`)
       const reply = (await this.callHelper('doctor', {}, 8_000)) as {
         capabilities?: Record<string, unknown>
         accessibilityGranted?: boolean
@@ -355,7 +412,6 @@ export class ComputerService {
         displays?: DisplayNotchInfo[]
       }
       this.helperReady = true
-      this.capabilities = reply.capabilities ?? null
       this.accessibilityGranted =
         typeof reply.accessibilityGranted === 'boolean' ? reply.accessibilityGranted : null
       this.screenRecordingGranted =
@@ -365,9 +421,9 @@ export class ComputerService {
       }
       this.lastError = null
       this.emitState(this.state())
-      if (this.enabledOnDaemon && this.capabilities) {
+      if (this.enabledOnDaemon && reply.capabilities) {
         this.capabilitiesListener?.({
-          capabilities: this.capabilities,
+          capabilities: reply.capabilities,
           accessibilityGranted: this.accessibilityGranted,
           screenRecordingGranted: this.screenRecordingGranted,
           warnings: []
@@ -379,18 +435,22 @@ export class ComputerService {
         helperPath,
         accessibilityGranted: this.accessibilityGranted,
         screenRecordingGranted: this.screenRecordingGranted,
-        capabilities: this.capabilities,
+        desktopScreenRecordingGranted,
+        capabilities: reply.capabilities,
         displays: reply.displays
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
       this.helperReady = false
+      this.accessibilityGranted = null
+      this.screenRecordingGranted = null
       this.lastError = msg
       this.emitState(this.state())
       return {
         available: false,
         platform: process.platform,
         helperPath,
+        desktopScreenRecordingGranted,
         accessibilityGranted: null,
         screenRecordingGranted: null,
         error: msg
@@ -399,6 +459,7 @@ export class ComputerService {
   }
 
   async listPickableWindows(): Promise<PickableWindow[]> {
+    requireUnlockedScreen()
     const res = await this.callHelper('list_windows', {}, 10_000)
     return Array.isArray(res) ? (res as PickableWindow[]) : []
   }
@@ -426,17 +487,45 @@ export class ComputerService {
 
   private async promptLeaseGrant(params: Record<string, unknown>): Promise<ComputerGrantSubmit> {
     if (params.target !== 'host_window') throw new Error('Virtual display unavailable')
-    if (this.activeLease) throw new Error('A desktop lease is already active')
+    requireUnlockedScreen()
+    const requestId = typeof params.requestId === 'string' ? params.requestId : ''
+    const appHint = typeof params.appHint === 'string' ? params.appHint.trim().toLowerCase() : ''
+    const goal = String(params.goal || 'Operate window')
+    const last = this.lastWindowRequest
+    if (
+      requestId &&
+      last?.requestId === requestId &&
+      (!last.grantId || (last.goal === goal && last.appHint === appHint))
+    ) {
+      // A model retry must neither ask repeatedly nor implicitly reuse the old grant.
+      throw new Error('Window access was already requested for this submission. Do not retry.')
+    }
     const generation = ++this.generation
+    if (process.platform === 'darwin' && this.enabledOnDaemon) {
+      const report = await this.doctor()
+      if (generation !== this.generation) throw new Error('Window request cancelled')
+      if (!report.available || report.accessibilityGranted === false)
+        throw new Error(
+          report.error || 'Enable Accessibility in Anda Desktop settings before operating a window.'
+        )
+    }
     const windows = await this.listPickableWindows()
+    const expired = () =>
+      Number.isSafeInteger(params.expiresAtMs) && Date.now() >= Number(params.expiresAtMs)
+    if (generation !== this.generation || expired()) throw new Error('Window request cancelled')
     if (windows.length === 0)
       throw new Error('No eligible application windows found to lease for Computer Use.')
-    const appHint = typeof params.appHint === 'string' ? params.appHint.toLowerCase() : ''
     const hotkey = String(params.emergencyHotkey || EMERGENCY_HOTKEY)
-    const goal = String(params.goal || 'Operate window')
-    const models = [...new Set([params.planner, params.groundingModel].filter(Boolean))].join(', ')
     const scope = (params.requiredScope as LeaseScope) || 'background_edit'
-    const modality = (params.requestedModality as ModalityGrant) || 'ax_ocr_and_vision'
+    const modality =
+      process.platform === 'darwin' && this.enabledOnDaemon && this.screenRecordingGranted !== true
+        ? 'ax_only'
+        : (params.requestedModality as ModalityGrant) || 'ax_ocr_and_vision'
+    const models = [
+      ...new Set(
+        [params.planner, modality === 'ax_ocr_and_vision' && params.groundingModel].filter(Boolean)
+      )
+    ].join(', ')
 
     // Sort matching app_hint window first so the user can approve in one click.
     const sorted = [...windows].sort((a, b) => {
@@ -452,69 +541,73 @@ export class ComputerService {
           : 1
       return am - bm
     })
-    const top = sorted.slice(0, 4)
-    const buttons = [
-      'Deny',
-      ...top.map((w) => `${w.appName}${w.title ? ` — ${w.title.slice(0, 36)}` : ''}`)
-    ]
-    const detail = `Goal: ${goal}\nScope: ${scope} · Modality: ${modality}${models ? `\nModels: ${models}` : ''}`
     const copy = computerPillCopy(this.pillLanguage())
-    let choice: { response: number }
+    const access = `${copy.scope[scope]} · ${copy.modality[modality]}`
+    const detail = models ? `${access}\n${copy.models} · ${models}` : access
+    const options = sorted.map((w, idx) => ({
+      index: idx + 1,
+      appName: w.appName,
+      title:
+        w.title && w.title !== w.appName
+          ? w.title.slice(0, 120)
+          : sorted.some((other) => other !== w && other.appId === w.appId)
+            ? `#${w.windowId}`
+            : '',
+      appId: w.appId
+    }))
+    this.lastWindowRequest = { requestId, goal, appHint }
+    let choice: ComputerPillChoice
     if (this.pill.supportsInlinePrompts()) {
-      this.pill.stashDesktopWindows()
       choice = await this.pill.promptLease({
         title: copy.selectWindowTitle,
-        subtitle: goal.slice(0, 72),
+        subtitle: goal,
         detail,
         hotkey,
-        options: top.map((w, idx) => ({
-          index: idx + 1,
-          appName: w.appName,
-          title: w.title.slice(0, 44),
-          appId: w.appId
-        })),
+        options,
         expiresAtMs: Number.isSafeInteger(params.expiresAtMs)
           ? Number(params.expiresAtMs)
           : undefined,
-        targetBounds: top[0]?.bounds
+        targetBounds: sorted[0]?.bounds
       })
     } else {
-      choice = await this.ask({
-        type: 'question',
-        title: 'Anda Computer Use — Select Window',
-        message: `Allow Anda to operate a window?`,
-        detail: `${detail}\nPress ${hotkey} anytime to stop immediately.`,
-        buttons,
-        defaultId: 0,
-        cancelId: 0
-      })
+      choice = await this.chooseInDialog(
+        options,
+        `${goal}\n${detail}`,
+        () => generation !== this.generation || expired()
+      )
     }
     if (generation !== this.generation || this.activeLease) {
-      this.pill.hide(true)
       throw new Error('Window request cancelled')
     }
-    if (choice.response === 0) {
-      this.pill.hide(true)
+    if (choice.response === 0 || expired()) {
+      this.pill.hide()
       throw new Error('User declined Computer Use window lease.')
     }
-    const picked = top[choice.response - 1]
-    if (!picked) {
-      this.pill.hide(true)
+    const indices = Array.isArray(choice.response) ? choice.response : [choice.response]
+    if (
+      !indices.length ||
+      indices.length > MAX_LEASE_WINDOWS ||
+      !indices.every((i) => Number.isSafeInteger(i) && i >= 1 && i <= sorted.length)
+    ) {
+      this.pill.hide()
+      throw new Error('Invalid window choice')
+    }
+    const picked = indices.map((i) => sorted[i - 1])
+    if (!distinctWindows(picked)) {
+      this.pill.hide()
       throw new Error('Invalid window choice')
     }
     const grant: ComputerGrantSubmit = {
       grantId: randomUUID(),
       target: String(params.target || 'host_window'),
-      windows: [
-        {
-          windowId: picked.windowId,
-          appId: picked.appId,
-          appName: picked.appName,
-          title: picked.title,
-          pid: picked.pid,
-          processStartMs: picked.processStartMs ?? 0
-        }
-      ],
+      windows: picked.map(({ windowId, appId, appName, title, pid, processStartMs }) => ({
+        windowId,
+        appId,
+        appName,
+        title,
+        pid,
+        processStartMs: processStartMs ?? 0
+      })),
       scope,
       modality,
       localOnly: false
@@ -522,33 +615,71 @@ export class ComputerService {
     if (this.pill.isCollapsedModeEnabled()) {
       this.pill.showExecuting({
         title: copy.running,
-        subtitle: copy.connectingTo(picked.appName),
+        subtitle: copy.connectingTo(targetLabel(grant.windows, 0)),
         accent: scope === 'interactive_input' ? 'foreground' : 'background',
         hotkey,
-        targetBounds: picked.bounds
+        targetBounds: picked[0].bounds
       })
     }
     // The daemon checks policy and acquires exclusivity before its first observation.
+    this.lastWindowRequest.grantId = grant.grantId
     this.lastConsumedGrant = grant
     return grant
   }
 
-  /**
-   * Asks the owner. The leased application is usually in front of Anda at this point, and a
-   * dialog attached to a covered window would expire unseen. The helper brings the leased
-   * window back before it sends input.
-   */
-  private ask(options: MessageBoxOptions): Promise<{ response: number }> {
+  /** The native dialog has one checkbox. Ask again only when the user requests another window. */
+  private async chooseInDialog(
+    options: ComputerPillWindowOption[],
+    detail: string,
+    cancelled: () => boolean
+  ): Promise<ComputerPillChoice> {
+    const copy = computerPillCopy(this.pillLanguage())
+    const selected: number[] = []
+    const remaining = [...options]
+    const label = (w: ComputerPillWindowOption) =>
+      w.title ? `${w.appName} · ${w.title}` : w.appName
+    let offset = 0
+    while (!cancelled()) {
+      const page = remaining.slice(offset, offset + 4)
+      const more = remaining.length > 4
+      const canAdd = remaining.length > 1 && selected.length + 1 < MAX_LEASE_WINDOWS
+      const { response, checkboxChecked } = await this.ask({
+        type: 'question',
+        title: 'Anda Computer Use',
+        message: copy.selectWindowTitle,
+        detail: [detail, ...selected.map((i, n) => `${n + 1}. ${label(options[i - 1])}`)].join(
+          '\n'
+        ),
+        buttons: [copy.deny, ...page.map(label), ...(more ? [copy.moreWindows] : [])],
+        checkboxLabel: canAdd ? copy.addWindow : undefined,
+        defaultId: 0,
+        cancelId: 0
+      })
+      if (more && response === page.length + 1) {
+        offset = offset + 4 < remaining.length ? offset + 4 : 0
+        continue
+      }
+      if (!page[response - 1]) return { response: 0 }
+      selected.push(remaining.splice(offset + response - 1, 1)[0].index)
+      if (!canAdd || !checkboxChecked) return { response: selected }
+      offset = 0
+    }
+    return { response: 0 }
+  }
+
+  /** Never restore a hidden chat or activate Anda to host the fallback dialog. */
+  private ask(options: MessageBoxOptions) {
     const parent = this.mainWindow()
-    if (parent?.isMinimized()) parent.restore()
-    parent?.show()
-    app.focus({ steal: true })
-    return parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options)
+    return parent?.isFocused?.()
+      ? dialog.showMessageBox(parent, options)
+      : dialog.showMessageBox(options)
   }
 
   private leasedWindow(params: Record<string, unknown>): ComputerWindowSelection {
     const lease = this.activeLease
-    const slot = Number(params.windowSlot)
+    const slot = params.windowSlot
+    if (typeof slot !== 'number' || !Number.isSafeInteger(slot))
+      throw new Error('Invalid Computer Use window slot')
     const win = lease?.windows[slot]
     if (
       !lease ||
@@ -562,14 +693,40 @@ export class ComputerService {
     return win
   }
 
+  private showTarget(lease: LeaseMeta, slot: number, currentStep?: string): string {
+    const win = lease.windows[slot]
+    this.activeLeaseView = {
+      leaseId: lease.leaseId,
+      windowSlot: slot,
+      windowCount: lease.windows.length,
+      appName: win.appName,
+      windowTitle: win.title,
+      scope: lease.scope,
+      modality: lease.modality,
+      currentStep
+    }
+    this.emitState(this.state())
+    return targetLabel(lease.windows, slot)
+  }
+
   private async handleObserve(params: Record<string, unknown>): Promise<unknown> {
+    requireUnlockedScreen()
     const grant = this.lastConsumedGrant
     if (!this.activeLease && grant && params.leaseId === grant.grantId) {
+      const slot = params.windowSlot
+      if (
+        typeof slot !== 'number' ||
+        !Number.isSafeInteger(slot) ||
+        !grant.windows[slot] ||
+        grant.windows[slot].windowId !== params.windowId
+      )
+        throw new Error('Window does not match grant')
       const expiresAtMs = Number(params.expiresAtMs)
       if (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= Date.now())
         throw new Error('Expired lease')
       this.activateLocalLease(
         grant,
+        slot,
         expiresAtMs,
         String(params.emergencyHotkey || EMERGENCY_HOTKEY)
       )
@@ -594,7 +751,9 @@ export class ComputerService {
         }
       }
     )?.transform
-    if (transform && this.activeLease) {
+    const lease = this.activeLease!
+    const label = this.showTarget(lease, Number(params.windowSlot))
+    if (transform) {
       const bounds = {
         x: transform.windowOriginX,
         y: transform.windowOriginY,
@@ -602,20 +761,21 @@ export class ComputerService {
         height: transform.windowHeight
       }
       // The Windows helper reports physical pixels; Electron places windows in DIPs.
-      this.activeLease.bounds =
+      const targetBounds =
         process.platform === 'win32' ? screen.screenToDipRect(null, bounds) : bounds
+      lease.bounds.set(win.windowId, targetBounds)
       const copy = computerPillCopy(this.pillLanguage())
       const minimalHud = this.pill.isCollapsedModeEnabled()
-      this.hud.show(this.activeLease.bounds, win.appName, copy.observingLabel, this.activeLease.hotkey, {
+      this.hud.show(targetBounds, label, copy.observingLabel, lease.hotkey, {
         minimal: minimalHud
       })
       if (minimalHud) {
         this.pill.showExecuting({
           title: copy.running,
-          subtitle: copy.observingApp(win.appName),
-          accent: this.activeLease.scope === 'interactive_input' ? 'foreground' : 'background',
-          hotkey: this.activeLease.hotkey,
-          targetBounds: this.activeLease.bounds
+          subtitle: copy.observingApp(label),
+          accent: lease.scope === 'interactive_input' ? 'foreground' : 'background',
+          hotkey: lease.hotkey,
+          targetBounds
         })
       }
     }
@@ -626,6 +786,7 @@ export class ComputerService {
     const leaseId = String(params.leaseId || '')
     const epoch = Number(params.epoch)
     const seq = Number(params.seq)
+    const windowSlot = Number(params.windowSlot)
     const argsDigest = String(params.argsDigest || '')
     if (
       !/^[a-zA-Z0-9_-]{1,128}$/.test(leaseId) ||
@@ -640,7 +801,7 @@ export class ComputerService {
     // WAL deduplication check before dispatching to the OS helper.
     const existing = await this.readWal(leaseId, epoch, seq)
     if (existing) {
-      if (existing.argsDigest !== argsDigest) {
+      if (existing.argsDigest !== argsDigest || (existing.windowSlot ?? 0) !== windowSlot) {
         return {
           leaseId,
           epoch,
@@ -649,7 +810,7 @@ export class ComputerService {
           executedSteps: 0,
           abortedAt: 0,
           rejectCode: 'sequence_mismatch',
-          message: 'WAL detected duplicate seq with mismatched args_digest',
+          message: 'WAL detected duplicate seq with a different window or arguments',
           evidence: { kind: 'unverified', reason: 'wal_digest_mismatch' }
         }
       }
@@ -686,6 +847,7 @@ export class ComputerService {
     if (confirmation) {
       if (
         !confirmation.approved ||
+        confirmation.windowId !== win.windowId ||
         confirmation.digest !== argsDigest ||
         confirmation.layoutEpoch !== params.layoutEpoch ||
         confirmation.observationId !== params.observationId ||
@@ -698,6 +860,7 @@ export class ComputerService {
     // Exclusive create makes concurrent duplicate requests fail before dispatch.
     await this.writeWal({
       leaseId,
+      windowSlot,
       epoch,
       seq,
       argsDigest,
@@ -708,20 +871,17 @@ export class ComputerService {
     this.leasedWindow(params)
     const copy = computerPillCopy(this.pillLanguage())
     const stepLabel = steps[0]?.intent || copy.executingStep
-    if (this.activeLeaseView) {
-      this.activeLeaseView = { ...this.activeLeaseView, currentStep: stepLabel }
-      this.emitState(this.state())
-    }
+    const label = this.showTarget(lease, windowSlot, stepLabel)
     // Helpers scroll in the middle of the window when a step has no coordinates.
     const pointerTargets = steps
       .filter((s) => POINTER_OPS.includes(s.op ?? ''))
       .map((s) => ({ xNorm: s.x ?? 500, yNorm: s.y ?? 500 }))
     const minimalHud = this.pill.isCollapsedModeEnabled()
-    const bounds = lease.bounds
+    const bounds = lease.bounds.get(win.windowId)
     if (minimalHud) {
       this.pill.showExecuting({
         title: copy.running,
-        subtitle: `${win.appName} · ${stepLabel}`,
+        subtitle: `${label} · ${stepLabel}`,
         accent: foreground ? 'foreground' : 'background',
         hotkey: lease.hotkey,
         targetBounds: bounds
@@ -735,7 +895,7 @@ export class ComputerService {
           y: bounds.y + (bounds.height * yNorm) / 1000
         }))
       )
-      this.hud.show(bounds, win.appName, stepLabel, lease.hotkey, {
+      this.hud.show(bounds, label, stepLabel, lease.hotkey, {
         minimal: minimalHud,
         pulse: pointerTargets[0]
       })
@@ -755,6 +915,7 @@ export class ComputerService {
         receipt?.state === 'verified' || receipt?.state === 'rejected' ? receipt.state : 'unknown'
       await this.writeWal({
         leaseId,
+        windowSlot,
         epoch,
         seq,
         argsDigest,
@@ -767,6 +928,7 @@ export class ComputerService {
     } catch (error) {
       await this.writeWal({
         leaseId,
+        windowSlot,
         epoch,
         seq,
         argsDigest,
@@ -789,7 +951,7 @@ export class ComputerService {
 
   private async handleConfirm(params: Record<string, unknown>): Promise<unknown> {
     // Actions are serialized. A helper stop here would destroy the observation being approved.
-    this.leasedWindow(params)
+    const win = this.leasedWindow(params)
     const expired = () =>
       !Number.isSafeInteger(params.expiresAtMs) || Date.now() >= Number(params.expiresAtMs)
     if (expired()) return { decision: 'expired' }
@@ -799,6 +961,7 @@ export class ComputerService {
       typeof params.valuePreview === 'string' ? `\nPreview: ${params.valuePreview}` : ''
     const layoutEpoch = Number(params.layoutEpoch)
     const confirmation = {
+      windowId: win.windowId,
       observationId: String(params.observationId || ''),
       layoutEpoch,
       digest: String(params.argsDigest || ''),
@@ -809,26 +972,32 @@ export class ComputerService {
       throw new Error('Invalid confirmation identity')
     this.activeLease!.confirmation = confirmation
     const lease = this.activeLease!
-    const win = lease.windows[Number(params.windowSlot)]
+    const label = this.showTarget(lease, Number(params.windowSlot), intent)
+    const targetBounds = lease.bounds.get(win.windowId)
+    if (targetBounds && lease.windows.length > 1) {
+      this.hud.show(targetBounds, label, intent, lease.hotkey, {
+        minimal: this.pill.isCollapsedModeEnabled()
+      })
+    }
     const copy = computerPillCopy(this.pillLanguage())
-    let choice: { response: number }
+    let choice: ComputerPillChoice
     if (this.pill.supportsInlinePrompts()) {
       choice = await this.pill.promptConfirm({
         title: copy.confirmTitle,
-        subtitle: win ? `${win.appName} · ${intent}` : intent,
+        subtitle: `${label} · ${intent}`,
         detail: riskReason,
         preview: typeof params.valuePreview === 'string' ? params.valuePreview : undefined,
         hotkey: lease.hotkey,
         expiresAtMs: Number(params.expiresAtMs),
-        targetBounds: lease.bounds
+        targetBounds
       })
     } else {
       choice = await this.ask({
         type: 'warning',
-        title: 'Confirm Computer Use Action',
-        message: intent,
+        title: copy.confirmTitle,
+        message: `${label} · ${intent}`,
         detail: `${riskReason}${preview}`,
-        buttons: ['Deny & Stop', 'Approve Once'],
+        buttons: [copy.denyAndStop, copy.approveOnce],
         defaultId: 0,
         cancelId: 0
       })
@@ -838,10 +1007,10 @@ export class ComputerService {
       if (this.pill.isCollapsedModeEnabled()) {
         this.pill.showExecuting({
           title: copy.confirmExpired,
-          subtitle: win?.appName || 'Window',
+          subtitle: label,
           accent: 'warning',
           hotkey: lease.hotkey,
-          targetBounds: lease.bounds
+          targetBounds
         })
       }
       return { decision: 'expired' }
@@ -851,10 +1020,10 @@ export class ComputerService {
       if (this.pill.isCollapsedModeEnabled()) {
         this.pill.showExecuting({
           title: copy.running,
-          subtitle: win ? `${win.appName} · ${intent}` : intent,
+          subtitle: `${label} · ${intent}`,
           accent: 'foreground',
           hotkey: lease.hotkey,
-          targetBounds: lease.bounds
+          targetBounds
         })
       }
       return { decision: 'approved', confirmed_layout_epoch: layoutEpoch }
@@ -864,6 +1033,7 @@ export class ComputerService {
 
   private activateLocalLease(
     grant: ComputerGrantSubmit,
+    slot: number,
     expiresAtMs: number,
     hotkey: string
   ): void {
@@ -874,34 +1044,27 @@ export class ComputerService {
         'Emergency shortcut unavailable. Choose another hotkey before allowing input.'
       )
     }
-    this.activeLease = { leaseId, windows, scope, modality, expiresAtMs, hotkey }
+    this.activeLease = { leaseId, windows, scope, modality, expiresAtMs, hotkey, bounds: new Map() }
     this.leaseTimer = setTimeout(
       () => void this.emergencyStop('lease_expired'),
       expiresAtMs - Date.now()
     )
     this.leaseTimer.unref()
-    this.activeLeaseView = {
-      leaseId,
-      appName: windows[0]?.appName || 'Window',
-      windowTitle: windows[0]?.title || '',
-      scope,
-      modality
-    }
+    const label = this.showTarget(this.activeLease, slot)
     this.pill.stashDesktopWindows()
     if (this.pill.isCollapsedModeEnabled()) {
       const copy = computerPillCopy(this.pillLanguage())
       this.pill.showExecuting({
         title: copy.running,
-        subtitle: copy.operatingApp(this.activeLeaseView.appName),
+        subtitle: copy.operatingApp(label),
         accent: scope === 'interactive_input' ? 'foreground' : 'background',
         hotkey
       })
     }
-    this.emitState(this.state())
   }
 
   private async stopHelperLocally(reason: string, activeOnly = false): Promise<void> {
-    this.generation++
+    const generation = ++this.generation
     clearTimeout(this.leaseTimer)
     const previousLease = this.activeLease
     const previousView = this.activeLeaseView
@@ -919,7 +1082,10 @@ export class ComputerService {
       if (reason !== 'user_completed' && reason !== 'user_handoff') this.helper.kill()
       else await this.callHelper('stop', {}, 2_000).catch(() => {})
     }
-    const appName = previousView?.appName || previousLease?.windows[0]?.appName || 'Window'
+    if (generation !== this.generation) return
+    const slot = previousView?.windowSlot ?? 0
+    const appName = previousLease ? targetLabel(previousLease.windows, slot) : 'Window'
+    const targetBounds = previousLease?.bounds.get(previousLease.windows[slot].windowId)
     const hotkey = previousLease?.hotkey ?? EMERGENCY_HOTKEY
     const copy = computerPillCopy(this.pillLanguage())
     if (reason === 'user_handoff' && this.pill.isCollapsedModeEnabled()) {
@@ -929,21 +1095,17 @@ export class ComputerService {
         title: copy.handoffTitle,
         subtitle: copy.handoffSubtitle(appName),
         hotkey,
-        targetBounds: previousLease?.bounds
+        targetBounds
       })
-    } else if (
-      reason === 'user_completed' &&
-      this.pill.isCollapsedModeEnabled() &&
-      this.pill.hasStashedMainWindow()
-    ) {
-      this.pill.showCompletedAndRestore({
+    } else if (reason === 'user_completed' && this.pill.isCollapsedModeEnabled() && previousLease) {
+      this.pill.showCompleted({
         title: copy.taskEndedTitle,
         subtitle: appName,
         hotkey,
-        targetBounds: previousLease?.bounds
+        targetBounds
       })
     } else {
-      this.pill.hide(true)
+      this.pill.hide()
     }
     this.emitState(this.state())
   }
@@ -1033,6 +1195,8 @@ export class ComputerService {
       if (this.helper !== child) return
       this.helper = null
       this.helperReady = false
+      this.accessibilityGranted = null
+      this.screenRecordingGranted = null
       for (const [id, pending] of this.helperPending) {
         this.helperPending.delete(id)
         clearTimeout(pending.timer)

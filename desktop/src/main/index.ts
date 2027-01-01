@@ -305,7 +305,7 @@ function refreshTray(): void {
           computer?.syncIslandVisibility()
           // Sessions are not listed while the island is off.
           scheduleLiveSessionsRefresh(0)
-          if (!showing && process.platform === 'darwin') void computer?.doctor().catch(() => {})
+          if (!showing) void computer?.refreshDisplayNotches().catch(() => {})
           refreshTray()
         }
       },
@@ -988,13 +988,10 @@ async function setup(): Promise<void> {
       void browser?.reconnect().catch(() => {})
       computer?.setDaemonEnabled(Boolean(state.computerUse))
       if (state.computerUse) {
-        void computer
-          ?.registerPayload()
-          .then((payload) => (payload ? daemon.registerComputerHelper(payload) : undefined))
-          .catch(() => {})
-      } else if (process.platform === 'darwin' && store.state.preferences.islandLiveSessions) {
-        // Read display notch geometry once even when Computer Use is disabled.
+        // The capabilities listener registers the result once, including after reconnect.
         void computer?.doctor().catch(() => {})
+      } else if (store.state.preferences.islandLiveSessions) {
+        void computer?.refreshDisplayNotches().catch(() => {})
       }
       scheduleLiveSessionsRefresh(0)
     } else if (!state.connected) {
@@ -1373,7 +1370,7 @@ async function setup(): Promise<void> {
       (normalizedPatch.islandLiveSessions || normalizedPatch.islandAlwaysVisible) &&
       process.platform === 'darwin'
     )
-      void computer?.doctor().catch(() => {})
+      void computer?.refreshDisplayNotches().catch(() => {})
     if (normalizedPatch.islandPinned !== undefined) {
       computer?.pillController().setPreferredPinned(normalizedPatch.islandPinned, false)
     }
@@ -1659,9 +1656,7 @@ async function setup(): Promise<void> {
     store.state.preferences.islandAlwaysVisible
   ) {
     computer.syncIslandVisibility()
-    if (process.platform === 'darwin') {
-      void computer.doctor().catch(() => {})
-    }
+    void computer.refreshDisplayNotches().catch(() => {})
   }
   // The tray owns the service at login, before any window asks for it.
   if (!daemon.manuallyStopped) void connectNow()

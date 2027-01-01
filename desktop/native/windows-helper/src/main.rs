@@ -82,7 +82,7 @@ fn main() {
 #[derive(Default)]
 struct HelperState {
     obs_counter: u64,
-    observation: Option<Value>,
+    observations: HashMap<u64, Value>,
     layout_epoch: u64,
     last_seq: HashMap<String, u64>,
     receipts: HashMap<String, (String, Value)>,
@@ -202,7 +202,7 @@ fn handle_rpc(
             interrupted.store(true, Ordering::SeqCst);
             state.last_seq.clear();
             state.receipts.clear();
-            state.observation = None;
+            state.observations.clear();
             Ok(json!({ "stopped": true }))
         }
         other => Err(format!("Unknown Windows helper method: {other}")),
@@ -384,21 +384,25 @@ mod platform {
             return Err("Window identity changed".into());
         }
         let obs_id = format!("obs_{}", state.obs_counter);
-        state.observation = Some(json!([
-            params["leaseId"],
-            params["windowId"],
-            obs_id,
-            state.layout_epoch,
-            rect.left,
-            rect.top,
-            rect.right,
-            rect.bottom
-        ]));
+        let slot = params["windowSlot"].as_u64().ok_or("missing windowSlot")?;
+        state.observations.insert(
+            slot,
+            json!([
+                params["leaseId"],
+                params["windowId"],
+                obs_id,
+                state.layout_epoch,
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom
+            ]),
+        );
 
         Ok(json!({
             "observationId": format!("obs_{}", state.obs_counter),
             "layoutEpoch": state.layout_epoch,
-            "windowSlot": params["windowSlot"].as_u64().unwrap_or(0),
+            "windowSlot": slot,
             "capturedAtMs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
             "snapshot": {
                 "windowId": wid.to_string(),
@@ -455,7 +459,12 @@ mod platform {
             rect.right,
             rect.bottom
         ]);
-        if state.observation.take().as_ref() != Some(&key) || !matches_selection(hwnd, params) {
+        // Observing B must not evict A. Input consumes the whole layout generation.
+        let observations = std::mem::take(&mut state.observations);
+        let observed = params["windowSlot"]
+            .as_u64()
+            .and_then(|slot| observations.get(&slot));
+        if observed != Some(&key) || !matches_selection(hwnd, params) {
             return reject(
                 lease_id,
                 epoch,

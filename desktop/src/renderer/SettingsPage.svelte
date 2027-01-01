@@ -93,6 +93,13 @@
   }
   let computerDoctor = $state<ComputerDoctorReport | null>(null)
   let computerChecking = $state(false)
+  let openingPrivacy = $state(false)
+  let returningFromPrivacy = false
+  let checkSequence = 0
+  const capturePending = $derived(
+    computerDoctor?.desktopScreenRecordingGranted === true &&
+      computerDoctor.screenRecordingGranted === false
+  )
   let computerConfigEnabled = $state<boolean | null>(null)
   let computerToggling = $state(false)
   let recordingHotkey = $state(false)
@@ -175,16 +182,15 @@
   }
 
   async function checkComputerPermissions(refresh = false) {
+    const sequence = ++checkSequence
     computerChecking = true
     try {
-      computerDoctor = (await window.anda.computer({
-        action: 'doctor',
-        refresh
-      })) as ComputerDoctorReport
+      const report = await window.anda.computer<ComputerDoctorReport>({ action: 'doctor', refresh })
+      if (sequence === checkSequence) computerDoctor = report
     } catch (error) {
-      client.fail(error)
+      if (sequence === checkSequence) client.fail(error)
     } finally {
-      computerChecking = false
+      if (sequence === checkSequence) computerChecking = false
     }
   }
 
@@ -213,11 +219,16 @@
   }
 
   async function openComputerPrivacy(kind: 'accessibility' | 'screen_recording') {
+    if (openingPrivacy) return
+    openingPrivacy = true
+    returningFromPrivacy = true
     try {
       await window.anda.computer({ action: 'open_privacy_settings', kind })
-      await checkComputerPermissions(false)
     } catch (error) {
+      returningFromPrivacy = false
       client.fail(error)
+    } finally {
+      openingPrivacy = false
     }
   }
 
@@ -262,7 +273,8 @@
     void loadComputerConfigState()
     void checkComputerPermissions(false)
     const onFocus = () => {
-      void checkComputerPermissions(true)
+      void checkComputerPermissions(returningFromPrivacy)
+      returningFromPrivacy = false
     }
     window.addEventListener('focus', onFocus)
     return () => window.removeEventListener('focus', onFocus)
@@ -286,6 +298,26 @@
     aria-label={name}
     onclick={() => onchange(!checked)}><span></span></button
   >
+{/snippet}
+
+{#snippet permissionRow(kind: 'accessibility' | 'screen_recording', granted: boolean | null)}
+  {@const label = t(kind === 'accessibility' ? 'computerAccessibility' : 'computerScreenRecording')}
+  {@const pending = kind === 'screen_recording' && capturePending}
+  {@const action = t(granted || pending ? 'settings' : 'computerGrantPermission')}
+  <dt>{label}</dt>
+  <dd class="computer-status-value">
+    <span class="connection-dot" class:online={granted === true}></span>
+    <span>{pending ? t('computerCapturePending') : permissionLabel(granted)}</span>
+    {#if client.platform === 'darwin' && computerDoctor?.available}
+      <button
+        type="button"
+        class="inline-action"
+        aria-label={`${label} · ${action}`}
+        disabled={openingPrivacy || computerChecking}
+        onclick={() => void openComputerPrivacy(kind)}>{action}</button
+      >
+    {/if}
+  </dd>
 {/snippet}
 
 <div class="settings-layout" hidden={!visible}>
@@ -482,7 +514,7 @@
         )}
       </div>
       <section class="runtime-card computer-status-card" aria-label={t('computerUse')}>
-        <dl>
+        <dl aria-live="polite" aria-busy={computerChecking}>
           <dt>{t('computerStatus')}</dt>
           <dd class="computer-status-value">
             <span
@@ -502,33 +534,17 @@
           </dd>
           {#if computerDoctor}
             <dt>{t('computerHelper')}</dt>
-            <dd>
-              {computerDoctor.available ? t('computerHelperReady') : t('computerHelperUnavailable')}
-              {#if computerDoctor.error}<span class="workbench-error"> · {computerDoctor.error}</span
-                >{/if}
-            </dd>
-            <dt>{t('computerAccessibility')}</dt>
             <dd class="computer-status-value">
-              <span>{permissionLabel(computerDoctor.accessibilityGranted)}</span>
-              {#if client.platform === 'darwin' && computerDoctor.accessibilityGranted !== true}<button
-                  type="button"
-                  class="inline-action"
-                  onclick={() => void openComputerPrivacy('accessibility')}
-                  >{t('computerGrantPermission')}</button
-                >{/if}
+              <span class="connection-dot" class:online={computerDoctor.available}></span>
+              <span>
+                {computerDoctor.available ? t('computerHelperReady') : t('computerHelperUnavailable')}
+              </span>
             </dd>
-            <dt>{t('computerScreenRecording')}</dt>
-            <dd class="computer-status-value">
-              <span>{permissionLabel(computerDoctor.screenRecordingGranted)}</span>
-              {#if client.platform === 'darwin' && computerDoctor.screenRecordingGranted !== true}<button
-                  type="button"
-                  class="inline-action"
-                  onclick={() => void openComputerPrivacy('screen_recording')}
-                  >{t('computerGrantPermission')}</button
-                >{/if}
-            </dd>
+            {@render permissionRow('accessibility', computerDoctor.accessibilityGranted)}
+            {@render permissionRow('screen_recording', computerDoctor.screenRecordingGranted)}
           {/if}
         </dl>
+        {#if computerDoctor?.error}<p class="workbench-error">{computerDoctor.error}</p>{/if}
         {#if computerRestartPending}<p class="muted">{t('computerRestartRequired')}</p>{/if}
         {#if client.platform === 'darwin' && computerDoctor?.screenRecordingGranted === false}<p
             class="muted"
@@ -537,14 +553,11 @@
           </p>{/if}
       </section>
       <div class="settings-buttons">
-        <button disabled={computerChecking} onclick={() => void checkComputerPermissions(true)}
-          >{t('computerCheckPermissions')}</button
-        >{#if client.platform === 'darwin'}<button
-            onclick={() => void openComputerPrivacy('accessibility')}
-            >{t('computerAccessibility')}</button
-          ><button onclick={() => void openComputerPrivacy('screen_recording')}
-            >{t('computerScreenRecording')}</button
-          >{/if}<button class="danger" onclick={() => void stopComputerTask()}
+        <button
+          disabled={computerChecking || openingPrivacy}
+          onclick={() => void checkComputerPermissions(true)}>{t('computerCheckPermissions')}</button
+        >
+        <button class="danger" onclick={() => void stopComputerTask()}
           >{t('computerStopNow')}</button
         >
       </div>

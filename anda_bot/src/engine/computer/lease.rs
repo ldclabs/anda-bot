@@ -33,6 +33,17 @@ use crate::{
 /// and stripped from untrusted HTTP/WS inputs.
 pub const INTERNAL_COMPUTER_GRANT_TOKEN_KEY: &str = "_anda_internal_computer_grant_token";
 
+fn validate_host_windows(windows: &[ComputerWindowSelection]) -> Result<(), String> {
+    if !(1..=3).contains(&windows.len())
+        || windows.iter().enumerate().any(|(i, win)| {
+            win.window_id.is_empty() || windows[..i].iter().any(|w| w.window_id == win.window_id)
+        })
+    {
+        return Err("Select between 1 and 3 distinct host windows".into());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct PreApprovedGrant {
     pub caller: Principal,
@@ -413,9 +424,7 @@ impl ComputerLeaseManager {
             return Err("Computer Use is disabled in config.yaml".into());
         }
         let target = parse_target_kind(&grant.target)?;
-        if grant.windows.is_empty() || grant.windows.len() > 3 {
-            return Err("Computer grant must select between 1 and 3 windows".into());
-        }
+        validate_host_windows(&grant.windows)?;
         for win in &grant.windows {
             if let TargetPolicyVerdict::Forbidden(reason) =
                 check_target_app_policy(target, &win.app_id, &win.app_name, &win.title, &cfg.safety)
@@ -486,8 +495,8 @@ impl ComputerLeaseManager {
         {
             return Err("Invalid Computer Use grant ID".into());
         }
-        if target != ComputerTargetKind::Sandbox && !(1..=3).contains(&windows.len()) {
-            return Err("Select between 1 and 3 host windows".into());
+        if target != ComputerTargetKind::Sandbox {
+            validate_host_windows(&windows)?;
         }
         if target == ComputerTargetKind::VirtualDisplay && scope == LeaseScope::InteractiveInput {
             return Err("Virtual displays cannot use the host keyboard or pointer".into());
@@ -658,6 +667,11 @@ pub fn validate_apply_against_lease(
     lease.check_active()?;
     if cmd.lease_id != lease.lease_id || cmd.epoch != lease.epoch {
         return Err("ApplyCommand lease/epoch mismatch".into());
+    }
+    if !lease.allowed_windows.is_empty()
+        && lease.window_for_slot(cmd.window_slot)?.window_id != cmd.window_id
+    {
+        return Err("ApplyCommand window does not match its leased slot".into());
     }
     if !lease.permits_edit() {
         return Err("Current lease is observe_only; edit actions are forbidden".into());

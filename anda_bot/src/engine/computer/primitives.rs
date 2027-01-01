@@ -36,6 +36,7 @@ use super::{
 };
 use crate::{
     config::ComputerUseConfig,
+    engine::app_protocol::ModalityGrant,
     util::{
         json_schema::{
             bool_prop, enum_prop, int_prop, opt_enum, opt_int, opt_str, str_prop, strict_object,
@@ -53,7 +54,6 @@ pub const COMPUTER_ACT_NAME: &str = "computer_act";
 /// cleanly (`ReceiptState::Dispatched`) on a surface without synchronous AX/Win32 readback.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingDispatchedWrite {
-    pub window_slot: usize,
     /// The control that received the text, as last observed. `None` when it is unknown.
     pub target: Option<UiNode>,
     pub value_sha256: String,
@@ -204,7 +204,8 @@ pub struct SubagentRunState {
     pub step_count: AtomicUsize,
     pub consecutive_no_effect: AtomicUsize,
     pub halted_unknown: AtomicBool,
-    pub pending_dispatched_write: Mutex<Option<PendingDispatchedWrite>>,
+    /// One window's unverified input must survive work in any of the other leased windows.
+    pub pending_writes: Mutex<HashMap<usize, PendingDispatchedWrite>>,
     pub handoff_reason: Mutex<Option<String>>,
     pub completed_steps: Mutex<Vec<String>>,
     pub last_evidence: Mutex<Option<VerificationEvidence>>,
@@ -227,15 +228,14 @@ impl SubagentRunState {
 
     /// Drops the duplicate-write fence once a verified write replaced the same control's text.
     fn clear_fence_for(&self, slot: usize, snapshot: &UiSnapshot, steps: &[ActionStep]) {
-        let mut pending = self.pending_dispatched_write.lock();
-        if pending.as_ref().is_some_and(|p| {
-            p.window_slot == slot
-                && steps
-                    .iter()
-                    .enumerate()
-                    .any(|(i, s)| is_write(s.op) && p.may_target(write_target(snapshot, steps, i)))
+        let mut pending = self.pending_writes.lock();
+        if pending.get(&slot).is_some_and(|p| {
+            steps
+                .iter()
+                .enumerate()
+                .any(|(i, s)| is_write(s.op) && p.may_target(write_target(snapshot, steps, i)))
         }) {
-            *pending = None;
+            pending.remove(&slot);
         }
     }
 
@@ -381,6 +381,11 @@ impl Tool<BaseCtx> for ComputerObserveTool {
                 Err(err) => return Ok(err_output("invalid_window", err)),
             };
 
+            if let Some(base) = args.diff_from.as_deref().and_then(|id| state.lease.get_observation(id))
+                && base.window_slot != args.window_slot
+            {
+                return Ok(err_output("window_slot_mismatch", "Use a diff_from observation from this window."));
+            }
             if matches!(args.mode, ObserveMode::Hybrid | ObserveMode::Zoom)
                 && !state.lease.permits_vision()
             {
@@ -443,10 +448,8 @@ impl Tool<BaseCtx> for ComputerObserveTool {
             state.lease.record_observation(obs.clone());
 
             {
-                let mut pending_guard = state.pending_dispatched_write.lock();
-                if let Some(pending) = pending_guard.as_mut()
-                    && pending.window_slot == args.window_slot
-                {
+                let mut pending_guard = state.pending_writes.lock();
+                if let Some(pending) = pending_guard.get_mut(&args.window_slot) {
                     if let Some(evidence) = observation_confirms_typed_text(
                         &obs,
                         pending.target.as_ref(),
@@ -454,17 +457,18 @@ impl Tool<BaseCtx> for ComputerObserveTool {
                         pending.ocr_baseline.as_ref(),
                     ) {
                         state.record_completed(ActionOp::TypeRef, evidence);
-                        if !pending.others_unverified {
+                        let others_unverified = pending.others_unverified;
+                        pending_guard.remove(&args.window_slot);
+                        if !others_unverified && pending_guard.is_empty() {
                             *state.last_status.lock() = "verified".into();
                         }
-                        *pending_guard = None;
                     } else {
                         pending.observed_since_dispatch = true;
                     }
                 }
             }
 
-            let presentation = build_observation_presentation(&obs, ax_sparse);
+            let presentation = build_observation_presentation(&obs, ax_sparse, state.lease.modality);
             Ok(ok_output(
                 json!({
                     "observationId": obs.observation_id,
@@ -495,9 +499,20 @@ pub(crate) fn fence_screen_text(text: &str) -> String {
     )
 }
 
-pub(crate) fn build_observation_presentation(
+fn observation_hint(modality: ModalityGrant) -> &'static str {
+    match modality {
+        ModalityGrant::AxOnly => "Use available AX controls or hand off if the target is missing.",
+        ModalityGrant::AxAndLocalOcr => "If needed, use mode=`ocr` for local text recognition.",
+        ModalityGrant::AxOcrAndVision => {
+            "If needed, use mode=`ocr` or `hybrid` for missing targets."
+        }
+    }
+}
+
+fn build_observation_presentation(
     obs: &ObservationPayload,
     ax_sparse: bool,
+    modality: ModalityGrant,
 ) -> ToolPresentation {
     let mut text = format!(
         "observation_id={} frame_id={} layout_epoch={} window_slot={} ax_sparse={} effect_detected={} visual_delta={}\n",
@@ -523,7 +538,8 @@ pub(crate) fn build_observation_presentation(
     }
     let mut text = fence_screen_text(&text);
     if ax_sparse && obs.ocr_nodes.is_empty() && obs.image_base64.is_none() {
-        text.push_str("\nhint: AX tree is sparse; escalate to mode=`ocr` or `hybrid`.");
+        text.push_str("\nAX tree is sparse. ");
+        text.push_str(observation_hint(modality));
     }
 
     let mut media = Vec::new();
@@ -1107,8 +1123,7 @@ impl Tool<BaseCtx> for ComputerActTool {
                 ));
             }
 
-            if let Some(pending) = state.pending_dispatched_write.lock().clone()
-                && pending.window_slot == args.window_slot
+            if let Some(pending) = state.pending_writes.lock().get(&args.window_slot)
             {
                 for (index, step) in resolved_steps.iter().enumerate() {
                     let target = write_target(&obs.snapshot, &resolved_steps, index);
@@ -1121,12 +1136,12 @@ impl Tool<BaseCtx> for ComputerActTool {
                             // so identical text must never be blindly re-typed into the same control.
                             return Ok(err_output(
                                 "duplicate_unverified_write",
-                                "This text was already dispatched via foreground typing without readback; do not type it again. Call computer_observe(mode='ocr' or 'hybrid') to check, continue with follow-up steps, or hand off to the user.",
+                                "This text was already dispatched without readback. Do not type it again. Inspect the result using a granted observation mode or hand off.",
                             ));
                         } else if !pending.observed_since_dispatch {
                             return Ok(err_output(
                                 "observe_required_after_dispatched_write",
-                                "Call computer_observe(mode='ocr' or 'hybrid') to inspect the previous foreground typing before writing to the same target again.",
+                                "Call computer_observe with a granted mode to inspect the previous foreground typing before writing to the same target again.",
                             ));
                         }
                     }
@@ -1389,12 +1404,12 @@ async fn handle_step_receipt(
                 state.record_completed(step.op, receipt.evidence.clone());
             }
             // Text typed earlier is still unconfirmed.
-            if state.pending_dispatched_write.lock().is_none() {
+            if state.pending_writes.lock().is_empty() {
                 *state.last_status.lock() = "verified".into();
             }
         }
         ReceiptState::Rejected => {
-            if let Some(pending) = state.pending_dispatched_write.lock().as_mut() {
+            for pending in state.pending_writes.lock().values_mut() {
                 pending.others_unverified = true;
             }
             if receipt.reject_code == Some(RejectCode::UnsupportedBackgroundAction) {
@@ -1409,6 +1424,8 @@ async fn handle_step_receipt(
             }
         }
         ReceiptState::Dispatched => {
+            // An earlier verified edit does not prove the effect of a later key or button.
+            *state.last_status.lock() = "dispatched".into();
             let no_effect = receipt
                 .latest_observation
                 .as_ref()
@@ -1427,27 +1444,31 @@ async fn handle_step_receipt(
                     state.record_completed(step.op, receipt.evidence.clone());
                 }
             }
-            if let Some(pending) = state.pending_dispatched_write.lock().as_mut() {
-                pending.others_unverified = true;
+            if has_non_write {
+                for pending in state.pending_writes.lock().values_mut() {
+                    pending.others_unverified = true;
+                }
             }
             if !receipt.writes_verified
                 && let Some(index) = steps.iter().rposition(|s| s.op == ActionOp::TypeRef)
             {
                 let expected = steps[index].value.clone().unwrap_or_default();
                 let target = write_target(snapshot, steps, index);
-                let mut pending = state.pending_dispatched_write.lock();
+                let mut pending = state.pending_writes.lock();
                 let earlier = pending
-                    .take()
-                    .is_some_and(|p| p.window_slot != window_slot || !p.may_target(target));
-                *pending = Some(PendingDispatchedWrite {
+                    .get(&window_slot)
+                    .is_some_and(|p| !p.may_target(target));
+                pending.insert(
                     window_slot,
-                    target: target.cloned(),
-                    value_sha256: sha256_hex(expected.as_bytes()),
-                    ocr_baseline: OcrBaseline::before_typing(prior, target, &expected),
-                    expected_text: expected,
-                    observed_since_dispatch: receipt.latest_observation.is_some(),
-                    others_unverified: earlier || index + 1 < steps.len(),
-                });
+                    PendingDispatchedWrite {
+                        target: target.cloned(),
+                        value_sha256: sha256_hex(expected.as_bytes()),
+                        ocr_baseline: OcrBaseline::before_typing(prior, target, &expected),
+                        expected_text: expected,
+                        observed_since_dispatch: receipt.latest_observation.is_some(),
+                        others_unverified: earlier || index + 1 < steps.len(),
+                    },
+                );
             }
         }
         ReceiptState::Unknown => {
@@ -1462,7 +1483,7 @@ async fn handle_step_receipt(
                 for step in steps {
                     state.record_completed(step.op, receipt.evidence.clone());
                 }
-                if state.pending_dispatched_write.lock().is_none() {
+                if state.pending_writes.lock().is_empty() {
                     *state.last_status.lock() = "verified".into();
                 }
             } else {
@@ -1471,16 +1492,15 @@ async fn handle_step_receipt(
         }
     }
 
-    let escalation_hint = if state.consecutive_no_effect.load(Ordering::SeqCst) >= 2 {
-        Some(
-            "Two consecutive actions had no detected effect; escalate to computer_observe(mode='hybrid') or computer_locate(refine_zoom=true), or hand off to user.",
+    let escalation_hint = (state.consecutive_no_effect.load(Ordering::SeqCst) >= 2).then(|| {
+        format!(
+            "Two actions had no detected effect. {}",
+            observation_hint(state.lease.modality)
         )
-    } else {
-        None
-    };
+    });
 
     let model_output = receipt.latest_observation.as_ref().map(|obs| {
-        let mut view = build_observation_presentation(obs, obs.snapshot.is_ax_sparse());
+        let mut view = build_observation_presentation(obs, obs.snapshot.is_ax_sparse(), state.lease.modality);
         view.text = format!(
             "receipt: seq={} state={:?} executed={} writes_verified={} evidence={:?} message={}\n{}",
             receipt.seq,

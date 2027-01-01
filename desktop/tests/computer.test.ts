@@ -12,20 +12,25 @@ vi.mock('electron', () => ({
     register: vi.fn(() => true),
     unregister: vi.fn()
   },
-  powerMonitor: { on: vi.fn() },
+  powerMonitor: { on: vi.fn(), getSystemIdleState: vi.fn(() => 'active') },
   screen: {
     screenToDipRect: vi.fn((_window: unknown, rect: Record<string, number>) =>
       Object.fromEntries(Object.entries(rect).map(([key, value]) => [key, value / 1.5]))
     )
   },
   shell: { openExternal: vi.fn(async () => {}) },
-  systemPreferences: { isTrustedAccessibilityClient: vi.fn(() => false) },
+  systemPreferences: {
+    isTrustedAccessibilityClient: vi.fn(() => false),
+    getMediaAccessStatus: vi.fn(() => 'unknown')
+  },
   BrowserWindow: vi.fn()
 }))
 
 import { ComputerService } from '../src/main/computer'
 import { ComputerHud } from '../src/main/computer-hud'
 import type { ComputerPillHost } from '../src/main/computer-pill'
+import type { ComputerGrantSubmit } from '../src/shared/app-protocol'
+import { PILL_LAYOUT } from '../src/shared/computer'
 import { computerPillCopy, computerPillLocale } from '../src/shared/computer-pill-i18n'
 
 describe('ComputerService WAL & lease lifecycle', () => {
@@ -275,7 +280,7 @@ describe('Desktop Computer Use authorization', () => {
     }
   })
 
-  test('brings Anda to the front before a dialog, even when its window is minimized', async () => {
+  test('does not restore a minimized chat to host a fallback dialog', async () => {
     const { app, dialog } = await import('electron')
     const calls: string[] = []
     const parent = {
@@ -294,14 +299,15 @@ describe('Desktop Computer Use authorization', () => {
       service as unknown as { callHelper: () => Promise<unknown> },
       'callHelper'
     ).mockResolvedValue([win])
-    vi.mocked(app.focus).mockImplementationOnce(() => void calls.push('focus'))
+    vi.mocked(app.focus).mockClear()
     vi.mocked(dialog.showMessageBox).mockImplementationOnce((async (window: unknown) => {
       calls.push(window === parent ? 'dialog' : 'detached dialog')
       return { response: 1, checkboxChecked: false }
     }) as never)
     try {
       await service.handleDaemonRequest('computer/request_lease', { target: 'host_window' })
-      expect(calls).toEqual(['restore', 'show', 'focus', 'dialog'])
+      expect(calls).toEqual(['detached dialog'])
+      expect(app.focus).not.toHaveBeenCalled()
     } finally {
       service.dispose()
       await rm(home, { recursive: true, force: true })
@@ -533,26 +539,25 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
         ...host
       }
     )
-    vi.spyOn(
-      service as unknown as { callHelper: (op: string) => Promise<unknown> },
-      'callHelper'
-    ).mockImplementation(async (op: string) => {
-      if (op === 'list_windows')
-        return [{ windowId: '7', appId: 'app.notes', appName: 'Notes', title: 'Note', pid: 70 }]
-      if (op === 'observe') {
-        // The Windows helper reports physical pixels; the mocked screenToDipRect divides by 1.5.
-        const scale = process.platform === 'win32' ? 1.5 : 1
-        return {
-          transform: {
-            windowOriginX: 0,
-            windowOriginY: 0,
-            windowWidth: 1440 * scale,
-            windowHeight: 900 * scale
+    const helper = vi
+      .spyOn(service as unknown as { callHelper: (op: string) => Promise<unknown> }, 'callHelper')
+      .mockImplementation(async (op: string) => {
+        if (op === 'list_windows')
+          return [{ windowId: '7', appId: 'app.notes', appName: 'Notes', title: 'Note', pid: 70 }]
+        if (op === 'observe') {
+          // The Windows helper reports physical pixels; the mocked screenToDipRect divides by 1.5.
+          const scale = process.platform === 'win32' ? 1.5 : 1
+          return {
+            transform: {
+              windowOriginX: 0,
+              windowOriginY: 0,
+              windowWidth: 1440 * scale,
+              windowHeight: 900 * scale
+            }
           }
         }
-      }
-      return { state: 'verified', executedSteps: 1 }
-    })
+        return { state: 'verified', executedSteps: 1 }
+      })
     const view = () => created[0]!.states.at(-1)!
     const request = async (params: Record<string, unknown> = {}) => {
       const reply = service.handleDaemonRequest('computer/request_lease', {
@@ -561,7 +566,7 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
         requestedModality: 'ax_only',
         goal: 'Write a note',
         ...params
-      }) as Promise<{ grantId: string }>
+      }) as Promise<ComputerGrantSubmit>
       reply.catch(() => {})
       await vi.waitFor(() => expect(view().mode).toBe('lease_prompt'))
       return { reply }
@@ -569,6 +574,8 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
     let seq = 0
     return {
       service,
+      helper,
+      created,
       main,
       panel,
       view,
@@ -610,12 +617,13 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
     }
   }
 
-  test('brings the windows back when an approved task ends before its first observation', async () => {
+  test('leaves windows untouched until the first observation activates the lease', async () => {
     const anda = await pillFixture()
     try {
       const leaseId = await anda.approve()
       expect(anda.view()).toMatchObject({ mode: 'executing', subtitle: 'Connecting to Notes' })
-      expect([anda.main.visible, anda.panel.visible]).toEqual([false, false])
+      expect(anda.main.hide).not.toHaveBeenCalled()
+      expect(anda.panel.hide).not.toHaveBeenCalled()
 
       await anda.service.handleDaemonRequest('computer/stop', {
         leaseId,
@@ -628,14 +636,14 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
     }
   })
 
-  test('brings the windows back when the emergency shortcut is taken', async () => {
+  test('does not hide the chat if the emergency shortcut is taken', async () => {
     const { globalShortcut } = await import('electron')
     const anda = await pillFixture()
     try {
       const leaseId = await anda.approve()
       vi.mocked(globalShortcut.register).mockReturnValueOnce(false)
       await expect(anda.observe(leaseId)).rejects.toThrow('Emergency shortcut unavailable')
-      expect(anda.main.visible).toBe(false)
+      expect(anda.main.visible).toBe(true)
       await anda.service.handleDaemonRequest('computer/stop', { leaseId, reason: 'user_completed' })
       expect(anda.pillWindow().visible).toBe(false)
       expect([anda.main.visible, anda.panel.visible]).toEqual([true, true])
@@ -647,11 +655,361 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
   test('declines a window request by itself once the daemon stops waiting for it', async () => {
     const anda = await pillFixture()
     try {
-      const { reply } = await anda.request({ expiresAtMs: Date.now() + 20 })
-      expect(anda.main.hide).toHaveBeenCalledTimes(1)
+      const { reply } = await anda.request({ expiresAtMs: Date.now() + 100 })
+      expect(anda.main.hide).not.toHaveBeenCalled()
       await expect(reply).rejects.toThrow('declined')
       expect(anda.pillWindow().visible).toBe(false)
       expect([anda.main.visible, anda.panel.visible]).toEqual([true, true])
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  test('one submission cannot re-prompt on denial or replace a pending picker', async () => {
+    const anda = await pillFixture()
+    const params = { target: 'host_window', requestId: 'turn-1', goal: '1 + 1' }
+    try {
+      const { reply } = await anda.request(params)
+      const promptId = String(anda.view().promptId)
+      await expect(
+        anda.service.handleDaemonRequest('computer/request_lease', params)
+      ).rejects.toThrow('already active')
+      expect(anda.view().promptId).toBe(promptId)
+      anda.service.handlePillAction({ action: 'resolve_prompt', promptId, response: 0 })
+      await expect(reply).rejects.toThrow('declined')
+      await expect(
+        anda.service.handleDaemonRequest('computer/request_lease', {
+          ...params,
+          goal: 'Try again'
+        })
+      ).rejects.toThrow('already requested')
+      expect(anda.pillWindow().visible).toBe(false)
+      expect(anda.main.hide).not.toHaveBeenCalled()
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  const candidates = Array.from({ length: 6 }, (_, i) => ({
+    windowId: String(i + 1),
+    appId: 'app.notes',
+    appName: 'Notes',
+    title: `Doc ${i + 1}`,
+    pid: 70,
+    processStartMs: 123
+  }))
+
+  test('selects up to three windows in order, keeping each highlight and confirmation on its target', async () => {
+    const anda = await pillFixture()
+    const { service, helper } = anda
+    const show = vi.fn()
+    Object.assign(service, { hud: { show, hide: vi.fn(), windowId: () => undefined } })
+    try {
+      helper.mockResolvedValueOnce(candidates)
+      const { reply } = await anda.request()
+      expect(anda.view().leaseOptions).toHaveLength(6)
+      service.handlePillAction({
+        action: 'resolve_prompt',
+        promptId: String(anda.view().promptId),
+        response: [6, 2, 4]
+      })
+      const grant = await reply
+      expect(grant.windows.map((w) => w.windowId)).toEqual(['6', '2', '4'])
+      const targets = grant.windows.map(({ windowId }, windowSlot) => ({
+        leaseId: grant.grantId,
+        windowId,
+        windowSlot,
+        mode: 'ax',
+        expiresAtMs: Date.now() + 30_000
+      }))
+      await expect(
+        service.handleDaemonRequest('computer/observe', {
+          ...targets[0],
+          windowId: '2'
+        })
+      ).rejects.toThrow('grant')
+      expect(anda.main.hide).not.toHaveBeenCalled()
+      for (const slot of [1, 2, 0]) {
+        helper.mockResolvedValueOnce({
+          transform: {
+            windowOriginX: slot * 300,
+            windowOriginY: 10,
+            windowWidth: 240,
+            windowHeight: 360
+          }
+        })
+        await service.handleDaemonRequest('computer/observe', targets[slot])
+        expect(service.state().activeLease).toMatchObject({
+          windowSlot: slot,
+          windowCount: 3,
+          windowTitle: grant.windows[slot].title
+        })
+      }
+      const action = {
+        ...targets[1],
+        epoch: 1,
+        seq: 1,
+        argsDigest: 'one',
+        observationId: 'obs_2',
+        layoutEpoch: 1,
+        steps: [{ op: 'ax_press', intent: 'Press' }]
+      }
+      const confirmation = service.handleDaemonRequest('computer/confirm', action)
+      expect(anda.view().subtitle).toContain('2/3 · Notes · Doc 2')
+      service.handlePillAction({
+        action: 'resolve_prompt',
+        promptId: String(anda.view().promptId),
+        response: 1
+      })
+      expect(await confirmation).toMatchObject({ decision: 'approved' })
+      const other = { ...action, ...targets[2] }
+      await expect(service.handleDaemonRequest('computer/apply', other)).rejects.toThrow(
+        'confirmed'
+      )
+      await service.handleDaemonRequest('computer/apply', action)
+      expect(show.mock.calls.at(-1)?.[0].x).toBe(process.platform === 'win32' ? 200 : 300)
+      expect(service.state().activeLease?.windowSlot).toBe(1)
+      expect(await service.handleDaemonRequest('computer/apply', other)).toMatchObject({
+        rejectCode: 'sequence_mismatch'
+      })
+      expect(helper.mock.calls.filter(([op]) => op === 'apply')).toHaveLength(1)
+      await service.handleDaemonRequest('computer/stop', {
+        leaseId: grant.grantId,
+        reason: 'user_handoff'
+      })
+      expect(anda.view().subtitle).toContain('2/3 · Notes · Doc 2')
+      expect(anda.main.hide).toHaveBeenCalledTimes(1)
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  test('rejects invalid multi-window choices without granting any window', async () => {
+    const anda = await pillFixture()
+    try {
+      for (const response of [[], [1, 1], [0, 2], [1, 7], [1, 2, 3, 4], [1.5]]) {
+        anda.helper.mockResolvedValueOnce(candidates)
+        const { reply } = await anda.request()
+        anda.service.handlePillAction({
+          action: 'resolve_prompt',
+          promptId: String(anda.view().promptId),
+          response
+        })
+        await expect(reply).rejects.toThrow('Invalid window choice')
+      }
+      expect(anda.main.hide).not.toHaveBeenCalled()
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  test('native dialog adds another window only by explicit choice', async () => {
+    const { dialog } = await import('electron')
+    const anda = await pillFixture({ host: { shouldCollapseToPill: () => false } })
+    try {
+      anda.helper.mockResolvedValueOnce(candidates)
+      vi.mocked(dialog.showMessageBox)
+        .mockClear()
+        .mockResolvedValueOnce({ response: 5, checkboxChecked: false })
+        .mockResolvedValueOnce({ response: 2, checkboxChecked: true })
+        .mockResolvedValueOnce({ response: 1, checkboxChecked: false })
+      const result = (await anda.service.handleDaemonRequest('computer/request_lease', {
+        target: 'host_window',
+        requestedModality: 'ax_only'
+      })) as ComputerGrantSubmit
+      expect(result.windows.map((w) => w.windowId)).toEqual(['6', '1'])
+      expect(dialog.showMessageBox).toHaveBeenCalledTimes(3)
+      expect(anda.main.hide).not.toHaveBeenCalled()
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  test('does not start window selection when Desktop was launched on a locked screen', async () => {
+    const { powerMonitor } = await import('electron')
+    const anda = await pillFixture()
+    try {
+      vi.mocked(powerMonitor.getSystemIdleState).mockReturnValueOnce('locked')
+      await expect(
+        anda.service.handleDaemonRequest('computer/request_lease', {
+          target: 'host_window'
+        })
+      ).rejects.toThrow('Screen locked')
+      expect(anda.created).toHaveLength(0)
+      expect(anda.main.hide).not.toHaveBeenCalled()
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  test('checks macOS grants without prompting and limits a pending screen grant to AX', async () => {
+    const { systemPreferences } = await import('electron')
+    const platform = process.platform
+    const anda = await pillFixture({ language: 'zh-Hans' })
+    const { helper } = anda
+    const report = {
+      accessibilityGranted: true,
+      screenRecordingGranted: false,
+      capabilities: { protocolVersion: 1, platform: 'macos' }
+    }
+    const publish = vi.fn()
+    vi.spyOn(
+      anda.service as unknown as {
+        resolveHelperPath: () => Promise<string>
+      },
+      'resolveHelperPath'
+    ).mockResolvedValue('/mock/helper')
+    Object.defineProperty(process, 'platform', { value: 'darwin' })
+    vi.mocked(systemPreferences.getMediaAccessStatus).mockClear().mockReturnValue('granted')
+    try {
+      helper.mockResolvedValueOnce([])
+      await anda.service.refreshDisplayNotches()
+      expect(helper.mock.calls.map(([method]) => method)).toEqual(['displays'])
+      expect(systemPreferences.getMediaAccessStatus).not.toHaveBeenCalled()
+
+      anda.service.setCapabilitiesListener(publish)
+      anda.service.setDaemonEnabled(true)
+      helper.mockResolvedValueOnce(report)
+      const [first, concurrent] = await Promise.all([anda.service.doctor(), anda.service.doctor()])
+      expect(first).toEqual(concurrent)
+      expect(first).toMatchObject({
+        desktopScreenRecordingGranted: true,
+        screenRecordingGranted: false
+      })
+      expect(publish).toHaveBeenCalledTimes(1)
+      expect(publish).toHaveBeenCalledWith(
+        expect.objectContaining({ screenRecordingGranted: false })
+      )
+      await anda.service.handleUiRequest({
+        action: 'open_privacy_settings',
+        kind: 'screen_recording'
+      })
+      expect(helper.mock.calls.map(([method]) => method)).toEqual(['displays', 'doctor'])
+      helper.mockResolvedValueOnce(report)
+      const { reply } = await anda.request({
+        requestedModality: 'ax_ocr_and_vision',
+        groundingModel: 'vision-model'
+      })
+      expect(anda.view().detail).toContain('仅辅助功能')
+      expect(anda.view().detail).not.toContain('vision-model')
+      anda.service.handlePillAction({
+        action: 'resolve_prompt',
+        promptId: String(anda.view().promptId),
+        response: 1
+      })
+      const grant = await reply
+      expect(grant).toMatchObject({ modality: 'ax_only' })
+      await anda.observe(grant.grantId)
+      await expect(
+        anda.service.handleDaemonRequest('computer/observe', {
+          leaseId: grant.grantId,
+          windowSlot: 0,
+          windowId: '7',
+          mode: 'hybrid'
+        })
+      ).rejects.toThrow('Observation not granted')
+      expect(helper.mock.calls.filter(([method]) => method === 'observe')).toHaveLength(1)
+      helper.mockResolvedValueOnce({ ...report, screenRecordingGranted: true })
+      expect((await anda.service.doctor()).screenRecordingGranted).toBe(true)
+      expect(helper.mock.calls.some(([method]) => method === 'request_permission')).toBe(false)
+    } finally {
+      vi.mocked(systemPreferences.getMediaAccessStatus).mockReset()
+      Object.defineProperty(process, 'platform', { value: platform })
+      await anda.dispose()
+    }
+  })
+
+  test('a completed task cannot dismiss the next prompt or reuse its grant', async () => {
+    const anda = await pillFixture()
+    try {
+      const { reply } = await anda.request({ requestId: 'first' })
+      anda.service.handlePillAction({
+        action: 'resolve_prompt',
+        promptId: String(anda.view().promptId),
+        response: 1
+      })
+      const { grantId } = await reply
+      await anda.observe(grantId)
+      await anda.service.handleDaemonRequest('computer/stop', { leaseId: grantId })
+      await expect(
+        anda.service.handleDaemonRequest('computer/request_lease', {
+          target: 'host_window',
+          requestId: 'first',
+          goal: 'Write a note'
+        })
+      ).rejects.toThrow('already requested')
+      const next = await anda.request({ requestId: 'second' })
+      await new Promise((resolve) => setTimeout(resolve, 950))
+      expect(anda.view().mode).toBe('lease_prompt')
+      expect(anda.pillWindow().visible).toBe(true)
+      expect(anda.main.visible).toBe(false)
+      anda.service.handlePillAction({
+        action: 'resolve_prompt',
+        promptId: String(anda.view().promptId),
+        response: 1
+      })
+      expect((await next.reply).grantId).not.toBe(grantId)
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  test('a background keypad sequence stays in one window without activating chat or a dialog', async () => {
+    const { app, dialog } = await import('electron')
+    const anda = await pillFixture()
+    vi.mocked(app.focus).mockClear()
+    vi.mocked(dialog.showMessageBox).mockClear()
+    const { helper } = anda
+    helper.mockResolvedValueOnce([
+      {
+        windowId: '7',
+        appName: 'Calculator',
+        appId: 'com.apple.calculator',
+        pid: 42,
+        title: 'Calculator',
+        processStartMs: 1
+      }
+    ])
+    try {
+      const { reply } = await anda.request({
+        goal: 'Calculate 1 + 1',
+        requestId: 'calculate',
+        requiredScope: 'background_edit'
+      })
+      anda.service.handlePillAction({
+        action: 'resolve_prompt',
+        promptId: String(anda.view().promptId),
+        response: 1
+      })
+      const { grantId } = await reply
+      await anda.observe(grantId)
+      for (const [i, key] of ['1', '+', '1', '='].entries()) {
+        await anda.service.handleDaemonRequest('computer/apply', {
+          leaseId: grantId,
+          epoch: 1,
+          seq: i + 1,
+          argsDigest: `key-${i}`,
+          windowSlot: 0,
+          windowId: '7',
+          allowForeground: false,
+          observeAfter: 'ax_diff',
+          steps: [{ op: 'ax_press', targetRef: key, intent: `Press ${key}` }]
+        })
+        expect(anda.view().mode).toBe('executing')
+        expect(anda.main.visible).toBe(false)
+      }
+      expect(helper.mock.calls.map(([op]) => op)).toEqual([
+        'list_windows',
+        'observe',
+        'apply',
+        'apply',
+        'apply',
+        'apply'
+      ])
+      expect(anda.pillWindow().states.filter((s) => s.mode === 'lease_prompt')).toHaveLength(1)
+      expect(app.focus).not.toHaveBeenCalled()
+      expect(dialog.showMessageBox).not.toHaveBeenCalled()
+      expect(anda.main.showInactive).not.toHaveBeenCalled()
     } finally {
       await anda.dispose()
     }
@@ -688,7 +1046,7 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
     }
   })
 
-  test('ends a task without claiming success or taking keyboard focus', async () => {
+  test('leaves the result visible after completion until the user reopens Anda', async () => {
     const anda = await pillFixture()
     try {
       const leaseId = await anda.approve()
@@ -701,9 +1059,14 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
         accent: 'background'
       })
       vi.advanceTimersByTime(900)
-      expect([anda.main.visible, anda.panel.visible]).toEqual([true, true])
+      expect([anda.main.visible, anda.panel.visible]).toEqual([false, false])
+      await anda.service.onDaemonDisconnected()
+      expect(anda.main.showInactive).not.toHaveBeenCalled()
       expect(anda.main.show).not.toHaveBeenCalled()
       expect(anda.main.focus).not.toHaveBeenCalled()
+      anda.main.show()
+      anda.service.onMainWindowRevealed()
+      expect(anda.panel.visible).toBe(true)
     } finally {
       vi.useRealTimers()
       await anda.dispose()
@@ -753,11 +1116,24 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
         skipTransformProcessType: true
       })
 
-      hud.show({ x: 100, y: 100, width: 640, height: 480 }, 'Notes', 'Observing...', 'Cmd+Shift+Esc', {
-        minimal: true
-      })
+      hud.show(
+        { x: 100, y: 100, width: 640, height: 480 },
+        'Notes',
+        'Observing...',
+        'Cmd+Shift+Esc',
+        {
+          minimal: true
+        }
+      )
       const hudOptions = vi.mocked(BrowserWindow).mock.calls.at(-1)![0]!
       expect(hudOptions.closable).not.toBe(false)
+      const overlay = anda.created.at(-1)!
+      const resize = vi.spyOn(overlay, 'setBounds')
+      hud.show({ x: 100, y: 100, width: 640, height: 480 }, 'Notes', 'Next step', 'Cmd+Shift+Esc', {
+        minimal: true
+      })
+      expect(overlay.loadURL).toHaveBeenCalledTimes(1)
+      expect(resize).not.toHaveBeenCalled()
     } finally {
       hud.hide()
       await anda.dispose()
@@ -928,7 +1304,8 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
       })
       if (process.platform === 'darwin') {
         expect(pillWin.states.at(-1)?.notchWidth).toBe(196)
-        expect(pillWin.states.at(-1)?.notchHeight).toBe(36)
+        expect(pillWin.states.at(-1)?.notchHeight).toBe(48)
+        expect(notchBounds.height).toBe(50)
       }
 
       // Small downward pull stays magnetically tethered to top edge.
@@ -1052,7 +1429,7 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
       expect(pill.dodgePoints([{ x: notchCenter.x + notchCenter.width / 2, y: 12 }])).toBe(true)
       expect(pill.currentPresentation()).toBe('floating')
 
-      pill.hide(false)
+      pill.hide()
       expect(pill.currentPresentation()).toBe('notch')
       expect(pillWin.states.at(-1)?.mode).toBe('sessions')
       expect(pillWin.visible).toBe(true)
@@ -1176,9 +1553,7 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
         }
       ])
       expect(pill.isDrawerExpanded()).toBe(true)
-      service.updateLiveSessions([
-        { ...baseSession, phase: 'working', pendingActions: [] }
-      ])
+      service.updateLiveSessions([{ ...baseSession, phase: 'working', pendingActions: [] }])
       expect(pill.isDrawerExpanded()).toBe(false)
 
       // Toggling pin persists via onPinnedChange.
@@ -1245,7 +1620,7 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
       await anda.apply(leaseId, [{ op: 'click', x: 10, y: 990 }])
       expect(anda.view()).toMatchObject({ mode: 'executing', drawerExpanded: true })
 
-      const compact = 40
+      const compact = PILL_LAYOUT.notchMinHeight + PILL_LAYOUT.notchPadY
       expect(pill.bounds()!.height).toBeGreaterThan(compact)
       await anda.apply(leaseId, [{ op: 'click', x: 500, y: 180 }])
       expect(anda.view()).toMatchObject({ mode: 'executing', drawerExpanded: false })
@@ -1267,10 +1642,13 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
       const pill = anda.service.pillController()
       anda.service.updateLiveSessions([liveSession('s1')])
       anda.service.handlePillAction({ action: 'toggle_drawer', expanded: true })
+      const resize = vi.spyOn(anda.pillWindow(), 'setBounds')
       // A long approval needs more room than the first estimate.
       for (const height of [150, 430]) {
         anda.service.handlePillAction({ action: 'resize', drawer: true, height })
+        resize.mockClear()
         anda.service.updateLiveSessions([liveSession('s1')])
+        expect(resize).not.toHaveBeenCalled()
         expect(pill.bounds()!.height).toBe(height)
       }
 
@@ -1292,7 +1670,7 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
       expect(pill.bounds()!.y).toBe(0)
       anda.service.handlePillAction({ action: 'dock', position: 'top-right' })
       expect(pill.currentPresentation()).toBe('floating')
-      expect(pill.bounds()!).toMatchObject({ width: 408, height: 80 })
+      expect(pill.bounds()!).toMatchObject({ width: 408, height: 78 })
       pill.hide()
       expect(pill.currentPresentation()).toBe('notch')
     } finally {
@@ -1490,7 +1868,11 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
       anda.service.updateLiveSessions([liveSession('s1')])
       expect(pill.bounds()!.height).toBe(compact)
 
-      anda.service.updateVoiceState({ ...voice, phase: 'error', error: 'No speech was recognized.' })
+      anda.service.updateVoiceState({
+        ...voice,
+        phase: 'error',
+        error: 'No speech was recognized.'
+      })
       expect(anda.view()).toMatchObject({ title: 'Voice input failed' })
     } finally {
       await anda.dispose()
@@ -1555,7 +1937,7 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
     })
 
     try {
-      // 1. Inline lease prompt inside the pill: main window stashes, zero MessageBox, zero app.focus!
+      // 1. The prompt does not hide and restore the chat while the user decides.
       const leasePromise = service.handleDaemonRequest('computer/request_lease', {
         target: 'host_window',
         requiredScope: 'interactive_input',
@@ -1563,7 +1945,7 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
         goal: '计算 4419 + 300'
       })
       await new Promise((r) => setTimeout(r, 10))
-      expect(mainWin.hide).toHaveBeenCalledTimes(1)
+      expect(mainWin.hide).not.toHaveBeenCalled()
       expect(dialog.showMessageBox).not.toHaveBeenCalled()
       expect(app.focus).not.toHaveBeenCalled()
       const pillWin = created[0]!
@@ -1586,6 +1968,7 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
         mode: 'ax'
       })
       expect(pillWin.states.at(-1)?.mode).toBe('executing')
+      expect(mainWin.hide).toHaveBeenCalledTimes(1)
 
       // 3. Inline confirmation inside the pill: still zero MessageBox & zero app.focus!
       const confirmPromise = service.handleDaemonRequest('computer/confirm', {
@@ -1843,15 +2226,14 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
         'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'
       )
 
-      // Reset cached screen recording grant to verify helper request_permission is invoked when missing.
-      ;(svc as unknown as { screenRecordingGranted: boolean | null }).screenRecordingGranted = false
       await svc.handleUiRequest({ action: 'open_privacy_settings', kind: 'screen_recording' })
       expect(calls).toContainEqual(['request_permission', { kind: 'screen_recording' }])
       expect(shell.openExternal).toHaveBeenCalledWith(
         'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'
       )
 
-      // Successful doctor pushes updated permissions back to the daemon capability listener.
+      // The Settings page checks again when the user returns from System Settings.
+      await svc.doctor({ refreshHelper: true })
       expect(published.at(-1)).toMatchObject({
         accessibilityGranted: true,
         screenRecordingGranted: true

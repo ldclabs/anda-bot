@@ -543,6 +543,18 @@ try {
   }
   page.on('pageerror', pageError)
   await page.locator('.settings-page').waitFor({ timeout: 30_000 })
+  await page.locator('.settings-nav').getByRole('button', { name: 'Runtime', exact: true }).click()
+  const computerStatus = page.locator('.computer-status-card')
+  await computerStatus.getByText('Screen Recording', { exact: true }).waitFor()
+  const aligned = await computerStatus.evaluate((card) => {
+    const box = (el) => el.getBoundingClientRect()
+    const center = (el) => box(el).top + box(el).height / 2
+    return Array.from(card.querySelectorAll('dt')).every(
+      (label) => Math.abs(center(label) - center(label.nextElementSibling)) < 1
+    )
+  })
+  assert.ok(aligned, 'Permission labels and values must be vertically centered')
+  await computerStatus.screenshot({ path: join(screenshotDir, '20-computer-status.png') })
   await page
     .locator('.settings-nav')
     .getByRole('button', { name: 'Agent configuration', exact: true })
@@ -1503,6 +1515,10 @@ try {
   await page.screenshot({ path: join(screenshotDir, '07-chinese.png') })
   await page.locator('.sidebar-bottom').getByRole('button', { name: '设置', exact: true }).click()
   await page.locator('.settings-nav').getByRole('button', { name: '运行时', exact: true }).click()
+  const narrowStatus = page.locator('.computer-status-card')
+  await narrowStatus.getByText('屏幕录制权限', { exact: true }).waitFor()
+  assert.ok(await narrowStatus.evaluate((card) => card.scrollWidth <= card.clientWidth))
+  await narrowStatus.screenshot({ path: join(screenshotDir, '21-computer-status-narrow.png') })
   const betaSetting = page.getByRole('checkbox', { name: /接收 Beta 更新/ })
   assert.ok(await betaSetting.isVisible())
   assert.equal(await betaSetting.isChecked(), false)

@@ -4,7 +4,7 @@
  * Interaction & OS Contract:
  * - Two seamless presentations:
  *   1. `notch`: Docked flush at `y = display.bounds.y` (top edge / MacBook hardware
- *      camera notch) with SVG concave top-corner ears and automatic physical-notch
+ *      camera notch) with a continuous curved outline and automatic physical-notch
  *      clearance so left/right wings never collide with the camera cutout.
  *   2. `floating`: Detached rounded pill (`border-radius: 9999px`) freely draggable
  *      across the screen; dragging near top-center magnetically snaps it back into
@@ -22,9 +22,11 @@
 import { BrowserWindow, screen } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import type {
   ComputerPillAccent,
   ComputerPillAction,
+  ComputerPillChoice,
   ComputerPillDock,
   ComputerPillView,
   ComputerPillWindowOption,
@@ -33,20 +35,20 @@ import type {
   IslandSessionItem,
   IslandVoiceState
 } from '../shared/computer'
-import { voicePanelOpen } from '../shared/computer'
+import { PILL_LAYOUT, voicePanelOpen } from '../shared/computer'
 import { computerPillCopy } from '../shared/computer-pill-i18n'
 import type { HudBounds } from './computer-hud'
 
 const SHADOW_PAD_X = 24
-const SHADOW_PAD_Y = 24
+const SHADOW_PAD_Y = PILL_LAYOUT.floatingPadY
 const EAR_PAD_X = 16
 const COMPACT_WIDTH = 360 + SHADOW_PAD_X
-const COMPACT_HEIGHT = 56 + SHADOW_PAD_Y
+const COMPACT_HEIGHT = PILL_LAYOUT.floatingHeader + SHADOW_PAD_Y
 const CARD_WIDTH = 416 + SHADOW_PAD_X
 const DRAWER_FLOATING_WIDTH = 432 + SHADOW_PAD_X
 const DRAWER_NOTCH_MIN_WIDTH = 448 + EAR_PAD_X * 2
-const NOTCH_WING_WIDTH = 138
-const NOTCH_MIN_HEIGHT = 36
+// Space for the camera, symmetric padding and the expanded task controls (including Stop).
+const NOTCH_WING_WIDTH = 160
 const DRAWER_MAX_HEIGHT = 520
 const DODGE_BUFFER_PX = 22
 const TOP_MARGIN_PX = 10
@@ -93,7 +95,7 @@ export interface ComputerPillHost {
 
 interface PendingPrompt {
   id: string
-  resolve: (value: { response: number }) => void
+  resolve: (value: ComputerPillChoice) => void
   timer?: NodeJS.Timeout
 }
 
@@ -209,6 +211,7 @@ export class ComputerPillController {
   private pillWindow: BrowserWindow | null = null
   private ready = false
   private currentView: ComputerPillView | null = null
+  private sentView: ComputerPillView | null = null
   private currentBounds: DisplayRect | null = null
   private currentMaxHeight = COMPACT_HEIGHT
   private activeArea: DisplayRect = defaultDisplayRect()
@@ -238,9 +241,8 @@ export class ComputerPillController {
     level: 0
   }
   private pendingPrompt: PendingPrompt | null = null
-  private stashedWindows = new Set<BrowserWindow>()
-  private stashedMain = false
-  private restoreTimer?: NodeJS.Timeout
+  private stashedPanels = new Set<BrowserWindow>()
+  private completionTimer?: NodeJS.Timeout
 
   constructor(private readonly host: ComputerPillHost) {
     // Keep floating default when callers (such as unit tests) do not configure an island mode.
@@ -364,8 +366,7 @@ export class ComputerPillController {
     // The step bar shows new approvals too: Anda's own windows are hidden during a task. A card
     // that waits for an answer goes first, and the approvals open after it.
     const canSurface = !this.computerActive || this.currentView?.mode === 'executing'
-    const hasNewApproval =
-      canSurface && approvalIds.some((id) => !this.surfacedApprovalIds.has(id))
+    const hasNewApproval = canSurface && approvalIds.some((id) => !this.surfacedApprovalIds.has(id))
     this.surfacedApprovalIds = new Set(
       canSurface ? approvalIds : approvalIds.filter((id) => this.surfacedApprovalIds.has(id))
     )
@@ -423,10 +424,10 @@ export class ComputerPillController {
     const win = this.ensureWindow()
     return Boolean(
       win &&
-        typeof win.loadURL === 'function' &&
-        typeof win.setBounds === 'function' &&
-        win.webContents &&
-        typeof win.webContents.send === 'function'
+      typeof win.loadURL === 'function' &&
+      typeof win.setBounds === 'function' &&
+      win.webContents &&
+      typeof win.webContents.send === 'function'
     )
   }
 
@@ -439,16 +440,12 @@ export class ComputerPillController {
     return this.currentBounds ? { ...this.currentBounds } : null
   }
 
-  hasStashedMainWindow(): boolean {
-    return this.stashedMain
-  }
-
   /**
    * Stashes visible non-fullscreen Anda windows so the desktop belongs to the leased app.
    * Never calls `.hide()` on a macOS native fullscreen window (which would leave a blank Space).
    */
   stashDesktopWindows(): void {
-    clearTimeout(this.restoreTimer)
+    clearTimeout(this.completionTimer)
     if (!this.isCollapsedModeEnabled()) return
 
     const main = this.host.mainWindow()
@@ -459,8 +456,6 @@ export class ComputerPillController {
       !main.isMinimized?.() &&
       !(process.platform === 'darwin' && main.isFullScreen?.())
     ) {
-      this.stashedMain = true
-      this.stashedWindows.add(main)
       main.hide?.()
     }
 
@@ -472,21 +467,17 @@ export class ComputerPillController {
         !panel.isMinimized?.() &&
         !(process.platform === 'darwin' && panel.isFullScreen?.())
       ) {
-        this.stashedWindows.add(panel)
+        this.stashedPanels.add(panel)
         panel.hide?.()
       }
     }
   }
 
-  /**
-   * Brings back every window stashed for this task without activating Anda: the user may be
-   * typing in another app when the task ends.
-   */
-  restoreDesktopWindows(): void {
-    clearTimeout(this.restoreTimer)
-    const windows = [...this.stashedWindows]
-    this.stashedWindows.clear()
-    this.stashedMain = false
+  /** Restore the panels only when the user explicitly reopens Anda. */
+  private restorePanels(): void {
+    clearTimeout(this.completionTimer)
+    const windows = [...this.stashedPanels]
+    this.stashedPanels.clear()
     for (const win of windows) {
       if (!win.isDestroyed?.()) win.showInactive?.()
     }
@@ -495,8 +486,7 @@ export class ComputerPillController {
   /** Opens Anda from the pill, also when its window was already hidden before the task. */
   private openMainWindow(): void {
     const main = this.host.mainWindow()
-    if (main) this.stashedWindows.delete(main)
-    this.restoreDesktopWindows()
+    this.restorePanels()
     if (this.host.showMainWindow) {
       this.host.showMainWindow()
     } else if (main && !main.isDestroyed?.()) {
@@ -507,9 +497,7 @@ export class ComputerPillController {
 
   /** Called when the user explicitly opens Anda via Tray, Dock, or Expand button. */
   onMainWindowRevealed(): void {
-    const main = this.host.mainWindow()
-    if (main) this.stashedWindows.delete(main)
-    this.stashedMain = false
+    this.restorePanels()
     if (
       this.currentView &&
       (this.currentView.mode === 'handoff' || this.currentView.mode === 'completed')
@@ -525,7 +513,7 @@ export class ComputerPillController {
     hotkey: string
     targetBounds?: HudBounds
   }): void {
-    clearTimeout(this.restoreTimer)
+    clearTimeout(this.completionTimer)
     this.settlePrompt(0)
     this.computerActive = true
     // A drawer opened during the task stays across its steps until a click lands under it.
@@ -554,7 +542,7 @@ export class ComputerPillController {
     hotkey: string
     targetBounds?: HudBounds
   }): void {
-    clearTimeout(this.restoreTimer)
+    clearTimeout(this.completionTimer)
     this.settlePrompt(0)
     this.computerActive = true
     this.drawerExpanded = false
@@ -573,23 +561,22 @@ export class ComputerPillController {
   }
 
   /**
-   * Shows on the pill that the task ended, then hides it and restores stashed windows. The
-   * daemon does not say here whether the task succeeded, so the pill must not claim it.
+   * Return to live sessions without covering the result or claiming the task succeeded.
    */
-  showCompletedAndRestore(opts: {
+  showCompleted(opts: {
     title: string
     subtitle: string
     hotkey: string
     delayMs?: number
     targetBounds?: HudBounds
   }): void {
-    clearTimeout(this.restoreTimer)
+    clearTimeout(this.completionTimer)
     this.settlePrompt(0)
     this.computerActive = true
     this.drawerExpanded = false
     const delay = opts.delayMs ?? 900
     if (delay <= 0 || !this.pillWindow || this.pillWindow.isDestroyed?.()) {
-      this.hide(true)
+      this.hide()
       return
     }
     this.updateView(
@@ -604,10 +591,10 @@ export class ComputerPillController {
       },
       opts.targetBounds
     )
-    this.restoreTimer = setTimeout(() => {
-      this.hide(true)
+    this.completionTimer = setTimeout(() => {
+      this.hide()
     }, delay)
-    this.restoreTimer.unref?.()
+    this.completionTimer.unref?.()
   }
 
   promptLease(opts: {
@@ -618,7 +605,7 @@ export class ComputerPillController {
     options: ComputerPillWindowOption[]
     expiresAtMs?: number
     targetBounds?: HudBounds
-  }): Promise<{ response: number }> {
+  }): Promise<ComputerPillChoice> {
     this.computerActive = true
     this.drawerExpanded = false
     return this.openPrompt(
@@ -646,7 +633,7 @@ export class ComputerPillController {
     hotkey: string
     expiresAtMs: number
     targetBounds?: HudBounds
-  }): Promise<{ response: number }> {
+  }): Promise<ComputerPillChoice> {
     this.computerActive = true
     this.drawerExpanded = false
     return this.openPrompt(
@@ -668,14 +655,15 @@ export class ComputerPillController {
 
   /**
    * Shows a card and waits for its answer. The daemon stops waiting at `expiresAtMs`, so the
-   * card declines by itself then instead of keeping Anda's windows hidden. It opens at its
+   * card declines by itself then. It opens at its
    * maximum window height (longer detail scrolls inside it); the renderer reports its fitted
    * height via `resize` so shorter cards do not leave a click-blocking region on Windows.
    */
   private openPrompt(
     view: Omit<ComputerPillView, 'promptId'>,
     targetBounds?: HudBounds
-  ): Promise<{ response: number }> {
+  ): Promise<ComputerPillChoice> {
+    clearTimeout(this.completionTimer)
     this.settlePrompt(0)
     const id = randomUUID()
     this.updateView({ ...view, promptId: id }, targetBounds)
@@ -729,6 +717,7 @@ export class ComputerPillController {
     switch (action.action) {
       case 'ready':
         this.ready = true
+        this.sentView = null
         this.pushState()
         break
       case 'stop':
@@ -738,14 +727,16 @@ export class ComputerPillController {
       case 'expand_main':
         this.openMainWindow()
         if (this.currentView?.mode === 'handoff' || this.currentView?.mode === 'completed') {
-          this.hide(false)
+          this.hide()
         }
         break
       case 'resolve_prompt':
         if (
           action.promptId === this.pendingPrompt?.id &&
-          Number.isInteger(action.response) &&
-          action.response >= 0
+          ((typeof action.response === 'number' &&
+            Number.isInteger(action.response) &&
+            action.response >= 0) ||
+            (this.currentView?.mode === 'lease_prompt' && Array.isArray(action.response)))
         ) {
           this.settlePrompt(action.response)
         }
@@ -858,16 +849,13 @@ export class ComputerPillController {
     }
   }
 
-  hide(restoreWindows = true): void {
-    clearTimeout(this.restoreTimer)
+  hide(): void {
+    clearTimeout(this.completionTimer)
     this.settlePrompt(0)
     this.computerActive = false
     if (this.dodgedFromNotch) {
       this.presentation = 'notch'
       this.dodgedFromNotch = false
-    }
-    if (restoreWindows) {
-      this.restoreDesktopWindows()
     }
     if (this.voiceState.phase !== 'idle') {
       this.renderVoiceView()
@@ -885,7 +873,7 @@ export class ComputerPillController {
   }
 
   dispose(): void {
-    clearTimeout(this.restoreTimer)
+    clearTimeout(this.completionTimer)
     this.settlePrompt(0)
     this.computerActive = false
     this.drawerExpanded = false
@@ -897,14 +885,14 @@ export class ComputerPillController {
       this.pillWindow.destroy?.()
     }
     this.pillWindow = null
-    this.stashedWindows.clear()
-    this.stashedMain = false
+    this.stashedPanels.clear()
   }
 
   private hideWindowOnly(): void {
-    clearTimeout(this.restoreTimer)
+    clearTimeout(this.completionTimer)
     this.settlePrompt(0)
     this.currentView = null
+    this.sentView = null
     this.currentBounds = null
     this.snappingPreview = false
     if (this.pillWindow && !this.pillWindow.isDestroyed?.()) {
@@ -914,15 +902,15 @@ export class ComputerPillController {
 
   private handleResize(action: Extract<ComputerPillAction, { action: 'resize' }>): void {
     if (!this.currentBounds || !Number.isFinite(action.height)) return
-    const validPrompt =
-      this.pendingPrompt !== null && action.promptId === this.pendingPrompt.id
+    const validPrompt = this.pendingPrompt !== null && action.promptId === this.pendingPrompt.id
     const validDrawer =
       Boolean(action.drawer) &&
       (this.drawerExpanded ||
         (this.currentView?.mode === 'voice' && voicePanelOpen(this.currentView)))
     if (!validPrompt && !validDrawer) return
 
-    const minHeight = this.presentation === 'notch' ? Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) + 2 : COMPACT_HEIGHT
+    const minHeight =
+      this.presentation === 'notch' ? this.notchHeight() + PILL_LAYOUT.notchPadY : COMPACT_HEIGHT
     const height = Math.max(minHeight, Math.min(Math.ceil(action.height), this.currentMaxHeight))
     if (height === this.currentBounds.height) return
 
@@ -944,12 +932,18 @@ export class ComputerPillController {
       const prevCenterX = this.currentBounds.x + this.currentBounds.width / 2
       this.presentation = 'floating'
       this.dodgedFromNotch = false
+      const overshoot = this.notchPullY - DETACH_THRESHOLD_PX
       this.notchPullY = 0
       this.snappingPreview = false
       this.host.onPresentationChange?.('floating')
 
       const { width, height } = this.targetSizeForCurrentView()
-      const detachedY = Math.max(this.activeArea.y + 8, this.activeDisplayBounds.y + DETACH_THRESHOLD_PX)
+      // Release below the snap zone. Keep movement beyond the threshold on fast drags.
+      const detachedY =
+        Math.max(
+          this.activeArea.y + TOP_MARGIN_PX + 1,
+          this.activeDisplayBounds.y + DETACH_THRESHOLD_PX
+        ) + overshoot
       this.moved = clampRectToArea(
         prevCenterX - width / 2 + dx,
         detachedY,
@@ -1132,98 +1126,51 @@ export class ComputerPillController {
       : { width: COMPACT_WIDTH, height: COMPACT_HEIGHT }
   }
 
+  private notchHeight(): number {
+    return Math.max(PILL_LAYOUT.notchMinHeight, this.activeNotchHeight + PILL_LAYOUT.notchClearance)
+  }
+
   private targetSizeForView(view: ComputerPillView): { width: number; height: number } {
-    const isPrompt = view.mode === 'lease_prompt' || view.mode === 'confirming'
-    if (isPrompt) {
-      const height =
+    const notch = this.presentation === 'notch'
+    const header = notch ? this.notchHeight() : PILL_LAYOUT.floatingHeader
+    const pad = notch ? PILL_LAYOUT.notchPadY : SHADOW_PAD_Y
+    const prompt = view.mode === 'lease_prompt' || view.mode === 'confirming'
+    const drawer = this.drawerOpen(view)
+    const voice = view.mode === 'voice' && this.voicePanelOpen()
+    let width = COMPACT_WIDTH
+    let height = header + pad
+
+    if (prompt) {
+      // Prompts place the entire heading below a physical camera.
+      width = CARD_WIDTH
+      height =
         view.mode === 'lease_prompt'
           ? 220 + (view.leaseOptions?.length ?? 1) * 40 + SHADOW_PAD_Y
           : (view.preview ? 306 : 228) + SHADOW_PAD_Y
-      if (this.presentation === 'notch') {
-        // The heading sits below the camera, where its whole line can be read.
-        const notchPad = Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight)
-        return {
-          width: Math.max(CARD_WIDTH, DRAWER_NOTCH_MIN_WIDTH),
-          height: Math.min(DRAWER_MAX_HEIGHT, height + notchPad)
-        }
-      }
-      return { width: CARD_WIDTH, height }
-    }
-
-    if (view.mode === 'voice') {
-      if (this.voicePanelOpen()) {
-        const topBar =
-          this.presentation === 'notch'
-            ? Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) + 6
-            : 52
-        const height = topBar + (this.voiceState.error ? 116 : 104) + SHADOW_PAD_Y
-        if (this.presentation === 'notch') {
-          const notchClearance =
-            this.activeNotchWidth > 0 ? this.activeNotchWidth + 240 + EAR_PAD_X * 2 : 0
-          return {
-            width: Math.min(
-              Math.max(320, this.activeDisplayBounds.width - 40),
-              Math.max(DRAWER_NOTCH_MIN_WIDTH, notchClearance)
-            ),
-            height
-          }
-        }
-        return { width: DRAWER_FLOATING_WIDTH, height }
-      }
-      if (this.presentation === 'notch') {
-        const notchH = Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) + 2
-        const width =
-          this.activeNotchWidth > 0
-            ? Math.min(
-                Math.max(340, this.activeDisplayBounds.width - 40),
-                this.activeNotchWidth + NOTCH_WING_WIDTH * 2 + EAR_PAD_X * 2
-              )
-            : 368 + EAR_PAD_X * 2
-        return { width, height: notchH }
-      }
-      return { width: COMPACT_WIDTH, height: COMPACT_HEIGHT }
-    }
-
-    if (this.drawerOpen(view)) {
+      if (notch && this.activeNotchWidth > 0) height += header
+    } else if (drawer || voice) {
+      width = DRAWER_FLOATING_WIDTH
       const count = Math.max(1, Math.min(this.liveSessions.length, 4))
       const pendingExtra = this.liveSessions.reduce(
         (acc, s) => acc + Math.min(2, s.pendingActions?.length ?? 0) * 116,
         0
       )
-      const topBar =
-        this.presentation === 'notch'
-          ? Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) + 8
-          : 48
-      const estHeight = Math.min(
-        DRAWER_MAX_HEIGHT,
-        topBar + count * 82 + pendingExtra + 64 + SHADOW_PAD_Y
-      )
-      if (this.presentation === 'notch') {
-        const notchClearance = this.activeNotchWidth > 0 ? this.activeNotchWidth + 240 + EAR_PAD_X * 2 : 0
-        const width = Math.min(
-          Math.max(320, this.activeDisplayBounds.width - 40),
-          Math.max(DRAWER_NOTCH_MIN_WIDTH, notchClearance)
-        )
-        return { width, height: estHeight }
-      }
-      return { width: DRAWER_FLOATING_WIDTH, height: estHeight }
+      height += voice ? (this.voiceState.error ? 116 : 104) : count * 82 + 64
+      height += pendingExtra
+    } else if (view.mode === 'handoff') {
+      width += 24
+    } else if (view.mode === 'completed') {
+      width += 16
     }
 
-    if (this.presentation === 'notch') {
-      const notchH = Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) + 2
-      const width =
-        this.activeNotchWidth > 0
-          ? Math.min(
-              Math.max(340, this.activeDisplayBounds.width - 40),
-              this.activeNotchWidth + NOTCH_WING_WIDTH * 2 + EAR_PAD_X * 2
-            )
-          : 368 + EAR_PAD_X * 2
-      return { width, height: notchH }
+    if (notch) {
+      // Keep the same wings when a drawer opens around the camera. Resizing them
+      // underneath the pointer can immediately trigger another hover transition.
+      const base = prompt || drawer || voice ? DRAWER_NOTCH_MIN_WIDTH : 368 + EAR_PAD_X * 2
+      const wings = this.activeNotchWidth + (NOTCH_WING_WIDTH + EAR_PAD_X) * 2
+      width = Math.min(this.activeDisplayBounds.width, Math.max(base, wings))
     }
-
-    if (view.mode === 'handoff') return { width: COMPACT_WIDTH + 24, height: COMPACT_HEIGHT }
-    if (view.mode === 'completed') return { width: COMPACT_WIDTH + 16, height: COMPACT_HEIGHT }
-    return { width: COMPACT_WIDTH, height: COMPACT_HEIGHT }
+    return { width, height: Math.min(DRAWER_MAX_HEIGHT, height) }
   }
 
   private resolveDisplayGeometry(targetBounds?: HudBounds): DisplayGeometry {
@@ -1235,7 +1182,8 @@ export class ComputerPillController {
         (d) =>
           Math.abs(d.width - bounds.width) <= 2 &&
           Math.abs(d.height - bounds.height) <= 2 &&
-          Math.abs(d.originX - bounds.x) <= 2
+          Math.abs(d.originX - bounds.x) <= 2 &&
+          Math.abs(d.originY - bounds.y) <= 2
       )
       const topInset = workArea.y - bounds.y
       if (matched) {
@@ -1267,7 +1215,7 @@ export class ComputerPillController {
       ...view,
       presentation: this.presentation,
       notchWidth: this.presentation === 'notch' ? this.activeNotchWidth : 0,
-      notchHeight: this.presentation === 'notch' ? Math.max(NOTCH_MIN_HEIGHT, this.activeNotchHeight) : 0,
+      notchHeight: this.presentation === 'notch' ? this.notchHeight() : 0,
       drawerExpanded: this.drawerExpanded,
       pinned: this.pinned,
       hoverExpand: this.host.hoverExpand?.() ?? true,
@@ -1278,7 +1226,7 @@ export class ComputerPillController {
   }
 
   /** Answers the open card, if any; `0` declines. */
-  private settlePrompt(response: number): void {
+  private settlePrompt(response: ComputerPillChoice['response']): void {
     const pending = this.pendingPrompt
     if (!pending) return
     this.pendingPrompt = null
@@ -1330,6 +1278,15 @@ export class ComputerPillController {
   }
 
   private applyBounds(rect: DisplayRect): void {
+    const prev = this.currentBounds
+    if (
+      prev &&
+      prev.x === rect.x &&
+      prev.y === rect.y &&
+      prev.width === rect.width &&
+      prev.height === rect.height
+    )
+      return
     this.currentBounds = rect
     if (
       this.pillWindow &&
@@ -1350,7 +1307,8 @@ export class ComputerPillController {
     ) {
       return
     }
-    if (this.ready) {
+    if (this.ready && !isDeepStrictEqual(this.sentView, this.currentView)) {
+      this.sentView = this.currentView
       this.pillWindow.webContents.send('anda:computer-pill:state', this.currentView)
     }
   }
@@ -1378,6 +1336,7 @@ export class ComputerPillController {
         height: bounds.height,
         frame: false,
         transparent: true,
+        backgroundColor: '#00000000',
         resizable: false,
         movable: false,
         minimizable: false,
@@ -1404,6 +1363,7 @@ export class ComputerPillController {
       }
       this.pillWindow = win
       this.ready = false
+      this.sentView = null
       win.setAlwaysOnTop?.(true, 'screen-saver', 1)
       // Without the skip, macOS turns Anda into an accessory app: no Dock icon or menu bar. A
       // panel floats over full-screen apps anyway.
@@ -1414,6 +1374,7 @@ export class ComputerPillController {
       win.webContents?.setWindowOpenHandler?.(() => ({ action: 'deny' }))
       win.webContents?.on?.('will-navigate', (event) => event.preventDefault())
       win.webContents?.once?.('did-finish-load', () => {
+        if (this.ready || this.pillWindow !== win) return
         this.ready = true
         this.pushState()
       })

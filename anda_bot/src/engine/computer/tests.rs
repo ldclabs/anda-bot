@@ -144,7 +144,7 @@ fn all_five_computer_tools_pass_strict_openai_schema_and_effect_checks() {
         step_count: Default::default(),
         consecutive_no_effect: Default::default(),
         halted_unknown: Default::default(),
-        pending_dispatched_write: Default::default(),
+        pending_writes: Default::default(),
         handoff_reason: Default::default(),
         completed_steps: Default::default(),
         last_evidence: Default::default(),
@@ -820,7 +820,7 @@ async fn randomized_1000_iteration_fault_injection_guarantees_no_double_write_or
                     step_count: Default::default(),
                     consecutive_no_effect: Default::default(),
                     halted_unknown: Default::default(),
-                    pending_dispatched_write: Default::default(),
+                    pending_writes: Default::default(),
                     handoff_reason: Default::default(),
                     completed_steps: Default::default(),
                     last_evidence: Default::default(),
@@ -2174,6 +2174,126 @@ async fn pointer_steps_resolve_accessibility_references_and_typing_drops_the_fin
 }
 
 #[tokio::test]
+async fn multi_window_lease_binds_each_observation_and_unverified_write_to_its_slot() {
+    let runtime = make_runtime(enabled_cfg(), Arc::default());
+    let driver = Arc::new(
+        FakeComputerDriver::text_editor(ComputerTargetKind::HostWindow)
+            .with_faults(unverified_typing(false)),
+    );
+    let first = driver.window_selection();
+    let second = ComputerWindowSelection {
+        window_id: "win_textedit_2".into(),
+        ..first.clone()
+    };
+    let manager = runtime.leases();
+    let grant = |windows| {
+        manager.activate_lease(
+            "grant-two".into(),
+            5,
+            "session".into(),
+            "submit".into(),
+            ComputerTargetKind::HostWindow,
+            windows,
+            LeaseScope::InteractiveInput,
+            ModalityGrant::AxOnly,
+            false,
+        )
+    };
+    assert!(grant(vec![first.clone(), first.clone()]).is_err());
+    let lease = grant(vec![first, second]).unwrap();
+    let state = Arc::new(SubagentRunState {
+        driver: driver.clone(),
+        lease: lease.clone(),
+        models: Arc::default(),
+        cfg: enabled_cfg(),
+        home_dir: runtime.home_dir.clone(),
+        may_write_profiles: false,
+        stop_before_commit: true,
+        inputs: HashMap::new(),
+        step_count: Default::default(),
+        consecutive_no_effect: Default::default(),
+        halted_unknown: Default::default(),
+        pending_writes: Default::default(),
+        handoff_reason: Default::default(),
+        completed_steps: Default::default(),
+        last_evidence: Default::default(),
+        last_status: Default::default(),
+    });
+    let act = ComputerActTool::new(state.clone());
+    let ctx = EngineBuilder::new().mock_ctx().base;
+    // Identical controls and text in two windows of the same process.
+    for (n, slot) in [0, 1, 0].into_iter().enumerate() {
+        let id = lease.window_for_slot(slot).unwrap().window_id.clone();
+        let mut observation = driver
+            .observe(
+                &lease,
+                serde_json::from_value(json!({
+                    "leaseId": lease.lease_id, "windowSlot": slot, "windowId": id, "mode": "ax"
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        // The fake driver has a single text editor. Reuse its controls for the second window.
+        observation.snapshot.window_id = id;
+        assert!(
+            lease
+                .validate_observation(&mut observation, 1 - slot)
+                .is_err()
+        );
+        lease.validate_observation(&mut observation, slot).unwrap();
+        let obs_id = observation.observation_id.clone();
+        lease.record_observation(observation);
+        let args = |slot| {
+            serde_json::from_value(json!({
+            "observation_id": obs_id, "window_slot": slot, "observe_after": "none",
+            "steps": [{"op":"type_ref","target_ref":"e1","literal_text":"draft","intent":"fill"}]
+        })).unwrap()
+        };
+        let wrong = act.call(ctx.clone(), args(1 - slot), vec![]).await.unwrap();
+        assert_eq!(wrong.is_error, Some(true));
+        let result = act.call(ctx.clone(), args(slot), vec![]).await.unwrap();
+        assert_eq!(result.is_error == Some(true), n == 2);
+    }
+    assert_eq!(driver.write_count(), 2);
+    assert_eq!(state.pending_writes.lock().len(), 2);
+}
+
+#[tokio::test]
+async fn verified_edit_does_not_verify_a_later_dispatched_key() {
+    let driver = Arc::new(
+        FakeComputerDriver::text_editor(ComputerTargetKind::HostWindow).with_faults(
+            FaultInjection {
+                no_focus_change_on_key: true,
+                ..Default::default()
+            },
+        ),
+    );
+    let (outcome, _) = run_script(
+        driver.clone(),
+        ModalityGrant::AxOnly,
+        Arc::default(),
+        vec![
+            observe("ax"),
+            act_on(
+                1,
+                json!([{"op":"ax_set_value","target_ref":"e1","literal_text":"1+1","intent":"fill"}]),
+            ),
+            act_on(
+                2,
+                json!([{"op":"press_key","key_or_chord":"Tab","intent":"advance"}]),
+            ),
+            done(),
+        ],
+    )
+    .await;
+    assert_eq!(driver.applied_steps().len(), 2);
+    assert_eq!(outcome.completed_steps, ["ax_set_value"]);
+    assert_eq!(outcome.status, ComputerTaskStatus::Partial);
+    assert!(outcome.summary.contains("Do not repeat"));
+}
+
+#[tokio::test]
 async fn typed_text_confirms_the_task_only_with_new_text_and_no_later_unverified_step() {
     let type_step = |text: &str| json!([{"op":"type_ref","literal_text":text,"intent":"type"}]);
     // Return was dispatched without evidence, so seeing the text proves nothing about it.
@@ -2435,7 +2555,7 @@ async fn embedded_newline_in_type_ref_triggers_handoff_and_shifted_ax_refs_match
         step_count: Default::default(),
         consecutive_no_effect: Default::default(),
         halted_unknown: Default::default(),
-        pending_dispatched_write: Default::default(),
+        pending_writes: Default::default(),
         handoff_reason: Default::default(),
         completed_steps: Default::default(),
         last_evidence: Default::default(),
@@ -2574,7 +2694,7 @@ async fn embedded_newline_in_type_ref_triggers_handoff_and_shifted_ax_refs_match
         .unwrap();
     assert_ne!(other_field.is_error, Some(true));
     assert!(
-        state.pending_dispatched_write.lock().is_some(),
+        state.pending_writes.lock().contains_key(&0),
         "unrelated write must keep fence for shifted Find"
     );
 
@@ -2598,6 +2718,6 @@ async fn embedded_newline_in_type_ref_triggers_handoff_and_shifted_ax_refs_match
         )
         .await
         .unwrap();
-    assert!(state.pending_dispatched_write.lock().is_none());
+    assert!(state.pending_writes.lock().is_empty());
     assert_eq!(*state.last_status.lock(), "verified");
 }

@@ -101,7 +101,7 @@ fn computer_group() -> ToolGroupInfo {
         title: "Computer Use".to_string(),
         description: "Window-scoped native desktop automation running inside a privilege-isolated subagent with local owner leases and readback verification.".to_string(),
         instructions: Some(
-            "Prefer file, shell, MCP, and browser_* tools first. Only use `computer_task` when a native desktop app lacks structured APIs; pass long or CJK text via `inputs` for zero-copy value_ref writing and set `stop_before_commit=true` for drafts."
+            "Prefer structured tools unless the user wants to operate a native app. Use one `computer_task` for the full workflow across up to three user-selected windows, including verification. Pass long or CJK text via `inputs` for value_ref writing and set `stop_before_commit=true` for drafts."
                 .to_string(),
         ),
     }
@@ -268,9 +268,11 @@ impl Tool<BaseCtx> for ComputerTaskTool {
     }
 
     fn description(&self) -> String {
-        "Operate a user-leased native desktop application window (or isolated sandbox VM) inside a \
-         privilege-isolated Computer Use subagent. Always prefer file/shell, MCP, and browser_* \
-         tools before using GUI automation. Pass long drafts or CJK content via `inputs` so the \
+        "Operate one to three user-selected native application windows (or an isolated sandbox VM) inside a \
+         privilege-isolated Computer Use subagent. Each call needs a fresh window grant. Include \
+         all steps and verification in one goal. Do not re-request a declined lease or repeat \
+         dispatched input. Prefer background_edit for accessible buttons and fields. \
+         Pass long drafts or CJK content via `inputs` so the \
          executor writes them via `value_ref` with exact readback verification."
             .to_string()
     }
@@ -294,7 +296,9 @@ impl Tool<BaseCtx> for ComputerTaskTool {
             parameters: strict_object([
                 (
                     "goal",
-                    str_prop("Clear, verifiable objective to perform inside the leased window."),
+                    str_prop(
+                        "Verifiable objective. For work across windows, name the source and destination and include all steps in this goal.",
+                    ),
                 ),
                 (
                     "target",
@@ -306,7 +310,7 @@ impl Tool<BaseCtx> for ComputerTaskTool {
                 (
                     "app_hint",
                     opt_str(
-                        "Suggested application name or bundle ID for the local window picker, or null.",
+                        "Primary application name or bundle ID for the local picker, or null. The user can add other windows in the same picker.",
                     ),
                 ),
                 (
@@ -446,7 +450,7 @@ impl Tool<BaseCtx> for ComputerTaskTool {
             ) {
                 Ok(lease) => lease,
                 Err(err) => {
-                    // Desktop hid its windows for this grant and waits for the first observation.
+                    // Desktop is waiting for this grant's first observation.
                     driver
                         .discard_grant(ws_conn_id, *ctx.caller(), &grant_id)
                         .await;

@@ -258,15 +258,16 @@ const en = {
   computerPermissionDenied: 'Not granted',
   computerPermissionUnknown: 'N/A',
   computerGrantPermission: 'Grant',
+  computerCapturePending: 'Granted to Anda, helper pending',
   computerScreenRecordingRestartHint:
-    'After enabling Screen Recording in System Settings, restart Anda Desktop if the status does not refresh.',
+    'Screen Recording is only needed for OCR and images. If already enabled, check permissions again or restart Anda Desktop.',
   computerCheckPermissions: 'Check permissions',
   computerAccessibility: 'Accessibility',
   computerScreenRecording: 'Screen Recording',
   computerStopNow: 'Stop active window task',
   computerCollapseToPill: 'Collapse window to floating pill bar',
   computerCollapseToPillHint:
-    'Automatically hide the main window into a compact top status pill while operating native apps.',
+    'Hide Anda during window control. Use the bar or tray to reopen it when you’re ready.',
   islandLiveSessions: 'Dynamic Island / floating pill',
   islandLiveSessionsHint:
     'Show a top island or floating pill for Anda. Drag to the top edge to dock as an island, or pull down to float.',
@@ -553,13 +554,16 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerPermissionDenied: '未授权',
     computerPermissionUnknown: '未知',
     computerGrantPermission: '前往授权',
-    computerScreenRecordingRestartHint: '在系统设置中开启「屏幕录制」后，如状态未立即刷新，请重启 Anda Desktop。',
+    computerCapturePending: 'Anda 已授权，辅助程序尚未生效',
+    computerScreenRecordingRestartHint:
+      '仅文字识别和截图需要屏幕录制权限。若已开启，请重新检查权限或重启 Anda Desktop。',
     computerCheckPermissions: '检查权限',
     computerAccessibility: '辅助功能权限',
     computerScreenRecording: '屏幕录制权限',
     computerStopNow: '停止当前窗口操作',
     computerCollapseToPill: '操作窗口时收起为顶部灵动胶囊条',
-    computerCollapseToPillHint: '执行桌面操作期间自动隐藏主窗口，仅保留顶部紧凑状态条与一键停止按钮。',
+    computerCollapseToPillHint:
+      '操作期间隐藏 Anda。需要返回时，点击状态条的展开按钮或托盘图标。',
     islandLiveSessions: '灵动岛 / 悬浮胶囊',
     islandLiveSessionsHint: '在桌面显示顶部灵动岛或悬浮胶囊；拖至屏幕顶部吸附为灵动岛，向下拖离变为悬浮胶囊。',
     islandAlwaysVisible: '空闲时保持显示',
@@ -842,15 +846,16 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerPermissionDenied: 'Non autorisé',
     computerPermissionUnknown: 'N/D',
     computerGrantPermission: 'Autoriser',
+    computerCapturePending: 'Accès accordé à Anda, assistant en attente',
     computerScreenRecordingRestartHint:
-      'Après avoir autorisé l’enregistrement d’écran dans Réglages Système, redémarrez Anda Desktop si l’état ne se met pas à jour.',
+      'Seuls la reconnaissance de texte et les captures nécessitent l’enregistrement d’écran. Si l’accès est déjà accordé, vérifiez les permissions ou redémarrez Anda Desktop.',
     computerCheckPermissions: 'Vérifier les permissions',
     computerAccessibility: 'Accessibilité',
     computerScreenRecording: 'Enregistrement d’écran',
     computerStopNow: 'Arrêter la tâche fenêtre',
     computerCollapseToPill: 'Réduire la fenêtre en barre flottante',
     computerCollapseToPillHint:
-      'Masquer automatiquement la fenêtre principale dans une pilule compacte en haut de l’écran pendant l’automatisation.',
+      'Masquer Anda pendant le contrôle. Utilisez la barre ou l’icône de notification pour rouvrir la fenêtre.',
     islandLiveSessions: 'Îlot dynamique / pilule flottante',
     islandLiveSessionsHint:
       'Afficher un îlot supérieur ou une pilule flottante. Glissez en haut pour ancrer ou tirez vers le bas pour détacher.',
@@ -1137,15 +1142,16 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerPermissionDenied: 'Sin permiso',
     computerPermissionUnknown: 'N/D',
     computerGrantPermission: 'Conceder',
+    computerCapturePending: 'Acceso concedido a Anda, asistente pendiente',
     computerScreenRecordingRestartHint:
-      'Tras conceder Grabación de pantalla en Ajustes del Sistema, reinicia Anda Desktop si el estado no se actualiza.',
+      'Solo el reconocimiento de texto y las capturas requieren grabación de pantalla. Si ya está activada, comprueba los permisos o reinicia Anda Desktop.',
     computerCheckPermissions: 'Comprobar permisos',
     computerAccessibility: 'Accesibilidad',
     computerScreenRecording: 'Grabación de pantalla',
     computerStopNow: 'Detener tarea de ventana',
     computerCollapseToPill: 'Contraer ventana en barra flotante',
     computerCollapseToPillHint:
-      'Ocultar automáticamente la ventana principal en una cápsula superior compacta al operar aplicaciones nativas.',
+      'Ocultar Anda durante el control. Usa la barra o el icono de la bandeja para volver a abrirlo.',
     islandLiveSessions: 'Isla dinámica / cápsula flotante',
     islandLiveSessionsHint:
       'Mostrar una isla superior o cápsula flotante. Arrastra al borde superior para acoplar o tira hacia abajo para flotar.',
@@ -1430,15 +1436,16 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerPermissionDenied: 'Нет доступа',
     computerPermissionUnknown: 'Н/Д',
     computerGrantPermission: 'Разрешить',
+    computerCapturePending: 'Доступ дан Anda, помощник ожидает',
     computerScreenRecordingRestartHint:
-      'После выдачи доступа к записи экрана в Системных настройках перезапустите Anda Desktop, если статус не обновился.',
+      'Запись экрана нужна только для распознавания текста и снимков. Если доступ уже предоставлен, проверьте разрешения или перезапустите Anda Desktop.',
     computerCheckPermissions: 'Проверить разрешения',
     computerAccessibility: 'Универсальный доступ',
     computerScreenRecording: 'Запись экрана',
     computerStopNow: 'Остановить задачу окна',
     computerCollapseToPill: 'Сворачивать окно в плавающую полосу',
     computerCollapseToPillHint:
-      'Автоматически скрывать главное окно в компактную верхнюю капсулу во время управления окнами.',
+      'Скрывать Anda при управлении окном. Чтобы вернуться, нажмите на кнопку в панели или на значок в трее.',
     islandLiveSessions: 'Динамический остров / капсула',
     islandLiveSessionsHint:
       'Показывать верхний остров или плавающую капсулу. Потяните к верху для закрепления или вниз для открепления.',
@@ -1719,15 +1726,16 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerPermissionDenied: 'غير مسموح',
     computerPermissionUnknown: 'غير متوفر',
     computerGrantPermission: 'منح الإذن',
+    computerCapturePending: 'تم منح الإذن لـ Anda، والمساعد بانتظار التفعيل',
     computerScreenRecordingRestartHint:
-      'بعد تفعيل تسجيل الشاشة في إعدادات النظام، أعد تشغيل Anda Desktop إذا لم تتحدث الحالة.',
+      'تسجيل الشاشة مطلوب فقط للتعرّف على النصوص والتقاط الصور. إذا كان مفعّلاً، فتحقق من الأذونات أو أعد تشغيل Anda Desktop.',
     computerCheckPermissions: 'التحقق من الأذونات',
     computerAccessibility: 'إمكانية الوصول',
     computerScreenRecording: 'تسجيل الشاشة',
     computerStopNow: 'إيقاف مهمة النافذة النشطة',
     computerCollapseToPill: 'طي النافذة إلى شريط علوي عائم',
     computerCollapseToPillHint:
-      'إخفاء النافذة الرئيسية تلقائيًا في كبسولة حالة علوية مدمجة أثناء تشغيل التطبيقات الأصلية.',
+      'إخفاء Anda أثناء التحكّم بالنافذة. استخدم الشريط أو أيقونة علبة النظام لإعادة فتحها.',
     islandLiveSessions: 'الجزيرة الديناميكية / الكبسولة العائمة',
     islandLiveSessionsHint:
       'إظهار جزيرة علوية أو كبسولة عائمة. اسحب إلى الحافة العلوية للتثبيت أو اسحب للأسفل للفصل.',

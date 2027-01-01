@@ -1364,15 +1364,35 @@ kbd {
 }
 .computer-status-card {
   margin-top: 14px;
+  container-type: inline-size;
+}
+.computer-status-card dl {
+  align-items: center;
+  grid-auto-rows: minmax(28px, auto);
+}
+.computer-status-card .inline-action {
+  margin-inline-start: auto;
+  min-inline-size: 6em;
+}
+@container (max-width: 360px) {
+  .computer-status-card dl {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 2px;
+  }
+  .computer-status-card dt:not(:first-child) {
+    margin-top: 6px;
+  }
 }
 .computer-status-card p {
   margin: 0;
+  overflow-wrap: anywhere;
 }
 .computer-status-value {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  overflow-wrap: anywhere;
 }
 button.danger {
   padding: 7px 12px;

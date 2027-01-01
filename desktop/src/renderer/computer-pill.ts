@@ -18,7 +18,7 @@ import type {
   IslandSessionItem,
   IslandSessionPhase
 } from '../shared/computer'
-import { voicePanelOpen } from '../shared/computer'
+import { MAX_LEASE_WINDOWS, PILL_LAYOUT, voicePanelOpen } from '../shared/computer'
 import { computerPillCopy } from '../shared/computer-pill-i18n'
 import { formatHotkey } from '../shared/hotkey'
 import { loadMessages } from './messages'
@@ -29,9 +29,6 @@ declare global {
   }
 }
 
-// Matches `main` vertical padding in computer-pill.html (`floating`: 10 + 14 = 24, `notch`: 0 + 2 = 2).
-const FLOATING_PAD_Y = 24
-const NOTCH_PAD_Y = 2
 const HOVER_OPEN_DELAY_MS = 260
 const HOVER_CLOSE_DELAY_MS = 420
 
@@ -69,6 +66,8 @@ function formatTokens(tokens: number): string {
 }
 
 const pill = document.getElementById('pill') as HTMLElement
+const wrap = document.getElementById('island-wrap') as HTMLElement
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
 const dragHandle = document.getElementById('drag-handle') as HTMLButtonElement
 const headerEl = document.getElementById('pill-header') as HTMLElement
 const headerOrb = document.getElementById('header-orb') as HTMLElement
@@ -222,6 +221,52 @@ function clearHoverTimers(): void {
   hoverCloseTimer = undefined
 }
 
+// Animate the visible contour within the transparent host. Grow the native window first,
+// and only shrink it after a user-initiated close. Urgent prompts and stops never wait.
+let drawerMotion: Animation | undefined
+let closingOnHover = false
+
+function cancelDrawerMotion(): void {
+  drawerMotion?.cancel()
+  drawerMotion = undefined
+  closingOnHover = false
+}
+
+function animateDrawer(open: boolean, state: ComputerPillView): Animation | undefined {
+  cancelDrawerMotion()
+  if (reducedMotion.matches) return
+  const notch = state.presentation === 'notch'
+  const height = notch
+    ? (state.notchHeight ?? PILL_LAYOUT.notchMinHeight)
+    : PILL_LAYOUT.floatingHeader
+  const radius = notch ? '0 0 22px 22px' : '27px'
+  const scale = notch && state.notchWidth ? 1 : 5 / 6
+  const compact = {
+    clipPath: `inset(0 0 calc(100% - ${height}px) round ${radius})`,
+    transform: `scaleX(${scale})`
+  }
+  const full = { clipPath: 'inset(-10px -12px -14px round 22px)', transform: 'scaleX(1)' }
+  const motion = wrap.animate(open ? [compact, full] : [full, compact], {
+    duration: open ? 230 : 160,
+    easing: open ? 'cubic-bezier(.2,.8,.2,1)' : 'cubic-bezier(.4,0,.3,1)',
+    fill: open ? 'none' : 'forwards'
+  })
+  drawerMotion = motion
+  return motion
+}
+
+function closeDrawer(source: 'click' | 'hover'): void {
+  const close = () => void bridge?.invoke({ action: 'toggle_drawer', expanded: false, source })
+  const motion = currentState && animateDrawer(false, currentState)
+  if (!motion) return close()
+  closingOnHover = source === 'hover'
+  motion.onfinish = () => {
+    if (drawerMotion !== motion) return
+    openedByHover = false
+    close()
+  }
+}
+
 function makeVoiceBars(phase: 'listening' | 'speaking'): HTMLElement {
   const wrap = element('div', 'voice-bars')
   wrap.dataset.phase = phase
@@ -248,11 +293,11 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
     presentation,
     expanded,
     Boolean(state.pinned),
-    sessions.length,
-    pendingTotal,
+    state.mode === 'sessions' && sessions.length,
+    state.mode === 'sessions' && pendingTotal,
     voicePhase,
     handsFree,
-    panelOpen,
+    state.mode === 'voice' && panelOpen,
     currentCopy.locale,
     hotkey
   ].join('|')
@@ -356,13 +401,13 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
         () => {
           openedByHover = false
           clearHoverTimers()
-          void bridge?.invoke({ action: 'toggle_drawer', expanded: false, source: 'click' })
+          closeDrawer('click')
         },
         currentCopy.collapseDrawer,
         15
       )
     )
-    return
+    if (state.mode === 'sessions') return
   }
 
   if (state.mode === 'sessions') {
@@ -420,7 +465,7 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
     return
   }
 
-  if (presentation === 'floating') {
+  if (presentation === 'floating' && !expanded) {
     actionsEl.appendChild(
       iconButton(
         currentCopy.expand,
@@ -848,7 +893,7 @@ function naturalHeight(): number {
 }
 
 function scheduleCardResize(): void {
-  if (resizeFrame !== undefined) window.cancelAnimationFrame(resizeFrame)
+  if (resizeFrame !== undefined || bodyEl.hidden) return
   resizeFrame = window.requestAnimationFrame(() => {
     resizeFrame = undefined
     if (dragging || !currentState) return
@@ -861,7 +906,8 @@ function scheduleCardResize(): void {
       (currentState.mode === 'voice' && voicePanelOpen(currentState))
     if (!isPrompt && !isDrawer) return
 
-    const padY = currentState.presentation === 'notch' ? NOTCH_PAD_Y : FLOATING_PAD_Y
+    const padY =
+      currentState.presentation === 'notch' ? PILL_LAYOUT.notchPadY : PILL_LAYOUT.floatingPadY
     const height = Math.ceil(naturalHeight()) + padY
     const key = isPrompt
       ? `prompt:${currentState.promptId}:${height}`
@@ -892,6 +938,8 @@ function syncElapsedTicker(active: boolean): void {
 }
 
 function render(state: ComputerPillView): void {
+  const previous = currentState
+  const wasExpanded = !bodyEl.hidden
   currentState = state
   currentCopy = computerPillCopy(state.language)
   if (state.language !== wantedMessages) {
@@ -906,12 +954,26 @@ function render(state: ComputerPillView): void {
   const hotkey = hotkeyLabel(state.hotkey)
   const presentation = state.presentation ?? 'floating'
   const notchWidth = presentation === 'notch' ? Math.max(0, state.notchWidth ?? 0) : 0
-  const notchHeight = presentation === 'notch' ? Math.max(36, state.notchHeight ?? 36) : 36
+  const notchHeight = Math.max(PILL_LAYOUT.notchMinHeight, state.notchHeight ?? 0)
   const showsDrawer =
     Boolean(state.drawerExpanded) && (state.mode === 'sessions' || state.mode === 'executing')
   const showsVoiceBody = state.mode === 'voice' && voicePanelOpen(state)
   const isPrompt = state.mode === 'lease_prompt' || state.mode === 'confirming'
   const expanded = isPrompt || showsDrawer || showsVoiceBody
+  const changedPresentation = previous && previous.presentation !== presentation
+  if (
+    !expanded ||
+    changedPresentation ||
+    previous?.mode !== state.mode ||
+    previous?.pinned !== state.pinned ||
+    totalPendingApprovals(state) > totalPendingApprovals(previous)
+  ) {
+    cancelDrawerMotion()
+  }
+  if (state.mode !== 'sessions' || state.pinned || totalPendingApprovals(state)) {
+    clearHoverTimers()
+    openedByHover = false
+  }
 
   document.documentElement.lang = currentCopy.langTag
   document.documentElement.dir = currentCopy.dir
@@ -921,6 +983,11 @@ function render(state: ComputerPillView): void {
   document.documentElement.dataset.hasNotch = notchWidth > 0 ? 'true' : 'false'
   document.documentElement.style.setProperty('--notch-width', `${notchWidth}px`)
   document.documentElement.style.setProperty('--notch-height', `${notchHeight}px`)
+  document.documentElement.style.setProperty('--floating-height', `${PILL_LAYOUT.floatingHeader}px`)
+  document.documentElement.style.setProperty(
+    '--window-pad',
+    `${presentation === 'notch' ? PILL_LAYOUT.notchPadY : PILL_LAYOUT.floatingPadY}px`
+  )
   document.documentElement.style.setProperty(
     '--voice-level',
     String(Math.max(0, Math.min(1, state.voice?.level ?? 0)))
@@ -985,7 +1052,8 @@ function render(state: ComputerPillView): void {
       : isPrompt
         ? `prompt ${state.promptId}`
         : ''
-  const bodyKey = body && [body, currentCopy.locale, loadedMessages].join('|')
+  // A late chat language import must not reset the picker while the user is selecting windows.
+  const bodyKey = body && [body, currentCopy.locale, isPrompt ? '' : loadedMessages].join('|')
   if (bodyKey !== shownBody) {
     shownBody = bodyKey
     bodyEl.replaceChildren()
@@ -997,8 +1065,16 @@ function render(state: ComputerPillView): void {
   if (drawer) updateDrawer(drawer, state.sessions ?? [])
   if (voicePanel) updateVoicePanel(voicePanel, state, hotkey)
   syncElapsedTicker(showsDrawer && (state.sessions?.length ?? 0) > 0)
-  if (!showsVoiceBody) lastReportedResizeKey = ''
+  if (!expanded || changedPresentation) lastReportedResizeKey = ''
   if (expanded) scheduleCardResize()
+  if (!wasExpanded && expanded) {
+    animateDrawer(true, state)
+  } else if (changedPresentation && !reducedMotion.matches) {
+    wrap.animate([{ transform: 'scale(.96, .9)' }, { transform: 'scale(1)' }], {
+      duration: 200,
+      easing: 'cubic-bezier(.2,.8,.2,1)'
+    })
+  }
 }
 
 function renderPrompt(state: ComputerPillView, hotkey: string): void {
@@ -1018,42 +1094,74 @@ function renderPrompt(state: ComputerPillView, hotkey: string): void {
 
   const promptId = state.promptId
   if (state.mode === 'lease_prompt' && promptId && state.leaseOptions) {
-    const list = document.createElement('div')
-    list.className = 'window-list'
-    for (const option of state.leaseOptions) {
+    const list = element('div', 'window-list')
+    const summary = element('div', 'window-selection')
+    summary.setAttribute('aria-live', 'polite')
+    const footer = element('div', 'card-footer')
+    const buttons = element('div', 'footer-buttons')
+    const multiple = element('button', 'btn', currentCopy.selectMultiple) as HTMLButtonElement
+    const deny = element('button', 'btn danger', currentCopy.deny) as HTMLButtonElement
+    const allow = element('button', 'btn primary') as HTMLButtonElement
+    const selected: number[] = []
+    let multi = false
+    const answer = (response: number | number[]) =>
+      void bridge?.invoke({ action: 'resolve_prompt', promptId, response })
+
+    const rows = state.leaseOptions.map((option) => {
       const btn = document.createElement('button')
       btn.type = 'button'
-      btn.className = option.index === 1 ? 'window-btn recommended' : 'window-btn'
-      const label = document.createElement('span')
-      label.className = 'window-btn-label'
-      label.textContent = option.title
-        ? `${option.appName} — ${option.title}`
-        : option.appName
-      const badge = document.createElement('span')
-      badge.className = 'window-btn-badge'
-      badge.textContent = currentCopy.allow
+      btn.className = 'window-btn'
+      const name = option.title ? `${option.appName} · ${option.title}` : option.appName
+      const label = element('span', 'window-btn-label', name)
+      const badge = element('span', 'window-btn-badge')
+      btn.title = name
       btn.append(label, badge)
       btn.addEventListener('click', () => {
-        void bridge?.invoke({ action: 'resolve_prompt', promptId, response: option.index })
+        if (!multi) return answer(option.index)
+        const at = selected.indexOf(option.index)
+        if (at !== -1) selected.splice(at, 1)
+        else if (selected.length < MAX_LEASE_WINDOWS) selected.push(option.index)
+        updateSelection()
       })
-      list.appendChild(btn)
-    }
-    bodyEl.appendChild(list)
-
-    const footer = document.createElement('div')
-    footer.className = 'card-footer'
-    const hint = document.createElement('span')
-    hint.className = 'hotkey-hint'
-    hint.textContent = `${hotkey} · ${currentCopy.stop}`
-    const denyBtn = document.createElement('button')
-    denyBtn.type = 'button'
-    denyBtn.className = 'btn danger'
-    denyBtn.textContent = currentCopy.deny
-    denyBtn.addEventListener('click', () => {
-      void bridge?.invoke({ action: 'resolve_prompt', promptId, response: 0 })
+      list.append(btn)
+      return { btn, badge, name, index: option.index }
     })
-    footer.append(hint, denyBtn)
-    bodyEl.appendChild(footer)
+
+    function updateSelection(): void {
+      multiple.setAttribute('aria-pressed', String(multi))
+      allow.hidden = !multi
+      allow.disabled = !selected.length
+      allow.textContent = `${currentCopy.allow} (${selected.length}/${MAX_LEASE_WINDOWS})`
+      summary.hidden = !selected.length
+      summary.replaceChildren(
+        ...selected.map((index, rank) => {
+          const name = rows[index - 1].name
+          const item = element('span', 'window-btn-label', `${rank + 1}. ${name}`)
+          item.title = name
+          return item
+        })
+      )
+      for (const { btn, badge, index } of rows) {
+        const rank = selected.indexOf(index)
+        btn.disabled = multi && rank < 0 && selected.length >= MAX_LEASE_WINDOWS
+        btn.classList.toggle('recommended', !multi && index === 1)
+        if (multi) btn.setAttribute('aria-pressed', String(rank >= 0))
+        else btn.removeAttribute('aria-pressed')
+        badge.textContent = multi ? (rank >= 0 ? String(rank + 1) : '') : currentCopy.allow
+      }
+      scheduleCardResize()
+    }
+    multiple.addEventListener('click', () => {
+      multi = !multi
+      selected.length = 0
+      updateSelection()
+    })
+    deny.addEventListener('click', () => answer(0))
+    allow.addEventListener('click', () => answer([...selected]))
+    buttons.append(deny, allow)
+    footer.append(rows.length > 1 ? multiple : element('span', 'hotkey-hint', hotkey), buttons)
+    bodyEl.append(list, summary, footer)
+    updateSelection()
     return
   }
 
@@ -1097,10 +1205,23 @@ let startScreenX = 0
 let startScreenY = 0
 let lastScreenX = 0
 let lastScreenY = 0
+let moveFrame: number | undefined
+let pendingX = 0
+let pendingY = 0
+
+function flushDrag(): void {
+  moveFrame = undefined
+  if (pendingX || pendingY) {
+    void bridge?.invoke({ action: 'move_by', dx: pendingX, dy: pendingY })
+    pendingX = pendingY = 0
+  }
+}
 
 dragHandle.addEventListener('pointerdown', (event) => {
   if (event.button !== 0) return
   pointerDown = true
+  clearHoverTimers()
+  cancelDrawerMotion()
   dragging = false
   suppressClick = false
   window.clearTimeout(suppressClickTimer)
@@ -1121,21 +1242,22 @@ dragHandle.addEventListener('pointermove', (event) => {
     dragHandle.classList.add('dragging')
     void bridge?.invoke({ action: 'drag_start' })
   }
-  const dx = event.screenX - lastScreenX
-  const dy = event.screenY - lastScreenY
+  pendingX += event.screenX - lastScreenX
+  pendingY += event.screenY - lastScreenY
   lastScreenX = event.screenX
   lastScreenY = event.screenY
-  if (dx !== 0 || dy !== 0) {
-    void bridge?.invoke({ action: 'move_by', dx, dy })
-  }
+  moveFrame ??= window.requestAnimationFrame(flushDrag)
 })
 
 dragHandle.addEventListener('lostpointercapture', () => {
   pointerDown = false
   dragHandle.classList.remove('dragging')
   if (dragging) {
+    if (moveFrame !== undefined) window.cancelAnimationFrame(moveFrame)
+    flushDrag()
     dragging = false
     void bridge?.invoke({ action: 'drag_end' })
+    scheduleCardResize()
     // Releasing a drag over the handle also dispatches `click` in the same task; drop that one,
     // then clear the guard on the next tick when a cancelled/out-of-bounds drag emits no click.
     suppressClick = true
@@ -1162,16 +1284,18 @@ dragHandle.addEventListener('click', () => {
   }
   if (currentState?.mode === 'sessions') {
     // Moving here to click may have opened the drawer already: then the click keeps it open.
-    const expanded = openedByHover || undefined
+    const expanded = openedByHover || !currentState.drawerExpanded
     openedByHover = false
     clearHoverTimers()
-    void bridge?.invoke({ action: 'toggle_drawer', expanded, source: 'click' })
+    if (expanded) void bridge?.invoke({ action: 'toggle_drawer', expanded, source: 'click' })
+    else closeDrawer('click')
     return
   }
   if (currentState?.mode === 'executing' && (currentState.sessions?.length ?? 0) > 0) {
     openedByHover = false
     clearHoverTimers()
-    void bridge?.invoke({ action: 'toggle_drawer', source: 'click' })
+    if (currentState.drawerExpanded) closeDrawer('click')
+    else void bridge?.invoke({ action: 'toggle_drawer', expanded: true, source: 'click' })
     return
   }
   dockIndex = (dockIndex + 1) % dockOrder.length
@@ -1233,6 +1357,7 @@ function openOnRest(): void {
 }
 
 pill.addEventListener('pointerenter', () => {
+  if (closingOnHover) cancelDrawerMotion()
   window.clearTimeout(hoverCloseTimer)
   hoverCloseTimer = undefined
   if (canHoverOpen()) openOnRest()
@@ -1269,8 +1394,7 @@ pill.addEventListener('pointerleave', () => {
     ) {
       return
     }
-    openedByHover = false
-    void bridge?.invoke({ action: 'toggle_drawer', expanded: false, source: 'hover' })
+    closeDrawer('hover')
   }, HOVER_CLOSE_DELAY_MS)
 })
 
@@ -1296,7 +1420,7 @@ if (bridge) {
   bridge.onState(render)
   void bridge.invoke({ action: 'ready' })
 }
-if (!currentState) {
+if (!bridge) {
   const initialLang = navigator.language || 'en'
   render({
     mode: 'sessions',

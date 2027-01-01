@@ -229,6 +229,7 @@ struct AxTree {
 
 struct CachedObservation {
     let leaseId: String
+    let windowSlot: Int
     let frameId: String?
     let layoutEpoch: UInt64
     let windowId: CGWindowID
@@ -246,12 +247,22 @@ final class HelperEngine: @unchecked Sendable {
     private var obsCounter: UInt64 = 0
     private var layoutEpoch: UInt64 = 1
     private var observations: [String: CachedObservation] = [:]
-    private var latestObservationId: String?
+    private var latestObservationByWindow: [CGWindowID: String] = [:]
     private var lastSeqByLease: [String: UInt64] = [:]
     private var receiptsByKey: [String: (String, [String: Any])] = [:]
 
     func handleRpc(method: String, params: [String: Any]) -> Result<Any, HelperError> {
+        // Electron can miss the lock event when started in an already locked session.
+        // WindowServer sometimes includes an additional lock flag. Only treat a positive
+        // flag as a veto. Its absence proves nothing about access to the target.
+        if ["list_windows", "observe", "apply"].contains(method),
+           let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+           session[kCGSessionOnConsoleKey] as? Bool == false || session["CGSSessionScreenIsLocked"] as? Bool == true {
+            return .failure(HelperError(message: "Desktop is locked or inactive. Wait for the user to return."))
+        }
         switch method {
+        case "displays":
+            return .success(displayGeometry())
         case "doctor":
             return .success(doctorReport())
         case "request_permission":
@@ -267,6 +278,7 @@ final class HelperEngine: @unchecked Sendable {
             HumanInterruptMonitor.shared.setMonitoring(false)
             lock.lock()
             observations.removeAll()
+            latestObservationByWindow.removeAll()
             lastSeqByLease.removeAll()
             receiptsByKey.removeAll()
             lock.unlock()
@@ -293,10 +305,10 @@ final class HelperEngine: @unchecked Sendable {
         return ["kind": "accessibility", "granted": granted]
     }
 
-    private func doctorReport() -> [String: Any] {
-        let axTrusted = AXIsProcessTrusted()
-        let screenGranted = CGPreflightScreenCaptureAccess()
-        let displays: [[String: Any]] = NSScreen.screens.enumerated().map { idx, scr in
+    private func displayGeometry() -> [[String: Any]] {
+        let screens = NSScreen.screens
+        let primaryTop = screens.first?.frame.maxY ?? 0
+        return screens.enumerated().map { idx, scr in
             var notchTop: CGFloat = 0
             var notchWidth: CGFloat = 0
             if #available(macOS 12.0, *) {
@@ -310,7 +322,8 @@ final class HelperEngine: @unchecked Sendable {
             return [
                 "index": idx,
                 "originX": scr.frame.origin.x,
-                "originY": scr.frame.origin.y,
+                // Electron uses the top left of the primary display as its origin.
+                "originY": primaryTop - scr.frame.maxY,
                 "width": scr.frame.size.width,
                 "height": scr.frame.size.height,
                 "backingScale": scr.backingScaleFactor,
@@ -318,6 +331,9 @@ final class HelperEngine: @unchecked Sendable {
                 "notchWidth": notchWidth,
             ]
         }
+    }
+
+    private func doctorReport() -> [String: Any] {
         #if arch(x86_64)
         let arch = "x86_64"
         #else
@@ -338,10 +354,10 @@ final class HelperEngine: @unchecked Sendable {
                 "virtualDisplay": false,
                 "sandboxGuest": false,
             ],
-            "accessibilityGranted": axTrusted,
-            "screenRecordingGranted": screenGranted,
+            "accessibilityGranted": AXIsProcessTrusted(),
+            "screenRecordingGranted": CGPreflightScreenCaptureAccess(),
             "osVersion": ProcessInfo.processInfo.operatingSystemVersionString,
-            "displays": displays,
+            "displays": displayGeometry(),
         ]
     }
 
@@ -363,9 +379,11 @@ final class HelperEngine: @unchecked Sendable {
             // NSWorkspace's application list only updates in a run loop, which the RPC loop never enters.
             let app = NSRunningApplication(processIdentifier: pidVal)
             let bundleId = (app?.bundleIdentifier ?? "").lowercased()
-            if FORBIDDEN_BUNDLES.contains(bundleId) { continue }
+            if pidVal == getppid() || FORBIDDEN_BUNDLES.contains(bundleId) { continue }
             let appName = (entry[kCGWindowOwnerName as String] as? String) ?? app?.localizedName ?? "Unknown"
-            let title = windowTitle(entry, pid: pidVal, bounds: bounds)
+            // A picker should not issue AX requests to every app on the desktop. A missing
+            // title stays empty until the user selects a window. The daemon checks it again.
+            let title = entry[kCGWindowName as String] as? String ?? ""
             results.append([
                 "windowId": String(wid),
                 "appId": bundleId.isEmpty ? appName.lowercased() : bundleId,
@@ -396,17 +414,23 @@ final class HelperEngine: @unchecked Sendable {
             let app = NSRunningApplication(processIdentifier: pidVal)
             let bundleId = (app?.bundleIdentifier ?? "").lowercased()
             let appName = (entry[kCGWindowOwnerName as String] as? String) ?? app?.localizedName ?? "Unknown"
-            let title = windowTitle(entry, pid: pidVal, bounds: bounds)
+            let title = entry[kCGWindowName as String] as? String ?? ""
             return (pidVal, bounds, bundleId.isEmpty ? appName.lowercased() : bundleId, appName, title)
         }
         return nil
     }
 
-    /// WindowServer hides titles without the Screen Recording permission. The daemon needs
-    /// the title to exclude privacy panes, so fall back to the accessibility title.
-    private func windowTitle(_ entry: [String: Any], pid: pid_t, bounds: CGRect) -> String {
-        if let title = entry[kCGWindowName as String] as? String, !title.isEmpty { return title }
-        return findAxWindow(pid: pid, bounds: bounds, title: "").flatMap { axStringAttr($0, kAXTitleAttribute) } ?? ""
+    private func canAccess(_ pid: pid_t) -> Bool {
+        #if compiler(>=6.4.4)
+        if #available(macOS 27.3, *),
+           let id = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier {
+            // Basic trust can mean access to just one application. Never prompt here.
+            return AXIsProcessTrustedWithOptions([
+                kAXTrustedCheckOptionTargetBundleIdentifier as String: id
+            ] as CFDictionary)
+        }
+        #endif
+        return AXIsProcessTrusted()
     }
 
     private func observeWindow(params: [String: Any], precollectedTree: AxTree? = nil) -> Result<Any, HelperError> {
@@ -431,17 +455,17 @@ final class HelperEngine: @unchecked Sendable {
         }
         // Accessibility is required across all modes so `AXSecureTextField` rects are
         // always discovered and masked before any screenshot or local OCR runs.
-        guard AXIsProcessTrusted() else {
-            return .failure(HelperError(message: "Accessibility permission is not granted to Anda; ask the user to grant it in System Settings > Privacy & Security > Accessibility"))
+        guard canAccess(info.pid) else {
+            return .failure(HelperError(message: "Anda needs Accessibility access to the selected app. Check System Settings > Privacy & Security > Accessibility."))
         }
 
         var changed = true
         var waitedTree: AxTree?
         if mode == "wait_change" {
             lock.lock()
-            let base = ((params["diffFrom"] as? String) ?? latestObservationId).flatMap { observations[$0] }
+            let base = ((params["diffFrom"] as? String) ?? latestObservationByWindow[windowId]).flatMap { observations[$0] }
             lock.unlock()
-            let baseline = base?.windowId == windowId ? base?.nodes : nil
+            let baseline = base?.leaseId == leaseId && base?.windowId == windowId && base?.windowSlot == windowSlot ? base?.nodes : nil
             let waitRes = waitForChange(
                 windowId: windowId,
                 from: baseline ?? collectAxTree(pid: info.pid, targetWindowBounds: info.bounds, targetTitle: info.title).nodes,
@@ -521,9 +545,11 @@ final class HelperEngine: @unchecked Sendable {
         let currentEpoch = layoutEpoch
         if observations.count >= 8 {
             observations.removeAll()
+            latestObservationByWindow.removeAll()
         }
         observations[obsId] = CachedObservation(
             leaseId: leaseId,
+            windowSlot: windowSlot,
             frameId: frameId,
             layoutEpoch: currentEpoch,
             windowId: windowId,
@@ -535,7 +561,7 @@ final class HelperEngine: @unchecked Sendable {
             focusedRef: tree.focusedRef,
             dHash: dHash
         )
-        latestObservationId = obsId
+        latestObservationByWindow[windowId] = obsId
         lock.unlock()
 
         var payload: [String: Any] = [
@@ -547,7 +573,7 @@ final class HelperEngine: @unchecked Sendable {
                 "windowId": String(windowId),
                 "appId": info.appId,
                 "appName": info.appName,
-                "title": info.title,
+                "title": info.title.isEmpty ? (tree.root.flatMap { axStringAttr($0, kAXTitleAttribute) } ?? "") : info.title,
                 "pid": info.pid,
                 "focusedRef": tree.focusedRef as Any,
                 "modalOpen": tree.modalOpen,
@@ -649,6 +675,8 @@ final class HelperEngine: @unchecked Sendable {
         }
         lastSeqByLease[seqKey] = seq
         guard let cached = observations[obsId], cached.leaseId == leaseId,
+              cached.windowSlot == params["windowSlot"] as? Int,
+              String(cached.windowId) == params["windowId"] as? String,
               cached.frameId == params["frameId"] as? String else {
             lock.unlock()
             return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "stale_target", message: "Observation expired"))
@@ -660,6 +688,7 @@ final class HelperEngine: @unchecked Sendable {
         // Consume this generation, including on a partial or failed batch.
         layoutEpoch += 1
         observations.removeAll()
+        latestObservationByWindow.removeAll()
         lock.unlock()
 
         guard let live = findWindowInfo(windowId: cached.windowId), live.pid == cached.pid,
@@ -671,6 +700,9 @@ final class HelperEngine: @unchecked Sendable {
         guard let original = cached.root else {
             return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "unsupported_background_action", message: "The window exposes no accessibility controls, so input cannot be checked"))
         }
+        guard canAccess(live.pid) else {
+            return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "privilege_boundary", message: "Accessibility access to the selected app is unavailable"))
+        }
         let current = collectAxTree(pid: live.pid, targetWindowBounds: live.bounds, targetTitle: live.title)
         guard let root = current.root, CFEqual(root, original),
               NSArray(array: stableControls(cached.nodes)).isEqual(to: stableControls(current.nodes)) else {
@@ -678,15 +710,20 @@ final class HelperEngine: @unchecked Sendable {
         }
 
         ActiveInputState.shared.resetInterrupt()
-        if allowForeground && !HumanInterruptMonitor.shared.setMonitoring(true) {
-            return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "privilege_boundary", message: "Unable to monitor physical input"))
+        if allowForeground {
+            // Creating an event tap or posting an event can trigger a system request. Reject
+            // before changing focus if either input or safe interruption is unavailable.
+            guard CGPreflightPostEventAccess(), CGPreflightListenEventAccess(),
+                  HumanInterruptMonitor.shared.setMonitoring(true) else {
+                return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "privilege_boundary", message: "Foreground input needs Accessibility and input monitoring. Use AX controls or hand off."))
+            }
         }
         defer {
             HumanInterruptMonitor.shared.setMonitoring(false)
             ActiveInputState.shared.releaseAll()
         }
 
-        // The lease and confirmation dialogs leave Anda in front of the leased window.
+        // Only foreground input needs to activate the leased window.
         if allowForeground && !bringToFront(cached.pid, root) {
             return .success(makeReject(leaseId: leaseId, epoch: epoch, seq: seq, code: "focus_lost", message: "Could not bring the leased window to the front"))
         }

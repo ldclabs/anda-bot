@@ -34,6 +34,8 @@ function escapeHtml(text: string): string {
 
 export class ComputerHud {
   private overlay: BrowserWindow | null = null
+  private lastBounds?: HudBounds
+  private lastHtml?: string
 
   show(
     bounds: HudBounds,
@@ -58,6 +60,8 @@ export class ComputerHud {
         height,
         frame: false,
         transparent: true,
+        backgroundColor: '#00000000',
+        ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
         resizable: false,
         movable: false,
         minimizable: false,
@@ -74,11 +78,18 @@ export class ComputerHud {
           nodeIntegration: false
         }
       })
-      this.overlay.setIgnoreMouseEvents(true, { forward: true })
+      this.lastHtml = undefined
+      this.overlay.setIgnoreMouseEvents(true)
       this.overlay.setAlwaysOnTop(true, 'floating')
-    } else {
+    } else if (
+      this.lastBounds?.x !== x ||
+      this.lastBounds.y !== y ||
+      this.lastBounds.width !== width ||
+      this.lastBounds.height !== height
+    ) {
       this.overlay.setBounds({ x, y, width, height })
     }
+    this.lastBounds = { x, y, width, height }
 
     const badgeHtml = minimal
       ? ''
@@ -92,8 +103,14 @@ export class ComputerHud {
 
     const pulseHtml = options?.pulse
       ? (() => {
-          const px = Math.round(4 + (Math.max(0, Math.min(1000, options.pulse.xNorm)) / 1000) * Math.max(1, bounds.width))
-          const py = Math.round(topPad + (Math.max(0, Math.min(1000, options.pulse.yNorm)) / 1000) * Math.max(1, bounds.height))
+          const px = Math.round(
+            4 +
+              (Math.max(0, Math.min(1000, options.pulse.xNorm)) / 1000) * Math.max(1, bounds.width)
+          )
+          const py = Math.round(
+            topPad +
+              (Math.max(0, Math.min(1000, options.pulse.yNorm)) / 1000) * Math.max(1, bounds.height)
+          )
           return `<div style="position:fixed;left:${px - 14}px;top:${py - 14}px;width:28px;height:28px;border-radius:9999px;border:2px solid rgba(99,102,241,0.92);background:rgba(56,189,248,0.22);box-shadow:0 0 12px rgba(99,102,241,0.45);pointer-events:none;"></div>`
         })()
       : ''
@@ -104,7 +121,15 @@ export class ComputerHud {
       ${pulseHtml}
     </body></html>`
 
-    void this.overlay.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
+    // A sequence of AX actions keeps the same ring. Navigating on every observation
+    // flashes the overlay and can abort the previous pending load.
+    if (this.lastHtml !== html) {
+      this.lastHtml = html
+      const overlay = this.overlay
+      void overlay.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => {
+        if (this.overlay === overlay && this.lastHtml === html) this.lastHtml = undefined
+      })
+    }
     if (!this.overlay.isVisible()) {
       this.overlay.showInactive()
     }
@@ -120,5 +145,7 @@ export class ComputerHud {
       this.overlay.destroy()
     }
     this.overlay = null
+    this.lastHtml = undefined
+    this.lastBounds = undefined
   }
 }
