@@ -223,6 +223,59 @@ async function copyExtensionToken(): Promise<void> {
   await clipboard.writeText(await daemon.extensionToken())
   inform(t('tokenCopied'))
 }
+function toSessionPhase(raw: string): IslandSessionPhase {
+  if (raw === 'thinking' || raw === 'waiting_approval' || raw === 'computer_use') return raw
+  return 'working'
+}
+async function refreshLiveSessions(): Promise<void> {
+  if (
+    quitting ||
+    liveSessionsInFlight ||
+    !computer ||
+    !daemon?.view.connected ||
+    !daemon.view.liveEvents
+  ) {
+    return
+  }
+  if (!store.state.preferences.islandLiveSessions) {
+    clearInterval(liveSessionsPoll)
+    liveSessionsPoll = undefined
+    computer.updateLiveSessions([])
+    return
+  }
+  liveSessionsInFlight = true
+  try {
+    const raw = await daemon.listLiveSessions()
+    // The bar is gone by now, and opening it again would keep an update waiting.
+    if (quitting) return
+    const chatTitles = new Map(
+      store.state.preferences.chats
+        .filter((chat) => chat.title.trim())
+        .map((chat) => [chat.source, chat.title.trim()])
+    )
+    const items: IslandSessionItem[] = raw.map((s) => ({
+      ...s,
+      title: chatTitles.get(s.source) || s.title || s.source,
+      phase: toSessionPhase(s.phase)
+    }))
+    computer.updateLiveSessions(items)
+    // Poll gently only while sessions are actively running; zero polling when idle.
+    if (items.length > 0 && !liveSessionsPoll) {
+      liveSessionsPoll = setInterval(() => void refreshLiveSessions(), 2_500)
+      liveSessionsPoll.unref?.()
+    } else if (items.length === 0 && liveSessionsPoll) {
+      clearInterval(liveSessionsPoll)
+      liveSessionsPoll = undefined
+    }
+  } finally {
+    liveSessionsInFlight = false
+  }
+}
+function scheduleLiveSessionsRefresh(delayMs: number): void {
+  clearTimeout(liveSessionsDebounce)
+  liveSessionsDebounce = setTimeout(() => void refreshLiveSessions(), delayMs)
+  liveSessionsDebounce.unref?.()
+}
 function refreshTray(): void {
   if (!tray) return
   const view = daemon.view
@@ -250,6 +303,8 @@ function refreshTray(): void {
           void store.save().catch(() => {})
           broadcast({ type: 'preferences', value: patch })
           computer?.syncIslandVisibility()
+          // Sessions are not listed while the island is off.
+          scheduleLiveSessionsRefresh(0)
           if (!showing && process.platform === 'darwin') void computer?.doctor().catch(() => {})
           refreshTray()
         }
@@ -966,53 +1021,6 @@ async function setup(): Promise<void> {
   })
   daemon.on('voice-asr-delta', (value) => emit({ type: 'voice-asr-delta', value }))
   daemon.on('submissions', (value) => emit({ type: 'submissions', value }))
-  const toSessionPhase = (raw: string): IslandSessionPhase => {
-    if (raw === 'thinking' || raw === 'waiting_approval' || raw === 'computer_use') return raw
-    return 'working'
-  }
-  const refreshLiveSessions = async (): Promise<void> => {
-    if (quitting || liveSessionsInFlight || !computer || !daemon?.view.connected || !daemon.view.liveEvents) {
-      return
-    }
-    if (!store.state.preferences.islandLiveSessions) {
-      clearInterval(liveSessionsPoll)
-      liveSessionsPoll = undefined
-      computer.updateLiveSessions([])
-      return
-    }
-    liveSessionsInFlight = true
-    try {
-      const raw = await daemon.listLiveSessions()
-      // The bar is gone by now, and opening it again would keep an update waiting.
-      if (quitting) return
-      const chatTitles = new Map(
-        store.state.preferences.chats
-          .filter((chat) => chat.title.trim())
-          .map((chat) => [chat.source, chat.title.trim()])
-      )
-      const items: IslandSessionItem[] = raw.map((s) => ({
-        ...s,
-        title: chatTitles.get(s.source) || s.title || s.source,
-        phase: toSessionPhase(s.phase)
-      }))
-      computer.updateLiveSessions(items)
-      // Poll gently only while sessions are actively running; zero polling when idle.
-      if (items.length > 0 && !liveSessionsPoll) {
-        liveSessionsPoll = setInterval(() => void refreshLiveSessions(), 2_500)
-        liveSessionsPoll.unref?.()
-      } else if (items.length === 0 && liveSessionsPoll) {
-        clearInterval(liveSessionsPoll)
-        liveSessionsPoll = undefined
-      }
-    } finally {
-      liveSessionsInFlight = false
-    }
-  }
-  const scheduleLiveSessionsRefresh = (delayMs: number): void => {
-    clearTimeout(liveSessionsDebounce)
-    liveSessionsDebounce = setTimeout(() => void refreshLiveSessions(), delayMs)
-    liveSessionsDebounce.unref?.()
-  }
   const workbenchWorkspace = (path: string) => authorizeWorkspace(path, store.state.preferences)
   git = new GitService(join(app.getPath('userData'), 'workbench'), workbenchWorkspace)
   terminals = new TerminalService(
@@ -1037,7 +1045,9 @@ async function setup(): Promise<void> {
       showMainWindow: show,
       shouldCollapseToPill: () => store.state.preferences.computerCollapseToPill,
       showLiveIsland: () => store.state.preferences.islandLiveSessions,
-      keepVisibleWhenIdle: () => !testMode && store.state.preferences.islandAlwaysVisible,
+      // Quitting disposes the bar; an idle bar must not reopen it (e.g. on daemon disconnect).
+      keepVisibleWhenIdle: () =>
+        !testMode && !quitting && store.state.preferences.islandAlwaysVisible,
       islandMode: () => store.state.preferences.islandMode,
       hoverExpand: () => store.state.preferences.islandHoverExpand,
       islandPinned: () => store.state.preferences.islandPinned,
@@ -1387,10 +1397,8 @@ async function setup(): Promise<void> {
     if (
       normalizedPatch.islandLiveSessions !== undefined ||
       normalizedPatch.islandAlwaysVisible !== undefined
-    ) {
-      computer?.syncIslandVisibility()
+    )
       refreshTray()
-    }
     if (
       normalizedPatch.islandLiveSessions !== undefined ||
       normalizedPatch.islandAlwaysVisible !== undefined ||
