@@ -254,6 +254,8 @@ final class HelperEngine: @unchecked Sendable {
         switch method {
         case "doctor":
             return .success(doctorReport())
+        case "request_permission":
+            return .success(requestPermission(params: params))
         case "list_windows":
             return .success(listPickableWindows())
         case "observe":
@@ -272,6 +274,23 @@ final class HelperEngine: @unchecked Sendable {
         default:
             return .failure(HelperError(message: "Unknown helper method: \(method)"))
         }
+    }
+
+    private func requestPermission(params: [String: Any]) -> [String: Any] {
+        let kind = (params["kind"] as? String) ?? "accessibility"
+        if kind == "screen_recording" {
+            if CGPreflightScreenCaptureAccess() {
+                return ["kind": "screen_recording", "granted": true]
+            }
+            let granted = CGRequestScreenCaptureAccess()
+            return ["kind": "screen_recording", "granted": granted]
+        }
+        if AXIsProcessTrusted() {
+            return ["kind": "accessibility", "granted": true]
+        }
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        let granted = AXIsProcessTrustedWithOptions(opts)
+        return ["kind": "accessibility", "granted": granted]
     }
 
     private func doctorReport() -> [String: Any] {
@@ -299,12 +318,17 @@ final class HelperEngine: @unchecked Sendable {
                 "notchWidth": notchWidth,
             ]
         }
+        #if arch(x86_64)
+        let arch = "x86_64"
+        #else
+        let arch = "arm64"
+        #endif
         return [
             "capabilities": [
                 "protocolVersion": 1,
                 "platform": "macos",
-                "arch": "arm64",
-                "helperVersion": "0.18.0",
+                "arch": arch,
+                "helperVersion": "0.18.1",
                 "axTree": true,
                 "backgroundAxWrite": true,
                 "localOcr": true,

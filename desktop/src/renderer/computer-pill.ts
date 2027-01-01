@@ -20,6 +20,7 @@ import type {
 } from '../shared/computer'
 import { voicePanelOpen } from '../shared/computer'
 import { computerPillCopy } from '../shared/computer-pill-i18n'
+import { formatHotkey } from '../shared/hotkey'
 import { loadMessages } from './messages'
 
 declare global {
@@ -34,11 +35,9 @@ const NOTCH_PAD_Y = 2
 const HOVER_OPEN_DELAY_MS = 260
 const HOVER_CLOSE_DELAY_MS = 420
 
-/** Electron's `CommandOrControl+Shift+Escape`, as the keyboard spells it. */
+/** Formats an Electron accelerator (`Alt+Shift+Space`) for the current platform. */
 function hotkeyLabel(accelerator: string): string {
-  return accelerator
-    .replace(/CommandOrControl|CmdOrCtrl/, navigator.platform.startsWith('Mac') ? 'Cmd' : 'Ctrl')
-    .replace('Escape', 'Esc')
+  return formatHotkey(accelerator, navigator.platform)
 }
 
 function formatModelName(raw?: string): string {
@@ -367,6 +366,30 @@ function renderActions(state: ComputerPillView, hotkey: string): void {
   }
 
   if (state.mode === 'sessions') {
+    if (sessions.length === 0) {
+      const voiceTip = hotkey ? `${currentCopy.voiceStart} · ${hotkey}` : currentCopy.voiceStart
+      actionsEl.appendChild(
+        iconButton(
+          currentCopy.voiceStart,
+          MIC_SVG,
+          'icon-btn',
+          () => void bridge?.invoke({ action: 'voice_toggle' }),
+          voiceTip,
+          13
+        )
+      )
+      actionsEl.appendChild(
+        iconButton(
+          currentCopy.expand,
+          EXPAND_SVG,
+          'icon-btn',
+          () => void bridge?.invoke({ action: 'expand_main' }),
+          currentCopy.openAnda,
+          13
+        )
+      )
+      return
+    }
     const countSpan = document.createElement('span')
     countSpan.className = pendingTotal > 0 ? 'wing-count pending' : 'wing-count'
     countSpan.textContent =
@@ -922,11 +945,13 @@ function render(state: ComputerPillView): void {
           : state.voice?.phase === 'error'
             ? 'warning'
             : 'thinking'
-      : state.accent === 'warning'
-        ? 'warning'
-        : state.accent === 'foreground'
-          ? 'working'
-          : 'thinking'
+      : state.mode === 'sessions' && (state.sessions?.length ?? 0) === 0
+        ? 'idle'
+        : state.accent === 'warning'
+          ? 'warning'
+          : state.accent === 'foreground'
+            ? 'working'
+            : 'thinking'
 
   if (showsDrawer && state.mode === 'sessions') {
     const sessions = state.sessions ?? []
@@ -934,13 +959,18 @@ function render(state: ComputerPillView): void {
     const workingCount = sessions.filter(
       (s) => s.phase === 'working' || s.phase === 'computer_use'
     ).length
-    titleEl.textContent =
-      pendingTotal > 0
-        ? currentCopy.pendingCount(pendingTotal)
-        : workingCount > 0
-          ? `${workingCount} ${currentCopy.working}`
-          : currentCopy.sessionsCount(sessions.length)
-    subtitleEl.textContent = ''
+    if (sessions.length === 0) {
+      titleEl.textContent = 'Anda'
+      subtitleEl.textContent = currentCopy.idleReady
+    } else {
+      titleEl.textContent =
+        pendingTotal > 0
+          ? currentCopy.pendingCount(pendingTotal)
+          : workingCount > 0
+            ? `${workingCount} ${currentCopy.working}`
+            : currentCopy.sessionsCount(sessions.length)
+      subtitleEl.textContent = ''
+    }
   } else {
     titleEl.textContent = state.title
     subtitleEl.textContent = state.subtitle

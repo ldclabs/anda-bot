@@ -4,6 +4,23 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+## [0.18.1] — 2027-01-01
+
+### Added
+
+- **Settings → Appearance → Keep visible when idle** (on by default) and new tray menu toggles keep the compact Dynamic Island / floating pill on screen even when no sessions are running, with one-click voice and open-window controls plus instant switching between top Dynamic Island and floating pill.
+- **Settings → Runtime → Enable Computer Use** lets you toggle `computer_use.enabled` directly in `config.yaml` and restart the Anda daemon in one click, with live service/helper status and automatic permission refresh when returning from System Settings.
+- **Settings → Appearance → Voice shortcut** adds an interactive global hotkey recorder with conflict detection and reset-to-default support (pausing the active global shortcut while recording).
+
+### Changed
+
+- Bumped `anda_bot`, `anda_mib`, Anda Desktop, the browser extension, and the Computer Use native helpers to `0.18.1`.
+- Changed the default global island voice hotkey from `Cmd/Ctrl+Shift+Space` to `Alt+Shift+Space` (`⌥⇧Space` on macOS) to avoid conflicting with macOS system voice / AI shortcuts.
+
+### Fixed
+
+- Opening macOS Accessibility or Screen Recording settings from Desktop now triggers native macOS TCC registration prompts (`isTrustedAccessibilityClient(true)` / `CGRequestScreenCaptureAccess()`) only when not already granted, respawns an idle helper on manual permission checks so refreshed TCC status is read immediately, and re-registers updated capabilities with the daemon without restarting Desktop.
+
 ## [0.18.0] — 2026-12-31
 
 ### Upgrade notes

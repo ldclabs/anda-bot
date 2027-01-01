@@ -1327,6 +1327,53 @@ kbd {
   border-radius: 7px;
   background: var(--desk-input);
 }
+.hotkey-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.hotkey-recorder {
+  min-width: 135px;
+  padding: 6px 11px;
+  border: 1px solid var(--desk-border);
+  border-radius: 7px;
+  background: var(--desk-input);
+  font:
+    500 12px ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    monospace;
+  text-align: center;
+  cursor: pointer;
+}
+.hotkey-recorder.recording {
+  border-color: var(--desk-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--desk-accent) 24%, transparent);
+}
+.hotkey-reset,
+.inline-action {
+  padding: 4px 9px;
+  border: 1px solid var(--desk-border);
+  border-radius: 6px;
+  background: var(--desk-input);
+  font-size: 12px;
+}
+.hotkey-error {
+  color: var(--desk-danger) !important;
+}
+.computer-status-card {
+  margin-top: 14px;
+}
+.computer-status-card p {
+  margin: 0;
+}
+.computer-status-value {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 button.danger {
   padding: 7px 12px;
   border: 1px solid color-mix(in srgb, var(--desk-danger) 45%, var(--desk-border));

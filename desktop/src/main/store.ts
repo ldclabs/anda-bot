@@ -2,6 +2,7 @@ import { readFile, writeFile, mkdir, rename } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { defaultPreferences, type PendingSubmission, type Preferences } from '../shared/contract'
+import { DEFAULT_ISLAND_VOICE_HOTKEY, normalizeGlobalHotkey } from '../shared/hotkey'
 import { readWorkbench, validDetached, type PanelTab } from '../shared/panels'
 
 interface StoredState {
@@ -43,6 +44,11 @@ export class DesktopStore {
       const preferences = { ...defaultPreferences, ...stored }
       preferences.betaUpdates = stored.betaUpdates === true
       preferences.computerCollapseToPill = stored.computerCollapseToPill !== false
+      preferences.islandAlwaysVisible = stored.islandAlwaysVisible !== false
+      preferences.islandVoiceHotkey =
+        (typeof stored.islandVoiceHotkey === 'string' &&
+          normalizeGlobalHotkey(stored.islandVoiceHotkey)) ||
+        DEFAULT_ISLAND_VOICE_HOTKEY
       preferences.panelsHidden = stored.panelsHidden === true
       preferences.detachedPanels = validDetached(stored.detachedPanels) ? stored.detachedPanels : []
       preferences.workbench = readWorkbench(stored.workbench, preferences.detachedPanels)

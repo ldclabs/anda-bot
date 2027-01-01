@@ -20,6 +20,12 @@
   import type { DesktopClient } from './client.svelte'
   import type { Preferences } from '../shared/contract'
   import type { ComputerDoctorReport } from '../shared/computer'
+  import { readComputerUseEnabled, setComputerUseEnabled } from '../shared/computer-config'
+  import {
+    DEFAULT_ISLAND_VOICE_HOTKEY,
+    formatHotkey,
+    hotkeyFromKeyboardEvent
+  } from '../shared/hotkey'
   import type { Label } from './labels'
   import AudioPanel from './AudioPanel.svelte'
   import LocaleSwitcher from './LocaleSwitcher.svelte'
@@ -87,11 +93,94 @@
   }
   let computerDoctor = $state<ComputerDoctorReport | null>(null)
   let computerChecking = $state(false)
+  let computerConfigEnabled = $state<boolean | null>(null)
+  let computerToggling = $state(false)
+  let recordingHotkey = $state(false)
+  let hotkeyError = $state('')
 
-  async function checkComputerPermissions() {
+  const MODIFIER_CODES = new Set([
+    'ShiftLeft',
+    'ShiftRight',
+    'ControlLeft',
+    'ControlRight',
+    'AltLeft',
+    'AltRight',
+    'MetaLeft',
+    'MetaRight',
+    'CapsLock'
+  ])
+
+  const activeVoiceHotkey = $derived(
+    client.preferences.islandVoiceHotkey || DEFAULT_ISLAND_VOICE_HOTKEY
+  )
+  const formattedVoiceHotkey = $derived(formatHotkey(activeVoiceHotkey, client.platform))
+  const isCustomVoiceHotkey = $derived(activeVoiceHotkey !== DEFAULT_ISLAND_VOICE_HOTKEY)
+  const computerEffectiveEnabled = $derived(
+    computerConfigEnabled ?? Boolean(client.connection.computerUse)
+  )
+  const computerRestartPending = $derived(
+    computerConfigEnabled !== null &&
+      client.authorized &&
+      computerConfigEnabled !== Boolean(client.connection.computerUse)
+  )
+
+  function stopHotkeyRecording() {
+    if (!recordingHotkey) return
+    recordingHotkey = false
+    void window.anda.pauseVoiceShortcut?.(false).catch(() => {})
+  }
+
+  function startHotkeyRecording() {
+    hotkeyError = ''
+    recordingHotkey = true
+    void window.anda.pauseVoiceShortcut?.(true).catch(() => {})
+  }
+
+  function handleHotkeyKeyDown(event: KeyboardEvent) {
+    if (!recordingHotkey) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (event.code === 'Escape') {
+      hotkeyError = ''
+      stopHotkeyRecording()
+      return
+    }
+    if (MODIFIER_CODES.has(event.code)) return
+    const captured = hotkeyFromKeyboardEvent(event, client.platform)
+    if (!captured) {
+      hotkeyError = t('islandVoiceHotkeyInvalid')
+      return
+    }
+    hotkeyError = ''
+    recordingHotkey = false
+    void window.anda.pauseVoiceShortcut?.(false).catch(() => {})
+    void preference({ islandVoiceHotkey: captured })
+  }
+
+  function resetVoiceHotkey() {
+    hotkeyError = ''
+    stopHotkeyRecording()
+    void preference({ islandVoiceHotkey: DEFAULT_ISLAND_VOICE_HOTKEY })
+  }
+
+  async function loadComputerConfigState() {
+    try {
+      const response = (await window.anda.config('GET')) as { content?: string }
+      if (typeof response?.content === 'string') {
+        computerConfigEnabled = readComputerUseEnabled(response.content)
+      }
+    } catch {
+      // Keep daemon capability fallback if config cannot be read right now.
+    }
+  }
+
+  async function checkComputerPermissions(refresh = false) {
     computerChecking = true
     try {
-      computerDoctor = (await window.anda.computer({ action: 'doctor' })) as ComputerDoctorReport
+      computerDoctor = (await window.anda.computer({
+        action: 'doctor',
+        refresh
+      })) as ComputerDoctorReport
     } catch (error) {
       client.fail(error)
     } finally {
@@ -99,9 +188,34 @@
     }
   }
 
+  async function toggleComputerUse(enabled: boolean) {
+    if (computerToggling) return
+    computerToggling = true
+    try {
+      const response = (await window.anda.config('GET')) as {
+        content?: string
+        revision?: string
+      }
+      const next = setComputerUseEnabled(response?.content ?? '', enabled)
+      await window.anda.config('PUT', next, response?.revision)
+      computerConfigEnabled = enabled
+      if (client.authorized) {
+        const restarted = await restartConfiguredDaemon()
+        if (restarted) {
+          await checkComputerPermissions(false)
+        }
+      }
+    } catch (error) {
+      client.fail(error)
+    } finally {
+      computerToggling = false
+    }
+  }
+
   async function openComputerPrivacy(kind: 'accessibility' | 'screen_recording') {
     try {
       await window.anda.computer({ action: 'open_privacy_settings', kind })
+      await checkComputerPermissions(false)
     } catch (error) {
       client.fail(error)
     }
@@ -114,6 +228,45 @@
       client.fail(error)
     }
   }
+
+  function permissionLabel(value: boolean | null | undefined): string {
+    if (value === true) return t('computerPermissionGranted')
+    if (value === false) return t('computerPermissionDenied')
+    return t('computerPermissionUnknown')
+  }
+
+  $effect(() => {
+    if (!visible || category !== 'appearance' || !client.preferences.islandVoiceShortcut) {
+      stopHotkeyRecording()
+    }
+  })
+
+  $effect(() => {
+    if (!recordingHotkey) return
+    const onBlur = () => stopHotkeyRecording()
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('blur', onBlur)
+    }
+  })
+
+  $effect(() => {
+    return () => {
+      stopHotkeyRecording()
+    }
+  })
+
+  $effect(() => {
+    if (!visible || category !== 'runtime') return
+    void client.connection.instanceId
+    void loadComputerConfigState()
+    void checkComputerPermissions(false)
+    const onFocus = () => {
+      void checkComputerPermissions(true)
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  })
 
   async function restartConfiguredDaemon(): Promise<boolean> {
     const previousInstance = client.connection.instanceId
@@ -195,6 +348,16 @@
         </div>
         <div class="setting-row">
           <span class="setting-label"
+            ><span>{t('islandAlwaysVisible')}</span><small>{t('islandAlwaysVisibleHint')}</small></span
+          >
+          {@render toggle(
+            client.preferences.islandAlwaysVisible,
+            t('islandAlwaysVisible'),
+            (islandAlwaysVisible) => preference({ islandAlwaysVisible })
+          )}
+        </div>
+        <div class="setting-row">
+          <span class="setting-label"
             ><span>{t('islandHoverExpand')}</span><small>{t('islandHoverExpandHint')}</small></span
           >
           {@render toggle(
@@ -206,7 +369,9 @@
       {/if}
       <div class="setting-row">
         <span class="setting-label"
-          ><span>{t('islandVoiceShortcut')}</span><small>{t('islandVoiceShortcutHint')}</small></span
+          ><span>{t('islandVoiceShortcut')}</span><small
+            >{t('islandVoiceShortcutHint').replace('{hotkey}', formattedVoiceHotkey)}</small
+          ></span
         >
         {@render toggle(
           client.preferences.islandVoiceShortcut,
@@ -214,6 +379,33 @@
           (islandVoiceShortcut) => preference({ islandVoiceShortcut })
         )}
       </div>
+      {#if client.preferences.islandVoiceShortcut}
+        <div class="setting-row">
+          <span class="setting-label"
+            ><span>{t('islandVoiceHotkey')}</span><small>{t('islandVoiceHotkeyHint')}</small>{#if hotkeyError}<small
+                class="hotkey-error"
+                role="alert">{hotkeyError}</small
+              >{/if}</span
+          >
+          <div class="hotkey-controls">
+            <button
+              type="button"
+              class="hotkey-recorder"
+              class:recording={recordingHotkey}
+              aria-label={t('islandVoiceHotkey')}
+              onclick={() => (recordingHotkey ? stopHotkeyRecording() : startHotkeyRecording())}
+              onkeydown={handleHotkeyKeyDown}
+              onblur={stopHotkeyRecording}
+              >{recordingHotkey ? t('islandVoiceHotkeyPress') : formattedVoiceHotkey}</button
+            >
+            {#if isCustomVoiceHotkey}<button
+                type="button"
+                class="hotkey-reset"
+                onclick={resetVoiceHotkey}>{t('islandVoiceHotkeyReset')}</button
+              >{/if}
+          </div>
+        </div>
+      {/if}
     </div>
   {:else if category === 'runtime'}<div class="settings-page">
       <h1>{t('runtime')}</h1>
@@ -265,6 +457,20 @@
       <p class="muted">{t('computerUseHint')}</p>
       <div class="setting-row">
         <span class="setting-label"
+          ><span>{t('computerEnable')}</span><small>{t('computerEnableHint')}</small></span
+        >
+        <button
+          type="button"
+          role="switch"
+          class="switch"
+          disabled={computerToggling}
+          aria-checked={computerEffectiveEnabled}
+          aria-label={t('computerEnable')}
+          onclick={() => void toggleComputerUse(!computerEffectiveEnabled)}><span></span></button
+        >
+      </div>
+      <div class="setting-row">
+        <span class="setting-label"
           ><span>{t('computerCollapseToPill')}</span><small
             >{t('computerCollapseToPillHint')}</small
           ></span
@@ -275,23 +481,73 @@
           (computerCollapseToPill) => preference({ computerCollapseToPill })
         )}
       </div>
+      <section class="runtime-card computer-status-card" aria-label={t('computerUse')}>
+        <dl>
+          <dt>{t('computerStatus')}</dt>
+          <dd class="computer-status-value">
+            <span
+              class:online={Boolean(client.connection.computerUse)}
+              class="connection-dot"
+            ></span>
+            <span
+              >{client.connection.computerUse
+                ? t('computerEnabledActive')
+                : t('computerDisabled')}</span
+            >
+            {#if computerRestartPending}<button
+                type="button"
+                class="inline-action"
+                onclick={() => void restartConfiguredDaemon()}>{t('restartDaemon')}</button
+              >{/if}
+          </dd>
+          {#if computerDoctor}
+            <dt>{t('computerHelper')}</dt>
+            <dd>
+              {computerDoctor.available ? t('computerHelperReady') : t('computerHelperUnavailable')}
+              {#if computerDoctor.error}<span class="workbench-error"> · {computerDoctor.error}</span
+                >{/if}
+            </dd>
+            <dt>{t('computerAccessibility')}</dt>
+            <dd class="computer-status-value">
+              <span>{permissionLabel(computerDoctor.accessibilityGranted)}</span>
+              {#if client.platform === 'darwin' && computerDoctor.accessibilityGranted !== true}<button
+                  type="button"
+                  class="inline-action"
+                  onclick={() => void openComputerPrivacy('accessibility')}
+                  >{t('computerGrantPermission')}</button
+                >{/if}
+            </dd>
+            <dt>{t('computerScreenRecording')}</dt>
+            <dd class="computer-status-value">
+              <span>{permissionLabel(computerDoctor.screenRecordingGranted)}</span>
+              {#if client.platform === 'darwin' && computerDoctor.screenRecordingGranted !== true}<button
+                  type="button"
+                  class="inline-action"
+                  onclick={() => void openComputerPrivacy('screen_recording')}
+                  >{t('computerGrantPermission')}</button
+                >{/if}
+            </dd>
+          {/if}
+        </dl>
+        {#if computerRestartPending}<p class="muted">{t('computerRestartRequired')}</p>{/if}
+        {#if client.platform === 'darwin' && computerDoctor?.screenRecordingGranted === false}<p
+            class="muted"
+          >
+            {t('computerScreenRecordingRestartHint')}
+          </p>{/if}
+      </section>
       <div class="settings-buttons">
-        <button disabled={computerChecking} onclick={() => void checkComputerPermissions()}
+        <button disabled={computerChecking} onclick={() => void checkComputerPermissions(true)}
           >{t('computerCheckPermissions')}</button
-        ><button onclick={() => void openComputerPrivacy('accessibility')}
-          >{t('computerAccessibility')}</button
-        ><button onclick={() => void openComputerPrivacy('screen_recording')}
-          >{t('computerScreenRecording')}</button
-        ><button class="danger" onclick={() => void stopComputerTask()}
+        >{#if client.platform === 'darwin'}<button
+            onclick={() => void openComputerPrivacy('accessibility')}
+            >{t('computerAccessibility')}</button
+          ><button onclick={() => void openComputerPrivacy('screen_recording')}
+            >{t('computerScreenRecording')}</button
+          >{/if}<button class="danger" onclick={() => void stopComputerTask()}
           >{t('computerStopNow')}</button
         >
       </div>
-      {#if computerDoctor}<dl>
-          <dt>{t('computerAccessibility')}</dt>
-          <dd>{computerDoctor.accessibilityGranted === true ? 'OK' : computerDoctor.accessibilityGranted === false ? 'Not granted' : 'N/A'}</dd>
-          <dt>{t('computerScreenRecording')}</dt>
-          <dd>{computerDoctor.screenRecordingGranted === true ? 'OK' : computerDoctor.screenRecordingGranted === false ? 'Not granted' : 'N/A'}</dd>
-        </dl>{/if}
     </div>
   {:else if category === 'general'}<div class="settings-page">
       <h1>{t('general')}</h1>

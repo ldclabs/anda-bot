@@ -243,7 +243,23 @@ const en = {
   notificationsHint: 'Notify me when a background task finishes or needs attention.',
   loginHint: 'Start Anda Desktop and the service when you log in.',
   computerUse: 'Computer Use',
-  computerUseHint: 'Window-scoped native app automation (opt-in via computer_use.enabled in config.yaml).',
+  computerUseHint: 'Window-scoped native app automation for macOS, Windows, and Linux.',
+  computerEnable: 'Enable Computer Use',
+  computerEnableHint:
+    'Updates computer_use.enabled in config.yaml and restarts the Anda service so agents can request window-scoped control.',
+  computerStatus: 'Service status',
+  computerEnabledActive: 'Enabled',
+  computerDisabled: 'Disabled',
+  computerRestartRequired: 'Saved to config.yaml — restart the Anda service to apply.',
+  computerHelper: 'Native helper',
+  computerHelperReady: 'Ready',
+  computerHelperUnavailable: 'Unavailable',
+  computerPermissionGranted: 'Granted',
+  computerPermissionDenied: 'Not granted',
+  computerPermissionUnknown: 'N/A',
+  computerGrantPermission: 'Grant',
+  computerScreenRecordingRestartHint:
+    'After enabling Screen Recording in System Settings, restart Anda Desktop if the status does not refresh.',
   computerCheckPermissions: 'Check permissions',
   computerAccessibility: 'Accessibility',
   computerScreenRecording: 'Screen Recording',
@@ -251,9 +267,12 @@ const en = {
   computerCollapseToPill: 'Collapse window to floating pill bar',
   computerCollapseToPillHint:
     'Automatically hide the main window into a compact top status pill while operating native apps.',
-  islandLiveSessions: 'Dynamic Island for running sessions',
+  islandLiveSessions: 'Dynamic Island / floating pill',
   islandLiveSessionsHint:
-    'Show a top island or floating pill while sessions are running. Drag to the top edge to dock as an island, or pull down to float.',
+    'Show a top island or floating pill for Anda. Drag to the top edge to dock as an island, or pull down to float.',
+  islandAlwaysVisible: 'Keep visible when idle',
+  islandAlwaysVisibleHint:
+    'Keep the compact Dynamic Island or floating pill on screen even when no sessions are running.',
   islandHoverExpand: 'Expand Dynamic Island on hover',
   islandHoverExpandHint:
     'Automatically open the live sessions drawer after pausing the pointer over the bar.',
@@ -262,7 +281,16 @@ const en = {
   islandPresentationFloating: 'Floating pill',
   islandVoiceShortcut: 'Global shortcut for island voice',
   islandVoiceShortcutHint:
-    'Press Cmd/Ctrl+Shift+Space anywhere to talk to Anda from the Dynamic Island (microphone stays off until triggered).'
+    'Press {hotkey} anywhere to talk to Anda from the Dynamic Island (microphone stays off until triggered).',
+  islandVoiceHotkey: 'Voice shortcut',
+  islandVoiceHotkeyHint:
+    'Click the box and press a combination with Cmd, Ctrl, or Alt (Esc to cancel).',
+  islandVoiceHotkeyPress: 'Press shortcut…',
+  islandVoiceHotkeyInvalid: 'Include Cmd, Ctrl, or Alt (Esc cannot be used).',
+  islandVoiceHotkeyReset: 'Reset',
+  trayIslandVisible: 'Show Dynamic Island / pill',
+  trayDetachToPill: 'Switch to floating pill',
+  trayDockToIsland: 'Dock to top island'
 }
 export type Label = keyof typeof en
 /** Each update operation's dialog title and the heading while it runs. */
@@ -511,22 +539,46 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     notificationsHint: '后台任务完成或需要处理时通知我。',
     loginHint: '登录时启动 Anda Desktop 和服务。',
     computerUse: '电脑操作（Computer Use）',
-    computerUseHint: '按窗口授权的原生应用自动化（需在 config.yaml 中显式开启 computer_use.enabled）。',
+    computerUseHint: '按窗口授权的原生应用自动化，支持 macOS、Windows 与 Linux。',
+    computerEnable: '启用电脑操作（Computer Use）',
+    computerEnableHint: '自动写入 config.yaml 的 computer_use.enabled 并重启 Anda 服务，开启后 Agent 可申请按窗口授权操作桌面应用。',
+    computerStatus: '服务状态',
+    computerEnabledActive: '已启用',
+    computerDisabled: '未启用',
+    computerRestartRequired: '已写入 config.yaml，重启 Anda 服务后生效。',
+    computerHelper: '原生辅助程序',
+    computerHelperReady: '已就绪',
+    computerHelperUnavailable: '不可用',
+    computerPermissionGranted: '已授权',
+    computerPermissionDenied: '未授权',
+    computerPermissionUnknown: '未知',
+    computerGrantPermission: '前往授权',
+    computerScreenRecordingRestartHint: '在系统设置中开启「屏幕录制」后，如状态未立即刷新，请重启 Anda Desktop。',
     computerCheckPermissions: '检查权限',
     computerAccessibility: '辅助功能权限',
     computerScreenRecording: '屏幕录制权限',
     computerStopNow: '停止当前窗口操作',
     computerCollapseToPill: '操作窗口时收起为顶部灵动胶囊条',
     computerCollapseToPillHint: '执行桌面操作期间自动隐藏主窗口，仅保留顶部紧凑状态条与一键停止按钮。',
-    islandLiveSessions: '会话灵动岛 / 悬浮胶囊',
-    islandLiveSessionsHint: '有会话在后台运行时显示顶部灵动岛或悬浮胶囊；拖至屏幕顶部吸附为灵动岛，向下拖离变为悬浮胶囊。',
+    islandLiveSessions: '灵动岛 / 悬浮胶囊',
+    islandLiveSessionsHint: '在桌面显示顶部灵动岛或悬浮胶囊；拖至屏幕顶部吸附为灵动岛，向下拖离变为悬浮胶囊。',
+    islandAlwaysVisible: '空闲时保持显示',
+    islandAlwaysVisibleHint: '没有活跃会话时也在屏幕上保留精简灵动岛或悬浮胶囊，方便随时拖拽切换或一键语音。',
     islandHoverExpand: '悬停自动展开灵动岛',
     islandHoverExpandHint: '指针在状态条上停留片刻后自动展开会话与审批面板，移开后自动收起（固定时除外）。',
     islandPresentation: '灵动状态条形态',
     islandPresentationNotch: '顶部灵动岛',
     islandPresentationFloating: '悬浮胶囊',
     islandVoiceShortcut: '灵动岛全局语音快捷键',
-    islandVoiceShortcutHint: '在任意界面按 Cmd/Ctrl+Shift+Space 直接唤起灵动岛语音对话（默认不开麦，仅主动触发时录音）。'
+    islandVoiceShortcutHint: '在任意界面按 {hotkey} 直接唤起灵动岛语音对话（默认不开麦，仅主动触发时录音）。',
+    islandVoiceHotkey: '自定义语音快捷键',
+    islandVoiceHotkeyHint: '点击快捷键框并按下包含 ⌘ / ⌃ / ⌥ 的组合键进行修改（按 Esc 取消）。',
+    islandVoiceHotkeyPress: '请按下组合键…',
+    islandVoiceHotkeyInvalid: '请包含 ⌘ / ⌃ / ⌥ 等修饰键（不可使用 Esc）。',
+    islandVoiceHotkeyReset: '恢复默认',
+    trayIslandVisible: '显示灵动岛 / 悬浮胶囊',
+    trayDetachToPill: '切换为悬浮胶囊',
+    trayDockToIsland: '吸附为顶部灵动岛'
   },
   fr: {
     ...modelSetupMessages.fr!,
@@ -775,7 +827,23 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
       'M’avertir quand une tâche en arrière-plan se termine ou demande une action.',
     loginHint: 'Démarrer Anda Desktop et le service à l’ouverture de session.',
     computerUse: 'Computer Use',
-    computerUseHint: 'Automatisation par fenêtre d’applications natives (optionnelle via computer_use.enabled).',
+    computerUseHint: 'Automatisation par fenêtre d’applications natives sur macOS, Windows et Linux.',
+    computerEnable: 'Activer Computer Use',
+    computerEnableHint:
+      'Met à jour computer_use.enabled dans config.yaml et redémarre le service Anda.',
+    computerStatus: 'État du service',
+    computerEnabledActive: 'Activé',
+    computerDisabled: 'Désactivé',
+    computerRestartRequired: 'Enregistré dans config.yaml — redémarrez le service Anda pour appliquer.',
+    computerHelper: 'Assistant natif',
+    computerHelperReady: 'Prêt',
+    computerHelperUnavailable: 'Indisponible',
+    computerPermissionGranted: 'Autorisé',
+    computerPermissionDenied: 'Non autorisé',
+    computerPermissionUnknown: 'N/D',
+    computerGrantPermission: 'Autoriser',
+    computerScreenRecordingRestartHint:
+      'Après avoir autorisé l’enregistrement d’écran dans Réglages Système, redémarrez Anda Desktop si l’état ne se met pas à jour.',
     computerCheckPermissions: 'Vérifier les permissions',
     computerAccessibility: 'Accessibilité',
     computerScreenRecording: 'Enregistrement d’écran',
@@ -783,9 +851,12 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerCollapseToPill: 'Réduire la fenêtre en barre flottante',
     computerCollapseToPillHint:
       'Masquer automatiquement la fenêtre principale dans une pilule compacte en haut de l’écran pendant l’automatisation.',
-    islandLiveSessions: 'Îlot dynamique pour les sessions actives',
+    islandLiveSessions: 'Îlot dynamique / pilule flottante',
     islandLiveSessionsHint:
-      'Afficher un îlot supérieur ou une pilule flottante pendant les sessions en cours. Glissez en haut pour ancrer ou tirez vers le bas pour détacher.',
+      'Afficher un îlot supérieur ou une pilule flottante. Glissez en haut pour ancrer ou tirez vers le bas pour détacher.',
+    islandAlwaysVisible: 'Garder visible à l’inactivité',
+    islandAlwaysVisibleHint:
+      'Conserver la barre compacte à l’écran même lorsqu’aucune session n’est active.',
     islandHoverExpand: 'Déplier au survol',
     islandHoverExpandHint:
       'Ouvrir automatiquement la liste des sessions et approbations en maintenant le pointeur sur la barre.',
@@ -794,7 +865,16 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     islandPresentationFloating: 'Pilule flottante',
     islandVoiceShortcut: 'Raccourci global vocal de l’îlot',
     islandVoiceShortcutHint:
-      'Appuyez sur Cmd/Ctrl+Maj+Espace pour parler à Anda depuis l’îlot dynamique (le micro reste coupé par défaut).'
+      'Appuyez sur {hotkey} pour parler à Anda depuis l’îlot dynamique (le micro reste coupé par défaut).',
+    islandVoiceHotkey: 'Raccourci vocal',
+    islandVoiceHotkeyHint:
+      'Cliquez sur le champ puis appuyez sur une combinaison avec Cmd, Ctrl ou Alt (Échap pour annuler).',
+    islandVoiceHotkeyPress: 'Appuyez sur les touches…',
+    islandVoiceHotkeyInvalid: 'Incluez Cmd, Ctrl ou Alt (Échap interdit).',
+    islandVoiceHotkeyReset: 'Réinitialiser',
+    trayIslandVisible: 'Afficher l’îlot / la pilule',
+    trayDetachToPill: 'Passer en pilule flottante',
+    trayDockToIsland: 'Ancrer en îlot supérieur'
   },
   es: {
     ...modelSetupMessages.es!,
@@ -1042,7 +1122,23 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     notificationsHint: 'Avisarme cuando una tarea en segundo plano termine o necesite atención.',
     loginHint: 'Iniciar Anda Desktop y el servicio al iniciar sesión.',
     computerUse: 'Computer Use',
-    computerUseHint: 'Automatización de aplicaciones nativas por ventana (opcional vía computer_use.enabled).',
+    computerUseHint: 'Automatización de aplicaciones nativas por ventana en macOS, Windows y Linux.',
+    computerEnable: 'Activar Computer Use',
+    computerEnableHint:
+      'Actualiza computer_use.enabled en config.yaml y reinicia el servicio de Anda.',
+    computerStatus: 'Estado del servicio',
+    computerEnabledActive: 'Activado',
+    computerDisabled: 'Desactivado',
+    computerRestartRequired: 'Guardado en config.yaml — reinicia el servicio de Anda para aplicar.',
+    computerHelper: 'Asistente nativo',
+    computerHelperReady: 'Listo',
+    computerHelperUnavailable: 'No disponible',
+    computerPermissionGranted: 'Concedido',
+    computerPermissionDenied: 'Sin permiso',
+    computerPermissionUnknown: 'N/D',
+    computerGrantPermission: 'Conceder',
+    computerScreenRecordingRestartHint:
+      'Tras conceder Grabación de pantalla en Ajustes del Sistema, reinicia Anda Desktop si el estado no se actualiza.',
     computerCheckPermissions: 'Comprobar permisos',
     computerAccessibility: 'Accesibilidad',
     computerScreenRecording: 'Grabación de pantalla',
@@ -1050,9 +1146,12 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerCollapseToPill: 'Contraer ventana en barra flotante',
     computerCollapseToPillHint:
       'Ocultar automáticamente la ventana principal en una cápsula superior compacta al operar aplicaciones nativas.',
-    islandLiveSessions: 'Isla dinámica para sesiones activas',
+    islandLiveSessions: 'Isla dinámica / cápsula flotante',
     islandLiveSessionsHint:
-      'Mostrar una isla superior o cápsula flotante mientras hay sesiones activas. Arrastra al borde superior para acoplar o tira hacia abajo para flotar.',
+      'Mostrar una isla superior o cápsula flotante. Arrastra al borde superior para acoplar o tira hacia abajo para flotar.',
+    islandAlwaysVisible: 'Mantener visible en reposo',
+    islandAlwaysVisibleHint:
+      'Mantener la barra compacta en pantalla aunque no haya sesiones activas.',
     islandHoverExpand: 'Desplegar al pasar el cursor',
     islandHoverExpandHint:
       'Abrir automáticamente el panel de sesiones y aprobaciones al pausar el puntero sobre la barra.',
@@ -1061,7 +1160,16 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     islandPresentationFloating: 'Cápsula flotante',
     islandVoiceShortcut: 'Atajo global de voz en la isla',
     islandVoiceShortcutHint:
-      'Pulsa Cmd/Ctrl+Mayús+Espacio para hablar con Anda desde la isla dinámica (el micrófono permanece apagado por defecto).'
+      'Pulsa {hotkey} para hablar con Anda desde la isla dinámica (el micrófono permanece apagado por defecto).',
+    islandVoiceHotkey: 'Atajo de voz',
+    islandVoiceHotkeyHint:
+      'Haz clic en el recuadro y pulsa una combinación con Cmd, Ctrl o Alt (Esc para cancelar).',
+    islandVoiceHotkeyPress: 'Pulsa el atajo…',
+    islandVoiceHotkeyInvalid: 'Incluye Cmd, Ctrl o Alt (no se puede usar Esc).',
+    islandVoiceHotkeyReset: 'Restablecer',
+    trayIslandVisible: 'Mostrar isla / cápsula',
+    trayDetachToPill: 'Cambiar a cápsula flotante',
+    trayDockToIsland: 'Acoplar como isla superior'
   },
   ru: {
     ...modelSetupMessages.ru!,
@@ -1307,7 +1415,23 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     notificationsHint: 'Уведомлять, когда фоновая задача завершена или требует внимания.',
     loginHint: 'Запускать Anda Desktop и службу при входе в систему.',
     computerUse: 'Computer Use',
-    computerUseHint: 'Автоматизация нативных приложений по окнам (включается через computer_use.enabled).',
+    computerUseHint: 'Автоматизация нативных приложений по окнам на macOS, Windows и Linux.',
+    computerEnable: 'Включить Computer Use',
+    computerEnableHint:
+      'Записывает computer_use.enabled в config.yaml и перезапускает службу Anda.',
+    computerStatus: 'Состояние службы',
+    computerEnabledActive: 'Включено',
+    computerDisabled: 'Отключено',
+    computerRestartRequired: 'Сохранено в config.yaml — перезапустите службу Anda для применения.',
+    computerHelper: 'Нативный помощник',
+    computerHelperReady: 'Готов',
+    computerHelperUnavailable: 'Недоступен',
+    computerPermissionGranted: 'Разрешено',
+    computerPermissionDenied: 'Нет доступа',
+    computerPermissionUnknown: 'Н/Д',
+    computerGrantPermission: 'Разрешить',
+    computerScreenRecordingRestartHint:
+      'После выдачи доступа к записи экрана в Системных настройках перезапустите Anda Desktop, если статус не обновился.',
     computerCheckPermissions: 'Проверить разрешения',
     computerAccessibility: 'Универсальный доступ',
     computerScreenRecording: 'Запись экрана',
@@ -1315,9 +1439,12 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerCollapseToPill: 'Сворачивать окно в плавающую полосу',
     computerCollapseToPillHint:
       'Автоматически скрывать главное окно в компактную верхнюю капсулу во время управления окнами.',
-    islandLiveSessions: 'Динамический остров для активных сессий',
+    islandLiveSessions: 'Динамический остров / капсула',
     islandLiveSessionsHint:
-      'Показывать верхний остров или плавающую капсулу во время работы сессий. Потяните к верху для закрепления или вниз для открепления.',
+      'Показывать верхний остров или плавающую капсулу. Потяните к верху для закрепления или вниз для открепления.',
+    islandAlwaysVisible: 'Оставлять видимым в простое',
+    islandAlwaysVisibleHint:
+      'Сохранять компактную панель на экране, даже когда нет активных сессий.',
     islandHoverExpand: 'Раскрывать при наведении',
     islandHoverExpandHint:
       'Автоматически раскрывать панель сессий и подтверждений при задержке курсора на полосе.',
@@ -1326,7 +1453,16 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     islandPresentationFloating: 'Плавающая капсула',
     islandVoiceShortcut: 'Глобальная клавиша голоса на острове',
     islandVoiceShortcutHint:
-      'Нажмите Cmd/Ctrl+Shift+Пробел для голосового ввода через остров (микрофон выключен по умолчанию).'
+      'Нажмите {hotkey} для голосового ввода через остров (микрофон выключен по умолчанию).',
+    islandVoiceHotkey: 'Клавиша голоса',
+    islandVoiceHotkeyHint:
+      'Нажмите на поле и введите сочетание с Cmd, Ctrl или Alt (Esc — отмена).',
+    islandVoiceHotkeyPress: 'Нажмите сочетание…',
+    islandVoiceHotkeyInvalid: 'Добавьте Cmd, Ctrl или Alt (Esc использовать нельзя).',
+    islandVoiceHotkeyReset: 'Сбросить',
+    trayIslandVisible: 'Показать остров / капсулу',
+    trayDetachToPill: 'Переключить в капсулу',
+    trayDockToIsland: 'Прикрепить как остров'
   },
   ar: {
     ...modelSetupMessages.ar!,
@@ -1568,7 +1704,23 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     notificationsHint: 'أعلمني عند انتهاء مهمة في الخلفية أو حاجتها إلى انتباهي.',
     loginHint: 'تشغيل Anda Desktop والخدمة عند تسجيل الدخول.',
     computerUse: 'استخدام الحاسوب',
-    computerUseHint: 'أتمتة التطبيقات الأصلية على مستوى النافذة (اختياري عبر computer_use.enabled).',
+    computerUseHint: 'أتمتة التطبيقات الأصلية على مستوى النافذة على macOS وWindows وLinux.',
+    computerEnable: 'تفعيل استخدام الحاسوب',
+    computerEnableHint:
+      'يحدّث computer_use.enabled في config.yaml ويعيد تشغيل خدمة Anda.',
+    computerStatus: 'حالة الخدمة',
+    computerEnabledActive: 'مفعّل',
+    computerDisabled: 'معطّل',
+    computerRestartRequired: 'تم الحفظ في config.yaml — أعد تشغيل خدمة Anda للتطبيق.',
+    computerHelper: 'المساعد الأصلي',
+    computerHelperReady: 'جاهز',
+    computerHelperUnavailable: 'غير متاح',
+    computerPermissionGranted: 'مسموح',
+    computerPermissionDenied: 'غير مسموح',
+    computerPermissionUnknown: 'غير متوفر',
+    computerGrantPermission: 'منح الإذن',
+    computerScreenRecordingRestartHint:
+      'بعد تفعيل تسجيل الشاشة في إعدادات النظام، أعد تشغيل Anda Desktop إذا لم تتحدث الحالة.',
     computerCheckPermissions: 'التحقق من الأذونات',
     computerAccessibility: 'إمكانية الوصول',
     computerScreenRecording: 'تسجيل الشاشة',
@@ -1576,9 +1728,12 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     computerCollapseToPill: 'طي النافذة إلى شريط علوي عائم',
     computerCollapseToPillHint:
       'إخفاء النافذة الرئيسية تلقائيًا في كبسولة حالة علوية مدمجة أثناء تشغيل التطبيقات الأصلية.',
-    islandLiveSessions: 'جزيرة ديناميكية للجلسات النشطة',
+    islandLiveSessions: 'الجزيرة الديناميكية / الكبسولة العائمة',
     islandLiveSessionsHint:
-      'إظهار جزيرة علوية أو كبسولة عائمة أثناء تشغيل الجلسات. اسحب إلى الحافة العلوية للتثبيت أو اسحب للأسفل للفصل.',
+      'إظهار جزيرة علوية أو كبسولة عائمة. اسحب إلى الحافة العلوية للتثبيت أو اسحب للأسفل للفصل.',
+    islandAlwaysVisible: 'الإبقاء ظاهرًا عند الخمول',
+    islandAlwaysVisibleHint:
+      'إبقاء الشريط المدمج ظاهرًا على الشاشة حتى في حال عدم وجود جلسات نشطة.',
     islandHoverExpand: 'توسيع عند التمرير بالمؤشر',
     islandHoverExpandHint:
       'فتح لوحة الجلسات والموافقات تلقائيًا عند توقف المؤشر فوق الشريط.',
@@ -1587,7 +1742,16 @@ export const desktopMessages: Record<string, Record<Label, string>> = {
     islandPresentationFloating: 'كبسولة عائمة',
     islandVoiceShortcut: 'اختصار عالمي للصوت في الجزيرة',
     islandVoiceShortcutHint:
-      'اضغط Cmd/Ctrl+Shift+Space للتحدث مع Anda عبر الجزيرة الديناميكية (يبقى الميكروفون مغلقًا افتراضيًا).'
+      'اضغط {hotkey} للتحدث مع Anda عبر الجزيرة الديناميكية (يبقى الميكروفون مغلقًا افتراضيًا).',
+    islandVoiceHotkey: 'اختصار الصوت',
+    islandVoiceHotkeyHint:
+      'انقر على المربع واضغط مجموعة مفاتيح مع Cmd أو Ctrl أو Alt (Esc للإلغاء).',
+    islandVoiceHotkeyPress: 'اضغط الاختصار…',
+    islandVoiceHotkeyInvalid: 'أضف Cmd أو Ctrl أو Alt (لا يمكن استخدام Esc).',
+    islandVoiceHotkeyReset: 'إعادة ضبط',
+    trayIslandVisible: 'إظهار الجزيرة / الكبسولة',
+    trayDetachToPill: 'التبديل إلى كبسولة عائمة',
+    trayDockToIsland: 'تثبيت كجزيرة علوية'
   }
 }
 export function label(language: string, key: Label): string {

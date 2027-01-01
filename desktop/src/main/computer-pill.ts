@@ -64,9 +64,11 @@ export interface ComputerPillHost {
   showMainWindow?: () => void
   shouldCollapseToPill?: () => boolean
   showLiveIsland?: () => boolean
+  keepVisibleWhenIdle?: () => boolean
   islandMode?: () => IslandPresentation
   hoverExpand?: () => boolean
   islandPinned?: () => boolean
+  voiceShortcut?: () => string | undefined
   onPresentationChange?: (presentation: IslandPresentation) => void
   onPinnedChange?: (pinned: boolean) => void
   onFocusSession?: (source: string, conversationId: number) => void
@@ -255,6 +257,14 @@ export class ComputerPillController {
     return this.host.showLiveIsland?.() ?? false
   }
 
+  isKeepVisibleWhenIdle(): boolean {
+    return this.isLiveIslandEnabled() && (this.host.keepVisibleWhenIdle?.() ?? false)
+  }
+
+  syncVisibility(): void {
+    this.setLiveSessions(this.liveSessions)
+  }
+
   currentPresentation(): IslandPresentation {
     return this.presentation
   }
@@ -332,7 +342,10 @@ export class ComputerPillController {
     }
     if (this.currentView?.mode === 'voice') {
       this.drawerExpanded = this.pinned || this.autoExpandedForApproval
-      if (this.isLiveIslandEnabled() && (this.liveSessions.length > 0 || this.pinned)) {
+      if (
+        this.isLiveIslandEnabled() &&
+        (this.liveSessions.length > 0 || this.pinned || this.isKeepVisibleWhenIdle())
+      ) {
         this.renderSessionsView()
       } else {
         this.hideWindowOnly()
@@ -375,12 +388,18 @@ export class ComputerPillController {
     }
     if (!this.isLiveIslandEnabled()) {
       if (this.currentView?.mode === 'sessions') {
+        this.drawerExpanded = false
         this.hideWindowOnly()
       }
       return
     }
     if (sessions.length === 0) {
       if (this.pinned && this.currentView?.mode === 'sessions') {
+        this.renderSessionsView()
+        return
+      }
+      if (this.isKeepVisibleWhenIdle()) {
+        if (this.pinned) this.drawerExpanded = true
         this.renderSessionsView()
         return
       }
@@ -855,7 +874,10 @@ export class ComputerPillController {
       return
     }
     this.drawerExpanded = this.pinned || this.autoExpandedForApproval
-    if (this.isLiveIslandEnabled() && (this.liveSessions.length > 0 || this.pinned)) {
+    if (
+      this.isLiveIslandEnabled() &&
+      (this.liveSessions.length > 0 || this.pinned || this.isKeepVisibleWhenIdle())
+    ) {
       this.renderSessionsView()
       return
     }
@@ -1046,8 +1068,8 @@ export class ComputerPillController {
     const copy = computerPillCopy(this.language())
     const primary =
       this.liveSessions.find((s) => s.phase === 'waiting_approval') ?? this.liveSessions[0]
-    let title = copy.noActiveSessions
-    let subtitle = ''
+    let title = 'Anda'
+    let subtitle = copy.idleReady
     let accent: ComputerPillAccent = 'background'
     if (primary) {
       const phaseLabel =
@@ -1072,7 +1094,7 @@ export class ComputerPillController {
       title,
       subtitle,
       accent,
-      hotkey: ''
+      hotkey: this.host.voiceShortcut?.() ?? this.voiceState.shortcut ?? ''
     }
     this.updateView(baseView)
   }
@@ -1083,7 +1105,12 @@ export class ComputerPillController {
 
   /** After the drawer closed or was unpinned: a bar without sessions has nothing left to show. */
   private refreshOrHideEmpty(): void {
-    if (this.currentView?.mode === 'sessions' && !this.pinned && this.liveSessions.length === 0) {
+    if (
+      this.currentView?.mode === 'sessions' &&
+      !this.pinned &&
+      this.liveSessions.length === 0 &&
+      !this.isKeepVisibleWhenIdle()
+    ) {
       this.drawerExpanded = false
       this.hideWindowOnly()
     } else {

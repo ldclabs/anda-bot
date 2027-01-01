@@ -10,6 +10,7 @@ export interface ComputerPillCopy {
   thinking: string
   working: string
   waitingApproval: string
+  idleReady: string
   selectWindowTitle: string
   connectingTo: (app: string) => string
   operatingApp: (app: string) => string
@@ -75,6 +76,7 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     thinking: 'Thinking',
     working: 'Working',
     waitingApproval: 'Approval',
+    idleReady: 'Ready',
     selectWindowTitle: 'Allow Anda to operate a window?',
     connectingTo: (app) => `Connecting to ${app}`,
     operatingApp: (app) => `Operating ${app}`,
@@ -143,6 +145,7 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     thinking: '思考中',
     working: '执行中',
     waitingApproval: '待审批',
+    idleReady: '就绪',
     selectWindowTitle: '选择要操作的窗口',
     connectingTo: (app) => `正在连接 ${app}`,
     operatingApp: (app) => `正在操作 ${app}`,
@@ -211,6 +214,7 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     thinking: 'Réflexion',
     working: 'En action',
     waitingApproval: 'Approbation',
+    idleReady: 'Prêt',
     selectWindowTitle: 'Autoriser Anda à contrôler une fenêtre ?',
     connectingTo: (app) => `Connexion à ${app}`,
     operatingApp: (app) => `Action dans ${app}`,
@@ -280,6 +284,7 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     thinking: 'Pensando',
     working: 'Trabajando',
     waitingApproval: 'Aprobación',
+    idleReady: 'Listo',
     selectWindowTitle: '¿Permitir que Anda opere una ventana?',
     connectingTo: (app) => `Conectando con ${app}`,
     operatingApp: (app) => `Operando en ${app}`,
@@ -349,6 +354,7 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     thinking: 'Думает',
     working: 'В работе',
     waitingApproval: 'Одобрение',
+    idleReady: 'Готов',
     selectWindowTitle: 'Разрешить Anda управлять окном?',
     connectingTo: (app) => `Подключение к ${app}`,
     operatingApp: (app) => `Работа в ${app}`,
@@ -418,6 +424,7 @@ const COPY: Record<ComputerPillLocale, ComputerPillCopy> = {
     thinking: 'يفكر',
     working: 'يعمل',
     waitingApproval: 'موافقة',
+    idleReady: 'جاهز',
     selectWindowTitle: 'هل تسمح لـ Anda بالتحكم في نافذة؟',
     connectingTo: (app) => `جارٍ الاتصال بـ ${app}`,
     operatingApp: (app) => `جارٍ العمل في ${app}`,

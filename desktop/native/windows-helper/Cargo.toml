@@ -2,7 +2,7 @@
 
 [package]
 name = "anda-computer-helper"
-version = "0.18.0"
+version = "0.18.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "Signed Windows native Computer Use executor for Anda Desktop (SendInput + Per-Monitor DPI v2)"

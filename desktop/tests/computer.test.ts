@@ -19,6 +19,7 @@ vi.mock('electron', () => ({
     )
   },
   shell: { openExternal: vi.fn(async () => {}) },
+  systemPreferences: { isTrustedAccessibilityClient: vi.fn(() => false) },
   BrowserWindow: vi.fn()
 }))
 
@@ -1728,6 +1729,136 @@ describe('Dynamic Pill bar, Auto-Stash, inline confirmation, and Smart Auto-Dodg
       Object.defineProperty(process, 'platform', { value: originalPlatform })
       service.dispose()
       vi.mocked(BrowserWindow).mockReset()
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  test('keeps Dynamic Island / floating pill visible when idle if keepVisibleWhenIdle is enabled', async () => {
+    let keepIdle = true
+    let liveEnabled = true
+    const anda = await pillFixture({
+      host: {
+        showLiveIsland: () => liveEnabled,
+        keepVisibleWhenIdle: () => keepIdle,
+        islandMode: () => 'notch',
+        voiceShortcut: () => 'Alt+Shift+Space'
+      }
+    })
+    try {
+      anda.service.syncIslandVisibility()
+      expect(anda.pillWindow().visible).toBe(true)
+      expect(anda.view()).toMatchObject({
+        mode: 'sessions',
+        presentation: 'notch',
+        title: 'Anda',
+        subtitle: 'Ready',
+        hotkey: 'Alt+Shift+Space',
+        drawerExpanded: false,
+        sessions: []
+      })
+
+      // Opening and collapsing the idle drawer leaves the compact bar visible.
+      anda.service.handlePillAction({ action: 'toggle_drawer', expanded: true })
+      expect(anda.view().drawerExpanded).toBe(true)
+      anda.service.handlePillAction({ action: 'toggle_drawer', expanded: false })
+      expect(anda.view().drawerExpanded).toBe(false)
+      expect(anda.pillWindow().visible).toBe(true)
+
+      // Returning from voice mode keeps the idle bar visible instead of hiding it.
+      anda.service.updateVoiceState({
+        available: true,
+        phase: 'listening',
+        continuous: false,
+        level: 0.4,
+        shortcut: 'Alt+Shift+Space'
+      })
+      expect(anda.view().mode).toBe('voice')
+      anda.service.updateVoiceState({
+        available: true,
+        phase: 'idle',
+        continuous: false,
+        level: 0,
+        shortcut: 'Alt+Shift+Space'
+      })
+      expect(anda.view().mode).toBe('sessions')
+      expect(anda.pillWindow().visible).toBe(true)
+
+      // Disabling keepVisibleWhenIdle hides the empty bar right away.
+      keepIdle = false
+      anda.service.syncIslandVisibility()
+      expect(anda.pillWindow().visible).toBe(false)
+
+      // Re-enabling shows it again; disabling showLiveIsland hides it completely.
+      keepIdle = true
+      anda.service.syncIslandVisibility()
+      expect(anda.pillWindow().visible).toBe(true)
+      liveEnabled = false
+      anda.service.syncIslandVisibility()
+      expect(anda.pillWindow().visible).toBe(false)
+    } finally {
+      await anda.dispose()
+    }
+  })
+
+  test('triggers macOS TCC permission requests on open_privacy_settings and re-registers doctor updates', async () => {
+    const { shell, systemPreferences } = await import('electron')
+    const home = await mkdtemp(join(tmpdir(), 'anda-computer-tcc-'))
+    const svc = new ComputerService(
+      home,
+      () => null,
+      () => {},
+      () => {}
+    )
+    const calls: Array<[string, Record<string, unknown>]> = []
+    const published: Array<Record<string, unknown>> = []
+    svc.setDaemonEnabled(true)
+    svc.setCapabilitiesListener((payload) => published.push(payload))
+    vi.spyOn(
+      svc as unknown as { resolveHelperPath: () => Promise<string | null> },
+      'resolveHelperPath'
+    ).mockResolvedValue('/mock/anda-computer-helper')
+    vi.spyOn(
+      svc as unknown as {
+        callHelper: (method: string, params: Record<string, unknown>) => Promise<unknown>
+      },
+      'callHelper'
+    ).mockImplementation(async (method, params) => {
+      calls.push([method, params])
+      if (method === 'request_permission') return { kind: params.kind, granted: true }
+      return {
+        capabilities: { protocolVersion: 1, platform: 'macos' },
+        accessibilityGranted: true,
+        screenRecordingGranted: true
+      }
+    })
+
+    const originalPlatform = process.platform
+    Object.defineProperty(process, 'platform', { value: 'darwin' })
+    try {
+      await svc.handleUiRequest({ action: 'open_privacy_settings', kind: 'accessibility' })
+      expect(systemPreferences.isTrustedAccessibilityClient).toHaveBeenCalledWith(false)
+      expect(systemPreferences.isTrustedAccessibilityClient).toHaveBeenCalledWith(true)
+      expect(calls).not.toContainEqual(['request_permission', { kind: 'accessibility' }])
+      expect(shell.openExternal).toHaveBeenCalledWith(
+        'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'
+      )
+
+      // Reset cached screen recording grant to verify helper request_permission is invoked when missing.
+      ;(svc as unknown as { screenRecordingGranted: boolean | null }).screenRecordingGranted = false
+      await svc.handleUiRequest({ action: 'open_privacy_settings', kind: 'screen_recording' })
+      expect(calls).toContainEqual(['request_permission', { kind: 'screen_recording' }])
+      expect(shell.openExternal).toHaveBeenCalledWith(
+        'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'
+      )
+
+      // Successful doctor pushes updated permissions back to the daemon capability listener.
+      expect(published.at(-1)).toMatchObject({
+        accessibilityGranted: true,
+        screenRecordingGranted: true
+      })
+    } finally {
+      Object.defineProperty(process, 'platform', { value: originalPlatform })
+      svc.dispose()
       await rm(home, { recursive: true, force: true })
     }
   })

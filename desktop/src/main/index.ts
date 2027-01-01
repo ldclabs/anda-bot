@@ -41,6 +41,12 @@ import type {
   IslandVoiceState
 } from '../shared/computer'
 import { computerPillCopy } from '../shared/computer-pill-i18n'
+import {
+  DEFAULT_ISLAND_VOICE_HOTKEY,
+  formatHotkey,
+  isValidGlobalHotkey,
+  normalizeGlobalHotkey
+} from '../shared/hotkey'
 import { DesktopUpdater } from './updater'
 import type { Bootstrap, DaemonView, NativeEvent, Preferences } from '../shared/contract'
 import {
@@ -128,9 +134,9 @@ let rendererReady = false
 let pendingMenuAction: MenuAction | null = null
 let pendingVoiceCommand: 'toggle' | 'continuous' | 'cancel' | null = null
 let pendingVoiceConfig = false
-let voiceShortcutRegistered = false
+let registeredVoiceHotkey: string | null = null
+let voiceShortcutPaused = false
 let voiceActive = false
-const ISLAND_VOICE_HOTKEY = 'CommandOrControl+Shift+Space'
 let reconnectTimer: NodeJS.Timeout | undefined
 let liveSessionsDebounce: NodeJS.Timeout | undefined
 let liveSessionsPoll: NodeJS.Timeout | undefined
@@ -225,6 +231,48 @@ function refreshTray(): void {
     Menu.buildFromTemplate([
       { label: t('openAnda'), click: show },
       { label: t('newChat'), click: () => menuAction('new-chat') },
+      { type: 'separator' },
+      {
+        label: t('trayIslandVisible'),
+        type: 'checkbox',
+        checked: Boolean(
+          store.state.preferences.islandLiveSessions && store.state.preferences.islandAlwaysVisible
+        ),
+        click: () => {
+          const showing = Boolean(
+            store.state.preferences.islandLiveSessions &&
+              store.state.preferences.islandAlwaysVisible
+          )
+          const patch: Partial<Preferences> = showing
+            ? { islandAlwaysVisible: false }
+            : { islandLiveSessions: true, islandAlwaysVisible: true }
+          store.state.preferences = { ...store.state.preferences, ...patch }
+          void store.save().catch(() => {})
+          broadcast({ type: 'preferences', value: patch })
+          computer?.syncIslandVisibility()
+          if (!showing && process.platform === 'darwin') void computer?.doctor().catch(() => {})
+          refreshTray()
+        }
+      },
+      ...(store.state.preferences.islandLiveSessions
+        ? [
+            {
+              label:
+                store.state.preferences.islandMode === 'notch'
+                  ? t('trayDetachToPill')
+                  : t('trayDockToIsland'),
+              click: () => {
+                const islandMode =
+                  store.state.preferences.islandMode === 'notch' ? 'floating' : 'notch'
+                store.state.preferences = { ...store.state.preferences, islandMode }
+                void store.save().catch(() => {})
+                broadcast({ type: 'preferences', value: { islandMode } })
+                computer?.setIslandMode(islandMode)
+                refreshTray()
+              }
+            }
+          ]
+        : []),
       { type: 'separator' },
       {
         label: view.connected
@@ -588,9 +636,17 @@ function createWindow(): void {
   })
   contents.on('did-start-loading', () => {
     rendererReady = false
+    if (voiceShortcutPaused) {
+      voiceShortcutPaused = false
+      syncVoiceShortcut()
+    }
   })
   contents.on('render-process-gone', () => {
     rendererReady = false
+    if (voiceShortcutPaused) {
+      voiceShortcutPaused = false
+      syncVoiceShortcut()
+    }
     resetIslandVoice()
     void dialog
       .showMessageBox({
@@ -675,9 +731,11 @@ function validatePreferences(patch: Partial<Preferences>): void {
     'computerCollapseToPill',
     'islandMode',
     'islandLiveSessions',
+    'islandAlwaysVisible',
     'islandHoverExpand',
     'islandPinned',
     'islandVoiceShortcut',
+    'islandVoiceHotkey',
     'sidebarWidth',
     'workbench',
     'detachedPanels',
@@ -697,12 +755,19 @@ function validatePreferences(patch: Partial<Preferences>): void {
     throw new Error('Invalid island mode preference')
   if ('islandLiveSessions' in patch && typeof patch.islandLiveSessions !== 'boolean')
     throw new Error('Invalid live sessions island preference')
+  if ('islandAlwaysVisible' in patch && typeof patch.islandAlwaysVisible !== 'boolean')
+    throw new Error('Invalid island always-visible preference')
   if ('islandHoverExpand' in patch && typeof patch.islandHoverExpand !== 'boolean')
     throw new Error('Invalid island hover expand preference')
   if ('islandPinned' in patch && typeof patch.islandPinned !== 'boolean')
     throw new Error('Invalid island pinned preference')
   if ('islandVoiceShortcut' in patch && typeof patch.islandVoiceShortcut !== 'boolean')
     throw new Error('Invalid island voice shortcut preference')
+  if (
+    patch.islandVoiceHotkey !== undefined &&
+    (typeof patch.islandVoiceHotkey !== 'string' || !isValidGlobalHotkey(patch.islandVoiceHotkey))
+  )
+    throw new Error('Invalid island voice hotkey preference')
   if (patch.workbench !== undefined && !validWorkbench(patch.workbench))
     throw new Error('Invalid workbench layout')
   if (patch.detachedPanels !== undefined && !validDetached(patch.detachedPanels))
@@ -765,13 +830,13 @@ async function bootstrap(): Promise<Bootstrap> {
 }
 
 function unregisterVoiceShortcut(): void {
-  if (!voiceShortcutRegistered) return
+  if (!registeredVoiceHotkey) return
   try {
-    globalShortcut.unregister(ISLAND_VOICE_HOTKEY)
+    globalShortcut.unregister(registeredVoiceHotkey)
   } catch {
     // ignore
   }
-  voiceShortcutRegistered = false
+  registeredVoiceHotkey = null
 }
 
 /** A hidden window is throttled, which would hold up speech input and playback. */
@@ -799,20 +864,30 @@ function dispatchIslandVoice(command: 'toggle' | 'continuous' | 'cancel'): void 
   }
 }
 
+function configuredVoiceHotkey(): string {
+  return normalizeGlobalHotkey(store.state.preferences.islandVoiceHotkey) ?? DEFAULT_ISLAND_VOICE_HOTKEY
+}
+
 function syncVoiceShortcut(): void {
   if (testMode || !stateLoaded || quitting) return
-  const enabled = Boolean(store.state.preferences.islandVoiceShortcut)
+  const enabled = Boolean(store.state.preferences.islandVoiceShortcut) && !voiceShortcutPaused
   if (!enabled) {
     unregisterVoiceShortcut()
     return
   }
-  if (voiceShortcutRegistered) return
+  const desired = configuredVoiceHotkey()
+  if (registeredVoiceHotkey === desired) return
+  unregisterVoiceShortcut()
   try {
-    voiceShortcutRegistered = globalShortcut.register(ISLAND_VOICE_HOTKEY, () => {
-      dispatchIslandVoice('toggle')
-    })
+    if (
+      globalShortcut.register(desired, () => {
+        dispatchIslandVoice('toggle')
+      })
+    ) {
+      registeredVoiceHotkey = desired
+    }
   } catch {
-    voiceShortcutRegistered = false
+    registeredVoiceHotkey = null
   }
 }
 
@@ -962,14 +1037,17 @@ async function setup(): Promise<void> {
       showMainWindow: show,
       shouldCollapseToPill: () => store.state.preferences.computerCollapseToPill,
       showLiveIsland: () => store.state.preferences.islandLiveSessions,
+      keepVisibleWhenIdle: () => !testMode && store.state.preferences.islandAlwaysVisible,
       islandMode: () => store.state.preferences.islandMode,
       hoverExpand: () => store.state.preferences.islandHoverExpand,
       islandPinned: () => store.state.preferences.islandPinned,
+      voiceShortcut: () => registeredVoiceHotkey ?? undefined,
       onPresentationChange: (islandMode) => {
         if (store.state.preferences.islandMode === islandMode) return
         store.state.preferences = { ...store.state.preferences, islandMode }
         void store.save().catch(() => {})
         broadcast({ type: 'preferences', value: { islandMode } })
+        refreshTray()
       },
       onPinnedChange: (islandPinned) => {
         if (store.state.preferences.islandPinned === islandPinned) return
@@ -1025,6 +1103,11 @@ async function setup(): Promise<void> {
       throw new Error('Untrusted application origin')
     }
     return computer.handlePillAction(action)
+  })
+  computer.setCapabilitiesListener((payload) => {
+    if (daemon?.view.connected && daemon.view.computerUse) {
+      void daemon.registerComputerHelper(payload).catch(() => {})
+    }
   })
   daemon.setComputerGrantProvider(() => computer.consumeStagedGrant())
   daemon.on('computer-disconnected', () => {
@@ -1178,8 +1261,13 @@ async function setup(): Promise<void> {
       level: typeof raw.level === 'number' && Number.isFinite(raw.level) ? raw.level : 0,
       transcript: typeof raw.transcript === 'string' ? raw.transcript.slice(-400) : undefined,
       error: typeof raw.error === 'string' ? raw.error.slice(0, 240) : undefined,
-      shortcut: voiceShortcutRegistered ? ISLAND_VOICE_HOTKEY : undefined
+      shortcut: registeredVoiceHotkey ?? undefined
     })
+  })
+  handleFrom('anda:voice-shortcut:pause', (sender, paused: boolean) => {
+    if (sender.panel) throw new Error('Untrusted IPC sender')
+    voiceShortcutPaused = Boolean(paused)
+    syncVoiceShortcut()
   })
   handle('anda:connect', () => connectNow())
   handle('anda:control', async (action) => {
@@ -1233,55 +1321,86 @@ async function setup(): Promise<void> {
   })
   handleFrom('anda:preferences', async (sender, patch: Partial<Preferences>) => {
     validatePreferences(patch)
+    const normalizedPatch: Partial<Preferences> =
+      patch.islandVoiceHotkey !== undefined
+        ? {
+            ...patch,
+            islandVoiceHotkey:
+              normalizeGlobalHotkey(patch.islandVoiceHotkey) ?? DEFAULT_ISLAND_VOICE_HOTKEY
+          }
+        : patch
     const previousChats = store.state.preferences.chats
-    if (patch.betaUpdates !== undefined && patch.betaUpdates !== store.state.preferences.betaUpdates)
-      updater.changeBetaUpdates(patch.betaUpdates)
-    store.state.preferences = { ...store.state.preferences, ...patch }
+    if (
+      normalizedPatch.betaUpdates !== undefined &&
+      normalizedPatch.betaUpdates !== store.state.preferences.betaUpdates
+    )
+      updater.changeBetaUpdates(normalizedPatch.betaUpdates)
+    store.state.preferences = { ...store.state.preferences, ...normalizedPatch }
     await store.save()
-    if (patch.chats) {
+    if (normalizedPatch.chats) {
       const remaining = new Set(store.state.preferences.chats.map((chat) => chat.source))
       for (const { source } of previousChats)
         if (!remaining.has(source)) browser.destroySource(source)
     }
     // The other windows merge the change into the preferences they show.
-    broadcast({ type: 'preferences', value: patch }, sender.window)
-    if (patch.theme) nativeTheme.themeSource = patch.theme
-    if (typeof patch.launchAtLogin === 'boolean' && app.isPackaged)
+    broadcast({ type: 'preferences', value: normalizedPatch }, sender.window)
+    if (normalizedPatch.theme) nativeTheme.themeSource = normalizedPatch.theme
+    if (typeof normalizedPatch.launchAtLogin === 'boolean' && app.isPackaged)
       app.setLoginItemSettings({
-        openAtLogin: patch.launchAtLogin,
+        openAtLogin: normalizedPatch.launchAtLogin,
         args: ['--hidden']
       })
-    if (patch.language) {
-      await persistUiLanguage(patch.language).catch(() => {})
+    if (normalizedPatch.language) {
+      await persistUiLanguage(normalizedPatch.language).catch(() => {})
       refreshTray()
     }
-    if (patch.islandMode) {
-      computer?.setIslandMode(patch.islandMode)
+    if (normalizedPatch.islandMode) {
+      computer?.setIslandMode(normalizedPatch.islandMode)
+      refreshTray()
     }
     // Connecting read the camera's size only for an island that was on.
-    if (patch.islandLiveSessions && process.platform === 'darwin')
+    if (
+      (normalizedPatch.islandLiveSessions || normalizedPatch.islandAlwaysVisible) &&
+      process.platform === 'darwin'
+    )
       void computer?.doctor().catch(() => {})
-    if (patch.islandPinned !== undefined) {
-      computer?.pillController().setPreferredPinned(patch.islandPinned, false)
+    if (normalizedPatch.islandPinned !== undefined) {
+      computer?.pillController().setPreferredPinned(normalizedPatch.islandPinned, false)
     }
-    if (patch.islandVoiceShortcut !== undefined) {
+    if (
+      normalizedPatch.islandVoiceShortcut !== undefined ||
+      normalizedPatch.islandVoiceHotkey !== undefined
+    ) {
+      if (normalizedPatch.islandVoiceHotkey !== undefined) voiceShortcutPaused = false
       syncVoiceShortcut()
-      if (patch.islandVoiceShortcut && !voiceShortcutRegistered && !testMode) {
-        const key = ISLAND_VOICE_HOTKEY.replace(
-          'CommandOrControl',
-          process.platform === 'darwin' ? 'Cmd' : 'Ctrl'
-        )
+      if (
+        store.state.preferences.islandVoiceShortcut &&
+        !voiceShortcutPaused &&
+        !registeredVoiceHotkey &&
+        !testMode
+      ) {
+        const key = formatHotkey(configuredVoiceHotkey(), process.platform)
         const copy = computerPillCopy(store.state.preferences.language)
         emit({ type: 'update', value: copy.voiceShortcutTaken(key) })
       }
     }
     if (
-      patch.islandLiveSessions !== undefined ||
-      patch.islandHoverExpand !== undefined ||
-      patch.islandVoiceShortcut !== undefined ||
-      patch.language ||
-      patch.theme
+      normalizedPatch.islandLiveSessions !== undefined ||
+      normalizedPatch.islandAlwaysVisible !== undefined
     ) {
+      computer?.syncIslandVisibility()
+      refreshTray()
+    }
+    if (
+      normalizedPatch.islandLiveSessions !== undefined ||
+      normalizedPatch.islandAlwaysVisible !== undefined ||
+      normalizedPatch.islandHoverExpand !== undefined ||
+      normalizedPatch.islandVoiceShortcut !== undefined ||
+      normalizedPatch.islandVoiceHotkey !== undefined ||
+      normalizedPatch.language ||
+      normalizedPatch.theme
+    ) {
+      computer?.syncIslandVisibility()
       scheduleLiveSessionsRefresh(0)
     }
   })
@@ -1526,6 +1645,16 @@ async function setup(): Promise<void> {
     if (!daemon.manuallyStopped) void connectNow(false)
   })
   syncVoiceShortcut()
+  if (
+    !testMode &&
+    store.state.preferences.islandLiveSessions &&
+    store.state.preferences.islandAlwaysVisible
+  ) {
+    computer.syncIslandVisibility()
+    if (process.platform === 'darwin') {
+      void computer.doctor().catch(() => {})
+    }
+  }
   // The tray owns the service at login, before any window asks for it.
   if (!daemon.manuallyStopped) void connectNow()
   if (process.platform !== 'darwin')

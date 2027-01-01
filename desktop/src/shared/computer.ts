@@ -60,7 +60,7 @@ export interface ComputerUiState {
 
 export type ComputerUiRequest =
   | { action: 'status' }
-  | { action: 'doctor' }
+  | { action: 'doctor'; refresh?: boolean }
   | { action: 'list_windows' }
   | {
       action: 'prepare_grant'

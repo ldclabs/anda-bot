@@ -2,6 +2,7 @@ import type { GitRequest, TerminalRequest, WorkspaceFileRequest } from './workbe
 import type { BrowserRequest, BrowserState } from './browser'
 import type { SubmissionReceipt } from './app-protocol'
 import { defaultWorkbench, type LayoutNode, type PanelRequest, type PanelTab } from './panels'
+import { DEFAULT_ISLAND_VOICE_HOTKEY } from './hotkey'
 export type Theme = 'system' | 'light' | 'dark'
 export type ApprovalMode = 'request_approval' | 'on_risk' | 'full_access' | 'custom'
 export type SidebarGroup = 'none' | 'date' | 'project'
@@ -35,12 +36,16 @@ export interface Preferences {
   islandMode: 'notch' | 'floating'
   /** Show the Dynamic Island / floating pill automatically when agent sessions are running. */
   islandLiveSessions: boolean
+  /** Keep the compact Dynamic Island / floating pill visible even when no sessions are running. */
+  islandAlwaysVisible: boolean
   /** Expand the Dynamic Island session drawer on pointer hover after a short intent delay. */
   islandHoverExpand: boolean
   /** Keep the Dynamic Island session drawer pinned open across updates. */
   islandPinned: boolean
-  /** Register a global hotkey (Cmd/Ctrl+Shift+Space) for explicit island voice input. */
+  /** Register a global hotkey for explicit island voice input. */
   islandVoiceShortcut: boolean
+  /** Electron accelerator for the global island voice hotkey (e.g. `Alt+Shift+Space`). */
+  islandVoiceHotkey: string
   /** Sidebar width in CSS pixels, set by dragging its edge. */
   sidebarWidth: number
   /** How the chat and the open workbench panels tile the main window. */
@@ -67,9 +72,11 @@ export const defaultPreferences: Preferences = {
   computerCollapseToPill: true,
   islandMode: 'notch',
   islandLiveSessions: true,
+  islandAlwaysVisible: true,
   islandHoverExpand: true,
   islandPinned: false,
   islandVoiceShortcut: true,
+  islandVoiceHotkey: DEFAULT_ISLAND_VOICE_HOTKEY,
   sidebarWidth: 242,
   workbench: defaultWorkbench,
   detachedPanels: [],
@@ -178,6 +185,7 @@ export interface DesktopBridge {
   chooseBinary(): Promise<DaemonView>
   notify(source: string, title: string, body: string): Promise<void>
   reportIslandVoice(state: import('./computer').IslandVoiceState): Promise<void>
+  pauseVoiceShortcut?(paused: boolean): Promise<void>
   acknowledgeSubmission(id: string): Promise<void>
   readSubmission(id: string): Promise<SubmissionReceipt | null>
   openExternal(url: string): Promise<void>

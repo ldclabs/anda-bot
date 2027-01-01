@@ -19,6 +19,7 @@ import {
   powerMonitor,
   screen,
   shell,
+  systemPreferences,
   type BrowserWindow,
   type MessageBoxOptions
 } from 'electron'
@@ -109,6 +110,7 @@ export class ComputerService {
   private leaseTimer?: NodeJS.Timeout
   private generation = 0
   private pillLanguage: () => string
+  private capabilitiesListener?: (payload: Record<string, unknown>) => void
 
   constructor(
     private readonly home: string,
@@ -162,6 +164,14 @@ export class ComputerService {
     this.pill.setVoiceState(voice)
   }
 
+  syncIslandVisibility(): void {
+    this.pill.syncVisibility()
+  }
+
+  setCapabilitiesListener(listener: (payload: Record<string, unknown>) => void): void {
+    this.capabilitiesListener = listener
+  }
+
   state(): ComputerUiState {
     return {
       enabled: this.enabledOnDaemon,
@@ -211,7 +221,7 @@ export class ComputerService {
       case 'status':
         return this.state()
       case 'doctor':
-        return this.doctor()
+        return this.doctor({ refreshHelper: Boolean(request.refresh) })
       case 'list_windows':
         return this.listPickableWindows()
       case 'prepare_grant': {
@@ -242,11 +252,37 @@ export class ComputerService {
         return this.state()
       case 'open_privacy_settings':
         if (process.platform === 'darwin') {
-          const url =
-            request.kind === 'screen_recording'
-              ? 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'
-              : 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'
-          await shell.openExternal(url)
+          if (request.kind === 'screen_recording') {
+            if (this.screenRecordingGranted !== true) {
+              await this.callHelper('request_permission', { kind: 'screen_recording' }, 5_000).catch(
+                () => {}
+              )
+            }
+            await shell.openExternal(
+              'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'
+            )
+          } else {
+            let prompted = false
+            try {
+              if (typeof systemPreferences?.isTrustedAccessibilityClient === 'function') {
+                if (!systemPreferences.isTrustedAccessibilityClient(false)) {
+                  systemPreferences.isTrustedAccessibilityClient(true)
+                }
+                prompted = true
+              }
+            } catch {
+              // fall back to helper below
+            }
+            if (!prompted && this.accessibilityGranted !== true) {
+              await this.callHelper('request_permission', { kind: 'accessibility' }, 5_000).catch(
+                () => {}
+              )
+            }
+            await shell.openExternal(
+              'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'
+            )
+          }
+          await this.doctor().catch(() => {})
         }
         return this.state()
       default:
@@ -285,7 +321,18 @@ export class ComputerService {
     }
   }
 
-  async doctor(): Promise<ComputerDoctorReport> {
+  async doctor(opts?: { refreshHelper?: boolean }): Promise<ComputerDoctorReport> {
+    if (opts?.refreshHelper && !this.activeLease && this.helper && this.helperPending.size === 0) {
+      // Respawn an idle helper so macOS re-reads freshly granted TCC permissions.
+      const stale = this.helper
+      this.helper = null
+      this.helperReady = false
+      try {
+        stale.kill()
+      } catch {
+        // ignore
+      }
+    }
     const helperPath = await this.resolveHelperPath()
     if (!helperPath) {
       this.helperReady = false
@@ -318,6 +365,14 @@ export class ComputerService {
       }
       this.lastError = null
       this.emitState(this.state())
+      if (this.enabledOnDaemon && this.capabilities) {
+        this.capabilitiesListener?.({
+          capabilities: this.capabilities,
+          accessibilityGranted: this.accessibilityGranted,
+          screenRecordingGranted: this.screenRecordingGranted,
+          warnings: []
+        })
+      }
       return {
         available: true,
         platform: process.platform,
