@@ -65,6 +65,23 @@ pub struct PendingDispatchedWrite {
     pub others_unverified: bool,
 }
 
+/// Removes one window's confirmed text and reports whether no unverified input remains.
+/// An unverified step dispatched after that text still taints the other windows' input.
+pub(super) fn settle_confirmed_write(
+    pending: &mut HashMap<usize, PendingDispatchedWrite>,
+    slot: usize,
+) -> bool {
+    let Some(done) = pending.remove(&slot) else {
+        return false;
+    };
+    if done.others_unverified {
+        for other in pending.values_mut() {
+            other.others_unverified = true;
+        }
+    }
+    !done.others_unverified && pending.is_empty()
+}
+
 impl PendingDispatchedWrite {
     /// References are observation-local, so a moved reference is matched by its control
     /// identity (`role`, `name`, and `r` or `bbox`). An unknown target may be any control.
@@ -457,9 +474,7 @@ impl Tool<BaseCtx> for ComputerObserveTool {
                         pending.ocr_baseline.as_ref(),
                     ) {
                         state.record_completed(ActionOp::TypeRef, evidence);
-                        let others_unverified = pending.others_unverified;
-                        pending_guard.remove(&args.window_slot);
-                        if !others_unverified && pending_guard.is_empty() {
+                        if settle_confirmed_write(&mut pending_guard, args.window_slot) {
                             *state.last_status.lock() = "verified".into();
                         }
                     } else {

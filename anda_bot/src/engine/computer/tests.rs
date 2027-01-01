@@ -39,6 +39,7 @@ use super::{
     primitives::{
         COMPUTER_ACT_NAME, COMPUTER_LOCATE_NAME, COMPUTER_OBSERVE_NAME, ComputerActTool,
         ComputerLocateTool, ComputerObserveTool, SubagentRunState, fence_screen_text,
+        settle_confirmed_write,
     },
     protocol::{
         ActionOp, ActionStep, ApplyCommand, COMPUTER_REDACT_PLACEHOLDER,
@@ -2256,7 +2257,18 @@ async fn multi_window_lease_binds_each_observation_and_unverified_write_to_its_s
         assert_eq!(result.is_error == Some(true), n == 2);
     }
     assert_eq!(driver.write_count(), 2);
-    assert_eq!(state.pending_writes.lock().len(), 2);
+    let mut pending = state.pending_writes.lock();
+    assert_eq!(pending.len(), 2);
+    let mut clean = pending.clone();
+    assert!(!settle_confirmed_write(&mut clean, 0));
+    assert!(settle_confirmed_write(&mut clean, 1));
+    // A key dispatched after the text in window 1 stays unverified when both texts appear.
+    pending.get_mut(&0).unwrap().others_unverified = true;
+    let mut reversed = pending.clone();
+    assert!(!settle_confirmed_write(&mut pending, 0));
+    assert!(!settle_confirmed_write(&mut pending, 1));
+    assert!(!settle_confirmed_write(&mut reversed, 1));
+    assert!(!settle_confirmed_write(&mut reversed, 0));
 }
 
 #[tokio::test]
