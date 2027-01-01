@@ -4,6 +4,24 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+## [0.18.2] — 2027-01-01
+
+### Added
+
+- **Multi-window Computer Use leases**: select up to three distinct windows in a single grant (via **Select multiple** in the floating bar or **Choose another window** in system dialogs), with the first selection as the primary window. Observations, confirmations, input receipts, the active outline overlay, and unverified write tracking stay scoped to each window slot as the task switches targets.
+
+### Changed
+
+- Bumped `anda_bot`, `anda_mib`, Anda Desktop, the browser extension, and the Computer Use native helpers to `0.18.2`.
+- Separated idle display notch discovery (`displays`) from permission checks so starting or showing the idle Dynamic Island no longer probes macOS accessibility or capture permissions; **Settings → Runtime → Computer Use** now shows per-row permission actions, distinguishes pending helper Screen Recording access from Desktop's grant, and refuses foreground input without preflighted post/listen event permissions.
+- Refined the floating pill and Dynamic Island layout, shared sizing constants, smooth transitions, and localized copy (including scope/modality summaries and model labels), and avoided reloading the HUD overlay when its ring markup is unchanged.
+- Kept Anda's chat and detached panels hidden when a Computer Use task finishes or hands off so the target window remains in view until you reopen Anda from the bar, tray, or Dock; cancelling the picker leaves windows in place.
+- Opening voice from the Dynamic Island / floating pill (via its microphone button or global shortcut) now enters hands-free continuous conversation mode by default; pressing the shortcut again, clicking **Hands-free**, or clicking cancel ends it.
+
+### Fixed
+
+- Kept a later unverified follow-up step from being cleared as verified when another window's pending write is confirmed by propagating the unverified taint to the remaining pending writes (`settle_confirmed_write`).
+
 ## [0.18.1] — 2027-01-01
 
 ### Added

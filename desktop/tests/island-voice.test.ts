@@ -72,12 +72,30 @@ function setup({ heard = 'hello' as string | null, tts = ['mp3'] } = {}) {
 const sources = (agentRun: ReturnType<typeof setup>['agentRun']) =>
   agentRun.mock.calls.map(([input]) => (input.meta as { source?: string }).source)
 
+const speak = () => {
+  ;(microphone.handsFree as HandsFree).append([new Float32Array(8)])
+  ;(microphone.handsFree as HandsFree).utterance(() => 'AAA')
+}
+
+it('starts in hands-free mode when opened and exits on the next toggle', async () => {
+  const { islandVoice, agentRun } = setup()
+  await islandVoice.handleCommand('toggle')
+  expect(islandVoice.snapshot()).toMatchObject({ phase: 'listening', continuous: true })
+  speak()
+  await vi.waitFor(() => expect(agentRun).toHaveBeenCalledOnce())
+  expect(islandVoice.snapshot()).toMatchObject({ phase: 'listening', continuous: true })
+  await islandVoice.handleCommand('toggle')
+  expect(islandVoice.snapshot()).toMatchObject({ phase: 'idle', continuous: false })
+})
+
 it('answers a read-only IM chat in a new chat instead of its reply route', async () => {
   const { client, islandVoice, agentRun } = setup()
   await client.switchChannel('telegram:reply_target:chat-1')
   await islandVoice.handleCommand('toggle')
-  await islandVoice.handleCommand('toggle')
-  expect(sources(agentRun)).toEqual([expect.stringMatching(/^desktop:/)])
+  speak()
+  await vi.waitFor(() =>
+    expect(sources(agentRun)).toEqual([expect.stringMatching(/^desktop:/)])
+  )
   expect(client.activeSource).toBe(sources(agentRun)[0])
 })
 
@@ -86,30 +104,33 @@ it('sends nothing once cancelled while the words are transcribed', async () => {
   const upload = Promise.withResolvers<{ output: TranscriptionToolOutput }>()
   transcribe.mockReturnValueOnce(upload.promise)
   await islandVoice.handleCommand('toggle')
-  const sending = islandVoice.handleCommand('toggle')
+  speak()
   await vi.waitFor(() => expect(transcribe).toHaveBeenCalled())
   expect(islandVoice.snapshot().phase).toBe('processing')
   await islandVoice.handleCommand('cancel')
   upload.resolve({ output: { text: 'delete everything' } as TranscriptionToolOutput })
-  await sending
+  await Promise.resolve()
   expect(agentRun).not.toHaveBeenCalled()
   // The next turn is not affected.
   await islandVoice.handleCommand('toggle')
-  await islandVoice.handleCommand('toggle')
-  expect(agentRun).toHaveBeenCalledOnce()
+  speak()
+  await vi.waitFor(() => expect(agentRun).toHaveBeenCalledOnce())
 })
 
 it('shows only the replies to its own turns', async () => {
-  const { client, islandVoice } = setup()
+  const { client, islandVoice, agentRun } = setup()
   client.voice.beginTurn()
   client.voice.speaking = true
   expect(islandVoice.snapshot().phase).toBe('idle')
   client.voice.speaking = false
 
   await islandVoice.handleCommand('toggle')
-  await islandVoice.handleCommand('toggle')
+  speak()
+  await vi.waitFor(() => expect(agentRun).toHaveBeenCalledOnce())
   client.voice.speaking = true
   expect(islandVoice.snapshot().phase).toBe('speaking')
+  client.voice.speaking = false
+  expect(islandVoice.snapshot().phase).toBe('listening')
 })
 
 it('asks for a spoken reply only when speech output is configured', async () => {
@@ -120,14 +141,15 @@ it('asks for a spoken reply only when speech output is configured', async () => 
     const { client, islandVoice } = setup({ tts })
     const send = vi.spyOn(client, 'sendVoiceTurn')
     await islandVoice.handleCommand('toggle')
-    await islandVoice.handleCommand('toggle')
+    speak()
+    await vi.waitFor(() => expect(send).toHaveBeenCalledOnce())
     expect(send.mock.calls[0]![0].ttsEnabled).toBe(spoken)
   }
 })
 
 it('keeps a recording that reached its limit until it is sent', async () => {
   const { islandVoice, agentRun } = setup()
-  await islandVoice.handleCommand('toggle')
+  await islandVoice.recorder.start()
   ;(microphone.capture as Capture).limitReached()
   expect(islandVoice.snapshot()).toMatchObject({
     phase: 'listening',
@@ -139,7 +161,7 @@ it('keeps a recording that reached its limit until it is sent', async () => {
 
 it('goes hands-free from a recording and sends what was said', async () => {
   const { islandVoice, agentRun } = setup()
-  await islandVoice.handleCommand('toggle')
+  await islandVoice.recorder.start()
   await islandVoice.handleCommand('continuous')
   expect(agentRun).toHaveBeenCalledOnce()
   expect(islandVoice.snapshot()).toMatchObject({ phase: 'listening', continuous: true })
@@ -151,8 +173,7 @@ it('reports a hands-free turn that was not sent', async () => {
   const { islandVoice, agentRun } = setup()
   agentRun.mockRejectedValueOnce(new Error('daemon is busy'))
   await islandVoice.handleCommand('continuous')
-  ;(microphone.handsFree as HandsFree).append([new Float32Array(8)])
-  ;(microphone.handsFree as HandsFree).utterance(() => 'AAA')
+  speak()
   await vi.waitFor(() =>
     expect(islandVoice.snapshot()).toMatchObject({ phase: 'listening', error: 'daemon is busy' })
   )

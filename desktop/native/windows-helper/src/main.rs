@@ -100,7 +100,7 @@ fn handle_rpc(
                 "protocolVersion": 1,
                 "platform": "windows",
                 "arch": std::env::consts::ARCH,
-                "helperVersion": "0.18.1",
+                "helperVersion": "0.18.2",
                 "axTree": false,
                 "backgroundAxWrite": false,
                 "localOcr": false,

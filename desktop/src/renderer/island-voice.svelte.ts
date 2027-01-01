@@ -25,7 +25,7 @@ const LEVEL_THROTTLE_MS = 50
 const ERROR_DISPLAY_MS = 4_000
 
 /**
- * Explicit push-to-talk / hands-free voice driver for the Dynamic Island & Floating Pill.
+ * Explicit hands-free-by-default voice driver for the Dynamic Island & Floating Pill.
  *
  * Keeps microphone capture and TTS playback strictly inside the main desktop window
  * (preserving its sandboxed media permission boundary) and reports compact reactive
@@ -82,12 +82,14 @@ export class IslandVoiceController {
       ? getMessage('voiceRecordingLimit')
       : (this.#customError || this.recorder.error).trim()
     let phase: IslandVoicePhase = 'idle'
-    if (this.recorder.stage === 'recording' || full) {
+    if (full) {
       phase = 'listening'
     } else if (this.recorder.stage === 'processing') {
       phase = 'processing'
     } else if (this.#host.speaking()) {
       phase = 'speaking'
+    } else if (this.recorder.stage === 'recording') {
+      phase = 'listening'
     } else if (error) {
       phase = 'error'
     }
@@ -146,6 +148,8 @@ export class IslandVoiceController {
         await this.recorder.stop()
         if (signal.aborted || this.#disposed) return
       }
+      await this.recorder.toggleContinuous()
+    } else if (this.recorder.stage === 'idle' && !this.recorder.continuous) {
       await this.recorder.toggleContinuous()
     } else {
       await this.recorder.toggle()
