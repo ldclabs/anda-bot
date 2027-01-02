@@ -53,15 +53,15 @@ fn silent_past_bound(dec_len: i64, words: usize) -> bool {
 struct EouCache {
     pos: i64,
     map: Vec<i64>,
-    enc: Vec<f32>,
+    ep: Vec<f32>,
     te: usize,
     greedy_toks: Vec<Token>,
 }
 
 impl Drop for EouCache {
     fn drop(&mut self) {
-        let enc = core::mem::take(&mut self.enc);
-        give(enc);
+        let ep = core::mem::take(&mut self.ep);
+        give(ep);
     }
 }
 
@@ -103,7 +103,10 @@ pub struct Session<'m> {
     finished: bool,
     ev: Vec<Event>,
     unfinished: bool,
+    display_dirty: bool,
     skip_stream: bool,
+    slow_redecodes: u8,
+    slow_stream: u8,
     stream_secs: f64,
     stream_aud: i64,
     open_ends: Vec<(f64, String)>,
@@ -161,7 +164,10 @@ impl<'m> Session<'m> {
             finished: false,
             ev: Vec::new(),
             unfinished: false,
+            display_dirty: false,
             skip_stream: false,
+            slow_redecodes: 0,
+            slow_stream: 0,
             stream_secs: 0.0,
             stream_aud: 0,
             open_ends: Vec::new(),
@@ -174,6 +180,7 @@ impl<'m> Session<'m> {
 
     /// Bias recognition toward rare / OOV words extracted from prioritized raw text sources `(text, weight)`.
     pub fn set_context(&mut self, sources: &[(&str, f32)], score: f32) {
+        self.eou_cache = None;
         if sources.is_empty()
             || sources
                 .iter()
@@ -187,6 +194,7 @@ impl<'m> Session<'m> {
 
     /// Bias recognition toward explicit hotword phrases.
     pub fn set_context_phrases(&mut self, phrases: &[&str], score: f32) {
+        self.eou_cache = None;
         if phrases.is_empty() || phrases.iter().all(|p| p.trim().is_empty()) {
             self.ctx_graph = None;
             return;
@@ -201,6 +209,7 @@ impl<'m> Session<'m> {
         sources: &[(&str, f32)],
         score: f32,
     ) {
+        self.eou_cache = None;
         let has_phrases = phrases.iter().any(|p| !p.trim().is_empty());
         let has_sources = sources
             .iter()
@@ -259,9 +268,6 @@ impl<'m> Session<'m> {
         }
         self.finished = true;
         self.eou_cache = None;
-        if !self.skip_stream {
-            self.stream.finish(self.ctx_graph.as_ref());
-        }
         self.redecode(true);
         self.close_last();
         self.commit(true);
@@ -392,14 +398,15 @@ impl<'m> Session<'m> {
                 .get(t.id as usize)
                 .is_some_and(|p| p.starts_with('▁'))
         };
-        if let Some(j) = self
-            .stoks
-            .iter()
-            .position(first)
-            .and_then(|i| (1..=i).rev().find(|&j| word(&self.stoks[j])))
-        {
-            self.stoks.drain(..j);
-            self.ntok = self.ntok.saturating_sub(j);
+        if let Some(i) = self.stoks.iter().position(first) {
+            let j = (1..=i).rev().find(|&j| word(&self.stoks[j])).unwrap_or(i);
+            if j > 0 {
+                self.stoks.drain(..j);
+                self.ntok = self.ntok.saturating_sub(j);
+            }
+        } else if !self.stoks.is_empty() && keep > 0 {
+            self.stoks.clear();
+            self.ntok = 0;
         }
     }
 
@@ -419,13 +426,10 @@ impl<'m> Session<'m> {
 
     #[cold]
     fn display(&mut self) {
+        self.display_dirty = false;
         let o0 = self.open0 as f64 / SR as f64;
         let after = self.open.last().map_or(o0, |w| w.te + 0.04);
-        let mut tw: Vec<W> = self
-            .stream_words()
-            .into_iter()
-            .filter(|w| w.t >= after && w.t >= o0)
-            .collect();
+        let mut tw: Vec<W> = since(self.stream_words(), after.max(o0));
         let (lw_te, last): (Option<f64>, Vec<String>) = if let Some(lw) = self.open.last() {
             (
                 Some(lw.te),
@@ -544,8 +548,14 @@ impl<'m> Session<'m> {
         if !self.skip_stream && audio_len >= SR as usize {
             let rtf = secs / (audio_len as f64 / SR as f64);
             if rtf > 0.45 {
-                self.skip_stream = true;
-                self.stoks.clear();
+                self.slow_redecodes = self.slow_redecodes.saturating_add(1);
+                if self.slow_redecodes >= 2 {
+                    self.skip_stream = true;
+                    self.stoks.clear();
+                    self.display_dirty = true;
+                }
+            } else {
+                self.slow_redecodes = 0;
             }
         }
         let mult = if self.skip_stream {
@@ -567,8 +577,8 @@ impl<'m> Session<'m> {
             return;
         }
         let greedy = core::mem::take(&mut cached.greedy_toks);
-        let tk = self.m.asr.search_with_greedy(
-            &cached.enc,
+        let tk = self.m.asr.search_ep_with_greedy(
+            &cached.ep,
             cached.te,
             self.lang,
             self.opt.beam,
@@ -641,12 +651,13 @@ impl<'m> Session<'m> {
         self.full_at = b * FR;
         self.full_dirty = false;
         self.ntok = self.stoks.len();
+        self.display_dirty = true;
         self.commit(false);
     }
 
     fn run_eou_check(&mut self, eou_win: i64) -> Option<f32> {
         // When `ctx_len == 0` and the open utterance fits in the window, compress `[open0..pos)` without `TAIL`
-        // (matching `file.rs`) so the exact same encoder output + greedy tokens can finalize the sentence at EOU!
+        // (matching `file.rs`) so the projected encoder output + greedy tokens can finalize the sentence at EOU!
         if self.ctx_len == 0 && self.open0 >= self.aud0 && self.pos - self.open0 <= eou_win {
             let a = self.open0 / FR;
             let b = self.pos / FR;
@@ -657,20 +668,21 @@ impl<'m> Session<'m> {
             let encoded = self.m.asr.encode_feats(&feats, n_fb, self.lang);
             give(feats);
             if let Some((enc, te)) = encoded {
-                let (greedy_toks, p) =
+                let (greedy_toks, p, ep) =
                     self.m
                         .asr
-                        .head_on_with_ctx(&enc, te, self.lang, self.ctx_graph.as_ref());
+                        .head_on_with_ctx_ep(&enc, te, self.lang, self.ctx_graph.as_ref());
+                give(enc);
                 if p.is_some_and(|prob| prob > 0.5) {
                     self.eou_cache = Some(EouCache {
                         pos: self.pos,
                         map,
-                        enc,
+                        ep,
                         te,
                         greedy_toks,
                     });
                 } else {
-                    give(enc);
+                    give(ep);
                 }
                 return p;
             }
@@ -710,6 +722,7 @@ impl<'m> Session<'m> {
         if self.ended || ctx == 0 {
             self.turn0 = self.turn0.max(b);
         }
+        self.display_dirty = true;
         self.trim();
     }
 
@@ -744,6 +757,7 @@ impl<'m> Session<'m> {
             self.open0 = self.pos - FR;
             self.ctx_len = 0;
             self.turn0 = self.turn0.max(self.open0);
+            self.display_dirty = true;
             self.trim();
         }
     }
@@ -758,14 +772,12 @@ impl<'m> Session<'m> {
         let o0 = self.open0 as f64 / SR as f64;
         let after = self.open.last().map_or(o0, |w| w.te + 0.04);
         let lim = p0 as f64 / SR as f64 + 0.5;
-        let extra: Vec<W> = self
-            .stream_words()
-            .into_iter()
-            .filter(|w| w.t >= after && w.t >= o0 && w.t < lim)
-            .collect();
+        let mut extra: Vec<W> = since(self.stream_words(), after.max(o0));
+        extra.retain(|w| w.t < lim);
         self.open.extend(extra);
         self.spoke = false;
         self.unfinished = false;
+        self.display_dirty = true;
         self.turn0 = self.pos;
         let Some(last) = self.open.last_mut() else {
             self.open0 = self.pos - FR;
@@ -816,15 +828,26 @@ impl<'m> Session<'m> {
         if !self.skip_stream {
             let t0 = self.now();
             let new = self.stream.accept(fr, self.ctx_graph.as_ref());
-            self.stoks.extend(new);
+            if !new.is_empty() {
+                self.stoks.extend(new);
+                self.display_dirty = true;
+            }
             if let (Some(a), Some(b)) = (t0, self.now()) {
                 self.stream_secs += b - a;
                 self.stream_aud += FR;
-                if self.stream_aud >= SR
-                    && self.stream_secs / (self.stream_aud as f64 / SR as f64) > 0.55
-                {
-                    self.skip_stream = true;
-                    self.stoks.clear();
+                if self.stream_aud >= SR {
+                    if self.stream_secs / (self.stream_aud as f64 / SR as f64) > 0.55 {
+                        self.slow_stream = self.slow_stream.saturating_add(1);
+                        if self.slow_stream >= 2 {
+                            self.skip_stream = true;
+                            self.stoks.clear();
+                            self.display_dirty = true;
+                        }
+                    } else {
+                        self.slow_stream = 0;
+                    }
+                    self.stream_secs = 0.0;
+                    self.stream_aud = 0;
                 }
             }
         }
@@ -836,6 +859,8 @@ impl<'m> Session<'m> {
             self.v_on = p > vad_on || (self.v_on && p > vad_off);
         }
         let voiced = self.v_on;
+        self.vf.push(voiced);
+        let prev_unfinished = self.unfinished;
         if voiced {
             self.spoke = true;
             self.eou = false;
@@ -892,8 +917,10 @@ impl<'m> Session<'m> {
             }
             self.quiet = q - 1;
         }
+        if self.unfinished != prev_unfinished {
+            self.display_dirty = true;
+        }
         self.quiet = if voiced { 0 } else { self.quiet + 1 };
-        self.vf.push(voiced);
         if voiced {
             self.full_dirty = true;
         }
@@ -919,7 +946,9 @@ impl<'m> Session<'m> {
         {
             self.redecode(false);
         }
-        self.display();
+        if self.display_dirty {
+            self.display();
+        }
     }
 }
 

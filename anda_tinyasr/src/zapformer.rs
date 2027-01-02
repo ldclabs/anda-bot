@@ -213,9 +213,13 @@ impl ZapEmbed {
                 pw1.n(),
             )?,
             pw1,
-            out: Linear {
-                w: out_w,
-                b: Some(w.vec("encoder_embed.out.bias", d0)?),
+            out: {
+                let mut out = Linear {
+                    w: out_w,
+                    b: Some(w.vec("encoder_embed.out.bias", d0)?),
+                };
+                out.scale_output(0.15);
+                out
             },
         })
     }
@@ -266,11 +270,8 @@ impl ZapEmbed {
             [y, h, zb].into_iter().for_each(give);
         });
 
-        let mut out = self.out.apply(&z, tc);
+        let out = self.out.apply(&z, tc);
         give(z);
-        for v in out.iter_mut() {
-            *v *= 0.15;
-        }
         out
     }
 
@@ -459,8 +460,10 @@ struct ZapConv {
 
 impl ZapConv {
     fn load(w: &mut Tensors, p: &str, dim: usize, kernel: usize) -> R<Self> {
+        let mut in_proj = w.linear(&format!("{p}.in_proj"), true, Some(2 * dim), dim)?;
+        in_proj.scale_weights(3.0);
         Ok(Self {
-            in_proj: w.linear(&format!("{p}.in_proj"), true, Some(2 * dim), dim)?,
+            in_proj,
             dw_w: transpose_2d(
                 &w.vec(&format!("{p}.depthwise_conv.weight"), dim * kernel)?,
                 dim,
@@ -500,12 +503,7 @@ impl ZapConv {
         let d = self.dim;
         let k = self.kernel;
         let left_pad = k - 1;
-        let mut xs = copy(x);
-        for v in xs.iter_mut() {
-            *v *= 3.0;
-        }
-        let xy = self.in_proj.apply(&xs, t);
-        give(xs);
+        let xy = self.in_proj.apply(x, t);
 
         let mut y_gate = any(t * d);
         let mut h = any(t * d);
@@ -601,7 +599,9 @@ impl ZapConv {
 struct ZapAttn {
     in_norm: RmsNorm,
     qkp_in_proj: Linear,
-    rel_w: Vec<f32>, // heads * pd * (2*NUM_FREQS)
+    rel_w: Vec<f32>,     // heads * pd * (2*NUM_FREQS)
+    rwb_cache: Vec<f32>, // (heads * pd) x (2 * rwb_max_lag + 1), zero lag at `rwb_max_lag`
+    rwb_max_lag: usize,
     vg_in_proj: Linear,
     wm_w: Vec<f32>, // heads * vd
     out_proj: Linear,
@@ -612,6 +612,7 @@ struct ZapAttn {
 }
 
 impl ZapAttn {
+    #[allow(clippy::too_many_arguments)]
     fn load(
         w: &mut Tensors,
         p: &str,
@@ -620,8 +621,12 @@ impl ZapAttn {
         qd: usize,
         pd: usize,
         vd: usize,
+        basis_cache: &Packed,
+        rwb_max_lag: usize,
     ) -> R<Self> {
         let nf2 = 2 * NUM_FREQS;
+        let rel_w = w.vec(&format!("{p}.rel_pos.weight"), heads * pd * nf2)?;
+        let rwb_cache = gemm(&rel_w, heads * pd, basis_cache, None);
         Ok(Self {
             in_norm: RmsNorm::load(w, &format!("{p}.in_norm"))?,
             qkp_in_proj: w.linear(
@@ -630,7 +635,9 @@ impl ZapAttn {
                 Some(heads * (2 * qd + pd)),
                 dim,
             )?,
-            rel_w: w.vec(&format!("{p}.rel_pos.weight"), heads * pd * nf2)?,
+            rel_w,
+            rwb_cache,
+            rwb_max_lag,
             vg_in_proj: w.linear(&format!("{p}.vg_in_proj"), true, Some(3 * heads * vd), dim)?,
             wm_w: w.vec(&format!("{p}.weighted_mean.weights"), heads * vd)?,
             out_proj: w.linear(&format!("{p}.out_proj"), true, Some(dim), heads * vd)?,
@@ -648,22 +655,27 @@ impl ZapAttn {
         x_vg: &[f32],
         t: usize,
         dim: usize,
-        basis_p: &Packed, // packed (2*t - 1) x (2*NUM_FREQS)
-        chunk_s: usize,   // 0 = full context, >0 = chunk size at this stack's rate
+        basis_p: Option<&Packed>, // packed (2*t - 1) x (2*NUM_FREQS) when `t - 1 > self.rwb_max_lag`
+        chunk_s: usize,           // 0 = full context, >0 = chunk size at this stack's rate
         left_chunks: usize,
     ) -> Vec<f32> {
         let (h, qd, pd, vd) = (self.heads, self.qd, self.pd, self.vd);
         let qdim = h * qd;
         let vdim = h * vd;
         let qkp_dim = 2 * qdim + h * pd;
-        let n_lags = 2 * t - 1;
 
         let mut xq = copy(x_qkp);
         self.in_norm.apply(&mut xq, dim);
         let qkp = self.qkp_in_proj.apply(&xq, t);
         give(xq);
 
-        let rwb = gemm(&self.rel_w, h * pd, basis_p, None);
+        let (rwb_tmp, rwb_stride, zero_col) = if t - 1 <= self.rwb_max_lag {
+            (None, 2 * self.rwb_max_lag + 1, self.rwb_max_lag)
+        } else {
+            let bp = basis_p.expect("basis_p required when t exceeds rwb cache");
+            (Some(gemm(&self.rel_w, h * pd, bp, None)), 2 * t - 1, t - 1)
+        };
+        let rwb: &[f32] = rwb_tmp.as_deref().unwrap_or(&self.rwb_cache);
 
         let vg = self.vg_in_proj.apply(x_vg, t);
         let mut v_all = any(t * vdim);
@@ -696,71 +708,66 @@ impl ZapAttn {
         }
 
         let k_scale = 1.0 / (qd as f32).sqrt();
+        let head_outs = crate::par::map(h, h * t * t * (qd + vd), |hi| {
+            let mut qh = any(t * qd);
+            let mut ph = any(t * pd);
+            for i in 0..t {
+                let row = &qkp[i * qkp_dim..(i + 1) * qkp_dim];
+                let qs = &row[hi * qd..(hi + 1) * qd];
+                let qd_dst = &mut qh[i * qd..(i + 1) * qd];
+                for c in 0..qd {
+                    qd_dst[c] = qs[c] * k_scale;
+                }
+                ph[i * pd..(i + 1) * pd]
+                    .copy_from_slice(&row[2 * qdim + hi * pd..2 * qdim + (hi + 1) * pd]);
+            }
+
+            let mut scores = gemm_attn_qk(&qh, t, &qkp, t, qd, qkp_dim, qdim + hi * qd);
+            let rwb_h = &rwb[hi * pd * rwb_stride..(hi + 1) * pd * rwb_stride];
+
+            for i in 0..t {
+                let srow = &mut scores[i * t..(i + 1) * t];
+                let ph_i = &ph[i * pd..(i + 1) * pd];
+                let col0 = zero_col - i;
+                let (lo_j, hi_j) = if let Some(tc) = i.checked_div(chunk_s) {
+                    let lo_c = tc.saturating_sub(left_chunks);
+                    (lo_c * chunk_s, ((tc + 1) * chunk_s).min(t))
+                } else {
+                    (0, t)
+                };
+                for pc in 0..pd {
+                    let a = ph_i[pc];
+                    let rrow = &rwb_h[pc * rwb_stride + col0 + lo_j..pc * rwb_stride + col0 + hi_j];
+                    for (s, &r) in srow[lo_j..hi_j].iter_mut().zip(rrow) {
+                        *s += a * r;
+                    }
+                }
+                if lo_j > 0 {
+                    srow[..lo_j].fill(-1000.0);
+                }
+                if hi_j < t {
+                    srow[hi_j..].fill(-1000.0);
+                }
+                softmax_inplace(srow);
+            }
+
+            let oh = gemm_attn_wv(&scores, t, t, &v_all, vd, vdim, hi * vd);
+            [qh, ph, scores].into_iter().for_each(give);
+            oh
+        });
+
         let mut out_v = any(t * vdim);
-        let mut head_outs = any(h * t * vd);
-        crate::par::chunks_mut(
-            &mut head_outs,
-            t * vd,
-            h * t * t * (qd + vd),
-            |hi, out_h| {
-                let mut qh = any(t * qd);
-                let mut ph = any(t * pd);
-                for i in 0..t {
-                    let row = &qkp[i * qkp_dim..(i + 1) * qkp_dim];
-                    let qs = &row[hi * qd..(hi + 1) * qd];
-                    let qd_dst = &mut qh[i * qd..(i + 1) * qd];
-                    for c in 0..qd {
-                        qd_dst[c] = qs[c] * k_scale;
-                    }
-                    ph[i * pd..(i + 1) * pd]
-                        .copy_from_slice(&row[2 * qdim + hi * pd..2 * qdim + (hi + 1) * pd]);
-                }
-
-                let mut scores = gemm_attn_qk(&qh, t, &qkp, t, qd, qkp_dim, qdim + hi * qd);
-                let rwb_h = &rwb[hi * pd * n_lags..(hi + 1) * pd * n_lags];
-                let rwb_p = Packed::from_cols(rwb_h, pd, n_lags);
-                let pos_all = gemm(&ph, t, &rwb_p, None);
-
-                for i in 0..t {
-                    let srow = &mut scores[i * t..(i + 1) * t];
-                    let prow = &pos_all[i * n_lags + (t - 1 - i)..i * n_lags + (t - 1 - i) + t];
-                    let (lo_j, hi_j) = if let Some(tc) = i.checked_div(chunk_s) {
-                        let lo_c = tc.saturating_sub(left_chunks);
-                        (lo_c * chunk_s, ((tc + 1) * chunk_s).min(t))
-                    } else {
-                        (0, t)
-                    };
-                    if lo_j == 0 && hi_j == t {
-                        for (s, &p) in srow.iter_mut().zip(prow) {
-                            *s += p;
-                        }
-                    } else {
-                        for (j, (s, &p)) in srow.iter_mut().zip(prow).enumerate() {
-                            *s = if j < lo_j || j >= hi_j {
-                                -1000.0
-                            } else {
-                                *s + p
-                            };
-                        }
-                    }
-                    softmax_inplace(srow);
-                }
-
-                let oh = gemm_attn_wv(&scores, t, t, &v_all, vd, vdim, hi * vd);
-                out_h.copy_from_slice(&oh);
-                give(oh);
-                [qh, ph, scores, pos_all].into_iter().for_each(give);
-            },
-        );
-
-        for hi in 0..h {
-            let oh = &head_outs[hi * t * vd..(hi + 1) * t * vd];
+        for (hi, oh) in head_outs.iter().enumerate() {
             for i in 0..t {
                 out_v[i * vdim + hi * vd..i * vdim + (hi + 1) * vd]
                     .copy_from_slice(&oh[i * vd..(i + 1) * vd]);
             }
         }
-        [head_outs, qkp, rwb, v_all].into_iter().for_each(give);
+        head_outs.into_iter().for_each(give);
+        if let Some(tmp) = rwb_tmp {
+            give(tmp);
+        }
+        [qkp, v_all].into_iter().for_each(give);
 
         for i in 0..t * vdim {
             out_v[i] = (out_v[i] + wm[i]) * g_out[i];
@@ -780,7 +787,7 @@ impl ZapAttn {
         x_vg: &[f32],
         c: usize,
         dim: usize,
-        basis_p: &Packed, // packed (tk + c - 1) x (2*NUM_FREQS)
+        basis_p: Option<&Packed>, // packed (tk + c - 1) x (2*NUM_FREQS) when `tk - 1 > self.rwb_max_lag`
         max_left: usize,
         frames: usize,
         k_cache: &mut Vec<f32>,
@@ -793,7 +800,6 @@ impl ZapAttn {
         let qkp_dim = 2 * qdim + h * pd;
         let left_valid = k_cache.len() / qdim;
         let tk = left_valid + c;
-        let n_lags = tk + c - 1;
 
         let mut xq = copy(x_qkp);
         self.in_norm.apply(&mut xq, dim);
@@ -815,7 +821,17 @@ impl ZapAttn {
             k_cache.extend_from_slice(&k_all[(tk - keep_k) * qdim..tk * qdim]);
         }
 
-        let rwb = gemm(&self.rel_w, h * pd, basis_p, None);
+        let (rwb_tmp, rwb_stride, zero_col) = if tk - 1 <= self.rwb_max_lag {
+            (None, 2 * self.rwb_max_lag + 1, self.rwb_max_lag)
+        } else {
+            let bp = basis_p.expect("basis_p required when tk exceeds rwb cache");
+            (
+                Some(gemm(&self.rel_w, h * pd, bp, None)),
+                tk + c - 1,
+                tk - 1,
+            )
+        };
+        let rwb: &[f32] = rwb_tmp.as_deref().unwrap_or(&self.rwb_cache);
 
         let vg = self.vg_in_proj.apply(x_vg, c);
         let mut v_new = any(c * vdim);
@@ -859,58 +875,54 @@ impl ZapAttn {
         }
 
         let k_scale = 1.0 / (qd as f32).sqrt();
+        let head_outs = crate::par::map(h, h * c * tk * (qd + vd), |hi| {
+            let mut qh = any(c * qd);
+            let mut ph = any(c * pd);
+            for i in 0..c {
+                let row = &qkp[i * qkp_dim..(i + 1) * qkp_dim];
+                let qs = &row[hi * qd..(hi + 1) * qd];
+                let qd_dst = &mut qh[i * qd..(i + 1) * qd];
+                for ch in 0..qd {
+                    qd_dst[ch] = qs[ch] * k_scale;
+                }
+                ph[i * pd..(i + 1) * pd]
+                    .copy_from_slice(&row[2 * qdim + hi * pd..2 * qdim + (hi + 1) * pd]);
+            }
+
+            let mut scores = gemm_attn_qk(&qh, c, &k_all, tk, qd, qdim, hi * qd);
+            let rwb_h = &rwb[hi * pd * rwb_stride..(hi + 1) * pd * rwb_stride];
+
+            for i in 0..c {
+                let srow = &mut scores[i * tk..(i + 1) * tk];
+                let ph_i = &ph[i * pd..(i + 1) * pd];
+                let col0 = zero_col - left_valid - i;
+                for pc in 0..pd {
+                    let a = ph_i[pc];
+                    let rrow = &rwb_h[pc * rwb_stride + col0..pc * rwb_stride + col0 + tk];
+                    for (s, &r) in srow.iter_mut().zip(rrow) {
+                        *s += a * r;
+                    }
+                }
+                softmax_inplace(srow);
+            }
+
+            let oh = gemm_attn_wv(&scores, c, tk, &v_all, vd, vdim, hi * vd);
+            [qh, ph, scores].into_iter().for_each(give);
+            oh
+        });
+
         let mut out_v = any(c * vdim);
-        let mut head_outs = any(h * c * vd);
-        crate::par::chunks_mut(
-            &mut head_outs,
-            c * vd,
-            h * c * tk * (qd + vd),
-            |hi, out_h| {
-                let mut qh = any(c * qd);
-                let mut ph = any(c * pd);
-                for i in 0..c {
-                    let row = &qkp[i * qkp_dim..(i + 1) * qkp_dim];
-                    let qs = &row[hi * qd..(hi + 1) * qd];
-                    let qd_dst = &mut qh[i * qd..(i + 1) * qd];
-                    for ch in 0..qd {
-                        qd_dst[ch] = qs[ch] * k_scale;
-                    }
-                    ph[i * pd..(i + 1) * pd]
-                        .copy_from_slice(&row[2 * qdim + hi * pd..2 * qdim + (hi + 1) * pd]);
-                }
-
-                let mut scores = gemm_attn_qk(&qh, c, &k_all, tk, qd, qdim, hi * qd);
-                let rwb_h = &rwb[hi * pd * n_lags..(hi + 1) * pd * n_lags];
-                let rwb_p = Packed::from_cols(rwb_h, pd, n_lags);
-                let pos_all = gemm(&ph, c, &rwb_p, None);
-
-                for i in 0..c {
-                    let srow = &mut scores[i * tk..(i + 1) * tk];
-                    let p0 = c - 1 - i;
-                    let prow = &pos_all[i * n_lags + p0..i * n_lags + p0 + tk];
-                    for (s, &p) in srow.iter_mut().zip(prow) {
-                        *s += p;
-                    }
-                    softmax_inplace(srow);
-                }
-
-                let oh = gemm_attn_wv(&scores, c, tk, &v_all, vd, vdim, hi * vd);
-                out_h.copy_from_slice(&oh);
-                give(oh);
-                [qh, ph, scores, pos_all].into_iter().for_each(give);
-            },
-        );
-
-        for hi in 0..h {
-            let oh = &head_outs[hi * c * vd..(hi + 1) * c * vd];
+        for (hi, oh) in head_outs.iter().enumerate() {
             for i in 0..c {
                 out_v[i * vdim + hi * vd..i * vdim + (hi + 1) * vd]
                     .copy_from_slice(&oh[i * vd..(i + 1) * vd]);
             }
         }
-        [head_outs, qkp, k_all, rwb, v_all]
-            .into_iter()
-            .for_each(give);
+        head_outs.into_iter().for_each(give);
+        if let Some(tmp) = rwb_tmp {
+            give(tmp);
+        }
+        [qkp, k_all, v_all].into_iter().for_each(give);
 
         for i in 0..c * vdim {
             out_v[i] = (out_v[i] + wm[i]) * g_out[i];
@@ -948,7 +960,7 @@ impl ZapLayer {
         src: &mut [f32],
         t: usize,
         dim: usize,
-        basis_p: &Packed,
+        basis_p: Option<&Packed>,
         chunk_s: usize,
         left_chunks: usize,
     ) {
@@ -992,7 +1004,7 @@ impl ZapLayer {
         src: &mut [f32],
         c: usize,
         dim: usize,
-        basis_p: &Packed,
+        basis_p: Option<&Packed>,
         max_left: usize,
         frames: usize,
         st: &mut ZapLayerState,
@@ -1044,6 +1056,7 @@ impl ZapLayer {
 struct ZapStack {
     ds: usize,
     dim: usize,
+    rwb_max_lag: usize,
     proj: Linear,   // (dim x d0*ds)
     proj_t: Linear, // (d0*ds x dim)
     input_scale: f32,
@@ -1087,9 +1100,9 @@ impl ZapStack {
             src[i] *= isc;
         }
 
-        let basis_p = basis.packed_range(t - 1, t - 1);
+        let basis_p = (t - 1 > self.rwb_max_lag).then(|| basis.packed_range(t - 1, t - 1));
         for (l, layer) in self.layers.iter().enumerate() {
-            layer.forward(&mut src, t, dim, &basis_p, chunk_s, left_chunks);
+            layer.forward(&mut src, t, dim, basis_p.as_ref(), chunk_s, left_chunks);
             let rl = self.residual_scales[l + 1];
             for (b, &s) in bypass.iter_mut().zip(&src) {
                 *b += rl * s;
@@ -1126,9 +1139,17 @@ impl ZapStack {
             src[i] *= isc;
         }
 
-        let basis_p = basis.packed_range(tk - 1, c - 1);
+        let basis_p = (tk - 1 > self.rwb_max_lag).then(|| basis.packed_range(tk - 1, c - 1));
         for (l, (layer, lst)) in self.layers.iter().zip(&mut st.layers).enumerate() {
-            layer.forward_stream(&mut src, c, dim, &basis_p, st.max_left, st.frames, lst);
+            layer.forward_stream(
+                &mut src,
+                c,
+                dim,
+                basis_p.as_ref(),
+                st.max_left,
+                st.frames,
+                lst,
+            );
             let rl = self.residual_scales[l + 1];
             for (b, &s) in bypass.iter_mut().zip(&src) {
                 *b += rl * s;
@@ -1178,6 +1199,9 @@ impl ZapEncoder {
         };
         let enc_dim = d0.checked_mul(out_ds).ok_or(SHAPE)?;
 
+        let basis = BasisTable::new();
+        let basis_511 = basis.packed_range(511, 511);
+        let basis_255 = basis.packed_range(255, 255);
         let mut stacks = Vec::with_capacity(ns);
         let mut ds_max = 1usize;
         for s in 0..ns {
@@ -1235,11 +1259,26 @@ impl ZapEncoder {
             }
             let residual_scales = w.vec(&format!("{base}.residual_scales"), nl + 1)?;
 
+            let (rwb_max_lag, basis_cache) = if ds <= 2 {
+                (511usize, &basis_511)
+            } else {
+                (255usize, &basis_255)
+            };
             let mut layers = Vec::with_capacity(nl);
             for l in 0..nl {
                 let p = format!("{base}.layers.{l}");
                 let ff1 = ZapFfn::load(w, &format!("{p}.feed_forward1"), dim)?;
-                let attn = ZapAttn::load(w, &format!("{p}.self_attn"), dim, heads, qd, pd, vd)?;
+                let attn = ZapAttn::load(
+                    w,
+                    &format!("{p}.self_attn"),
+                    dim,
+                    heads,
+                    qd,
+                    pd,
+                    vd,
+                    basis_cache,
+                    rwb_max_lag,
+                )?;
                 let (conv, ff2) = if kernel > 0 {
                     (
                         Some(ZapConv::load(w, &format!("{p}.conv_module"), dim, kernel)?),
@@ -1261,6 +1300,7 @@ impl ZapEncoder {
             stacks.push(ZapStack {
                 ds,
                 dim,
+                rwb_max_lag,
                 proj,
                 proj_t,
                 input_scale,
@@ -1279,7 +1319,7 @@ impl ZapEncoder {
             embed,
             stacks,
             out_norm,
-            basis: BasisTable::new(),
+            basis,
             d0,
             enc_dim,
             ds_max,
@@ -1477,12 +1517,17 @@ mod tests {
             out: rand_linear(d0, FW * C3, true, seed),
         };
 
+        let basis = BasisTable::new();
         let mut stacks = Vec::new();
-        for &(ds, dim, heads, qd, pd, vd, kernel) in &[
-            (1usize, 16usize, 2usize, 4usize, 4usize, 4usize, 5usize),
-            (2, 24, 2, 6, 4, 6, 3),
-            (4, 32, 4, 4, 4, 4, 3),
+        for &(ds, dim, heads, qd, pd, vd, kernel, rwb_max_lag) in &[
+            // Keep stack 0's cache tiny (`16`) in tests so we exercise BOTH the cached AND dynamic fallback paths!
+            (
+                1usize, 16usize, 2usize, 4usize, 4usize, 4usize, 5usize, 16usize,
+            ),
+            (2, 24, 2, 6, 4, 6, 3, 64),
+            (4, 32, 4, 4, 4, 4, 3, 64),
         ] {
+            let basis_cache = basis.packed_range(rwb_max_lag, rwb_max_lag);
             let full_dim = d0 * ds;
             let pw: Vec<f32> = (0..dim * full_dim).map(|_| rnd(seed)).collect();
             let pwt = transpose_2d(&pw, dim, full_dim);
@@ -1494,51 +1539,58 @@ mod tests {
                 w: Weight::F32(Packed::from_rows(&pwt, full_dim, dim)),
                 b: None,
             };
-            let mk_layer = |seed: &mut u32| ZapLayer {
-                ff1: ZapFfn {
-                    in_proj: rand_linear(dim * 2, dim, true, seed),
-                    out_proj: rand_linear(dim, dim * 2, true, seed),
-                },
-                attn: ZapAttn {
-                    in_norm: RmsNorm {
-                        scale: 0.9,
-                        eps2: 1e-6,
+            let mk_layer = |seed: &mut u32| {
+                let rel_w: Vec<f32> = (0..heads * pd * 2 * NUM_FREQS)
+                    .map(|_| rnd(seed) * 0.3)
+                    .collect();
+                let rwb_cache = gemm(&rel_w, heads * pd, &basis_cache, None);
+                ZapLayer {
+                    ff1: ZapFfn {
+                        in_proj: rand_linear(dim * 2, dim, true, seed),
+                        out_proj: rand_linear(dim, dim * 2, true, seed),
                     },
-                    qkp_in_proj: rand_linear(heads * (2 * qd + pd), dim, true, seed),
-                    rel_w: (0..heads * pd * 2 * NUM_FREQS)
-                        .map(|_| rnd(seed) * 0.3)
-                        .collect(),
-                    vg_in_proj: rand_linear(3 * heads * vd, dim, true, seed),
-                    wm_w: (0..heads * vd).map(|_| rnd(seed)).collect(),
-                    out_proj: rand_linear(dim, heads * vd, true, seed),
-                    heads,
-                    qd,
-                    pd,
-                    vd,
-                },
-                conv: Some(ZapConv {
-                    in_proj: rand_linear(2 * dim, dim, true, seed),
-                    dw_w: (0..kernel * dim).map(|_| rnd(seed) * 0.3).collect(),
-                    wm_w: (0..dim).map(|_| rnd(seed)).collect(),
-                    out_proj: rand_linear(dim, dim, true, seed),
-                    dim,
-                    kernel,
-                }),
-                ff2: Some(ZapFfn {
-                    in_proj: rand_linear(dim * 2, dim, true, seed),
-                    out_proj: rand_linear(dim, dim * 2, true, seed),
-                }),
-                norm: CausalSeqNorm {
-                    scale: 0.85,
-                    offset: 0.05,
-                    ballast_frames: 25.0,
-                    ballast_sum: 20.0,
-                },
+                    attn: ZapAttn {
+                        in_norm: RmsNorm {
+                            scale: 0.9,
+                            eps2: 1e-6,
+                        },
+                        qkp_in_proj: rand_linear(heads * (2 * qd + pd), dim, true, seed),
+                        rel_w,
+                        rwb_cache,
+                        rwb_max_lag,
+                        vg_in_proj: rand_linear(3 * heads * vd, dim, true, seed),
+                        wm_w: (0..heads * vd).map(|_| rnd(seed)).collect(),
+                        out_proj: rand_linear(dim, heads * vd, true, seed),
+                        heads,
+                        qd,
+                        pd,
+                        vd,
+                    },
+                    conv: Some(ZapConv {
+                        in_proj: rand_linear(2 * dim, dim, true, seed),
+                        dw_w: (0..kernel * dim).map(|_| rnd(seed) * 0.3).collect(),
+                        wm_w: (0..dim).map(|_| rnd(seed)).collect(),
+                        out_proj: rand_linear(dim, dim, true, seed),
+                        dim,
+                        kernel,
+                    }),
+                    ff2: Some(ZapFfn {
+                        in_proj: rand_linear(dim * 2, dim, true, seed),
+                        out_proj: rand_linear(dim, dim * 2, true, seed),
+                    }),
+                    norm: CausalSeqNorm {
+                        scale: 0.85,
+                        offset: 0.05,
+                        ballast_frames: 25.0,
+                        ballast_sum: 20.0,
+                    },
+                }
             };
             let layers = vec![mk_layer(seed), mk_layer(seed)];
             stacks.push(ZapStack {
                 ds,
                 dim,
+                rwb_max_lag,
                 proj,
                 proj_t,
                 input_scale: 0.5,
@@ -1554,7 +1606,7 @@ mod tests {
                 scale: 1.0,
                 eps2: 1e-6,
             },
-            basis: BasisTable::new(),
+            basis,
             d0,
             enc_dim,
             ds_max: 4,

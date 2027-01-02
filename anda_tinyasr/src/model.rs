@@ -19,6 +19,7 @@ const MAX_CFG_ENTRIES: usize = 1024;
 const MAX_TEXT_ENTRIES: usize = 2048;
 const MAX_TENSORS: usize = 4096;
 const MAX_TENSOR_DIMS: usize = 8;
+const MAX_TENSOR_BYTES: usize = 256 << 20;
 const MAX_PIECES: usize = 262_144;
 const MAX_SYMBOLS: usize = 3;
 
@@ -339,6 +340,9 @@ impl<'a> Tensors<'a> {
             if !integer {
                 r.align4()?;
                 let len = n.checked_mul(4).ok_or(BAD)?;
+                if len > MAX_TENSOR_BYTES {
+                    return Err(BAD);
+                }
                 let off = r.skip(len)?;
                 t.insert(k, (dims, TensorMeta::F32 { off, len }));
                 continue;
@@ -359,6 +363,9 @@ impl<'a> Tensors<'a> {
                 4 => total.div_ceil(2),
                 _ => return Err("model file: unsupported integer width"),
             };
+            if raw_len > MAX_TENSOR_BYTES {
+                return Err(BAD);
+            }
             let raw_off = r.skip(raw_len)?;
             r.align4()?;
             let ns = total / group;
@@ -368,6 +375,9 @@ impl<'a> Tensors<'a> {
                 _ => return Err(BAD),
             };
             let scale_len = ns.checked_mul(scale_elem).ok_or(BAD)?;
+            if scale_len > MAX_TENSOR_BYTES {
+                return Err(BAD);
+            }
             let scale_off = r.skip(scale_len)?;
             t.insert(
                 k,
@@ -444,12 +454,15 @@ impl<'a> Tensors<'a> {
                     return Err(BAD);
                 }
                 let raw = self.src.read_slice(off, len)?;
-                let v = raw
+                let v: Vec<f32> = raw
                     .as_chunks::<4>()
                     .0
                     .iter()
                     .map(|&c| f32::from_le_bytes(c))
                     .collect();
+                if !v.iter().all(|x| x.is_finite()) {
+                    return Err(BAD);
+                }
                 Data::F32(v)
             }
             TensorMeta::Int {
@@ -464,7 +477,7 @@ impl<'a> Tensors<'a> {
             } => {
                 let raw = self.src.read_slice(raw_off, raw_len)?;
                 let sraw = self.src.read_slice(scale_off, scale_len)?;
-                let scale = if st == 1 {
+                let scale: Vec<f32> = if st == 1 {
                     sraw.as_chunks::<2>()
                         .0
                         .iter()
@@ -477,6 +490,9 @@ impl<'a> Tensors<'a> {
                         .map(|&c| f32::from_le_bytes(c))
                         .collect()
                 };
+                if !scale.iter().all(|x| x.is_finite()) {
+                    return Err(BAD);
+                }
                 Data::Int(Ints {
                     bits,
                     group,
@@ -1358,13 +1374,41 @@ impl Lstm {
 }
 
 const NO_TOKEN: u32 = u32::MAX;
+const MAX_CONTEXT: usize = 16;
 
-fn start_context(context: usize) -> Vec<u32> {
-    let mut ctx = vec![NO_TOKEN; context];
-    if context > 0 {
-        ctx[context - 1] = 0;
+/// Fixed-capacity sliding token context (`<= 16` tokens) avoiding unbounded growth and heap copies during beam search.
+#[derive(Clone, Copy, Debug)]
+struct DecCtx {
+    buf: [u32; MAX_CONTEXT],
+    len: u8,
+}
+
+impl DecCtx {
+    fn new(context: usize) -> Self {
+        debug_assert!(context <= MAX_CONTEXT);
+        let mut buf = [NO_TOKEN; MAX_CONTEXT];
+        if context > 0 {
+            buf[context - 1] = 0;
+        }
+        DecCtx {
+            buf,
+            len: context as u8,
+        }
     }
-    ctx
+
+    #[inline]
+    fn push(&mut self, id: u32) {
+        let n = self.len as usize;
+        if n > 0 {
+            self.buf.copy_within(1..n, 0);
+            self.buf[n - 1] = id;
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        &self.buf[..self.len as usize]
+    }
 }
 
 enum Emb {
@@ -2097,7 +2141,7 @@ impl Model {
             for (b, (dec, &id)) in decs.iter_mut().zip(ids).enumerate() {
                 dec.ctx.push(id);
                 self.decoder_conv2_pre(
-                    &dec.ctx,
+                    dec.ctx.as_slice(),
                     c2,
                     &mut dws[b * d..(b + 1) * d],
                     &mut last_h1s[b * d..(b + 1) * d],
@@ -2126,7 +2170,7 @@ impl Model {
             let mut ys = Vec::with_capacity(n * d);
             for (dec, &id) in decs.iter_mut().zip(ids) {
                 dec.ctx.push(id);
-                ys.extend(self.decoder_y(&dec.ctx));
+                ys.extend(self.decoder_y(dec.ctx.as_slice()));
             }
             ys
         };
@@ -2229,13 +2273,13 @@ impl Model {
         if let Some(l) = &self.lstm {
             l.step(&self.dec_emb.row(id), &mut dec.h, &mut dec.c);
         }
-        dec.out = self.decoder_out(&dec.ctx, &dec.h, dec.lang);
+        dec.out = self.decoder_out(dec.ctx.as_slice(), &dec.h, dec.lang);
     }
 
     fn ensure_lang(&self, dec: &mut Decoding, lang: usize) {
         if dec.lang != lang {
             dec.lang = lang;
-            dec.out = self.decoder_out(&dec.ctx, &dec.h, lang);
+            dec.out = self.decoder_out(dec.ctx.as_slice(), &dec.h, lang);
         }
     }
 
@@ -2395,10 +2439,14 @@ impl Model {
                 let (mut best, mut max_raw) = (0usize, f32::MIN);
                 if let Some(cg) = ctx {
                     let st = dec.cg_state;
-                    let mut best_score = f32::MIN;
+                    let max_bonus = cg.max_committed_bonus();
+                    let mut best_score = f32::NEG_INFINITY;
                     for (j, &v) in logit.iter().enumerate() {
                         if v > max_raw {
                             max_raw = v;
+                        }
+                        if v + max_bonus <= best_score {
+                            continue;
                         }
                         let id = ids[j];
                         let s = if id != 0 {
@@ -2499,12 +2547,22 @@ impl Model {
             let hrows = self.joint_rows(ep, i, &hyps.iter().map(|h| &h.dec).collect::<Vec<_>>());
             let lg = out.apply(&hrows, nh);
             let vn = lg.len() / nh;
+            let max_bonus = ctx.map_or(0.0, ContextGraph::max_step_bonus);
             for (hi, hy) in hyps.iter().enumerate() {
                 let logit = &lg[hi * vn..(hi + 1) * vn];
                 let m = logit.iter().copied().fold(f32::MIN, f32::max);
                 let lse = log_sum_exp(logit, m);
+                let base = hy.logp - lse;
                 for (k, &v) in logit.iter().enumerate() {
-                    let mut score = hy.logp + v - lse;
+                    let raw_score = base + v;
+                    if cand.len() == beam
+                        && (raw_score + max_bonus)
+                            .total_cmp(&cand.last().unwrap().0)
+                            .is_le()
+                    {
+                        continue;
+                    }
+                    let mut score = raw_score;
                     if let Some(cg) = ctx {
                         let id = ids[k];
                         if id != 0 {
@@ -2609,11 +2667,11 @@ impl Model {
         if t == 0 {
             return Vec::new();
         }
-        let mut lt: Vec<f32> = Vec::new();
         let mut ld: Vec<f32> = Vec::new();
         let mut pend: Vec<u32> = Vec::with_capacity(beam);
-        let mut top: Vec<(f32, usize)> = Vec::with_capacity(beam + 1);
-        let mut cand: Vec<(f32, usize, usize)> = Vec::with_capacity(beam + 1);
+        let mut top: Vec<(f32, f32, usize)> = Vec::with_capacity(beam + 1);
+        let mut cand: Vec<(f32, usize, usize, f32)> = Vec::with_capacity(beam + 1);
+        let max_bonus = ctx.map_or(0.0, ContextGraph::max_step_bonus);
         buckets[0] = self.start_beam(lang);
         for i in 0..t {
             let mut cur = core::mem::take(&mut buckets[i]);
@@ -2656,11 +2714,16 @@ impl Model {
                 let ldall = dur.apply(&hrows, nh);
                 let (vn, dn) = (lgall.len() / nh, ldall.len() / nh);
                 for (hi, hy) in cur.iter().enumerate() {
-                    lsm_into(&lgall[hi * vn..(hi + 1) * vn], &mut lt);
+                    let logit = &lgall[hi * vn..(hi + 1) * vn];
+                    let m = logit.iter().copied().fold(f32::MIN, f32::max);
+                    let lse = log_sum_exp(logit, m);
                     lsm_into(&ldall[hi * dn..(hi + 1) * dn], &mut ld);
-                    let kk = beam.min(lt.len());
+                    let kk = beam.min(logit.len());
                     top.clear();
-                    for (idx, &val) in lt.iter().enumerate() {
+                    for (idx, &val) in logit.iter().enumerate() {
+                        if top.len() == kk && val + max_bonus <= top.last().unwrap().0 {
+                            continue;
+                        }
                         let biased = if let Some(cg) = ctx {
                             let id = ids[idx];
                             if id != 0 {
@@ -2674,16 +2737,18 @@ impl Model {
                         if top.len() < kk || biased > top.last().unwrap().0 {
                             let pos = top
                                 .iter()
-                                .position(|&(v, _)| biased > v)
+                                .position(|&(v, _, _)| biased > v)
                                 .unwrap_or(top.len());
-                            top.insert(pos, (biased, idx));
+                            top.insert(pos, (biased, val, idx));
                             if top.len() > kk {
                                 top.pop();
                             }
                         }
                     }
                     cand.clear();
-                    for &(biased, k) in &top {
+                    for &(biased_raw, raw_val, k) in &top {
+                        let biased = biased_raw - lse;
+                        let tok_lp = raw_val - lse;
                         for (d, &l) in ld.iter().enumerate() {
                             if ids[k] == 0 && d == 0 {
                                 continue;
@@ -2695,14 +2760,14 @@ impl Model {
                                     .iter()
                                     .position(|c| score.total_cmp(&c.0).is_gt())
                                     .unwrap_or(cand.len());
-                                cand.insert(pos, (score, k, d));
+                                cand.insert(pos, (score, k, d, tok_lp));
                                 if cand.len() > beam {
                                     cand.pop();
                                 }
                             }
                         }
                     }
-                    for &(score, k, d) in &cand {
+                    for &(score, k, d, tok_lp) in &cand {
                         let id = ids[k];
                         let mut nh = hy.clone();
                         nh.logp = score;
@@ -2713,7 +2778,7 @@ impl Model {
                             nh.toks.push(Token {
                                 id,
                                 frame: i as u32,
-                                logp: lt[k],
+                                logp: tok_lp,
                             });
                             nh.pending = true;
                         }
@@ -2804,10 +2869,14 @@ impl Model {
             let (mut best, mut max_raw) = (0usize, f32::MIN);
             if let Some(cg) = ctx {
                 let st = dec.cg_state;
-                let mut best_score = f32::MIN;
+                let max_bonus = cg.max_committed_bonus();
+                let mut best_score = f32::NEG_INFINITY;
                 for (j, &v) in logit.iter().enumerate() {
                     if v > max_raw {
                         max_raw = v;
+                    }
+                    if v + max_bonus <= best_score {
+                        continue;
                     }
                     let id = ids[j];
                     let s = if id != 0 {
@@ -2906,13 +2975,20 @@ impl Model {
         serial_dec: bool,
         ctx: Option<&ContextGraph>,
     ) -> Vec<Token> {
-        self.search_with_greedy(enc, te, lang, beam, serial_dec, ctx, None)
+        if te == 0 {
+            return Vec::new();
+        }
+        let ep = self.joiner.enc.apply(enc, te);
+        let out = self.search_ep_with_greedy(&ep, te, lang, beam, serial_dec, ctx, None);
+        give(ep);
+        out
     }
 
+    /// Decode directly from pre-projected `ep = joiner.enc.apply(enc, te)` (reused when EOU triggers).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn search_with_greedy(
+    pub(crate) fn search_ep_with_greedy(
         &self,
-        enc: &[f32],
+        ep: &[f32],
         te: usize,
         lang: usize,
         beam: usize,
@@ -2928,51 +3004,52 @@ impl Model {
         {
             return g;
         }
-        let ep = self.joiner.enc.apply(enc, te);
         let run_search = || {
             if beam > 1 {
                 if let Some(dur) = &self.dur {
-                    let best = self.beam_tdt_ep(dur, &ep, te, lang, beam, ctx);
-                    if best.len() * 2 >= (TDT_MAX_SYM + 1) * te {
-                        return best;
-                    }
-                    let greedy = pre_greedy.unwrap_or_else(|| {
-                        let mut dec = Decoding::new(self, lang);
-                        self.greedy_tdt_ep(dur, &ep, te, lang, &mut dec, 0, ctx)
-                    });
-                    return if lost_text(&best, &greedy) {
-                        greedy
-                    } else {
-                        best
+                    let best = self.beam_tdt_ep(dur, ep, te, lang, beam, ctx);
+                    let greedy = match pre_greedy {
+                        Some(g) => Some(g),
+                        None if should_check_lost_text(best.len(), te) => {
+                            let mut dec = Decoding::new(self, lang);
+                            Some(self.greedy_tdt_ep(dur, ep, te, lang, &mut dec, 0, ctx))
+                        }
+                        None => None,
+                    };
+                    return match greedy {
+                        Some(g) if lost_text(&best, &g) => g,
+                        _ => best,
                     };
                 }
                 let mut hyps = self.start_beam(lang);
-                self.beam_rnnt_ep(&ep, te, lang, &mut hyps, 0, beam, ctx);
+                self.beam_rnnt_ep(ep, te, lang, &mut hyps, 0, beam, ctx);
                 if let Some(cg) = ctx {
                     for h in &mut hyps {
                         h.logp += cg.finalize(h.ctx);
                     }
                 }
                 let best = Model::best(&hyps);
-                if best.len() * 2 >= MAX_SYMBOLS * te {
-                    return best;
-                }
-                let g = pre_greedy.unwrap_or_else(|| {
-                    let mut dec = Decoding::new(self, lang);
-                    self.greedy_rnnt_ep(&ep, te, lang, &mut dec, 0, ctx)
-                });
-                return if lost_text(&best, &g) { g } else { best };
+                let greedy = match pre_greedy {
+                    Some(g) => Some(g),
+                    None if should_check_lost_text(best.len(), te) => {
+                        let mut dec = Decoding::new(self, lang);
+                        Some(self.greedy_rnnt_ep(ep, te, lang, &mut dec, 0, ctx))
+                    }
+                    None => None,
+                };
+                return match greedy {
+                    Some(g) if lost_text(&best, &g) => g,
+                    _ => best,
+                };
             }
             let mut dec = Decoding::new(self, lang);
-            self.greedy_ep(&ep, te, lang, &mut dec, 0, ctx)
+            self.greedy_ep(ep, te, lang, &mut dec, 0, ctx)
         };
-        let out = if serial_dec {
+        if serial_dec {
             crate::par::serial(run_search)
         } else {
             run_search()
-        };
-        give(ep);
-        out
+        }
     }
 
     pub fn full_head(&self, audio: &[f32], lang: usize) -> (Vec<Token>, Option<f32>) {
@@ -2987,49 +3064,67 @@ impl Model {
     }
 
     pub fn head_on(&self, enc: &[f32], te: usize, lang: usize) -> (Vec<Token>, Option<f32>) {
-        self.head_on_with_ctx(enc, te, lang, None)
+        let (toks, p, ep) = self.head_on_with_ctx_ep(enc, te, lang, None);
+        give(ep);
+        (toks, p)
     }
 
-    pub(crate) fn head_on_with_ctx(
+    /// Run EOU head + greedy decode and return the projected joiner encoder matrix `ep` for reuse on sentence commit.
+    pub(crate) fn head_on_with_ctx_ep(
         &self,
         enc: &[f32],
         te: usize,
         lang: usize,
         ctx_graph: Option<&ContextGraph>,
-    ) -> (Vec<Token>, Option<f32>) {
+    ) -> (Vec<Token>, Option<f32>, Vec<f32>) {
         if te == 0 {
-            return (Vec::new(), None);
+            return (Vec::new(), None, Vec::new());
         }
         let d = self.zap.as_ref().map_or_else(
             || self.stacks.iter().map(|s| s.dim).max().unwrap_or(0),
             |z| z.enc_dim,
         );
         if d == 0 || enc.len() < te * d {
-            return (Vec::new(), None);
+            return (Vec::new(), None, Vec::new());
         }
         let enc = &enc[..te * d];
+        let ep = self.joiner.enc.apply(enc, te);
         let mut dec = Decoding::new(self, lang);
-        let toks = self.greedy(enc, te, lang, &mut dec, 0, ctx_graph);
+        let toks = self.greedy_ep(&ep, te, lang, &mut dec, 0, ctx_graph);
         let p = self.head.as_ref().map(|h| {
             let n = te.min(HEAD_K);
             let mut last = vec![0.0; HEAD_K * d];
             last[(HEAD_K - n) * d..].copy_from_slice(&enc[(te - n) * d..te * d]);
-            let ids: Vec<u32> = toks.iter().map(|t| t.id).filter(|&i| i != 12).collect();
-            let mut ctx = start_context(self.context);
-            ctx.extend(&ids);
-            let mut y = self.decoder_y(&ctx);
-            if let Some(l) = &self.lstm {
-                let (mut hs, mut cs) = (vec![0.0; l.hidden], vec![0.0; l.hidden]);
-                for &i in [0].iter().chain(&ids) {
-                    l.step(&self.dec_emb.row(i), &mut hs, &mut cs);
+            let has_eou = toks.iter().any(|t| t.id == crate::text::EOU_TOKEN);
+            let y = if !has_eou {
+                let mut y = self.decoder_y(dec.ctx.as_slice());
+                if let Some(l) = &self.lstm {
+                    let p = l.proj.apply(&dec.h, 1);
+                    y.iter_mut().zip(&p).for_each(|(a, b)| *a += l.gate * b);
+                    give(p);
                 }
-                let p = l.proj.apply(&hs, 1);
-                y.iter_mut().zip(&p).for_each(|(a, b)| *a += l.gate * b);
-                give(p);
-            }
+                y
+            } else {
+                let mut ctx = DecCtx::new(self.context);
+                for t in toks.iter().filter(|t| t.id != crate::text::EOU_TOKEN) {
+                    ctx.push(t.id);
+                }
+                let mut y = self.decoder_y(ctx.as_slice());
+                if let Some(l) = &self.lstm {
+                    let (mut hs, mut cs) = (vec![0.0; l.hidden], vec![0.0; l.hidden]);
+                    l.step(&self.dec_emb.row(0), &mut hs, &mut cs);
+                    for t in toks.iter().filter(|t| t.id != crate::text::EOU_TOKEN) {
+                        l.step(&self.dec_emb.row(t.id), &mut hs, &mut cs);
+                    }
+                    let p = l.proj.apply(&hs, 1);
+                    y.iter_mut().zip(&p).for_each(|(a, b)| *a += l.gate * b);
+                    give(p);
+                }
+                y
+            };
             h.prob(&last, n, &y)
         });
-        (toks, p)
+        (toks, p, ep)
     }
 
     pub fn has_head(&self) -> bool {
@@ -3045,9 +3140,15 @@ fn lost_text(beam: &[Token], greedy: &[Token]) -> bool {
     beam.len() * 2 < greedy.len()
 }
 
+/// Only pay for a second greedy pass when `beam` looks suspiciously sparse (`< 2.5 tok/s` at 25 Hz).
+#[inline]
+fn should_check_lost_text(beam_len: usize, te: usize) -> bool {
+    beam_len == 0 || beam_len * 10 < te
+}
+
 #[derive(Clone)]
 pub struct Decoding {
-    ctx: Vec<u32>,
+    ctx: DecCtx,
     out: Vec<f32>,
     h: Vec<f32>,
     c: Vec<f32>,
@@ -3059,13 +3160,13 @@ pub struct Decoding {
 
 impl Decoding {
     fn new(m: &Model, lang: usize) -> Decoding {
-        let ctx = start_context(m.context);
+        let ctx = DecCtx::new(m.context);
         let n = m.lstm.as_ref().map_or(0, |l| l.hidden);
         let (mut h, mut c) = (vec![0.0; n], vec![0.0; n]);
         if let Some(l) = &m.lstm {
             l.step(&m.dec_emb.row(0), &mut h, &mut c);
         }
-        let out = m.decoder_out(&ctx, &h, lang);
+        let out = m.decoder_out(ctx.as_slice(), &h, lang);
         Decoding {
             ctx,
             out,
@@ -3094,7 +3195,6 @@ pub struct Stream<'m> {
     states: Vec<Vec<LayerState>>,
     processed: usize,
     dec: Decoding,
-    finished: bool,
     zap_state: Option<crate::zapformer::ZapStreamState>,
     zap_feats: Vec<f32>,
 }
@@ -3136,7 +3236,6 @@ impl<'m> Stream<'m> {
             states,
             processed: 0,
             dec: Decoding::new(m, lang),
-            finished: false,
             zap_state,
             zap_feats: Vec::new(),
         }
@@ -3150,11 +3249,7 @@ impl<'m> Stream<'m> {
         let clean = sanitize_pcm(x);
         self.audio.extend_from_slice(&clean);
         let n = self.audio0 + self.audio.len();
-        let ready = if self.finished {
-            Fbank::num_frames(n)
-        } else {
-            Fbank::num_ready(n)
-        };
+        let ready = Fbank::num_ready(n);
         if ready > self.nfeat {
             let f = self
                 .m
@@ -3183,14 +3278,6 @@ impl<'m> Stream<'m> {
             self.audio.drain(..a0 - self.audio0);
             self.audio0 = a0;
         }
-        out
-    }
-
-    pub(crate) fn finish(&mut self, ctx: Option<&ContextGraph>) -> Vec<Token> {
-        let pad = vec![0.0; (self.window() * 160).max(16000)];
-        let mut out = self.accept(&pad, ctx);
-        self.finished = true;
-        out.extend(self.accept(&[], ctx));
         out
     }
 
@@ -3419,10 +3506,16 @@ mod tests {
 
     #[test]
     fn start_context_pads_leading_slots_with_zero_embedding() {
-        assert_eq!(start_context(0), Vec::<u32>::new());
-        assert_eq!(start_context(1), vec![0]);
-        assert_eq!(start_context(2), vec![NO_TOKEN, 0]);
-        assert_eq!(start_context(3), vec![NO_TOKEN, NO_TOKEN, 0]);
+        assert_eq!(DecCtx::new(0).as_slice(), &[] as &[u32]);
+        assert_eq!(DecCtx::new(1).as_slice(), &[0]);
+        assert_eq!(DecCtx::new(2).as_slice(), &[NO_TOKEN, 0]);
+        assert_eq!(DecCtx::new(3).as_slice(), &[NO_TOKEN, NO_TOKEN, 0]);
+
+        let mut sliding = DecCtx::new(3);
+        for id in 10..20 {
+            sliding.push(id);
+        }
+        assert_eq!(sliding.as_slice(), &[17, 18, 19]);
 
         let f32_emb = Emb::F32(vec![1.0, 2.0, 3.0, 4.0], 2);
         let mut out = vec![9.0, 9.0, 9.0];
@@ -3439,5 +3532,73 @@ mod tests {
         i8_emb.row_into(NO_TOKEN, &mut out);
         assert_eq!(out, vec![0.0, 0.0]);
         assert_eq!(i8_emb.row(0), vec![1.0, -2.0]);
+    }
+
+    #[test]
+    fn tzf_parser_rejects_non_finite_weights_and_oversized_tensors() {
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        let align4 = |b: &mut Vec<u8>| {
+            let pad = (4 - (b.len() % 4)) % 4;
+            b.resize(b.len() + pad, 0);
+        };
+
+        // 1. Non-finite F32 tensor rejected on `take`.
+        let mut nan_f32 = b"TZF7".to_vec();
+        nan_f32.extend_from_slice(&0u32.to_le_bytes()); // n_cfg
+        nan_f32.extend_from_slice(&0u32.to_le_bytes()); // n_text
+        nan_f32.extend_from_slice(&1u32.to_le_bytes()); // n_tensors
+        push_str(&mut nan_f32, "w");
+        nan_f32.push(0); // F32
+        nan_f32.push(1); // nd = 1
+        nan_f32.extend_from_slice(&2u32.to_le_bytes());
+        align4(&mut nan_f32);
+        nan_f32.extend_from_slice(&1.0f32.to_le_bytes());
+        nan_f32.extend_from_slice(&f32::NAN.to_le_bytes());
+        nan_f32.extend_from_slice(&0u32.to_le_bytes()); // n_pieces
+        let mut t = Tensors::parse(&nan_f32).unwrap();
+        assert!(t.take("w").is_err());
+
+        // 2. Non-finite F16 scale rejected on `take`.
+        let mut inf_sc = b"TZF7".to_vec();
+        inf_sc.extend_from_slice(&0u32.to_le_bytes());
+        inf_sc.extend_from_slice(&0u32.to_le_bytes());
+        inf_sc.extend_from_slice(&1u32.to_le_bytes());
+        push_str(&mut inf_sc, "q");
+        inf_sc.push(1); // Int
+        inf_sc.push(2); // nd = 2
+        inf_sc.extend_from_slice(&1u32.to_le_bytes());
+        inf_sc.extend_from_slice(&16u32.to_le_bytes());
+        inf_sc.push(8); // bits = 8
+        inf_sc.extend_from_slice(&16u32.to_le_bytes()); // group = 16
+        inf_sc.push(1); // st = f16
+        align4(&mut inf_sc);
+        inf_sc.extend_from_slice(&[0u8; 16]);
+        align4(&mut inf_sc);
+        inf_sc.extend_from_slice(&0x7c00u16.to_le_bytes()); // +Inf in binary16
+        inf_sc.extend_from_slice(&0u32.to_le_bytes()); // n_pieces
+        let mut t = Tensors::parse(&inf_sc).unwrap();
+        assert!(t.take("q").is_err());
+
+        // 3. Tensor exceeding MAX_TENSOR_BYTES rejected at header parse.
+        let mut huge = b"TZF7".to_vec();
+        huge.extend_from_slice(&0u32.to_le_bytes());
+        huge.extend_from_slice(&0u32.to_le_bytes());
+        huge.extend_from_slice(&1u32.to_le_bytes());
+        push_str(&mut huge, "big");
+        huge.push(0); // F32
+        huge.push(1);
+        huge.extend_from_slice(&((MAX_TENSOR_BYTES as u32) / 4 + 1).to_le_bytes());
+        assert!(Tensors::parse(&huge).is_err());
+    }
+
+    #[test]
+    fn should_check_lost_text_triggers_only_on_sparse_beam() {
+        assert!(should_check_lost_text(0, 50));
+        assert!(should_check_lost_text(4, 50));
+        assert!(!should_check_lost_text(5, 50));
+        assert!(!should_check_lost_text(20, 50));
     }
 }

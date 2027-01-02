@@ -59,15 +59,18 @@ pub(crate) fn transpose_2d(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     y
 }
 
-/// Rows of `[channel][tap]` for a `k = 3, pad = 1` 1D convolution over time-major input `(frames x ch)`.
-pub(crate) fn im2col_k3(
+/// Rows of `[channel][tap]` for a `k = 3, pad = 1` 1D convolution over time-major input `(frames x ch)` written
+/// into preallocated `col` (`out_frames * ch * 3`).
+pub(crate) fn im2col_k3_into(
     x: &[f32],
     frames: usize,
     ch: usize,
     out_frames: usize,
     stride: usize,
-) -> Vec<f32> {
-    let mut col = crate::pool::zeros(out_frames * ch * 3);
+    col: &mut [f32],
+) {
+    assert_eq!(col.len(), out_frames * ch * 3);
+    col.fill(0.0);
     for (t, row) in col.chunks_exact_mut(ch * 3).enumerate() {
         for j in 0..3 {
             let src = (t * stride + j) as isize - 1;
@@ -80,8 +83,36 @@ pub(crate) fn im2col_k3(
             }
         }
     }
+}
+
+/// Rows of `[channel][tap]` for a `k = 3, pad = 1` 1D convolution over time-major input `(frames x ch)`.
+pub(crate) fn im2col_k3(
+    x: &[f32],
+    frames: usize,
+    ch: usize,
+    out_frames: usize,
+    stride: usize,
+) -> Vec<f32> {
+    let mut col = crate::pool::any(out_frames * ch * 3);
+    im2col_k3_into(x, frames, ch, out_frames, stride, &mut col);
     col
 }
+
+#[derive(Clone, Copy)]
+struct OutPtr(*mut f32);
+
+impl OutPtr {
+    #[inline(always)]
+    fn as_ptr(self) -> *mut f32 {
+        self.0
+    }
+}
+
+#[allow(unsafe_code)]
+// SAFETY: used only for disjoint column slices across parallel tasks, joined before the buffer is read or dropped.
+unsafe impl Sync for OutPtr {}
+#[allow(unsafe_code)]
+unsafe impl Send for OutPtr {}
 
 /// Register-blocked depthwise tap accumulation: `out[c] = init[c] + sum_k w_k[c] * x_k[c]`.
 #[inline(always)]
@@ -166,11 +197,6 @@ impl Packed {
             }
         }
         Packed { n, k, data }
-    }
-
-    /// Pack `b` (`k x n`, row-major) without intermediate transpose.
-    pub fn from_cols(b: &[f32], k: usize, n: usize) -> Packed {
-        Self::from_strided_cols(b, k, n, n, 0)
     }
 
     /// Pack a `(k x n)` column slice at offset `col0` inside rows of stride `stride`.
@@ -1223,12 +1249,79 @@ pub fn map(x: &mut [f32], f: impl Fn(f32) -> f32) {
 
 #[inline(always)]
 pub fn log_sum_exp(v: &[f32], m: f32) -> f32 {
-    let mut e = vec![0f32; v.len()];
-    vector(
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    let sum = unsafe {
+        // SAFETY: NEON is mandatory on aarch64; all loads stay within `v`.
+        use core::arch::aarch64::*;
+        let n16 = v.len() / 16 * 16;
+        let v_max = vdupq_n_f32(m);
+        let v_log2e = vdupq_n_f32(core::f32::consts::LOG2_E);
+        let v_126 = vdupq_n_f32(126.0);
+        let v_n126 = vdupq_n_f32(-126.0);
+        let mut s0 = vdupq_n_f32(0.0);
+        let (mut s1, mut s2, mut s3) = (s0, s0, s0);
+        let mut p = v.as_ptr();
+        let end16 = p.add(n16);
+        while p < end16 {
+            let [e0, e1, e2, e3] = neon_exp2_clamped([
+                vmaxq_f32(
+                    vminq_f32(vmulq_f32(vsubq_f32(vld1q_f32(p), v_max), v_log2e), v_126),
+                    v_n126,
+                ),
+                vmaxq_f32(
+                    vminq_f32(
+                        vmulq_f32(vsubq_f32(vld1q_f32(p.add(4)), v_max), v_log2e),
+                        v_126,
+                    ),
+                    v_n126,
+                ),
+                vmaxq_f32(
+                    vminq_f32(
+                        vmulq_f32(vsubq_f32(vld1q_f32(p.add(8)), v_max), v_log2e),
+                        v_126,
+                    ),
+                    v_n126,
+                ),
+                vmaxq_f32(
+                    vminq_f32(
+                        vmulq_f32(vsubq_f32(vld1q_f32(p.add(12)), v_max), v_log2e),
+                        v_126,
+                    ),
+                    v_n126,
+                ),
+            ]);
+            s0 = vaddq_f32(s0, e0);
+            s1 = vaddq_f32(s1, e1);
+            s2 = vaddq_f32(s2, e2);
+            s3 = vaddq_f32(s3, e3);
+            p = p.add(16);
+        }
+        let mut total = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+        for &x in &v[n16..] {
+            total += exp(x - m);
+        }
+        total
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let sum = vector(
         #[inline(always)]
-        || e.iter_mut().zip(v).for_each(|(e, x)| *e = exp(x - m)),
+        || {
+            let mut acc = [0.0f32; 8];
+            let (chunks, rem) = v.as_chunks::<8>();
+            for c in chunks {
+                for l in 0..8 {
+                    acc[l] += exp(c[l] - m);
+                }
+            }
+            let mut total: f32 = acc.iter().sum();
+            for &x in rem {
+                total += exp(x - m);
+            }
+            total
+        },
     );
-    m + e.iter().sum::<f32>().ln()
+    m + sum.ln()
 }
 
 #[inline(always)]
@@ -1374,7 +1467,7 @@ impl Quant {
         let ng = k / group;
         let np = n.div_ceil(wd);
         let mut w = vec![0u8; np * pb];
-        let mut s = crate::pool::zeros(np * ng * wd);
+        let mut s = vec![0.0f32; np * ng * wd];
         for j in 0..n {
             let (jp, o) = (j / wd, j % wd);
             for kk in 0..k {
@@ -1456,7 +1549,14 @@ impl Quant {
 
     fn gemm_as(&self, a: &[f32], m: usize, bias: Option<&[f32]>, wide: bool) -> Vec<f32> {
         let per = if wide { 2 } else { 1 };
-        assert!(m.is_multiple_of(per) && a.len() >= m / per * self.k);
+        assert!(
+            m.is_multiple_of(per)
+                && a.len() >= m / per * self.k
+                && bias.is_none_or(|b| b.len() >= self.n)
+        );
+        if m == 0 {
+            return Vec::new();
+        }
         let a = &a[..m / per * self.k];
         let path = path();
         assert!(
@@ -1511,34 +1611,30 @@ impl Quant {
                 pack_act(a, m, k, g)
             };
             let pg = np.div_ceil(4 * threads);
-            let parts = crate::par::map(np.div_ceil(pg), work, |grp| {
+            let out_ptr = OutPtr(out.as_mut_ptr());
+            let out_len = out.len();
+            crate::par::run(np.div_ceil(pg), &|grp| {
                 let (jp0, jp1) = (grp * pg, (grp * pg + pg).min(np));
-                let w = (jp1 - jp0) * 8;
-                let mut o = vec![0f32; m * w];
-                self.block(
-                    path,
-                    &act,
-                    0,
-                    pairs,
-                    m,
-                    jp0,
-                    jp1,
-                    bias,
-                    &mut o,
-                    0,
-                    jp0 * 8,
-                    w,
-                );
-                o
-            });
-            for (grp, o) in parts.iter().enumerate() {
-                let j0 = grp * pg * 8;
-                let w = o.len() / m;
-                let c = w.min(n - j0);
-                for r in 0..m {
-                    out[r * n + j0..r * n + j0 + c].copy_from_slice(&o[r * w..r * w + c]);
+                #[allow(unsafe_code)]
+                // SAFETY: each `grp` writes exclusively to columns `[jp0 * 8 .. (jp1 * 8).min(n))` across all rows.
+                unsafe {
+                    self.block_raw(
+                        path,
+                        &act,
+                        0,
+                        pairs,
+                        m,
+                        jp0,
+                        jp1,
+                        bias,
+                        out_ptr.as_ptr(),
+                        out_len,
+                        0,
+                        0,
+                        n,
+                    );
                 }
-            }
+            });
             crate::pool::give_i8(act.q);
             crate::pool::give(act.s);
             if !zero.is_empty() {
@@ -1554,20 +1650,25 @@ impl Quant {
             } else {
                 pack_act(&a[r0 * k..(r0 + rows) * k], rows, k, g)
             };
-            self.block(
-                path,
-                &act,
-                p0,
-                (p0 + mbp).min(pairs),
-                m,
-                0,
-                np,
-                bias,
-                out,
-                r0,
-                0,
-                n,
-            );
+            #[allow(unsafe_code)]
+            // SAFETY: `out` is exclusive to this row chunk.
+            unsafe {
+                self.block_raw(
+                    path,
+                    &act,
+                    p0,
+                    (p0 + mbp).min(pairs),
+                    m,
+                    0,
+                    np,
+                    bias,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    r0,
+                    0,
+                    n,
+                );
+            }
             crate::pool::give_i8(act.q);
             crate::pool::give(act.s);
         });
@@ -1631,9 +1732,9 @@ impl Quant {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, unsafe_code)]
     #[inline(never)]
-    fn block(
+    unsafe fn block_raw(
         &self,
         path: Path,
         act: &Act,
@@ -1643,7 +1744,8 @@ impl Quant {
         jp0: usize,
         jp1: usize,
         bias: &[f32],
-        out: &mut [f32],
+        out: *mut f32,
+        out_len: usize,
         r0: usize,
         c0: usize,
         stride: usize,
@@ -1651,9 +1753,9 @@ impl Quant {
         let (n, k, g) = (self.n, self.k, self.group);
         let ng = k / g;
         let pb = self.panel_bytes();
+        assert!(bias.len() >= n);
         let mut jp = jp0;
         #[cfg(target_arch = "aarch64")]
-        #[allow(unsafe_code)]
         if path == Path::Mmla
             && (p1 - p0 == 1 || p1 - p0 == 2)
             && (2 * p1) <= m
@@ -1669,7 +1771,7 @@ impl Quant {
                 let w1 = &self.w[(jp + 1) * pb..(jp + 2) * pb];
                 let sw0 = &self.s[jp * ng * 8..(jp + 1) * ng * 8];
                 let sw1 = &self.s[(jp + 1) * ng * 8..(jp + 2) * ng * 8];
-                assert!(o0 + j0 + (2 * pairs - 1) * stride + 16 <= out.len());
+                assert!(o0 + j0 + (2 * pairs - 1) * stride + 16 <= out_len);
                 assert!(
                     w0.len() >= k * if self.int4 { 4 } else { 8 }
                         && w1.len() >= k * if self.int4 { 4 } else { 8 }
@@ -1677,8 +1779,8 @@ impl Quant {
                 assert!(sw0.len() >= ng * 8 && sw1.len() >= ng * 8);
                 // SAFETY: slice bounds asserted above; `i8mm` detected on `Path::Mmla`.
                 unsafe {
-                    let op = out[o0 + j0..].as_mut_ptr();
-                    let bp = bias[j0..].as_ptr();
+                    let op = out.add(o0 + j0);
+                    let bp = bias[j0..j0 + 16].as_ptr();
                     for pp in 0..pairs {
                         let qa = act.q.as_ptr().add(pp * 2 * k);
                         let sa = act.s.as_ptr().add(pp * ng * 4);
@@ -1722,7 +1824,6 @@ impl Quant {
             let sw = &self.s[jp * ng * 8..(jp + 1) * ng * 8];
             let j0 = jp * 8;
             #[cfg(target_arch = "aarch64")]
-            #[allow(unsafe_code)]
             if path == Path::Mmla {
                 let pairs = p1 - p0;
                 let (rows, cols) = ((2 * p1).min(m) - 2 * p0, 8.min(n - j0));
@@ -1743,12 +1844,13 @@ impl Quant {
                     &mut part_vec
                 };
                 let o0 = (2 * p0 - r0) * stride + j0 - c0;
+                assert!(rows == 0 || o0 + (rows - 1) * stride + cols <= out_len);
                 let (op, st) = if direct {
-                    (out[o0..].as_mut_ptr(), stride)
+                    // SAFETY: `o0 <= out_len` verified above.
+                    (unsafe { out.add(o0) }, stride)
                 } else {
                     (part.as_mut_ptr(), 8)
                 };
-                assert!(!direct || pairs == 0 || o0 + (rows - 1) * stride + 8 <= out.len());
                 assert!(
                     act.q.len() >= pairs * 2 * k
                         && act.s.len() >= pairs * ng * 4
@@ -1787,9 +1889,9 @@ impl Quant {
                             st,
                         );
                     }
-                }
-                for (r, p) in part.as_chunks::<8>().0.iter().take(rows).enumerate() {
-                    out[o0 + r * stride..o0 + r * stride + cols].copy_from_slice(&p[..cols]);
+                    for (r, p) in part.as_chunks::<8>().0.iter().take(rows).enumerate() {
+                        core::ptr::copy_nonoverlapping(p.as_ptr(), out.add(o0 + r * stride), cols);
+                    }
                 }
                 jp += 1;
                 continue;
@@ -1814,18 +1916,17 @@ impl Quant {
                     if rr + 2 <= m && j0 + 8 <= n {
                         let b = &bias[j0..j0 + 8];
                         #[cfg(target_arch = "aarch64")]
-                        #[allow(unsafe_code)]
                         {
                             use core::arch::aarch64::*;
                             let o0 = (rr - r0) * stride + j0 - c0;
-                            assert!(o0 + stride + 8 <= out.len());
+                            assert!(o0 + stride + 8 <= out_len);
                             // SAFETY: NEON is mandatory on aarch64; bounds asserted above.
                             unsafe {
                                 let tv: [float32x4_t; 4] =
                                     core::array::from_fn(|pp| vld1q_f32(t[pp].as_ptr()));
                                 let (b0, b1) =
                                     (vld1q_f32(b.as_ptr()), vld1q_f32(b.as_ptr().add(4)));
-                                let op = out.as_mut_ptr().add(o0);
+                                let op = out.add(o0);
                                 vst1q_f32(
                                     op,
                                     vaddq_f32(
@@ -1859,10 +1960,14 @@ impl Quant {
                         #[cfg(not(target_arch = "aarch64"))]
                         for h in 0..2 {
                             let o0 = (rr + h - r0) * stride + j0 - c0;
-                            let o = &mut out[o0..o0 + 8];
-                            for pp in 0..4 {
-                                o[2 * pp] = t[pp][2 * h] + b[2 * pp];
-                                o[2 * pp + 1] = t[pp][2 * h + 1] + b[2 * pp + 1];
+                            assert!(o0 + 8 <= out_len);
+                            // SAFETY: bounds asserted above; column slice is exclusive to this task.
+                            unsafe {
+                                let op = out.add(o0);
+                                for pp in 0..4 {
+                                    *op.add(2 * pp) = t[pp][2 * h] + b[2 * pp];
+                                    *op.add(2 * pp + 1) = t[pp][2 * h + 1] + b[2 * pp + 1];
+                                }
                             }
                         }
                         continue;
@@ -1871,7 +1976,12 @@ impl Quant {
                         for (lane, &(ri, oi)) in MMLA_LANES.iter().enumerate() {
                             let (row, o) = (rr + ri, j0 + 2 * pp + oi);
                             if row < m && o < n {
-                                out[(row - r0) * stride + o - c0] = t[lane] + bias[o];
+                                let idx = (row - r0) * stride + o - c0;
+                                assert!(idx < out_len);
+                                // SAFETY: bounds asserted above; column `o` is exclusive to this task.
+                                unsafe {
+                                    *out.add(idx) = t[lane] + bias[o];
+                                }
                             }
                         }
                     }
@@ -1885,6 +1995,10 @@ impl Quant {
     #[inline(never)]
     fn gemm4(&self, a: &[f32], m: usize, bias: Option<&[f32]>, wide: bool) -> Vec<f32> {
         let (n, k, g) = (self.n, self.k, self.group);
+        assert!(bias.is_none_or(|b| b.len() >= n));
+        if m == 0 {
+            return Vec::new();
+        }
         let np = n.div_ceil(8);
         static ZERO_BIAS: [f32; 4096] = [0.0; 4096];
         let zero = if bias.is_some() || np * 8 <= ZERO_BIAS.len() {
@@ -1912,21 +2026,16 @@ impl Quant {
                 pack_rows(a, m, k, g)
             };
             let pg = np.div_ceil(4 * threads);
-            let parts = crate::par::map(np.div_ceil(pg), work, |grp| {
+            let out_ptr = OutPtr(out.as_mut_ptr());
+            let out_len = out.len();
+            crate::par::run(np.div_ceil(pg), &|grp| {
                 let (jp0, jp1) = (grp * pg, (grp * pg + pg).min(np));
-                let w = (jp1 - jp0) * 8;
-                let mut o = vec![0f32; m * w];
-                self.block4(&q, &sa, m, jp0, jp1, bias, &mut o, jp0 * 8, w);
-                o
-            });
-            for (grp, o) in parts.iter().enumerate() {
-                let j0 = grp * pg * 8;
-                let w = o.len() / m;
-                let c = w.min(n - j0);
-                for r in 0..m {
-                    out[r * n + j0..r * n + j0 + c].copy_from_slice(&o[r * w..r * w + c]);
+                #[allow(unsafe_code)]
+                // SAFETY: each `grp` writes exclusively to columns `[jp0 * 8 .. (jp1 * 8).min(n))` across all rows.
+                unsafe {
+                    self.block4_raw(&q, &sa, m, jp0, jp1, bias, out_ptr.as_ptr(), out_len, 0, n);
                 }
-            }
+            });
             crate::pool::give_i8(q);
             crate::pool::give(sa);
             if !zero.is_empty() {
@@ -1941,7 +2050,22 @@ impl Quant {
             } else {
                 pack_rows(&a[r0 * k..(r0 + rows) * k], rows, k, g)
             };
-            self.block4(&q, &sa, rows, 0, np, bias, out, 0, n);
+            #[allow(unsafe_code)]
+            // SAFETY: `out` is exclusive to this row chunk.
+            unsafe {
+                self.block4_raw(
+                    &q,
+                    &sa,
+                    rows,
+                    0,
+                    np,
+                    bias,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    0,
+                    n,
+                );
+            }
             crate::pool::give_i8(q);
             crate::pool::give(sa);
         });
@@ -1951,9 +2075,9 @@ impl Quant {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, unsafe_code)]
     #[inline(never)]
-    fn block4(
+    unsafe fn block4_raw(
         &self,
         q: &[i8],
         sa: &[f32],
@@ -1961,17 +2085,19 @@ impl Quant {
         jp0: usize,
         jp1: usize,
         bias: &[f32],
-        out: &mut [f32],
+        out: *mut f32,
+        out_len: usize,
         c0: usize,
         stride: usize,
     ) {
         let (n, k, g) = (self.n, self.k, self.group);
         let ng = k / g;
         let pb = self.panel_bytes();
-        assert!(q.len() >= rows * k && sa.len() >= rows * ng && g.is_multiple_of(16));
+        assert!(
+            q.len() >= rows * k && sa.len() >= rows * ng && g.is_multiple_of(16) && bias.len() >= n
+        );
         let mut jp = jp0;
         #[cfg(target_arch = "aarch64")]
-        #[allow(unsafe_code)]
         if (rows == 1 || rows == 2) && k.is_multiple_of(g) {
             while jp + 2 <= jp1 && (jp + 2) * 8 <= n {
                 let w0 = &self.w[jp * pb..(jp + 1) * pb];
@@ -1979,7 +2105,7 @@ impl Quant {
                 let sw0 = &self.s[jp * ng * 8..(jp + 1) * ng * 8];
                 let sw1 = &self.s[(jp + 1) * ng * 8..(jp + 2) * ng * 8];
                 let j0 = jp * 8;
-                assert!((rows - 1) * stride + j0 - c0 + 16 <= out.len());
+                assert!((rows - 1) * stride + j0 - c0 + 16 <= out_len);
                 assert!(
                     w0.len() >= k * if self.int4 { 4 } else { 8 }
                         && w1.len() >= k * if self.int4 { 4 } else { 8 }
@@ -1987,8 +2113,8 @@ impl Quant {
                 assert!(sw0.len() >= ng * 8 && sw1.len() >= ng * 8);
                 // SAFETY: `dotprod` detected on this path; bounds asserted above.
                 unsafe {
-                    let op = out[j0 - c0..].as_mut_ptr();
-                    let bp = bias[j0..].as_ptr();
+                    let op = out.add(j0 - c0);
+                    let bp = bias[j0..j0 + 16].as_ptr();
                     match (self.int4, rows) {
                         (true, 1) => neon::dot4_2p::<1, true>(
                             q.as_ptr(),
@@ -2056,8 +2182,8 @@ impl Quant {
             let sw = &self.s[jp * ng * 8..(jp + 1) * ng * 8];
             let j0 = jp * 8;
             let cols = 8.min(n - j0);
+            assert!(rows == 0 || (rows - 1) * stride + j0 - c0 + cols <= out_len);
             #[cfg(target_arch = "aarch64")]
-            #[allow(unsafe_code)]
             {
                 let mut b8 = [0f32; 8];
                 b8[..cols].copy_from_slice(&bias[j0..j0 + cols]);
@@ -2077,9 +2203,9 @@ impl Quant {
                 let (op, st) = if cols < 8 {
                     (part.as_mut_ptr(), 8)
                 } else {
-                    (out[j0 - c0..].as_mut_ptr(), stride)
+                    // SAFETY: `j0 - c0 + 8 <= out_len` verified above when `rows > 0`.
+                    (unsafe { out.add(j0 - c0) }, stride)
                 };
-                assert!(cols < 8 || rows == 0 || (rows - 1) * stride + j0 - c0 + 8 <= out.len());
                 assert!(
                     w.len() >= k * if self.int4 { 4 } else { 8 }
                         && sw.len() >= ng * 8
@@ -2116,10 +2242,13 @@ impl Quant {
                             st,
                         );
                     }
-                }
-                for (r, p) in part.as_chunks::<8>().0.iter().enumerate() {
-                    out[r * stride + j0 - c0..r * stride + j0 - c0 + cols]
-                        .copy_from_slice(&p[..cols]);
+                    for (r, p) in part.as_chunks::<8>().0.iter().enumerate() {
+                        core::ptr::copy_nonoverlapping(
+                            p.as_ptr(),
+                            out.add(r * stride + j0 - c0),
+                            cols,
+                        );
+                    }
                 }
             }
             #[cfg(not(target_arch = "aarch64"))]
@@ -2141,8 +2270,12 @@ impl Quant {
                     );
                     for (i, t) in t.iter().enumerate().take(rr) {
                         let o = (r + i) * stride + j0 - c0;
-                        for l in 0..cols {
-                            out[o + l] = t[l] + bias[j0 + l];
+                        // SAFETY: bounds verified above; column slice is exclusive to this task.
+                        unsafe {
+                            let op = out.add(o);
+                            for l in 0..cols {
+                                *op.add(l) = t[l] + bias[j0 + l];
+                            }
                         }
                     }
                     r += rr;
@@ -3428,7 +3561,10 @@ impl QuantF {
     }
 
     fn gemm(&self, a: &[f32], m: usize, bias: Option<&[f32]>) -> Vec<f32> {
-        assert!(a.len() >= m * self.k);
+        assert!(a.len() >= m * self.k && bias.is_none_or(|b| b.len() >= self.n));
+        if m == 0 {
+            return Vec::new();
+        }
         if let Some(w) = &self.wide {
             return w.gemm_wide(a, m, bias);
         }
@@ -3437,55 +3573,67 @@ impl QuantF {
             let (n, k) = (self.n, self.k);
             let np = n.div_ceil(NR);
             const PG: usize = 8;
-            let cols = crate::par::map(np.div_ceil(PG), m * n * k, |grp| {
-                let (jp0, jp1) = (grp * PG, (grp * PG + PG).min(np));
-                let w = (jp1 - jp0) * NR;
-                let mut o = vec![0f32; m * w];
+            let dispatch = |jp0: usize, jp1: usize, out_ptr: OutPtr, out_len: usize| {
                 #[cfg(target_arch = "x86_64")]
                 {
                     #[target_feature(enable = "avx2,fma")]
-                    fn avx2(
+                    #[allow(clippy::too_many_arguments, unsafe_code)]
+                    unsafe fn avx2(
                         q: &QuantF,
                         a: &[f32],
                         m: usize,
                         bias: Option<&[f32]>,
                         jp0: usize,
                         jp1: usize,
-                        o: &mut [f32],
+                        o: *mut f32,
+                        o_len: usize,
+                        stride: usize,
                     ) {
-                        q.panels_small(a, m, bias, jp0, jp1, o);
+                        unsafe { q.panels_small_raw(a, m, bias, jp0, jp1, o, o_len, stride) };
                     }
                     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
-                    fn avx512(
+                    #[allow(clippy::too_many_arguments, unsafe_code)]
+                    unsafe fn avx512(
                         q: &QuantF,
                         a: &[f32],
                         m: usize,
                         bias: Option<&[f32]>,
                         jp0: usize,
                         jp1: usize,
-                        o: &mut [f32],
+                        o: *mut f32,
+                        o_len: usize,
+                        stride: usize,
                     ) {
-                        q.panels_small(a, m, bias, jp0, jp1, o);
+                        unsafe { q.panels_small_raw(a, m, bias, jp0, jp1, o, o_len, stride) };
                     }
                     #[allow(unsafe_code)]
-                    // SAFETY: SIMD level detected via `x86()`.
-                    match x86() {
-                        X86::Avx512 => unsafe { avx512(self, a, m, bias, jp0, jp1, &mut o) },
-                        X86::Avx2 => unsafe { avx2(self, a, m, bias, jp0, jp1, &mut o) },
-                        _ => self.panels_small(a, m, bias, jp0, jp1, &mut o),
+                    // SAFETY: SIMD level detected via `x86()`; each group writes disjoint columns of `out`.
+                    unsafe {
+                        match x86() {
+                            X86::Avx512 => {
+                                avx512(self, a, m, bias, jp0, jp1, out_ptr.0, out_len, n)
+                            }
+                            X86::Avx2 => avx2(self, a, m, bias, jp0, jp1, out_ptr.0, out_len, n),
+                            _ => self.panels_small_raw(a, m, bias, jp0, jp1, out_ptr.0, out_len, n),
+                        }
                     }
                 }
                 #[cfg(not(target_arch = "x86_64"))]
-                self.panels_small(a, m, bias, jp0, jp1, &mut o);
-                o
-            });
-            for (grp, o) in cols.iter().enumerate() {
-                let j0 = grp * PG * NR;
-                let w = o.len() / m;
-                let c = w.min(n - j0);
-                for r in 0..m {
-                    out[r * n + j0..r * n + j0 + c].copy_from_slice(&o[r * w..r * w + c]);
+                #[allow(unsafe_code)]
+                // SAFETY: each group writes disjoint columns of `out`.
+                unsafe {
+                    self.panels_small_raw(a, m, bias, jp0, jp1, out_ptr.0, out_len, n);
                 }
+            };
+            let out_ptr = OutPtr(out.as_mut_ptr());
+            let out_len = out.len();
+            if crate::par::threads() < 2 || m * n * k < crate::par::MIN_WORK || np <= PG {
+                dispatch(0, np, out_ptr, out_len);
+            } else {
+                crate::par::run(np.div_ceil(PG), &|grp| {
+                    let (jp0, jp1) = (grp * PG, (grp * PG + PG).min(np));
+                    dispatch(jp0, jp1, out_ptr, out_len);
+                });
             }
             return out;
         }
@@ -3494,17 +3642,19 @@ impl QuantF {
     }
 
     #[inline(always)]
-    fn panels_small(
+    #[allow(clippy::too_many_arguments, unsafe_code)]
+    unsafe fn panels_small_raw(
         &self,
         a: &[f32],
         m: usize,
         bias: Option<&[f32]>,
         jp0: usize,
         jp1: usize,
-        o: &mut [f32],
+        o: *mut f32,
+        o_len: usize,
+        stride: usize,
     ) {
         let (n, k) = (self.n, self.k);
-        let w = (jp1 - jp0) * NR;
         #[cfg(target_arch = "x86_64")]
         let start = {
             let mut jp = jp0;
@@ -3520,39 +3670,70 @@ impl QuantF {
                 let zero = [0f32; 4 * NR];
                 while jp + pp <= jp1 && (jp + pp) * NR <= n {
                     let init = bias.map_or(&zero[..], |b| &b[jp * NR..(jp + pp) * NR]);
-                    let c0 = (jp - jp0) * NR;
+                    let c0 = jp * NR;
                     assert!(
                         a.len() >= m * k
-                            && c0 + pp * NR + (m - 1) * w <= o.len()
+                            && c0 + pp * NR + (m - 1) * stride <= o_len
                             && self.q.len() >= (jp + pp) * k * NR
                             && self.s.len() >= (jp + pp) * NR
                     );
-                    #[allow(unsafe_code)]
                     // SAFETY: bounds asserted above; SIMD level detected via `x86()`.
                     unsafe {
                         let (q, sc, op) = (
                             self.q.as_ptr().add(jp * k * NR),
                             self.s.as_ptr().add(jp * NR),
-                            o.as_mut_ptr().add(c0),
+                            o.add(c0),
                         );
                         match (lvl, m) {
                             (X86::Avx512, 4) => {
-                                x86::q8p_avx512::<4, 2>(a.as_ptr(), k, q, sc, init.as_ptr(), op, w);
+                                x86::q8p_avx512::<4, 2>(
+                                    a.as_ptr(),
+                                    k,
+                                    q,
+                                    sc,
+                                    init.as_ptr(),
+                                    op,
+                                    stride,
+                                );
                             }
                             (X86::Avx512, 3) => {
-                                x86::q8p_avx512::<3, 2>(a.as_ptr(), k, q, sc, init.as_ptr(), op, w);
+                                x86::q8p_avx512::<3, 2>(
+                                    a.as_ptr(),
+                                    k,
+                                    q,
+                                    sc,
+                                    init.as_ptr(),
+                                    op,
+                                    stride,
+                                );
                             }
                             (X86::Avx512, 2) => {
-                                x86::q8p_avx512::<2, 4>(a.as_ptr(), k, q, sc, init.as_ptr(), op, w);
+                                x86::q8p_avx512::<2, 4>(
+                                    a.as_ptr(),
+                                    k,
+                                    q,
+                                    sc,
+                                    init.as_ptr(),
+                                    op,
+                                    stride,
+                                );
                             }
                             (X86::Avx512, _) => {
-                                x86::q8p_avx512::<1, 4>(a.as_ptr(), k, q, sc, init.as_ptr(), op, w);
+                                x86::q8p_avx512::<1, 4>(
+                                    a.as_ptr(),
+                                    k,
+                                    q,
+                                    sc,
+                                    init.as_ptr(),
+                                    op,
+                                    stride,
+                                );
                             }
                             (_, 2) => {
-                                x86::q8p_avx2::<2>(a.as_ptr(), k, q, sc, init.as_ptr(), op, w);
+                                x86::q8p_avx2::<2>(a.as_ptr(), k, q, sc, init.as_ptr(), op, stride);
                             }
                             _ => {
-                                x86::q8p_avx2::<1>(a.as_ptr(), k, q, sc, init.as_ptr(), op, w);
+                                x86::q8p_avx2::<1>(a.as_ptr(), k, q, sc, init.as_ptr(), op, stride);
                             }
                         }
                     }
@@ -3566,6 +3747,7 @@ impl QuantF {
         for jp in start..jp1 {
             let j0 = jp * NR;
             let cols = NR.min(n - j0);
+            assert!((m - 1) * stride + j0 + cols <= o_len);
             let mut init = [0f32; NR];
             if let Some(b) = bias {
                 init[..cols].copy_from_slice(&b[j0..j0 + cols]);
@@ -3605,8 +3787,11 @@ impl QuantF {
                     ),
                 }
                 for (r, tr) in tile.iter().enumerate().take(r_cnt) {
-                    let o0 = (i + r) * w + (jp - jp0) * NR;
-                    o[o0..o0 + NR].copy_from_slice(tr);
+                    let o0 = (i + r) * stride + j0;
+                    // SAFETY: bounds verified above; column slice `[j0..j0 + cols)` is exclusive to this task.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(tr.as_ptr(), o.add(o0), cols);
+                    }
                 }
                 i += r_cnt;
             }
@@ -3922,6 +4107,28 @@ impl Linear {
             Weight::F32(p) => gemm(x, m, p, self.b.as_deref()),
             Weight::Int(q) => q.gemm(x, m, self.b.as_deref()),
             Weight::I8(q) => q.gemm(x, m, self.b.as_deref()),
+        }
+    }
+
+    /// Fold an input scalar multiplier into the weight matrix (`W * (factor * x) + b == (factor * W) * x + b`).
+    pub fn scale_weights(&mut self, factor: f32) {
+        match &mut self.w {
+            Weight::F32(p) => p.data.iter_mut().for_each(|v| *v *= factor),
+            Weight::Int(q) => q.s.iter_mut().for_each(|v| *v *= factor),
+            Weight::I8(q) => {
+                q.s.iter_mut().for_each(|v| *v *= factor);
+                if let Some(w) = &mut q.wide {
+                    w.s.iter_mut().for_each(|v| *v *= factor);
+                }
+            }
+        }
+    }
+
+    /// Fold an output scalar multiplier into both weights and bias (`factor * (W * x + b)`).
+    pub fn scale_output(&mut self, factor: f32) {
+        self.scale_weights(factor);
+        if let Some(b) = &mut self.b {
+            b.iter_mut().for_each(|v| *v *= factor);
         }
     }
 }
@@ -5019,6 +5226,7 @@ mod tests {
                     );
                 }
             }
+            #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
             let mut paths = vec![Path::Scalar];
             #[cfg(target_arch = "aarch64")]
             {
@@ -5211,5 +5419,80 @@ mod tests {
                 assert!((a - want).abs() <= 2e-6 * (1.0 + want.abs()));
             }
         }
+    }
+
+    #[test]
+    fn log_sum_exp_matches_scalar_and_handles_all_lengths() {
+        let mut seed = 77u64;
+        for len in [1usize, 7, 15, 16, 17, 31, 32, 137, 2048] {
+            let v: Vec<f32> = (0..len).map(|_| rnd(&mut seed) * 12.0).collect();
+            let max = v.iter().copied().fold(f32::MIN, f32::max);
+            let want = max + v.iter().map(|&x| exp(x - max)).sum::<f32>().ln();
+            let got = log_sum_exp(&v, max);
+            assert!(
+                (got - want).abs() < 1e-5 * (1.0 + want.abs()),
+                "len={len}: got {got}, want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn quant_zero_rows_and_linear_scaling_and_im2col_into() {
+        let mut seed = 31u64;
+        let (m, n, k, g) = (4usize, 19usize, 64usize, 64usize);
+        let a: Vec<f32> = (0..m * k).map(|_| rnd(&mut seed)).collect();
+        let codes: Vec<i8> = (0..n * k)
+            .map(|_| (rnd(&mut seed) * 7.9).floor().clamp(-8.0, 7.0) as i8)
+            .collect();
+        let sc: Vec<f32> = (0..n).map(|_| 0.02 + rnd(&mut seed).abs() * 0.05).collect();
+        let bias: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
+        let dense: Vec<f32> = (0..n * k).map(|i| codes[i] as f32 * sc[i / k]).collect();
+
+        let q = Quant::new(n, k, g, true, |j, p| codes[j * k + p], |j, _| sc[j]);
+        let qf = QuantF::new(n, k, |j, p| codes[j * k + p], |j| sc[j]);
+        assert!(q.gemm(&[], 0, Some(&bias)).is_empty());
+        assert!(qf.gemm(&[], 0, Some(&bias)).is_empty());
+
+        for mut lin in [
+            Linear {
+                w: Weight::F32(Packed::from_rows(&dense, n, k)),
+                b: Some(bias.clone()),
+            },
+            Linear {
+                w: Weight::Int(Quant::new(
+                    n,
+                    k,
+                    g,
+                    true,
+                    |j, p| codes[j * k + p],
+                    |j, _| sc[j],
+                )),
+                b: Some(bias.clone()),
+            },
+            Linear {
+                w: Weight::I8(QuantF::new(n, k, |j, p| codes[j * k + p], |j| sc[j])),
+                b: Some(bias.clone()),
+            },
+        ] {
+            let a3: Vec<f32> = a.iter().map(|&v| v * 3.0).collect();
+            let want_w = lin.apply(&a3, m);
+            lin.scale_weights(3.0);
+            let got_w = lin.apply(&a, m);
+            for (x, y) in want_w.iter().zip(&got_w) {
+                assert!((x - y).abs() < 1e-4 * (1.0 + x.abs()));
+            }
+            let want_o: Vec<f32> = got_w.iter().map(|&v| v * 0.15).collect();
+            lin.scale_output(0.15);
+            let got_o = lin.apply(&a, m);
+            for (x, y) in want_o.iter().zip(&got_o) {
+                assert!((x - y).abs() < 1e-4 * (1.0 + x.abs()));
+            }
+        }
+
+        let x: Vec<f32> = (0..5 * 7).map(|i| i as f32 * 0.25).collect();
+        let want = im2col_k3(&x, 5, 7, 3, 2);
+        let mut got = vec![99.0f32; 3 * 7 * 3];
+        im2col_k3_into(&x, 5, 7, 3, 2, &mut got);
+        assert_eq!(got, want);
     }
 }

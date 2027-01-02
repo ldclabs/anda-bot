@@ -308,7 +308,7 @@ impl Iterator for Transcription<'_> {
             for pw in &self.pending {
                 la_words.extend_from_slice(pw);
             }
-            let la_sents = crate::tinypar::ParaState::split_texts(&la_words);
+            let la_sents = crate::tinypar::ParaState::split_sentences(&la_words);
             return Some(
                 self.para
                     .format_piece(para, cur_w, &la_sents, m.code(self.lang)),
@@ -361,22 +361,25 @@ impl Transcription<'_> {
                             );
                             x.truncate(map.len() * FR as usize);
                             let e = self.m.asr.encode_audio(&x, self.lang);
-                            let (gtoks, p) = match e.as_ref() {
-                                Some((enc, te)) => self.m.asr.head_on_with_ctx(
-                                    enc,
-                                    *te,
-                                    self.lang,
-                                    self.ctx_graph.as_ref(),
-                                ),
-                                None => (Vec::new(), None),
-                            };
-                            if p.is_some_and(|prob| prob > 0.5) {
-                                pre = e.map(|e| (map, e, gtoks));
-                                heard = Some((b as i64 * FR) as f64 / SR as f64);
-                            } else if let Some((enc, _)) = e {
-                                give(enc);
+                            match e {
+                                Some((enc, te)) => {
+                                    let (gtoks, p, ep) = self.m.asr.head_on_with_ctx_ep(
+                                        &enc,
+                                        te,
+                                        self.lang,
+                                        self.ctx_graph.as_ref(),
+                                    );
+                                    give(enc);
+                                    if p.is_some_and(|prob| prob > 0.5) {
+                                        pre = Some((map, ep, te, gtoks));
+                                        heard = Some((b as i64 * FR) as f64 / SR as f64);
+                                    } else {
+                                        give(ep);
+                                    }
+                                    p
+                                }
+                                None => None,
                             }
-                            p
                         } else {
                             let from = self.open0.max(b.saturating_sub(750));
                             self.m.eou(self.audio_slice(from, b), self.lang)
@@ -398,9 +401,9 @@ impl Transcription<'_> {
             let a = self.open0.saturating_sub(self.ctx).max(self.base_frame);
             let cg = self.ctx_graph.as_ref();
             let (tk, map) = match pre {
-                Some((map, (enc, te), gtoks)) => {
-                    let toks = self.m.asr.search_with_greedy(
-                        &enc,
+                Some((map, ep, te, gtoks)) => {
+                    let toks = self.m.asr.search_ep_with_greedy(
+                        &ep,
                         te,
                         self.lang,
                         self.beam,
@@ -408,7 +411,7 @@ impl Transcription<'_> {
                         cg,
                         Some(gtoks),
                     );
-                    give(enc);
+                    give(ep);
                     (toks, map)
                 }
                 None => {

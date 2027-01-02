@@ -1,6 +1,6 @@
 //! Silero VAD v5 / v6 (16 kHz branch of `silero_vad.onnx`): speech probability per 512-sample chunk.
 
-use crate::kernels::{Packed, gemm, im2col_k3, sigmoid, tanh};
+use crate::kernels::{Packed, gemm_into, im2col_k3_into, sigmoid, tanh};
 use crate::onnx::Graph;
 
 pub const CHUNK: usize = 512;
@@ -26,17 +26,17 @@ pub struct Vad {
 /// Running state of one audio stream.
 #[derive(Clone)]
 pub struct VadState {
-    h: Vec<f32>,
-    c: Vec<f32>,
-    ctx: Vec<f32>,
+    h: [f32; H],
+    c: [f32; H],
+    ctx: [f32; CTX],
 }
 
 impl VadState {
     pub fn new() -> VadState {
         VadState {
-            h: vec![0.0; H],
-            c: vec![0.0; H],
-            ctx: vec![0.0; CTX],
+            h: [0.0; H],
+            c: [0.0; H],
+            ctx: [0.0; CTX],
         }
     }
 }
@@ -64,13 +64,15 @@ impl Vad {
         };
         let wn = |name: &str, n: usize| -> Result<Vec<f32>, &'static str> {
             let v = w(name)?;
-            if v.len() == n {
-                Ok(v)
-            } else {
-                Err(
+            if v.len() != n {
+                return Err(
                     "silero_vad.onnx: a weight has an unexpected size (Silero VAD v5 or v6 expected)",
-                )
+                );
             }
+            if !v.iter().all(|x| x.is_finite()) {
+                return Err("silero_vad.onnx: non-finite weight");
+            }
+            Ok(v)
         };
         let basis = wn("stft.forward_basis_buffer", 258 * 256)?;
         let mut convs = Vec::new();
@@ -124,37 +126,51 @@ impl Vad {
         {
             f.copy_from_slice(&a[i * 128..i * 128 + 256]);
         }
-        let spec = gemm(&frames[..t * 256], t, &self.basis, None);
-        let mut h: Vec<f32> = spec
-            .as_chunks::<258>()
-            .0
-            .iter()
-            .flat_map(|r| (0..129).map(move |k| (r[k] * r[k] + r[129 + k] * r[129 + k]).sqrt()))
-            .collect();
-        crate::pool::give(spec);
+        let mut spec = [0.0f32; 4 * 258];
+        gemm_into(
+            &frames[..t * 256],
+            t,
+            &self.basis,
+            None,
+            &mut spec[..t * 258],
+        );
+        let mut h = [0.0f32; 4 * 129];
+        for (i, r) in spec[..t * 258].as_chunks::<258>().0.iter().enumerate() {
+            let dst = &mut h[i * 129..(i + 1) * 129];
+            for k in 0..129 {
+                dst[k] = (r[k] * r[k] + r[129 + k] * r[129 + k]).sqrt();
+            }
+        }
+        let mut col = [0.0f32; 4 * 129 * 3];
         let (mut n_frames, mut ch) = (t, 129);
         for c in &self.convs {
             let out_t = (n_frames - 1) / c.stride + 1;
-            let col = im2col_k3(&h, n_frames, ch, out_t, c.stride);
-            crate::pool::give(h);
-            h = gemm(&col, out_t, &c.w, Some(&c.b));
-            crate::pool::give(col);
-            for v in &mut h {
+            let col_len = out_t * ch * 3;
+            im2col_k3_into(
+                &h[..n_frames * ch],
+                n_frames,
+                ch,
+                out_t,
+                c.stride,
+                &mut col[..col_len],
+            );
+            let out_len = out_t * c.w.n;
+            gemm_into(&col[..col_len], out_t, &c.w, Some(&c.b), &mut h[..out_len]);
+            for v in &mut h[..out_len] {
                 *v = v.max(0.0);
             }
             (n_frames, ch) = (out_t, c.w.n);
         }
-        let gi = gemm(&h[..H], 1, &self.w_ih, Some(&self.b));
-        crate::pool::give(h);
-        let gh = gemm(&st.h, 1, &self.w_hh, None);
+        let mut gi = [0.0f32; 4 * H];
+        let mut gh = [0.0f32; 4 * H];
+        gemm_into(&h[..H], 1, &self.w_ih, Some(&self.b), &mut gi);
+        gemm_into(&st.h, 1, &self.w_hh, None, &mut gh);
         for j in 0..H {
             let g = |k: usize| gi[k * H + j] + gh[k * H + j];
             let (i, f, c, o) = (sigmoid(g(0)), sigmoid(g(1)), tanh(g(2)), sigmoid(g(3)));
             st.c[j] = f * st.c[j] + i * c;
             st.h[j] = o * tanh(st.c[j]);
         }
-        crate::pool::give(gi);
-        crate::pool::give(gh);
         let z: f32 =
             st.h.iter()
                 .zip(&self.out_w)

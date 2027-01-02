@@ -65,6 +65,7 @@ pub struct Model {
 const VAD_ON: f32 = 0.5;
 const VAD_OFF: f32 = 0.35;
 const VAD_MIN_SPEECH: usize = SAMPLE_RATE as usize / 4; // 250 ms
+const VAD_SHORT_FALLBACK: usize = 2 * crate::vad::CHUNK; // 64 ms fallback when no >=250 ms segment exists
 const VAD_MIN_SILENCE: usize = SAMPLE_RATE as usize / 10; // 100 ms
 const VAD_PAD: usize = SAMPLE_RATE as usize / 5; // 200 ms
 
@@ -79,6 +80,7 @@ pub struct SpeechCollector {
     start: Option<usize>,
     quiet: Option<usize>,
     ranges: Vec<(usize, usize)>,
+    best_short: Option<(usize, usize)>,
 }
 
 impl Default for SpeechCollector {
@@ -96,6 +98,7 @@ impl SpeechCollector {
             start: None,
             quiet: None,
             ranges: Vec::new(),
+            best_short: None,
         }
     }
 
@@ -142,8 +145,13 @@ impl SpeechCollector {
             Some(s) => {
                 let q = *self.quiet.get_or_insert(at);
                 if at + chunk - q >= VAD_MIN_SILENCE {
-                    if q - s >= VAD_MIN_SPEECH {
+                    let dur = q.saturating_sub(s);
+                    if dur >= VAD_MIN_SPEECH {
                         self.ranges.push((s, q));
+                    } else if dur >= VAD_SHORT_FALLBACK
+                        && self.best_short.is_none_or(|(bs, bq)| dur > bq - bs)
+                    {
+                        self.best_short = Some((s, q));
                     }
                     self.start = None;
                     self.quiet = None;
@@ -156,10 +164,22 @@ impl SpeechCollector {
     pub fn ranges(&self, total_len: usize) -> Vec<(usize, usize)> {
         let total = total_len.min(self.done + self.rem.len());
         let mut all = self.ranges.clone();
-        if let Some(s) = self.start {
-            let e = self.quiet.unwrap_or(self.done);
-            if e.saturating_sub(s) >= VAD_MIN_SPEECH {
-                all.push((s, e));
+        let active = self.start.map(|s| (s, self.quiet.unwrap_or(self.done)));
+        if let Some((s, e)) = active
+            && e.saturating_sub(s) >= VAD_MIN_SPEECH
+        {
+            all.push((s, e));
+        }
+        if all.is_empty() {
+            let mut best = self.best_short;
+            if let Some((s, e)) = active {
+                let dur = e.saturating_sub(s);
+                if dur >= VAD_SHORT_FALLBACK && best.is_none_or(|(bs, be)| dur > be - bs) {
+                    best = Some((s, e));
+                }
+            }
+            if let Some(seg) = best {
+                all.push(seg);
             }
         }
         let mut out: Vec<(usize, usize)> = Vec::with_capacity(all.len());
@@ -218,13 +238,31 @@ impl<'a> Reader<'a> {
     }
 
     fn f32s(&mut self, n: usize) -> Result<Vec<f32>, &'static str> {
-        Ok(self
+        let v: Vec<f32> = self
             .take(n.checked_mul(4).ok_or("model file truncated")?)?
             .as_chunks::<4>()
             .0
             .iter()
             .map(|&c| f32::from_le_bytes(c))
-            .collect())
+            .collect();
+        if !v.iter().all(|x| x.is_finite()) {
+            return Err("non-finite model weight");
+        }
+        Ok(v)
+    }
+
+    fn f16_scales(&mut self, n: usize) -> Result<Vec<f32>, &'static str> {
+        let scales: Vec<f32> = self
+            .take(n.checked_mul(2).ok_or("model file truncated")?)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
+            .collect();
+        if !scales.iter().all(|x| x.is_finite()) {
+            return Err("non-finite model scale");
+        }
+        Ok(scales)
     }
 
     fn mat(&mut self, rows: usize, cols: usize) -> Result<Vec<f32>, &'static str> {
@@ -240,13 +278,7 @@ impl<'a> Reader<'a> {
                 if group == 0 || !n.is_multiple_of(group) || !n.is_multiple_of(2) {
                     return Err("bad quantization group");
                 }
-                let scales: Vec<f32> = self
-                    .take(n / group * 2)?
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
-                    .collect();
+                let scales = self.f16_scales(n / group)?;
                 let packed = self.take(n / 2)?;
                 (0..n)
                     .map(|i| {
@@ -273,13 +305,7 @@ impl<'a> Reader<'a> {
                 if group == 0 || !n.is_multiple_of(group) || !n.is_multiple_of(2) {
                     return Err("bad quantization group");
                 }
-                let scales: Vec<f32> = self
-                    .take(n / group * 2)?
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
-                    .collect();
+                let scales = self.f16_scales(n / group)?;
                 let packed = self.take(n / 2)?;
                 if cols.is_multiple_of(group) && group.is_multiple_of(16) {
                     let gpr = cols / group;
@@ -332,13 +358,7 @@ impl<'a> Reader<'a> {
                     if group == 0 || !n.is_multiple_of(group) || !n.is_multiple_of(2) {
                         return Err("bad quantization group");
                     }
-                    let scales: Vec<f32> = r
-                        .take(n / group * 2)?
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
-                        .collect();
+                    let scales = r.f16_scales(n / group)?;
                     let packed = r.take(n / 2)?;
                     Ok((1, group, scales, packed, Vec::new()))
                 }
@@ -441,11 +461,11 @@ impl Model {
         let (n_mels, d, heads, n_layers, n_langs) =
             (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
         if heads == 0
+            || !(2..=8192).contains(&d)
             || !d.is_multiple_of(heads)
             || !d.is_multiple_of(2)
             || n_layers > 64
             || !(1..=1024).contains(&n_mels)
-            || d > 8192
             || n_langs == 0
             || n_langs > 4096
         {
@@ -960,9 +980,13 @@ fn restrict_probs(
         return probs.to_vec();
     }
     let other = langs.iter().position(|l| l == "other").filter(|&o| o < n);
+    let nospeech = langs
+        .iter()
+        .position(|l| l == "nospeech")
+        .filter(|&ns| ns < n);
     let mut out = vec![0.0f32; probs.len()];
     for i in 0..n {
-        if ok[i] || Some(i) == other {
+        if ok[i] || Some(i) == other || Some(i) == nospeech {
             out[i] += probs[i];
             continue;
         }
@@ -1093,5 +1117,66 @@ mod tests {
         let total = probs.len() * chunk;
         assert_eq!(a.ranges(total), b.ranges(total));
         assert!(a.voiced_samples(total) >= 19 * chunk);
+    }
+
+    #[test]
+    fn rejects_zero_dim_header() {
+        let mut bad = b"TLID".to_vec();
+        bad.extend_from_slice(&1u32.to_le_bytes()); // version
+        bad.extend_from_slice(&80u32.to_le_bytes()); // n_mels
+        bad.extend_from_slice(&0u32.to_le_bytes()); // d = 0 (invalid!)
+        bad.extend_from_slice(&1u32.to_le_bytes()); // heads
+        bad.extend_from_slice(&0u32.to_le_bytes()); // n_layers
+        bad.extend_from_slice(&1u32.to_le_bytes()); // n_langs
+        assert!(Model::from_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn short_speech_fallback_and_nospeech_retention() {
+        let chunk = crate::vad::CHUNK;
+
+        // Short 128 ms command (4 voiced chunks < 250 ms) is rescued when no longer segment exists.
+        let mut short_cmd = SpeechCollector::new();
+        for (i, &p) in [0.1, 0.9, 0.9, 0.9, 0.9, 0.1, 0.1, 0.1, 0.1]
+            .iter()
+            .enumerate()
+        {
+            short_cmd.step_prob(p, i * chunk);
+            short_cmd.done += chunk;
+        }
+        assert_eq!(short_cmd.ranges(9 * chunk).len(), 1);
+
+        // Single 32 ms click (< 64 ms) is still dropped.
+        let mut click = SpeechCollector::new();
+        for (i, &p) in [0.1, 0.9, 0.1, 0.1, 0.1, 0.1].iter().enumerate() {
+            click.step_prob(p, i * chunk);
+            click.done += chunk;
+        }
+        assert!(click.ranges(6 * chunk).is_empty());
+
+        // When a normal >=250 ms speech segment exists, earlier short clicks stay filtered out.
+        let mut mixed = SpeechCollector::new();
+        let probs = [
+            0.1, 0.9, 0.9, 0.1, 0.1, 0.1, 0.1, // 64 ms click
+            0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, // silence gap > 400 ms
+            0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, // 288 ms speech
+            0.1, 0.1, 0.1, 0.1,
+        ];
+        for (i, &p) in probs.iter().enumerate() {
+            mixed.step_prob(p, i * chunk);
+            mixed.done += chunk;
+        }
+        let ranges = mixed.ranges(probs.len() * chunk);
+        assert_eq!(ranges.len(), 1);
+        assert!(ranges[0].0 >= 10 * chunk);
+
+        // Without "other", "nospeech" mass is retained instead of inflating candidate confidence.
+        let l = langs(&["en", "zh", "nospeech"]);
+        let sisters = vec![Vec::new(); 3];
+        let p = restrict_probs(&l, &sisters, &[0.06, 0.04, 0.90], &["en", "zh"]);
+        assert!((p[0] - 0.06).abs() < 1e-5 && (p[2] - 0.90).abs() < 1e-5);
+        let picked = pick(&l, &sisters, &[0.06, 0.04, 0.90], &["en", "zh"]).unwrap();
+        assert_eq!(picked.0, "en");
+        assert!(picked.1 < 0.10);
     }
 }

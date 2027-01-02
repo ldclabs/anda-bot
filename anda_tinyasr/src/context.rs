@@ -36,6 +36,7 @@ pub struct ContextGraph {
     /// Fast O(1) root transition table indexed by token id (`0` = no root edge).
     root: Vec<u16>,
     score: f32,
+    max_committed_bonus: f32,
 }
 
 #[inline]
@@ -212,8 +213,27 @@ impl ContextGraph {
                 root[tok as usize] = child;
             }
         }
+        let max_committed_bonus =
+            (nodes.iter().map(|n| n.max_end).max().unwrap_or(0) as f32) * score;
 
-        ContextGraph { nodes, root, score }
+        ContextGraph {
+            nodes,
+            root,
+            score,
+            max_committed_bonus,
+        }
+    }
+
+    /// Strict upper bound on the log-probability bonus returned by [`Self::delta`] / [`Self::step`] for any token.
+    #[inline]
+    pub fn max_step_bonus(&self) -> f32 {
+        self.score
+    }
+
+    /// Strict upper bound on the log-probability bonus returned by [`Self::delta_committed`] / [`Self::step_committed`].
+    #[inline]
+    pub fn max_committed_bonus(&self) -> f32 {
+        self.max_committed_bonus
     }
 
     #[inline]
@@ -363,7 +383,7 @@ fn is_unspaced_script(c: char) -> bool {
 
 struct BpeEncoder<'a> {
     pieces: &'a [String],
-    allowed: Vec<u32>,
+    by_first: [Vec<u32>; 256],
     vocab_size: usize,
 }
 
@@ -382,9 +402,15 @@ impl<'a> BpeEncoder<'a> {
             .collect();
         allowed.sort_unstable();
         allowed.dedup();
+        let mut by_first: [Vec<u32>; 256] = core::array::from_fn(|_| Vec::new());
+        for id in allowed {
+            if let Some(b0) = pieces.get(id as usize).and_then(|p| p.as_bytes().first()) {
+                by_first[*b0 as usize].push(id);
+            }
+        }
         BpeEncoder {
             pieces,
-            allowed,
+            by_first,
             vocab_size: pieces.len().max(1),
         }
     }
@@ -404,7 +430,8 @@ impl<'a> BpeEncoder<'a> {
             let Some(rem) = s.get(pos..) else {
                 continue;
             };
-            for &id in &self.allowed {
+            let b0 = rem.as_bytes()[0] as usize;
+            for &id in &self.by_first[b0] {
                 let Some(p) = self.pieces.get(id as usize) else {
                     continue;
                 };
@@ -897,5 +924,34 @@ mod tests {
         let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
         let bpe = BpeEncoder::new(&pieces, &allowed);
         assert_eq!(bpe.encode_word("Aviasales"), Some(vec![2, 3]));
+    }
+
+    #[test]
+    fn max_bonus_bounds_hold_for_all_states_and_tokens() {
+        let seqs = vec![
+            vec![1, 2, 3, 4],
+            vec![2, 3],
+            vec![3, 4, 5],
+            vec![2, 3, 4, 5, 6],
+            vec![7],
+        ];
+        let cg = ContextGraph::from_token_seqs(&seqs, 16, 1.4);
+        for u in 0..cg.nodes.len() {
+            let d = cg.nodes[u].depth;
+            let max_m = 1u32 << d;
+            for m in 0..max_m {
+                let st = (u as u32) | (m << 16);
+                for tok in 1..10u32 {
+                    assert!(
+                        cg.delta(st, tok) <= cg.max_step_bonus() + 1e-5,
+                        "step bound violated at u={u} m={m:#b} tok={tok}"
+                    );
+                    assert!(
+                        cg.delta_committed(st, tok) <= cg.max_committed_bonus() + 1e-5,
+                        "committed bound violated at u={u} m={m:#b} tok={tok}"
+                    );
+                }
+            }
+        }
     }
 }

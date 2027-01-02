@@ -802,7 +802,7 @@ fn starts_lowercase(s: &str) -> bool {
 
 #[inline]
 fn is_sent_end(s: &str) -> bool {
-    let t = s.trim_end_matches(['"', '\'', '»', '”', ')', ']']);
+    let t = s.trim_end_matches(['"', '\'', '»', '”', ')', ']', '」', '』', '》', '）', '】']);
     if t.ends_with("...") || t.ends_with('…') {
         return false;
     }
@@ -843,8 +843,19 @@ fn join_words(ws: &[Word]) -> String {
     out
 }
 
+#[inline]
+fn sentence_pause(prev_end: Option<f32>, cur_start: f32) -> Option<f32> {
+    let pe = prev_end?;
+    if pe.is_finite() && cur_start.is_finite() {
+        Some((cur_start - pe).max(0.0))
+    } else {
+        None
+    }
+}
+
 pub(crate) struct ParaState {
-    hist_sents: Vec<String>,
+    hist_sents: Vec<(String, Option<f32>)>,
+    last_sent_end: Option<f32>,
     para_sents: usize,
     para_chars: usize,
     total_chars: usize,
@@ -855,6 +866,7 @@ impl ParaState {
     pub(crate) fn new() -> ParaState {
         ParaState {
             hist_sents: Vec::new(),
+            last_sent_end: None,
             para_sents: 0,
             para_chars: 0,
             total_chars: 0,
@@ -866,30 +878,37 @@ impl ParaState {
         &mut self,
         para: &TinyPar,
         ws: Vec<Word>,
-        lookahead_sents: &[String],
+        lookahead_sents: &[(String, f32, f32)],
         lang_code: &str,
     ) -> Vec<Word> {
         let sent_pieces = split_into_sentences(ws);
         if sent_pieces.is_empty() {
             return Vec::new();
         }
-        let sent_texts: Vec<String> = sent_pieces.iter().map(|p| join_words(p)).collect();
+        let sent_meta: Vec<(String, f32, f32)> = sent_pieces
+            .iter()
+            .map(|p| {
+                let start = p[0].start;
+                let end = p.last().map_or(start, |w| w.end);
+                (join_words(p), start, end)
+            })
+            .collect();
         let tau_pp = para.tau_pp.max(BALANCED_TAU_PP);
         let mut out = Vec::new();
 
         for (si, sp) in sent_pieces.into_iter().enumerate() {
-            let sent_text = sent_texts[si].clone();
+            let (sent_text, start, end) = sent_meta[si].clone();
             if sent_text.is_empty() {
                 out.extend(sp);
                 continue;
             }
             let ends_here = sp.last().is_some_and(|w| is_sent_end(&w.text));
-            let start = sp[0].start;
             let sent_chars = sent_text.chars().count();
             self.total_chars += sent_chars;
 
             if self.hist_sents.is_empty() {
-                self.hist_sents.push(sent_text);
+                self.hist_sents.push((sent_text, None));
+                self.last_sent_end = Some(end);
                 self.para_sents = 1;
                 self.para_chars = sent_chars;
                 self.prev_ended = ends_here;
@@ -898,23 +917,26 @@ impl ParaState {
             }
 
             if !self.prev_ended || starts_lowercase(&sent_text) {
-                if let Some(last) = self.hist_sents.last_mut() {
+                if let Some((last, _)) = self.hist_sents.last_mut() {
                     if !sp[0].join && !last.is_empty() {
                         last.push(' ');
                     }
                     last.push_str(&sent_text);
                 }
+                self.last_sent_end = Some(end);
                 self.para_chars += sent_chars;
                 self.prev_ended = ends_here;
                 out.extend(sp);
                 continue;
             }
 
+            let cur_pause = sentence_pause(self.last_sent_end, start);
             while self.hist_sents.len() >= 44 {
                 self.hist_sents.remove(0);
             }
             let cur_idx = self.hist_sents.len();
-            self.hist_sents.push(sent_text);
+            self.hist_sents.push((sent_text, cur_pause));
+            self.last_sent_end = Some(end);
             self.prev_ended = ends_here;
 
             if self.total_chars < MIN_PARA_CHARS {
@@ -924,18 +946,23 @@ impl ParaState {
                 continue;
             }
 
-            let mut s_refs: Vec<&str> = self.hist_sents.iter().map(String::as_str).collect();
-            for nxt in &sent_texts[si + 1..] {
+            let mut s_refs: Vec<&str> = self.hist_sents.iter().map(|(s, _)| s.as_str()).collect();
+            let mut p_refs: Vec<Option<f32>> = self.hist_sents.iter().map(|(_, p)| *p).collect();
+            let mut prev_end = self.last_sent_end;
+            for (nxt, ns, ne) in &sent_meta[si + 1..] {
                 if !nxt.is_empty() && s_refs.len() < MAX_POS {
                     s_refs.push(nxt.as_str());
+                    p_refs.push(sentence_pause(prev_end, *ns));
+                    prev_end = Some(*ne);
                 }
             }
-            for la in lookahead_sents {
+            for (la, ls, le) in lookahead_sents {
                 if !la.is_empty() && s_refs.len() < MAX_POS {
                     s_refs.push(la.as_str());
+                    p_refs.push(sentence_pause(prev_end, *ls));
+                    prev_end = Some(*le);
                 }
             }
-            let p_refs: Vec<Option<f32>> = vec![None; s_refs.len()];
 
             let probs = para.predict_probs(&s_refs, &p_refs, lang_code);
             let [_, p1, p2] = probs[cur_idx];
@@ -1004,11 +1031,25 @@ impl ParaState {
         false
     }
 
-    pub(crate) fn split_texts(ws: &[Word]) -> Vec<String> {
+    pub(crate) fn split_sentences(ws: &[Word]) -> Vec<(String, f32, f32)> {
         split_into_sentences(ws.to_vec())
             .into_iter()
-            .map(|p| join_words(&p))
-            .filter(|s| !s.is_empty())
+            .filter_map(|p| {
+                let text = join_words(&p);
+                if text.is_empty() {
+                    return None;
+                }
+                let start = p[0].start;
+                let end = p.last().map_or(start, |w| w.end);
+                Some((text, start, end))
+            })
+            .collect()
+    }
+
+    pub(crate) fn split_texts(ws: &[Word]) -> Vec<String> {
+        Self::split_sentences(ws)
+            .into_iter()
+            .map(|(s, _, _)| s)
             .collect()
     }
 }
@@ -1029,7 +1070,13 @@ impl TinyPar {
         if total_chars < MIN_PARA_CHARS {
             return non_empty.into_iter().flatten().collect();
         }
-        let pauses: Vec<Option<f32>> = vec![None; n];
+        let mut pauses: Vec<Option<f32>> = Vec::with_capacity(n);
+        pauses.push(None);
+        for i in 1..n {
+            let prev_end = non_empty[i - 1].last().map(|w| w.end);
+            let cur_start = non_empty[i][0].start;
+            pauses.push(sentence_pause(prev_end, cur_start));
+        }
 
         let mut all_probs: Vec<[f32; 3]> = vec![[1.0, 0.0, 0.0]; n];
         let mut start = 0usize;
@@ -1160,5 +1207,22 @@ mod tests {
             "Мы используем т.е. обычную модель. Затем переходим дальше.",
         ));
         assert_eq!(s.len(), 2);
+    }
+
+    #[test]
+    fn cjk_closing_quotes_and_sentence_pause() {
+        for s in [
+            "好的。」",
+            "真的吗？』",
+            "见上文。）",
+            "确认！】",
+            "标题。》",
+        ] {
+            assert!(is_sent_end(s), "expected sentence end for {s}");
+        }
+        assert_eq!(sentence_pause(None, 1.0), None);
+        assert_eq!(sentence_pause(Some(1.0), 2.5), Some(1.5));
+        assert_eq!(sentence_pause(Some(2.5), 2.0), Some(0.0));
+        assert_eq!(sentence_pause(Some(f32::NAN), 2.0), None);
     }
 }
