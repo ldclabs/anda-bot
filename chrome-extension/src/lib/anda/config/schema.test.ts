@@ -23,8 +23,8 @@ const baseDraft = {
   users: [],
   model: { active: 'demo', providers: [] },
   tts: {
-    enabled: false,
-    default_provider: 'edge',
+    enabled: true,
+    default_provider: 'anda_tts',
     default_format: 'mp3',
     max_text_length: 4096
   },
@@ -35,6 +35,29 @@ const baseDraft = {
   },
   channels: { telegram: [], wechat: [], discord: [], lark: [] }
 }
+
+it('offers built-in anda_tts as the first TTS provider with voice defaults', () => {
+  expect(ttsFields.find((field) => field.key === 'default_provider')?.options?.[0]).toBe('anda_tts')
+  expect(ttsProviderSchemas.anda_tts.find((field) => field.key === 'voice')?.options).toEqual([
+    'suqing',
+    'linxi',
+    'luchuan'
+  ])
+  const local = createTtsProvider('anda_tts')
+  expect(local).toEqual({
+    voice: 'suqing',
+    speed: 1.0,
+    volume: 1.0,
+    filter_markdown: true
+  })
+  local.voice = 'luchuan'
+  const yaml = renderConfigYaml({
+    tts: { enabled: true, default_provider: 'anda_tts', anda_tts: local }
+  })
+  expect(parseConfigDraft(yaml)).toMatchObject({
+    tts: { default_provider: 'anda_tts', anda_tts: { voice: 'luchuan', speed: 1.0 } }
+  })
+})
 
 it('offers DeepSeek speech providers and preserves their independent settings', () => {
   for (const fields of [ttsFields, transcriptionFields]) {

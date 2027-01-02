@@ -11,12 +11,14 @@ use tokio::sync::mpsc;
 
 use crate::config;
 
+mod anda;
 mod deepseek;
 mod edge;
 mod google;
 mod openai;
 mod stepfun;
 
+use anda::AndaTtsProvider;
 use deepseek::DeepSeekTtsProvider;
 use edge::EdgeTtsProvider;
 use google::GoogleTtsProvider;
@@ -503,6 +505,14 @@ impl TtsManager {
         let default_format = parse_audio_format(&config.default_format)?;
         let default_provider = config.default_provider.clone();
         let mut providers = HashMap::new();
+        let default_anda_tts = config::AndaTtsConfig::default();
+        let anda_cfg = config.anda_tts.as_ref().unwrap_or(&default_anda_tts);
+        register(
+            &mut providers,
+            &default_provider,
+            "anda_tts",
+            AndaTtsProvider::new(anda_cfg),
+        )?;
         if let Some(cfg) = &config.openai {
             let provider = OpenAiTtsProvider::new(cfg, http.clone());
             register(&mut providers, &default_provider, "openai", provider)?;
@@ -845,12 +855,30 @@ mod tests {
     }
 
     #[test]
+    fn default_config_enables_builtin_anda_tts_wav_and_live_pcm() {
+        let manager = TtsManager::new(&config::TtsConfig::default(), new_reqwest_client())
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(manager.available_providers(), vec!["anda_tts"]);
+        assert_eq!(manager.audio_format(), "wav");
+        assert_eq!(manager.supported_audio_formats(), vec!["wav"]);
+        assert_eq!(manager.pcm_rate(), Some(24_000));
+        assert!(manager.supports_live());
+    }
+
+    #[test]
     fn manager_disabled_config_builds_nothing() {
-        let manager = TtsManager::new(&config::TtsConfig::default(), new_reqwest_client());
+        let disabled = config::TtsConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let manager = TtsManager::new(&disabled, new_reqwest_client());
         assert!(manager.unwrap().is_none());
 
         // Disabled sections are not validated.
         let config = config::TtsConfig {
+            enabled: false,
             default_format: "typo".into(),
             ..Default::default()
         };
@@ -891,12 +919,28 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert_eq!(manager.available_providers(), vec!["edge", "stepfun"]);
+        assert_eq!(
+            manager.available_providers(),
+            vec!["anda_tts", "edge", "stepfun"]
+        );
         assert_eq!(manager.audio_format(), "mp3");
     }
 
     #[test]
     fn manager_reports_why_the_default_provider_is_unavailable() {
+        let err = new_manager_error(config::TtsConfig {
+            default_provider: "anda_tts".to_string(),
+            anda_tts: Some(config::AndaTtsConfig {
+                voice: "missing-voice".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(
+            err.contains("Default TTS provider 'anda_tts' is invalid: anda_tts: unknown bundled voice 'missing-voice'"),
+            "got: {err}"
+        );
+
         let err = new_manager_error(config::TtsConfig {
             default_provider: "openai".to_string(),
             openai: Some(config::OpenAiTtsConfig::default()),
@@ -921,7 +965,9 @@ mod tests {
             ..edge_config()
         });
         assert!(
-            err.contains("Default TTS provider 'google' is not configured (available: edge)"),
+            err.contains(
+                "Default TTS provider 'google' is not configured (available: anda_tts, edge)"
+            ),
             "got: {err}"
         );
     }

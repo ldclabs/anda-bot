@@ -133,6 +133,7 @@ dependencies = [
  "anda_kip",
  "anda_mib",
  "anda_object_store",
+ "anda_tts",
  "anydoc",
  "async-trait",
  "axum",
@@ -616,6 +617,61 @@ dependencies = [
  "serde",
  "serde_bytes",
  "sha3",
+]
+
+[[package]]
+name = "anda_tts"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e18c64c4c0b908c16257264b4a9af0f92077e2df744d1c36f9b9c8d98fa2d236"
+dependencies = [
+ "anda_tts_acoustic",
+ "anda_tts_core",
+ "anda_tts_en",
+ "anda_tts_zh",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "anda_tts_acoustic"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f36d931e11f8ea474a6d66e4cd30fd226ca08b9296dea78a5a1456741deac3a"
+dependencies = [
+ "anda_tts_core",
+]
+
+[[package]]
+name = "anda_tts_core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7123a0293b4fca0566263d14317f15cfbbc609b31f5d299525f56c7121a64217"
+
+[[package]]
+name = "anda_tts_en"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d95e138b3e8ec810a256b6dbdb25237c4f67cdb0fba6774be66b549556360809"
+dependencies = [
+ "miniz_oxide",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "anda_tts_zh"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63f9bff523bf269f38338f9abcb2b53247b1176686b18be9a9bfd47bade2d9ab"
+dependencies = [
+ "anda_tts_core",
+ "jieba-rs",
+ "miniz_oxide",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]

@@ -228,13 +228,21 @@ model:
       disabled: false
 
 tts:
-  enabled: false
-  default_provider: edge
-  # StepFun output format. DeepSeek returns WAV. Edge, OpenAI, and Google return MP3.
+  enabled: true
+  default_provider: anda_tts
+  # StepFun output format. anda_tts and DeepSeek return WAV. Edge, OpenAI, and Google return MP3.
   default_format: mp3
   max_text_length: 4096
   # Optional reasoning/thinking effort override for voice_reply turns (minimal, low, medium, high, max).
   # voice_effort: low
+  # Built-in offline bilingual (Mandarin + English) neural TTS; works out of the box with no API key.
+  # anda_tts:
+  #   voice: suqing  # suqing (female), linxi (female), or luchuan (male)
+  #   speed: 1.0
+  #   volume: 1.0
+  #   pitch_semitones: 0.0
+  #   filter_markdown: true
+  #   enable_yomi: true
   # edge:
   #   binary_path: edge-tts
   #   voice: en-US-AriaNeural

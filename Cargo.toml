@@ -41,6 +41,7 @@ anda_db_utils = { version = "0.14" }
 anda_brain = { version = "0.16", features = ["autonomous"] }
 anda_kip = "0.17"
 anda_cognitive_nexus = "0.18"
+anda_tts = { version = "0.1", default-features = false, features = ["bundled"] }
 anda_brain_product = { path = "anda_brain_product" }
 anda_chatgpt = { path = "anda_chatgpt" }
 anda_code_mode = { path = "anda_code_mode" }
@@ -174,6 +175,15 @@ ratatui = { git = "https://github.com/ratatui/ratatui.git", rev = "3603d21f6b318
 # The test profile inherits this override from dev.
 opt-level = 1
 
+# Keep neural TTS SIMD GEMM and FFT vocoder kernels fast in dev/test builds
+# without growing macOS compact-unwind tables past 16 MiB.
+[profile.dev.package.anda_tts_core]
+opt-level = 2
+debug = 0
+[profile.dev.package.anda_tts_acoustic]
+opt-level = 2
+debug = 0
+
 # CI starts from disposable runners, where incremental state and debug symbols
 # cost more to build and cache than they save. Reset the dependency override so
 # the native test matrix compiles its large dependency graph without optimization.
@@ -212,6 +222,12 @@ opt-level = 3
 [profile.release.package.rustpython-vm]
 opt-level = 3
 [profile.release.package.serde_json]
+opt-level = 3
+[profile.release.package.anda_tts_core]
+opt-level = 3
+[profile.release.package.anda_tts_acoustic]
+opt-level = 3
+[profile.release.package.anda_tts_zh]
 opt-level = 3
 
 # Keep the existing profile name available for packaging scripts.

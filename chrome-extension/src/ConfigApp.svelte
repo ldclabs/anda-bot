@@ -437,7 +437,7 @@
       role="alert"
       class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300/70 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/40 dark:text-amber-200"
     >
-      {#if providers.includes(String(target.default_provider ?? defaultProvider))}
+      {#if String(target.default_provider ?? defaultProvider) === 'anda_tts' || providers.includes(String(target.default_provider ?? defaultProvider))}
         <span>{warning}</span>
         <button
           type="button"
@@ -635,7 +635,7 @@
               ttsFields,
               ttsProviderSchemas,
               createTtsProvider,
-              'edge',
+              'anda_tts',
               getMessage('configTtsTitle'),
               getMessage('configTtsDescription'),
               getMessage('configTtsDisabledWarning')

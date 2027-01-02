@@ -122,7 +122,7 @@ const deepseekSpeechFields = (apiUrl: string): FieldSchema[] => [
 export const ttsFields: FieldSchema[] = [
   f('enabled', msg(() => getMessage('configFieldEnabled'), 'Enabled'), 'boolean'),
   f('default_provider', msg(() => getMessage('configFieldDefaultProvider'), 'Default provider'), 'select', {
-    options: ['edge', 'openai', 'google', 'deepseek', 'stepfun']
+    options: ['anda_tts', 'edge', 'openai', 'google', 'deepseek', 'stepfun']
   }),
   f('default_format', msg(() => getMessage('configFieldStepFunOutputFormat'), 'StepFun output format'), 'select', {
     options: ['mp3', 'opus', 'wav', 'flac']
@@ -135,6 +135,17 @@ export const ttsFields: FieldSchema[] = [
 ]
 
 export const ttsProviderSchemas: Record<string, FieldSchema[]> = {
+  anda_tts: [
+    f('voice', msg(() => getMessage('configFieldVoice'), 'Voice'), 'select', {
+      options: ['suqing', 'linxi', 'luchuan'],
+      defaultValue: 'suqing'
+    }),
+    speedField(),
+    f('volume', msg(() => getMessage('configFieldVolume'), 'Volume'), 'number'),
+    f('filter_markdown', msg(() => getMessage('configFieldMarkdownFilter'), 'Markdown filter'), 'boolean', {
+      defaultValue: true
+    })
+  ],
   edge: [
     f('binary_path', msg(() => getMessage('configFieldBinaryPath'), 'Binary path'), 'text'),
     voiceField()
@@ -395,6 +406,7 @@ export function createUser(): JsonObject {
 }
 
 const TTS_DEFAULTS: Record<string, JsonObject> = {
+  anda_tts: { voice: 'suqing', speed: 1.0, volume: 1.0, filter_markdown: true },
   deepseek: deepseekTts,
   edge: { binary_path: 'edge-tts', voice: 'en-US-AriaNeural' },
   openai: { api_key: '', model: 'tts-1', speed: 1.0, voice: 'alloy' },

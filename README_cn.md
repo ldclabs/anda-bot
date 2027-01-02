@@ -264,13 +264,13 @@ channels:
 
 ### 语音与附件
 
-通过 `transcription` 启用语音输入，通过 `tts` 启用语音回复，两者独立于主聊天模型。客户端也支持附件，并按模型的能力标签路由处理。
+语音回复（`tts`）默认开箱即用，内置纯 Rust 离线中英双语神经语音引擎 `anda_tts`（内置 `suqing`、`linxi`、`luchuan` 三款音色，支持 24 kHz 实时 PCM 流式播报，无需 API 密钥或外部程序）。通过 `transcription` 启用语音输入，两者独立于主聊天模型。客户端也支持附件，并按模型的能力标签路由处理。
 
-两项[语音服务](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx#deepseek)都可以单独选择 `deepseek`，官方接口可共用 `DEEPSEEK_API_KEY`。DeepSeek 支持转写 16 位 PCM WAV 或 Ogg Opus，朗读回复时可选择 `stella` 或 `tide` 音色。
+两项[语音服务](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx#deepseek)也都可以单独切换为 `deepseek` 等云端服务，官方接口可共用 `DEEPSEEK_API_KEY`。DeepSeek 支持转写 16 位 PCM WAV 或 Ogg Opus，朗读回复时可选择 `stella` 或 `tide` 音色。
 
 在桌面端或 Chrome 扩展的空白消息输入框中点击「开启连续对话」。也可以从语音条启动会话（Chrome 扩展中如有需要先选择 **Anda**）。本地集成 TEN VAD（自动回退能量门控）、多抽头自适应回声抑制与两段式插话打断：检测到开口会先柔和压低播放音量，短暂咳嗽或杂音后自动恢复，确认持续说话再立即中断播报并自动引导当前回复。点击「结束连续对话」会释放麦克风。仍可用麦克风按钮手动录音。
 
-使用流式聊天模型与任意已配置的 TTS 服务时，Anda 都可以边生成回复边朗读（DeepSeek 通过 WebSocket 流式合成；OpenAI 和 StepFun 直接流式输出 PCM 分块；Edge 和 Google 在桌面端与 Chrome 中按句并行预取播报）。可通过 `tts.voice_effort`（如 `low` 或 `minimal`）单独降低语音轮次的推理延迟而不影响文字对话默认配置。需要实时字幕与语义动态停顿判定时，可按[语音配置](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx#语音服务)设置 `transcription.stepfun.stream_url` 或 `transcription.openai.stream_url`，在连续对话和手动录音中均可实时转写。只有最终转写结果会进入对话。DeepSeek ASR 继续使用整段录音。详见[语音配置](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx)。
+使用流式聊天模型与任意已配置的 TTS 服务时，Anda 都可以边生成回复边朗读（`anda_tts`、OpenAI 和 StepFun 按句并发预取并直接流式输出 PCM 分块；DeepSeek 通过 WebSocket 流式合成；Edge 和 Google 在桌面端与 Chrome 中按句并行预取播报）。可通过 `tts.voice_effort`（如 `low` 或 `minimal`）单独降低语音轮次的推理延迟而不影响文字对话默认配置。需要实时字幕与语义动态停顿判定时，可按[语音配置](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx#语音服务)设置 `transcription.stepfun.stream_url` 或 `transcription.openai.stream_url`，在连续对话和手动录音中均可实时转写。只有最终转写结果会进入对话。DeepSeek ASR 继续使用整段录音。详见[语音配置](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx)。
 
 ## 技能与定时任务
 
