@@ -55,21 +55,37 @@ fn parameter_type(schema: &Value) -> bool {
     };
     if obj
         .keys()
-        .any(|k| !matches!(k.as_str(), "type" | "description" | "items"))
+        .any(|k| !matches!(k.as_str(), "type" | "description" | "items" | "enum"))
         || !obj.get("description").is_none_or(Value::is_string)
     {
         return false;
     }
-    let kind = match &schema["type"] {
-        Value::String(k) => Some(k.as_str()),
-        Value::Array(types) if types.len() == 2 && types[1] == "null" => types[0].as_str(),
-        _ => None,
+    let (kind, nullable) = match &schema["type"] {
+        Value::String(k) => (Some(k.as_str()), false),
+        Value::Array(types) if types.len() == 2 && types[1] == "null" => (types[0].as_str(), true),
+        _ => (None, false),
     };
-    match kind {
-        Some("array") => parameter_type(&schema["items"]),
-        Some("string" | "boolean" | "integer" | "number") => !obj.contains_key("items"),
-        _ => false,
-    }
+    let valid_enum = match obj.get("enum") {
+        None => true,
+        Some(Value::Array(choices)) => {
+            matches!(kind, Some("string" | "integer"))
+                && !choices.is_empty()
+                && choices.iter().any(|v| !v.is_null())
+                && (!nullable || choices.iter().any(Value::is_null))
+                && choices.iter().all(|v| match kind {
+                    Some("string") => v.is_string() || (nullable && v.is_null()),
+                    Some("integer") => v.is_i64() || v.is_u64() || (nullable && v.is_null()),
+                    _ => false,
+                })
+        }
+        Some(_) => false,
+    };
+    valid_enum
+        && match kind {
+            Some("array") => !obj.contains_key("enum") && parameter_type(&schema["items"]),
+            Some("string" | "boolean" | "integer" | "number") => !obj.contains_key("items"),
+            _ => false,
+        }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -135,6 +151,11 @@ fn matches_type(schema: &Value, value: &Value) -> bool {
             }),
             _ => false,
         }
+    }
+    if let Some(choices) = schema.get("enum").and_then(Value::as_array)
+        && !choices.contains(value)
+    {
+        return false;
     }
     match &schema["type"] {
         Value::String(k) => matches(k, schema, value),

@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::sync::{Mutex, Semaphore};
@@ -31,6 +31,39 @@ pub const EXEC: &str = "code_exec";
 pub const REGISTER: &str = "code_register";
 pub const LIST: &str = "code_list";
 pub use run::{CallSite, FinishedRuns, RecoveryHold};
+
+/// Per-script execution budgets enforced by the worker and host runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeModeLimits {
+    pub cpu_seconds: u64,
+    pub max_calls: usize,
+    pub max_output_bytes: usize,
+    pub max_stdout_bytes: usize,
+    pub max_bulk_read_bytes: usize,
+}
+
+impl Default for CodeModeLimits {
+    fn default() -> Self {
+        Self {
+            cpu_seconds: worker::CPU_SECONDS,
+            max_calls: 128,
+            max_output_bytes: worker::OUTPUT_LIMIT,
+            max_stdout_bytes: worker::STDOUT_LIMIT,
+            max_bulk_read_bytes: 4 * 1024 * 1024,
+        }
+    }
+}
+
+impl CodeModeLimits {
+    pub(crate) fn as_json(self) -> Value {
+        json!({
+            "cpu_seconds": self.cpu_seconds,
+            "max_calls": self.max_calls,
+            "max_output_bytes": self.max_output_bytes,
+            "max_stdout_bytes": self.max_stdout_bytes,
+        })
+    }
+}
 
 /// Host policy and workspace callbacks supplied by the embedding application.
 pub trait CodeModeHooks: Send + Sync + 'static {
@@ -54,6 +87,38 @@ pub trait CodeModeHooks: Send + Sync + 'static {
         revision: Option<&'a str>,
         source: Option<&'a str>,
     ) -> BoxFut<'a, Result<(), BoxError>>;
+
+    /// Optional host-specific Python return-shape hint for [`RequestCatalog::interface`].
+    fn tool_output_hint(&self, name: &str) -> Option<&'static str> {
+        let _ = name;
+        None
+    }
+
+    /// Optional compact target label persisted on mutating run receipts.
+    fn receipt_target(&self, tool: &str, args: &Value) -> Option<String> {
+        let _ = (tool, args);
+        None
+    }
+
+    /// Optional structured error code classification for host tool errors.
+    fn classify_dispatch_error(&self, err: &BoxError) -> Option<&'static str> {
+        let _ = err;
+        None
+    }
+
+    /// Optional single-frame file read backing Python `open()` and `pathlib.Path`
+    /// under the host's workspace and secret-protection rules. Returning `None`
+    /// falls back to line-paged `read_file` tool calls.
+    fn read_file_for_open<'a>(
+        &'a self,
+        ctx: &'a BaseCtx,
+        path: &'a str,
+        for_append: bool,
+        max_bytes: usize,
+    ) -> BoxFut<'a, Option<Result<Value, BoxError>>> {
+        let _ = (ctx, path, for_append, max_bytes);
+        Box::pin(async { None })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,14 +163,22 @@ pub type ToolEffects = Arc<dyn Fn(&str, &Value) -> ToolEffect + Send + Sync>;
 
 /// Effects as the engine's registered tools and providers declare them.
 pub fn engine_effects(engine: Arc<EngineRef>, owner: Principal) -> ToolEffects {
+    let cached: OnceLock<AgentCtx> = OnceLock::new();
     Arc::new(move |name, args| {
-        let ctx = engine.get().and_then(|engine| {
+        if let Some(ctx) = cached.get() {
+            return ctx.tool_effect(name, args);
+        }
+        let Some(ctx) = engine.get().and_then(|engine| {
             let agent = engine.default_agent();
             engine
                 .ctx_with(owner, &agent, &agent, RequestMeta::default())
                 .ok()
-        });
-        ctx.map_or(ToolEffect::Undeclared, |ctx| ctx.tool_effect(name, args))
+        }) else {
+            return ToolEffect::Undeclared;
+        };
+        let effect = ctx.tool_effect(name, args);
+        let _ = cached.set(ctx);
+        effect
     })
 }
 
@@ -115,10 +188,10 @@ pub struct CodeMode {
     hooks: Arc<dyn CodeModeHooks>,
     workspace: PathBuf,
     owner: Principal,
-    digest_key: [u8; 48],
     libraries: Arc<Mutex<HashMap<String, Arc<Library>>>>,
     pub slots: Arc<Semaphore>,
     slot_wait: Duration,
+    limits: CodeModeLimits,
     standby: Arc<run::StandbyWorker>,
     effects: ToolEffects,
 }
@@ -151,24 +224,50 @@ impl CodeMode {
         workspace: PathBuf,
         owner: Principal,
         hooks: Arc<dyn CodeModeHooks>,
-        digest_key: [u8; 48],
     ) -> Self {
+        let code_home = home.join("code_mode");
+        let limits = CodeModeLimits::default();
         Self {
-            home: home.join("code_mode"),
+            standby: Arc::new(run::StandbyWorker::new(
+                None,
+                code_home.join("empty"),
+                limits.cpu_seconds,
+            )),
+            home: code_home,
             workspace,
             owner,
             hooks,
-            digest_key,
             libraries: Default::default(),
             slots: Arc::new(Semaphore::new(worker_slots())),
             slot_wait: Duration::from_secs(30),
-            standby: Arc::new(run::StandbyWorker::new(None)),
+            limits,
             effects: Arc::new(|_, _| ToolEffect::Undeclared),
         }
     }
 
     pub fn home(&self) -> &Path {
         &self.home
+    }
+
+    pub fn limits(&self) -> CodeModeLimits {
+        self.limits
+    }
+
+    pub fn with_limits(mut self, limits: CodeModeLimits) -> Self {
+        let cpu_seconds = limits.cpu_seconds.clamp(1, 300);
+        self.limits = CodeModeLimits {
+            cpu_seconds,
+            max_calls: limits.max_calls.clamp(1, 1024),
+            max_output_bytes: limits.max_output_bytes.clamp(1024, worker::FRAME_LIMIT / 2),
+            max_stdout_bytes: limits.max_stdout_bytes.clamp(256, 256 * 1024),
+            max_bulk_read_bytes: limits.max_bulk_read_bytes.clamp(64 * 1024, 6 * 1024 * 1024),
+        };
+        self.standby = Arc::new(run::StandbyWorker::new(
+            self.standby.worker_exe().cloned(),
+            self.home.join("empty"),
+            self.limits.cpu_seconds,
+        ));
+        self
     }
 
     /// Tells read-only calls apart: they leave no receipts behind.
@@ -178,7 +277,11 @@ impl CodeMode {
     }
 
     pub fn with_worker_executable(mut self, exe: PathBuf) -> Self {
-        self.standby = Arc::new(run::StandbyWorker::new(Some(exe)));
+        self.standby = Arc::new(run::StandbyWorker::new(
+            Some(exe),
+            self.home.join("empty"),
+            self.limits.cpu_seconds,
+        ));
         self
     }
 
@@ -252,7 +355,6 @@ impl CodeMode {
     }
 
     fn permitted(&self, ctx: &BaseCtx, name: &str) -> bool {
-        // RequestCatalog callbacks already receive lowercase names.
         if !self.hooks.is_tool_visible(ctx, name) {
             return false;
         }
@@ -326,10 +428,14 @@ impl RequestCatalog for CodeMode {
         if !script_callable(&def.name) {
             return None;
         }
+        if def.name.starts_with("script__") {
+            return self
+                .library(ctx)
+                .ok()?
+                .get(&def.name)
+                .map(|s| format!("tools.{}{}", def.name, s.declaration.signature));
+        }
         let output = match def.name.as_str() {
-            "list_cron_runs" | "list_cron_jobs" => {
-                "dict: page['result'] is a list; use page.get('next_cursor')"
-            }
             "read_file" => {
                 "out['content'], out['encoding'], out.get('truncated', False), out.get('next_start_line'), out.get('sha256')"
             }
@@ -349,63 +455,16 @@ impl RequestCatalog for CodeMode {
             "apply_patch" => {
                 "out['changes'], out['diff']. On partial failure check ToolError.data['changes'] before retrying"
             }
-            "shell" => {
-                "dict: out.get('stdout'), out.get('stderr'), out['state'], out.get('exit_code'), out['task_id']"
-            }
-            "shell_session" => "dict: out.get('command'), out.get('sessions'), out.get('log')",
-            "recall_memory" => "str: recalled memory context or bounded recall packet",
-            "skills_list" => "dict: out['skills'] (list); use out.get('next_cursor')",
-            "skills_read" => {
-                "dict: out['content'], out['execution'], out['base_dir'], out.get('resources', []), out.get('next_cursor')"
-            }
-            "mcp_resources" => {
-                "dict: out.get('resources')/out.get('servers')/out.get('templates')/out.get('contents')/out.get('skills')/out.get('text')"
-            }
-            "synthesize_speech" => {
-                "dict: out['artifact'], out['mime_type'], out['format'], out['size']"
-            }
-            "transcribe_audio" => "dict: out['text'], out['provider'], out['file_name']",
-            "conversations_api"
-            | "resources_api"
-            | "bookmarks_api"
-            | "list_im_channels"
-            | "send_im_message"
-            | "list_mcp_events"
-            | "create_event_trigger"
-            | "manage_event_trigger"
-            | "add_mcp_server"
-            | "connect_mcp_server"
-            | "manage_mcp_server"
-            | "brain_attention"
-            | "brain_respond"
-            | "brain_runtime_status"
-            | "brain_feedback"
-            | "browser_tabs"
-            | "browser_page"
-            | "browser_input"
-            | "browser_script"
-            | "goal"
-            | "update_plan"
-            | "create_cron_job"
-            | "update_cron_job"
-            | "manage_cron_job"
-            | "skills_api" => "dict: out['result'] (and optional out.get('next_cursor'))",
             REGISTER => "dict with result.name, revision and status",
             LIST => "dict with result (list) and optional next_cursor",
-            name if name.starts_with("script__") => {
-                return self
-                    .library(ctx)
-                    .ok()?
-                    .get(name)
-                    .map(|s| format!("tools.{name}{}", s.declaration.signature));
-            }
-            name if name.starts_with("mcp_") => {
-                "MCP: out['structured_content'], out['text'], out['resources']"
-            }
-            _ => return None,
+            name => match self.hooks.tool_output_hint(name) {
+                Some(hint) => hint,
+                None if name.starts_with("mcp_") => {
+                    "MCP: out['structured_content'], out['text'], out['resources']"
+                }
+                None => return None,
+            },
         };
-        // The schema alongside this hint already supplies the argument keys.
-        // MCP keys such as "from" or "page-size" require dict unpacking.
         if def.name.contains('-') {
             Some(format!("tools[{:?}](**kwargs) -> {output}", def.name))
         } else {
@@ -437,38 +496,49 @@ impl Tool<BaseCtx> for CodeTool {
         self.name.into()
     }
     fn description(&self) -> String {
-        let description = match self.name {
-            EXEC => concat!(
-                "Run a Python function body in a fresh sandbox. `return` a value or end with an ",
-                "expression; it comes back as JSON. Use one script instead of several direct calls ",
-                "when you do not need to read the intermediate results: paging with cursors, details ",
-                "for many IDs, joins, filtering, counting, sorting, or one action for many targets. ",
-                "Return only what the answer needs. Call tools by keyword: tools.name(**kwargs) or ",
-                "tools['name-with-dash'](**kwargs). A call returns the tool's JSON; a failure raises ",
-                "ToolError (.code, .message, .data). For independent calls use ",
-                "parallel([(name, kwargs), ...]): items keep their order, each a value or a ToolError, ",
-                "and their approvals are asked together. open() and pathlib.Path read files as ",
-                "read_file does and save them as write_file does when closed, with the same access: ",
-                "a chat's project directory is read-only here. List files with tools.search_file. ",
-                "Imports: json, re, math, datetime, collections, functools, itertools, operator, ",
-                "heapq, bisect, calendar, copy, html, string, textwrap and typing; no network, ",
-                "processes or os. Local time may be UTC, so pass time zones explicitly; dates become ",
-                "ISO strings in results and tool arguments. Limits: 5 s CPU, 128 tool calls (each ",
-                "part of a large file is one), 32 KiB result, 4 KiB print output. Call a single tool ",
-                "directly, use shell to run programs or change project files, and keep original text ",
-                "when the answer depends on reading it."
-            ),
+        match self.name {
+            EXEC => {
+                let lim = self.mode.limits;
+                format!(
+                    "Run a Python function body in a fresh sandbox. `return` a value or end with an \
+                    expression; it comes back as JSON. Use one script instead of several direct calls \
+                    when you do not need to read the intermediate results: paging with cursors, details \
+                    for many IDs, joins, filtering, counting, sorting, or one action for many targets. \
+                    Return only what the answer needs. Call tools by keyword: tools.name(**kwargs) or \
+                    tools['name-with-dash'](**kwargs). A call returns the tool's JSON; a failure raises \
+                    ToolError (.code, .message, .data). For independent calls use \
+                    parallel([(name, kwargs), ...]): items keep their order, each a value or a ToolError, \
+                    and their approvals are asked together. open() and pathlib.Path read files up to \
+                    {} MiB as read_file does and save them as write_file does when closed, with the same \
+                    access: a chat's project directory is read-only here. List files with tools.search_file. \
+                    Imports: base64, bisect, calendar, collections, copy, csv, datetime, difflib, fnmatch, \
+                    functools, hashlib, heapq, html, io, ipaddress, itertools, json, math, operator, pathlib, \
+                    re, statistics, string, textwrap, typing, unicodedata and urllib.parse; no network, \
+                    processes or os. Local time may be UTC, so pass time zones explicitly; dates become \
+                    ISO strings in results and tool arguments. Limits: {} s CPU, {} tool calls, {} KiB \
+                    result, {} KiB print output. Call a single tool directly, use shell to run programs \
+                    or change project files, and keep original text when the answer depends on reading it.",
+                    lim.max_bulk_read_bytes / (1024 * 1024),
+                    lim.cpu_seconds,
+                    lim.max_calls,
+                    lim.max_output_bytes / 1024,
+                    lim.max_stdout_bytes / 1024,
+                )
+            }
             REGISTER => concat!(
                 "Save or remove a Python tool for this owner and workspace. Save one annotated ",
-                "def with a docstring, name=null and expected_revision=null on creation. To update, ",
-                "pass its current revision. To remove, supply its exact script__ name and revision, source=null."
-            ),
+                "def with a docstring, name=null and expected_revision=null on creation. Supported ",
+                "parameter annotations: str, int, float, bool, Literal[...], list[T] and T | None. ",
+                "To update, pass its current revision. To remove, supply its exact script__ name and ",
+                "revision, source=null."
+            )
+            .into(),
             _ => concat!(
                 "List saved Python functions. Use an exact published name, no cursor and ",
                 "include_source=true to read source. Select a saved function with tools_select to inspect its parameters."
-            ),
-        };
-        description.into()
+            )
+            .into(),
+        }
     }
     fn definition(&self) -> FunctionDefinition {
         let nullable = json!({"type":["string","null"]});
@@ -490,7 +560,6 @@ impl Tool<BaseCtx> for CodeTool {
     }
     fn effect(&self, _args: &Value) -> ToolEffect {
         match self.name {
-            // A script can call any tool, so it is ordered like a shell command.
             EXEC | REGISTER => ToolEffect::Mutating,
             _ => ToolEffect::ReadOnly,
         }
@@ -529,14 +598,18 @@ impl CodeTool {
             .await
             .map_err(|err| {
                 let message = err.to_string();
-                Failure::new(
-                    if message.starts_with("approval_required") {
-                        "approval_required"
-                    } else {
-                        "approval_denied"
-                    },
-                    message,
-                )
+                let code = self
+                    .mode
+                    .hooks
+                    .classify_dispatch_error(&err)
+                    .unwrap_or_else(|| {
+                        if message.starts_with("approval_required") {
+                            "approval_required"
+                        } else {
+                            "approval_denied"
+                        }
+                    });
+                Failure::new(code, message)
             })?;
         if !self.mode.visible(ctx, REGISTER) {
             return Err(Failure::new(
@@ -601,8 +674,6 @@ impl CodeTool {
                         }
                         self.approve_change(ctx, &decl.name, "save", expected, Some(&source))
                             .await?;
-                        // After admission, cancellation must not separate a
-                        // successful rename from publishing its in-memory entry.
                         tokio::spawn(async move {
                             library
                                 .save(source, decl, input.expected_revision.as_deref())
@@ -676,7 +747,9 @@ impl ToolProvider<BaseCtx> for Scripts {
                 let script = library
                     .get(&input.name.to_ascii_lowercase())
                     .ok_or_else(|| Failure::new("not_found", "script is no longer registered"))?;
-                let python = ctx.get_state::<CallSite>().is_some_and(|site| site.is_direct(&ctx));
+                let python = ctx
+                    .get_state::<CallSite>()
+                    .is_some_and(|site| site.is_direct(&ctx));
                 let args = script.arguments(input.args, python)?;
                 let request = json!({"op":"invoke","source":script.source,"name":script.declaration.name,"args":args,"revision":script.revision});
                 let mut output = self.mode.run(&ctx, request).await?;

@@ -2,10 +2,17 @@
 //! Its only host capability is the framed stdin/stdout tool protocol.
 use super::sandbox;
 use anda_core::BoxError;
-use base64::{Engine, prelude::BASE64_STANDARD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE as BASE64_URL_SAFE},
+};
+use num_traits::{Signed, ToPrimitive};
 use rustpython_vm::{
-    AsObject, Interpreter, PyObjectRef, PyResult, VirtualMachine,
-    builtins::{PyBaseExceptionRef, PyBytesRef, PyDict, PyList, PyStr, PyStrRef, PyTuple},
+    AsObject, Interpreter, PyObject, PyObjectRef, PyResult, VirtualMachine,
+    builtins::{
+        PyBaseExceptionRef, PyBytesRef, PyDict, PyFloat, PyInt, PyList, PyStr, PyStrRef, PyTuple,
+    },
+    frozen::{FrozenCodeObject, FrozenLib},
     py_serde,
 };
 use serde::Deserialize;
@@ -17,7 +24,7 @@ use std::{
 
 pub(super) const FRAME_LIMIT: usize = 8 * 1024 * 1024;
 pub(super) const VERSION: u8 = 1;
-/// CPU time a script gets. Its process may use a little more to report.
+/// Default CPU time a script gets. Its process may use a little more to report.
 pub(super) const CPU_SECONDS: u64 = 5;
 pub(super) const OUTPUT_LIMIT: usize = 32 * 1024;
 pub(super) const STDOUT_LIMIT: usize = 4096;
@@ -28,14 +35,55 @@ const PREVIEW_LIMIT: usize = 8 * 1024;
 const DATA_LIMIT: usize = 512 * 1024;
 pub const ARG: &str = "--internal-code-mode-worker";
 pub const ALLOCATOR_OPTION: &str = "MIMALLOC_DISALLOW_ARENA_ALLOC";
+pub(super) const CPU_LIMIT_ENV: &str = "ANDA_CODE_MODE_CPU_SECONDS";
+
+const FROZEN_PYLIB: &FrozenLib =
+    FrozenLib::from_ref(include_bytes!(concat!(env!("OUT_DIR"), "/pylib.frozen")));
+const FROZEN_GUEST: FrozenCodeObject<&'static [u8]> = FrozenCodeObject {
+    bytes: include_bytes!(concat!(env!("OUT_DIR"), "/guest.frozen")),
+};
 
 thread_local! {
     /// What the script and the saved functions it calls printed.
-    static STDOUT: RefCell<Printed> = const { RefCell::new(Printed { text: String::new(), truncated: false }) };
+    static STDOUT: RefCell<Printed> = const {
+        RefCell::new(Printed {
+            text: String::new(),
+            truncated: false,
+            limit: STDOUT_LIMIT,
+        })
+    };
 }
 struct Printed {
     text: String,
     truncated: bool,
+    limit: usize,
+}
+
+#[rustpython_vm::pymodule]
+mod unicodedata {
+    use core::str::FromStr;
+    use rustpython_unicode::{
+        NormalizeForm, is_normalized as unicode_is_normalized, normalize as unicode_normalize,
+    };
+    use rustpython_vm::{PyResult, VirtualMachine, builtins::PyStrRef};
+
+    fn parse_form(form: &PyStrRef, vm: &VirtualMachine) -> PyResult<NormalizeForm> {
+        form.to_str()
+            .and_then(|s| NormalizeForm::from_str(s).ok())
+            .ok_or_else(|| vm.new_value_error("invalid normalization form"))
+    }
+
+    #[pyfunction]
+    fn normalize(form: PyStrRef, unistr: PyStrRef, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        let form = parse_form(&form, vm)?;
+        Ok(vm.ctx.new_str(unicode_normalize(form, unistr.as_wtf8())))
+    }
+
+    #[pyfunction]
+    fn is_normalized(form: PyStrRef, unistr: PyStrRef, vm: &VirtualMachine) -> PyResult<bool> {
+        let form = parse_form(&form, vm)?;
+        Ok(unicode_is_normalized(form, unistr.as_wtf8()))
+    }
 }
 
 fn read_frame() -> Result<Vec<u8>, BoxError> {
@@ -151,31 +199,85 @@ fn has_big_integer(text: &str) -> bool {
     false
 }
 
-/// `json.loads` without options, or `None` where Python's own decoder has to
-/// decide: invalid JSON, `NaN`, and integers beyond 64 bits.
-fn loads(text: PyStrRef, vm: &VirtualMachine) -> Option<PyObjectRef> {
+/// `json.loads` without options, returning a 1-tuple `(value,)` on fast-path
+/// success (including JSON `null`), or `None` where Python's own decoder must
+/// decide: invalid JSON, `NaN`/`Infinity`, and integers beyond 64 bits.
+fn loads(text: PyStrRef, vm: &VirtualMachine) -> Option<(PyObjectRef,)> {
     let text = text.to_str()?;
     (!has_big_integer(text))
-        .then(|| parse(text, vm).ok())
+        .then(|| parse(text, vm).ok().map(|v| (v,)))
         .flatten()
 }
 
-fn dumps(value: PyObjectRef, vm: &VirtualMachine) -> PyResult<String> {
-    String::from_utf8(encode(vm, &value, FRAME_LIMIT).map_err(|e| py_error(vm, e))?)
-        .map_err(|e| py_error(vm, e))
+/// Checks whether `obj` is purely composed of finite JSON values with `str`
+/// dict keys and 64-bit integers so `py_serde` matches Python's `json.dumps`.
+fn can_fast_dump(obj: &PyObject, vm: &VirtualMachine, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    if vm.is_none(obj) || obj.fast_isinstance(vm.ctx.types.bool_type) {
+        return true;
+    }
+    if let Some(s) = obj.downcast_ref::<PyStr>() {
+        return s.to_str().is_some();
+    }
+    if let Some(f) = obj.downcast_ref::<PyFloat>() {
+        return f.to_f64().is_finite();
+    }
+    if let Some(i) = obj.downcast_ref::<PyInt>() {
+        let v = i.as_bigint();
+        return if v.is_positive() {
+            v.to_u64().is_some()
+        } else {
+            v.to_i64().is_some()
+        };
+    }
+    if let Some(list) = obj.downcast_ref::<PyList>() {
+        return list
+            .borrow_vec()
+            .iter()
+            .all(|item| can_fast_dump(item, vm, depth + 1));
+    }
+    if let Some(tuple) = obj.downcast_ref::<PyTuple>() {
+        return tuple
+            .as_slice()
+            .iter()
+            .all(|item| can_fast_dump(item, vm, depth + 1));
+    }
+    if let Some(dict) = obj.downcast_ref::<PyDict>() {
+        return dict.into_iter().all(|(k, v)| {
+            k.downcast_ref::<PyStr>()
+                .is_some_and(|s| s.to_str().is_some())
+                && can_fast_dump(&v, vm, depth + 1)
+        });
+    }
+    false
+}
+
+fn dumps(value: PyObjectRef, vm: &VirtualMachine) -> Option<String> {
+    if !can_fast_dump(&value, vm, 0) {
+        return None;
+    }
+    encode(vm, &value, FRAME_LIMIT)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
 fn print(text: PyStrRef) {
     let text = text.to_string_lossy();
     STDOUT.with_borrow_mut(|out| {
-        let room = STDOUT_LIMIT - out.text.len();
+        let room = out.limit.saturating_sub(out.text.len());
         out.truncated |= text.len() > room;
         out.text.push_str(&text[..text.floor_char_boundary(room)]);
     });
 }
 
-fn b64encode(data: PyBytesRef) -> String {
-    BASE64_STANDARD.encode(data.as_bytes())
+fn b64encode(data: PyBytesRef, urlsafe: bool) -> String {
+    if urlsafe {
+        BASE64_URL_SAFE.encode(data.as_bytes())
+    } else {
+        BASE64_STANDARD.encode(data.as_bytes())
+    }
 }
 
 fn sha256(data: PyBytesRef) -> String {
@@ -186,15 +288,38 @@ fn sha256(data: PyBytesRef) -> String {
         .collect()
 }
 
-fn b64decode(text: PyStrRef, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-    BASE64_STANDARD
-        .decode(text.as_bytes())
-        .map_err(|e| py_error(vm, e))
+fn hash_digest(alg: PyStrRef, data: PyBytesRef, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+    use sha2::Digest;
+    let bytes = data.as_bytes();
+    match alg.to_str().unwrap_or_default() {
+        "sha224" => Ok(sha2::Sha224::digest(bytes).to_vec()),
+        "sha256" => Ok(sha2::Sha256::digest(bytes).to_vec()),
+        "sha384" => Ok(sha2::Sha384::digest(bytes).to_vec()),
+        "sha512" => Ok(sha2::Sha512::digest(bytes).to_vec()),
+        "sha3_224" => Ok(sha3::Sha3_224::digest(bytes).to_vec()),
+        "sha3_256" => Ok(sha3::Sha3_256::digest(bytes).to_vec()),
+        "sha3_384" => Ok(sha3::Sha3_384::digest(bytes).to_vec()),
+        "sha3_512" => Ok(sha3::Sha3_512::digest(bytes).to_vec()),
+        other => Err(vm.new_value_error(format!("unsupported hash type {other}"))),
+    }
 }
 
-fn exchange_with_code(
+fn b64decode(text: PyStrRef, urlsafe: bool, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+    let raw = text.as_bytes();
+    let decoded = if urlsafe {
+        BASE64_URL_SAFE
+            .decode(raw)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(raw))
+    } else {
+        BASE64_STANDARD.decode(raw)
+    };
+    decoded.map_err(|e| py_error(vm, e))
+}
+
+fn exchange_with_eval(
     request: PyObjectRef,
-    guest_code: &rustpython_vm::PyRef<rustpython_vm::builtins::PyCode>,
+    evaluate_fn: &PyObjectRef,
+    cpu_seconds: u64,
     vm: &VirtualMachine,
 ) -> PyResult<PyObjectRef> {
     #[derive(Deserialize)]
@@ -214,7 +339,7 @@ fn exchange_with_code(
             }
             ("invoke" | "inspect", _) => {
                 let request = serde_json::from_slice(&frame).map_err(|e| py_error(vm, e))?;
-                let result = evaluate(vm, guest_code, request);
+                let result = evaluate(vm, evaluate_fn, request, cpu_seconds);
                 write_frame(&result).map_err(|e| py_error(vm, e))?;
             }
             _ => return Err(py_error(vm, "unexpected worker response")),
@@ -242,14 +367,18 @@ impl Write for CountedBuffer {
 
 /// The frame for a script's value. One over the limit fails with its size,
 /// shape and beginning: the script's calls ran, so it should not run again.
-fn finished(vm: &VirtualMachine, value: &PyObjectRef) -> Result<Value, BoxError> {
+fn finished(
+    vm: &VirtualMachine,
+    value: &PyObjectRef,
+    output_limit: usize,
+) -> Result<Value, BoxError> {
     let mut out = CountedBuffer {
         bytes: Vec::new(),
-        limit: OUTPUT_LIMIT,
+        limit: output_limit,
         total: 0,
     };
     py_serde::serialize(vm, value, &mut serde_json::Serializer::new(&mut out))?;
-    if out.total <= OUTPUT_LIMIT {
+    if out.total <= output_limit {
         let value: Value = serde_json::from_slice(&out.bytes)?;
         return Ok(json!({"op":"done","value":{"value":value}}));
     }
@@ -261,61 +390,47 @@ fn finished(vm: &VirtualMachine, value: &PyObjectRef) -> Result<Value, BoxError>
     } else if let Some(v) = value.downcast_ref::<PyDict>() {
         ("object", Some(v.size().used))
     } else if let Some(v) = value.downcast_ref::<PyStr>() {
-        // The text itself reads better than its JSON escapes.
         preview = v.to_string_lossy().into_owned();
         ("string", None)
     } else {
         ("value", None)
     };
     preview.truncate(preview.floor_char_boundary(PREVIEW_LIMIT));
+    let kib = output_limit / 1024;
     Ok(json!({"op":"failed","code":"resource_limit",
-        "message":format!("the result is {} bytes of JSON, over the 32 KiB limit; preview holds its beginning. Calls that completed took effect, so do not repeat them", out.total),
+        "message":format!("the result is {} bytes of JSON, over the {kib} KiB limit; preview holds its beginning. Calls that completed took effect, so do not repeat them", out.total),
         "output_shape":{"type":kind,"items":items,"bytes":out.total},"preview":preview}))
 }
 
-/// A VM without RustPython's standard library: its built-in modules, `math`
-/// and the pure Python modules frozen from `pylib`. The guest's allowlist
-/// decides which of them scripts import.
-fn interpreter() -> io::Result<Interpreter> {
+fn interpreter(cpu_seconds: u64) -> io::Result<Interpreter> {
+    #[cfg(not(unix))]
+    let _ = cpu_seconds;
     let builder = Interpreter::builder(Default::default());
     #[cfg(unix)]
     let builder = {
-        let interrupts = cpu_limit::install()?;
+        let interrupts = cpu_limit::install(cpu_seconds)?;
         builder.init_hook(|vm| vm.set_user_signal_channel(interrupts))
     };
     let math = super::math::module_def(&builder.ctx);
+    let ucd = unicodedata::module_def(&builder.ctx);
     Ok(builder
         .add_native_module(math)
-        .add_frozen_modules(rustpython_vm::py_freeze!(dir = "pylib"))
+        .add_native_module(ucd)
+        .add_frozen_modules(FROZEN_PYLIB)
         .build())
 }
 
 fn evaluate(
     vm: &VirtualMachine,
-    guest_code: &rustpython_vm::PyRef<rustpython_vm::builtins::PyCode>,
+    evaluate_fn: &PyObjectRef,
     request: Value,
+    cpu_seconds: u64,
 ) -> Value {
     let inspecting = request["op"] == "inspect";
-    let result: PyResult<PyObjectRef> = (|| {
-        let scope = vm.new_scope_with_builtins();
-        let nested_code = guest_code.clone();
-        let exchange =
-            move |req: PyObjectRef, vm: &VirtualMachine| exchange_with_code(req, &nested_code, vm);
-        for (name, function) in [
-            ("_exchange", vm.new_function("_exchange", exchange)),
-            ("_loads", vm.new_function("_loads", loads)),
-            ("_dumps", vm.new_function("_dumps", dumps)),
-            ("_print", vm.new_function("_print", print)),
-            ("_sha256", vm.new_function("_sha256", sha256)),
-            ("_b64encode", vm.new_function("_b64encode", b64encode)),
-            ("_b64decode", vm.new_function("_b64decode", b64decode)),
-        ] {
-            scope.globals.set_item(name, function.into(), vm)?;
-        }
-        vm.run_code_obj(guest_code.clone(), scope.clone())?;
-        let f = scope.globals.get_item("evaluate", vm)?;
-        f.call((from_json(request, vm)?,), vm)
-    })();
+    let output_limit = request["limits"]["max_output_bytes"]
+        .as_u64()
+        .map_or(OUTPUT_LIMIT, |n| n as usize);
+    let result = from_json(request, vm).and_then(|req_obj| evaluate_fn.call((req_obj,), vm));
     let failed = |code: &str, message: String| json!({"op":"failed","code":code,"message":message});
     let obj = match result {
         Ok(obj) => obj,
@@ -326,7 +441,6 @@ fn evaluate(
             let mut trace = String::new();
             let _ = vm.write_exception(&mut trace, &e);
             if trace.len() > 4000 {
-                // The end names the error, the beginning where it started.
                 let end = trace.ceil_char_boundary(trace.len() - 3000);
                 let start = trace.floor_char_boundary(1000);
                 trace = format!("{}\n...\n{}", &trace[..start], &trace[end..]);
@@ -336,7 +450,7 @@ fn evaluate(
             } else if e.fast_isinstance(vm.ctx.exceptions.keyboard_interrupt) {
                 failed(
                     "resource_limit",
-                    format!("the script used up its {CPU_SECONDS} s of CPU time\n{trace}"),
+                    format!("the script used up its {cpu_seconds} s of CPU time\n{trace}"),
                 )
             } else {
                 failed("script_error", trace)
@@ -374,17 +488,16 @@ fn evaluate(
     }
     field(&obj, "value")
         .ok_or_else(|| "missing script value".into())
-        .and_then(|value| finished(vm, &value))
+        .and_then(|value| finished(vm, &value, output_limit))
         .unwrap_or_else(|e| failed("script_error", e.to_string()))
 }
 
-/// The script's frame with what it printed. A saved function called by a
-/// script prints to the same output, which the script itself reports.
 fn with_stdout(mut frame: Value, inspecting: bool) -> Value {
     if !inspecting {
-        let printed = STDOUT.with_borrow_mut(
-            |out| json!({"stdout":std::mem::take(&mut out.text),"stdout_truncated":out.truncated}),
-        );
+        let printed = STDOUT.with_borrow_mut(|out| {
+            let truncated = std::mem::replace(&mut out.truncated, false);
+            json!({"stdout": std::mem::take(&mut out.text), "stdout_truncated": truncated})
+        });
         let target = if frame["op"] == "done" {
             &mut frame["value"]
         } else {
@@ -397,39 +510,42 @@ fn with_stdout(mut frame: Value, inspecting: bool) -> Value {
     frame
 }
 
-/// The CPU limit's first signal becomes an exception, so the script can still
-/// report where it was. The second one kills a script that goes on.
 #[cfg(unix)]
 mod cpu_limit {
     use rustpython_vm::{VirtualMachine, signal};
-    use std::{io, mem::MaybeUninit, sync::OnceLock};
+    use std::{
+        io,
+        mem::MaybeUninit,
+        sync::{
+            OnceLock,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
 
     static INTERRUPT: OnceLock<signal::UserSignalSender> = OnceLock::new();
+    static CONFIGURED_CPU_SECONDS: AtomicU64 = AtomicU64::new(super::CPU_SECONDS);
 
     extern "C" fn interrupt(_signal: libc::c_int) {
         if let Some(sender) = INTERRUPT.get() {
-            // Neither this closure nor a message after the first allocates,
-            // which a signal handler must not do.
             let _ = sender.send(Box::new(|vm: &VirtualMachine| {
                 Err(vm.new_exception_empty(vm.ctx.exceptions.keyboard_interrupt.to_owned()))
             }));
         }
-        // Linux signals again every second. macOS does not even enforce the
-        // hard limit, so ask for the second signal there.
         #[cfg(target_os = "macos")]
-        let _ = super::sandbox::limit_cpu(super::CPU_SECONDS + 1);
+        {
+            let secs = CONFIGURED_CPU_SECONDS.load(Ordering::Relaxed);
+            let _ = super::sandbox::limit_cpu(secs + 1, secs + 2);
+        }
     }
 
-    pub(super) fn install() -> io::Result<signal::UserSignalReceiver> {
+    pub(super) fn install(cpu_seconds: u64) -> io::Result<signal::UserSignalReceiver> {
+        CONFIGURED_CPU_SECONDS.store(cpu_seconds, Ordering::Relaxed);
         let (sender, receiver) = signal::user_signal_channel();
         let _ = sender.send(Box::new(|_: &VirtualMachine| Ok(())));
         let _ = INTERRUPT.set(sender);
         let mut action = unsafe { MaybeUninit::<libc::sigaction>::zeroed().assume_init() };
         action.sa_sigaction = interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
-        // The next signal finds the default action, which ends the process.
         action.sa_flags = libc::SA_RESTART | libc::SA_RESETHAND;
-        // The zeroed mask blocks no other signal, and the handler only uses
-        // memory that exists by now.
         if unsafe { libc::sigaction(libc::SIGXCPU, &action, std::ptr::null_mut()) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -437,36 +553,74 @@ mod cpu_limit {
     }
 }
 
+fn configured_cpu_seconds() -> u64 {
+    std::env::var(CPU_LIMIT_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(CPU_SECONDS, |secs| secs.clamp(1, 300))
+}
+
 pub fn main() -> Result<(), BoxError> {
     #[cfg(unix)]
     if std::env::var_os(ALLOCATOR_OPTION).as_deref() != Some(std::ffi::OsStr::new("1")) {
         return Err("Code Mode worker requires its bounded allocator launch configuration".into());
     }
+    let cpu_seconds = configured_cpu_seconds();
     let executable = std::env::current_exe()?;
-    if let Err(err) = sandbox::enter() {
+    if let Err(err) = sandbox::enter(cpu_seconds) {
         let _ = write_frame(
             &json!({"op":"failed","code":"sandbox_unavailable","message":err.to_string()}),
         );
         return Err(err);
     }
-    // Pre-initialize the Python VM and compile `guest.py` immediately after
-    // entering the OS sandbox (before blocking on `read_frame()`), so a warm
-    // standby worker is ready to evaluate user code the instant the first
-    // request frame arrives on stdin.
+    // Pre-initialize the VM, decode pre-compiled `guest.py`, and pre-import
+    // core stdlib modules into `sys.modules` right after entering the OS
+    // sandbox (before blocking on `read_frame()`), so a warm standby worker
+    // runs user scripts with sub-millisecond startup and import overhead.
     let execute = move || -> Result<(), BoxError> {
-        let vm = interpreter()?;
-        let precompiled = vm.enter(|vm| {
-            vm.compile(
-                include_str!("guest.py"),
-                rustpython_vm::compiler::Mode::Exec,
-                "<anda>",
-            )
-            .map_err(|e| e.to_string())
+        let vm = interpreter(cpu_seconds)?;
+        let prepared: Result<PyObjectRef, String> = vm.enter(|vm| {
+            let result: PyResult<PyObjectRef> = (|| {
+                let scope = vm.new_scope_with_builtins();
+                let eval_holder: std::rc::Rc<RefCell<Option<PyObjectRef>>> =
+                    std::rc::Rc::new(RefCell::new(None));
+                let holder_for_exchange = eval_holder.clone();
+                let exchange = move |req: PyObjectRef, vm: &VirtualMachine| {
+                    let eval_fn = holder_for_exchange
+                        .borrow()
+                        .clone()
+                        .ok_or_else(|| py_error(vm, "guest bootstrap incomplete"))?;
+                    exchange_with_eval(req, &eval_fn, cpu_seconds, vm)
+                };
+                for (name, function) in [
+                    ("_exchange", vm.new_function("_exchange", exchange)),
+                    ("_loads", vm.new_function("_loads", loads)),
+                    ("_dumps", vm.new_function("_dumps", dumps)),
+                    ("_print", vm.new_function("_print", print)),
+                    ("_sha256", vm.new_function("_sha256", sha256)),
+                    ("_hash_digest", vm.new_function("_hash_digest", hash_digest)),
+                    ("_b64encode", vm.new_function("_b64encode", b64encode)),
+                    ("_b64decode", vm.new_function("_b64decode", b64decode)),
+                ] {
+                    scope.globals.set_item(name, function.into(), vm)?;
+                }
+                let guest_code = vm.ctx.new_code(FROZEN_GUEST);
+                vm.run_code_obj(guest_code, scope.clone())?;
+                let evaluate_fn = scope.globals.get_item("evaluate", vm)?;
+                *eval_holder.borrow_mut() = Some(evaluate_fn.clone());
+                let warmup_fn = scope.globals.get_item("_warmup", vm)?;
+                warmup_fn.call((), vm)?;
+                Ok(evaluate_fn)
+            })();
+            result.map_err(|e| {
+                let mut trace = String::new();
+                let _ = vm.write_exception(&mut trace, &e);
+                trace
+            })
         });
+
         let request: Value = serde_json::from_slice(&read_frame()?)?;
         if request["op"] == "check_isolation" {
-            // The host supplies a readable, empty sentinel outside the worker cwd.
-            // Only the result of these checks crosses the boundary.
             let path = request["file"]
                 .as_str()
                 .ok_or("missing isolation sentinel")?;
@@ -485,10 +639,13 @@ pub fn main() -> Result<(), BoxError> {
                 &json!({"op":if file_denied && network_denied && process_denied {"isolated"}else{"isolation_failed"}}),
             );
         }
-        let result = match precompiled {
-            Ok(guest_code) => vm.enter(|vm| {
+        if let Some(stdout_limit) = request["limits"]["max_stdout_bytes"].as_u64() {
+            STDOUT.with_borrow_mut(|out| out.limit = stdout_limit as usize);
+        }
+        let result = match prepared {
+            Ok(evaluate_fn) => vm.enter(|vm| {
                 let inspecting = request["op"] == "inspect";
-                with_stdout(evaluate(vm, &guest_code, request), inspecting)
+                with_stdout(evaluate(vm, &evaluate_fn, request, cpu_seconds), inspecting)
             }),
             Err(message) => json!({"op":"failed","code":"script_error","message":message}),
         };
@@ -496,7 +653,6 @@ pub fn main() -> Result<(), BoxError> {
     };
     #[cfg(windows)]
     {
-        // RustPython's import initialization needs more than the PE main thread's stack.
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(execute)?

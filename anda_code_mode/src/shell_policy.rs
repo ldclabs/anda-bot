@@ -134,7 +134,13 @@ const LEDGER_COMMAND_MAX_CHARS: usize = 1_000;
 /// line rather than starting over, as one session often spans several. Past
 /// its bounds, the history is compacted once to its most telling recent lines.
 #[derive(Default)]
-pub struct ShellApprovalLedger(Mutex<Ledger>);
+pub struct ShellApprovalLedger {
+    inner: Mutex<Ledger>,
+    /// Serializes model-backed classifications within a session so `seq` stays
+    /// monotonic, identical concurrent commands reuse `cleared`, and every
+    /// request extends the previous cached prompt prefix.
+    classify_lock: tokio::sync::Mutex<()>,
+}
 
 #[derive(Default)]
 struct Ledger {
@@ -261,16 +267,19 @@ fn verdict_line(seq: u64, answer: Option<UserAnswer>) -> String {
 
 impl ShellApprovalLedger {
     fn allows(&self, key: &str) -> bool {
-        self.0.lock().allowed.contains(key)
+        self.inner.lock().allowed.contains(key)
     }
 
     fn cleared(&self, key: &str) -> bool {
-        self.0.lock().cleared.contains(key)
+        self.inner.lock().cleared.contains(key)
     }
 
     /// Stops asking about this exact command for the rest of the session.
     pub fn allow_for_session(&self, args: &CommandArgs, workspace: &str) {
-        self.0.lock().allowed.insert(command_key(args, workspace));
+        self.inner
+            .lock()
+            .allowed
+            .insert(command_key(args, workspace));
     }
 
     /// Numbers a new command and takes the history to send before it.
@@ -281,7 +290,7 @@ impl ShellApprovalLedger {
         }
         .text();
         let (seq, history) = {
-            let mut ledger = self.0.lock();
+            let mut ledger = self.inner.lock();
             ledger.last_seq += 1;
             let mut history: Vec<String> = ledger
                 .entries
@@ -305,7 +314,7 @@ impl ShellApprovalLedger {
     /// Appends a classified command to the history. A cleared command is
     /// complete; for an ask, returns the seq the user's answer belongs to.
     fn record(&self, question: Question, decision: &ApprovalDecision, key: String) -> Option<u64> {
-        let mut ledger = self.0.lock();
+        let mut ledger = self.inner.lock();
         ledger.push_context(question.context);
         ledger.push(EntryKind::Command(question.seq), question.history_line);
         let pending = match decision {
@@ -331,7 +340,7 @@ impl ShellApprovalLedger {
 
     /// Appends the user's answer to a command the classifier asked about.
     pub fn record_answer(&self, seq: u64, answer: UserAnswer) {
-        let mut ledger = self.0.lock();
+        let mut ledger = self.inner.lock();
         // Compaction may have dropped a command whose card waited long.
         if !ledger
             .entries
@@ -463,21 +472,18 @@ pub async fn shell_approval_decision_with_model(
         return ApprovalDecision::Allow.into();
     }
     if mode == ApprovalMode::RequestApproval {
-        return localize_shell_approval_decision(
-            ApprovalDecision::Ask("approval mode requires confirmation".to_string()),
-            language_hint,
-        )
-        .into();
+        return StaticAskReason::ApprovalModeRequiresConfirmation
+            .into_localized_decision(language_hint)
+            .into();
     }
 
-    let static_decision = shell_approval_decision(args, mode, workspace);
-    let ApprovalDecision::Ask(reason) = &static_decision else {
+    let Some(static_reason) = static_shell_ask_reason(args, mode, workspace) else {
         return ApprovalDecision::Allow.into();
     };
     // The command text is written by the agent, which may be steered by the
     // content it reads, so the classifier never clears a secret-like target.
-    if reason == EMPTY_COMMAND || reason == SENSITIVE_PATH {
-        return localize_shell_approval_decision(static_decision, language_hint).into();
+    if static_reason.is_hard_block() {
+        return static_reason.into_localized_decision(language_hint).into();
     }
     if ledger.cleared(&key) {
         return ApprovalDecision::Allow.into();
@@ -486,8 +492,13 @@ pub async fn shell_approval_decision_with_model(
         log::warn!(
             "No model available for shell risk classification; falling back to static policy"
         );
-        return localize_shell_approval_decision(static_decision, language_hint).into();
+        return static_reason.into_localized_decision(language_hint).into();
     };
+
+    let _classify_guard = ledger.classify_lock.lock().await;
+    if ledger.allows(&key) || ledger.cleared(&key) {
+        return ApprovalDecision::Allow.into();
+    }
 
     // A classification that fails leaves no trace in the history.
     let question = ledger.question(args, workspace, language_hint.unwrap_or("unknown"));
@@ -502,14 +513,14 @@ pub async fn shell_approval_decision_with_model(
             log::warn!(
                 "Shell approval risk model unavailable or invalid; falling back to static policy: {err:?}"
             );
-            return localize_shell_approval_decision(static_decision, language_hint).into();
+            return static_reason.into_localized_decision(language_hint).into();
         }
         Err(_) => {
             log::warn!(
                 "Shell approval risk model timed out after {}s; falling back to static policy",
                 SHELL_RISK_MODEL_TIMEOUT.as_secs()
             );
-            return localize_shell_approval_decision(static_decision, language_hint).into();
+            return static_reason.into_localized_decision(language_hint).into();
         }
     };
     let ledger_seq = ledger.record(question, &decision, key);
@@ -519,8 +530,200 @@ pub async fn shell_approval_decision_with_model(
     }
 }
 
-const EMPTY_COMMAND: &str = "empty command";
-const SENSITIVE_PATH: &str = "sensitive path or secret-like argument";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Locale {
+    En,
+    ZhHans,
+    Ru,
+    Ar,
+    Fr,
+    Es,
+}
+
+impl Locale {
+    fn from_hint(language_hint: Option<&str>) -> Self {
+        match language_hint.unwrap_or("en") {
+            "zh-Hans" => Self::ZhHans,
+            l if l.starts_with("ru") => Self::Ru,
+            l if l.starts_with("ar") => Self::Ar,
+            l if l.starts_with("fr") => Self::Fr,
+            l if l.starts_with("es") => Self::Es,
+            _ => Self::En,
+        }
+    }
+
+    fn pick(self, translations: [&'static str; 6]) -> &'static str {
+        translations[self as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StaticAskReason {
+    ApprovalModeRequiresConfirmation,
+    EmptyCommand,
+    SensitivePath,
+    BackgroundCommand,
+    ComplexShellSyntax,
+    ExternalPath,
+    UnknownCommand,
+    NetworkWriteOrSystem,
+    GitStateOrNetwork,
+    GitSideEffectOption,
+    UnclassifiedCommand,
+    ModelRiskyFallback,
+}
+
+impl StaticAskReason {
+    fn is_hard_block(self) -> bool {
+        matches!(self, Self::EmptyCommand | Self::SensitivePath)
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::ApprovalModeRequiresConfirmation => "approval mode requires confirmation",
+            Self::EmptyCommand => "empty command",
+            Self::SensitivePath => "sensitive path or secret-like argument",
+            Self::BackgroundCommand => "background command",
+            Self::ComplexShellSyntax => "complex shell syntax",
+            Self::ExternalPath => "path outside the active workspace",
+            Self::UnknownCommand => "unknown command",
+            Self::NetworkWriteOrSystem => "network, write, or system-changing command",
+            Self::GitStateOrNetwork => "git command may change state or access the network",
+            Self::GitSideEffectOption => "git option may write files or run programs",
+            Self::UnclassifiedCommand => "unclassified command",
+            Self::ModelRiskyFallback => "model classified the command as risky",
+        }
+    }
+
+    fn from_key(reason: &str) -> Option<Self> {
+        [
+            Self::ApprovalModeRequiresConfirmation,
+            Self::EmptyCommand,
+            Self::SensitivePath,
+            Self::BackgroundCommand,
+            Self::ComplexShellSyntax,
+            Self::ExternalPath,
+            Self::UnknownCommand,
+            Self::NetworkWriteOrSystem,
+            Self::GitStateOrNetwork,
+            Self::GitSideEffectOption,
+            Self::UnclassifiedCommand,
+            Self::ModelRiskyFallback,
+        ]
+        .into_iter()
+        .find(|candidate| candidate.key() == reason)
+    }
+
+    fn translations(self) -> [&'static str; 6] {
+        // Order: [En, ZhHans, Ru, Ar, Fr, Es]
+        match self {
+            Self::ApprovalModeRequiresConfirmation => [
+                "Current approval mode requires you to confirm this command.",
+                "当前审批模式要求你确认该命令。",
+                "Текущий режим одобрения требует подтверждения этой команды.",
+                "يتطلب وضع الموافقة الحالي تأكيد هذا الأمر.",
+                "Le mode d'approbation actuel exige que vous confirmiez cette commande.",
+                "El modo de aprobación actual requiere que confirmes este comando.",
+            ],
+            Self::EmptyCommand => [
+                "The command is empty.",
+                "命令为空。",
+                "Команда пуста.",
+                "الأمر فارغ.",
+                "La commande est vide.",
+                "El comando está vacío.",
+            ],
+            Self::SensitivePath => [
+                "This command may touch sensitive paths or secret values.",
+                "该命令可能涉及敏感路径、密钥或凭据等敏感信息。",
+                "Эта команда может затрагивать чувствительные пути или секретные значения.",
+                "قد يمس هذا الأمر مسارات حساسة أو قيماً سرية.",
+                "Cette commande peut toucher des chemins sensibles ou des valeurs secrètes.",
+                "Este comando puede afectar rutas sensibles o valores secretos.",
+            ],
+            Self::BackgroundCommand => [
+                "This command will run in the background and needs your confirmation.",
+                "该命令将在后台运行，需要你确认。",
+                "Эта команда будет выполняться в фоне и требует подтверждения.",
+                "سيعمل هذا الأمر في الخلفية ويتطلب تأكيدك.",
+                "Cette commande s'exécutera en arrière-plan et nécessite votre confirmation.",
+                "Este comando se ejecutará en segundo plano y requiere tu confirmación.",
+            ],
+            Self::ComplexShellSyntax => [
+                "This command uses complex shell syntax, so you need to confirm what will run.",
+                "该命令包含复杂的 shell 语法，需要你确认实际要执行的操作。",
+                "Эта команда использует сложный синтаксис shell, поэтому нужно подтвердить, что именно будет выполнено.",
+                "يستخدم هذا الأمر صياغة shell معقدة، لذلك تحتاج إلى تأكيد ما سيتم تنفيذه فعلاً.",
+                "Cette commande utilise une syntaxe shell complexe ; vous devez confirmer ce qui sera réellement exécuté.",
+                "Este comando usa sintaxis de shell compleja, por lo que debes confirmar qué se ejecutará.",
+            ],
+            Self::ExternalPath => [
+                "This command will access a path outside the active workspace.",
+                "该命令将访问当前工作区之外的路径。",
+                "Эта команда обратится к пути вне активной рабочей области.",
+                "سيصل هذا الأمر إلى مسار خارج مساحة العمل النشطة.",
+                "Cette commande accédera à un chemin en dehors de l'espace de travail actif.",
+                "Este comando accederá a una ruta fuera del espacio de trabajo activo.",
+            ],
+            Self::UnknownCommand => [
+                "The risk of this command could not be identified.",
+                "无法识别这个命令的风险。",
+                "Не удалось определить риск этой команды.",
+                "تعذر تحديد مخاطر هذا الأمر.",
+                "Le risque de cette commande n'a pas pu être identifié.",
+                "No se pudo identificar el riesgo de este comando.",
+            ],
+            Self::NetworkWriteOrSystem => [
+                "This command may access the network, write files, or change system state.",
+                "该命令可能会访问网络、写入文件或更改系统状态。",
+                "Эта команда может обращаться к сети, записывать файлы или изменять состояние системы.",
+                "قد يصل هذا الأمر إلى الشبكة أو يكتب ملفات أو يغيّر حالة النظام.",
+                "Cette commande peut accéder au réseau, écrire des fichiers ou modifier l'état du système.",
+                "Este comando puede acceder a la red, escribir archivos o cambiar el estado del sistema.",
+            ],
+            Self::GitStateOrNetwork => [
+                "This git command may change repository state or access the network.",
+                "该 Git 命令可能会修改仓库状态或访问网络。",
+                "Эта команда git может изменить состояние репозитория или обратиться к сети.",
+                "قد يغيّر أمر git هذا حالة المستودع أو يصل إلى الشبكة.",
+                "Cette commande git peut modifier l'état du dépôt ou accéder au réseau.",
+                "Este comando de git puede cambiar el estado del repositorio o acceder a la red.",
+            ],
+            Self::GitSideEffectOption => [
+                "This git option may write files or run external programs.",
+                "该 Git 选项可能会写入文件或运行外部程序。",
+                "Этот параметр git может записывать файлы или запускать программы.",
+                "قد يكتب خيار git هذا ملفات أو يشغّل برامج خارجية.",
+                "Cette option git peut écrire des fichiers ou exécuter des programmes.",
+                "Esta opción de git puede escribir archivos o ejecutar programas.",
+            ],
+            Self::UnclassifiedCommand => [
+                "It is unclear whether this command is safe.",
+                "无法确定该命令是否安全。",
+                "Неясно, безопасна ли эта команда.",
+                "من غير الواضح ما إذا كان هذا الأمر آمناً.",
+                "Il n'est pas clair si cette commande est sûre.",
+                "No está claro si este comando es seguro.",
+            ],
+            Self::ModelRiskyFallback => [
+                "The risk model determined that this command needs your confirmation.",
+                "风险模型判定该命令需要你确认。",
+                "Модель оценки риска решила, что эта команда требует подтверждения.",
+                "قرر نموذج المخاطر أن هذا الأمر يحتاج إلى تأكيدك.",
+                "Le modèle de risque a déterminé que cette commande nécessite votre confirmation.",
+                "El modelo de riesgo determinó que este comando necesita tu confirmación.",
+            ],
+        }
+    }
+
+    fn into_localized_decision(self, language_hint: Option<&str>) -> ApprovalDecision {
+        ApprovalDecision::Ask(
+            Locale::from_hint(language_hint)
+                .pick(self.translations())
+                .to_string(),
+        )
+    }
+}
 
 /// Asks the model about `question`: the static instructions, each history line
 /// as its own message, then the command to judge.
@@ -582,169 +785,14 @@ fn localize_shell_approval_decision(
 ) -> ApprovalDecision {
     match decision {
         ApprovalDecision::Ask(reason) => {
-            ApprovalDecision::Ask(localize_shell_approval_reason(&reason, language_hint))
+            ApprovalDecision::Ask(StaticAskReason::from_key(&reason).map_or(reason, |known| {
+                Locale::from_hint(language_hint)
+                    .pick(known.translations())
+                    .to_string()
+            }))
         }
         ApprovalDecision::Allow => ApprovalDecision::Allow,
     }
-}
-
-fn localize_shell_approval_reason(reason: &str, language_hint: Option<&str>) -> String {
-    let locale = match language_hint.unwrap_or("en") {
-        "zh-Hans" => "zh-Hans",
-        l if l.starts_with("ru") => "ru",
-        l if l.starts_with("ar") => "ar",
-        l if l.starts_with("fr") => "fr",
-        l if l.starts_with("es") => "es",
-        _ => "en",
-    };
-    let text = match (reason, locale) {
-        ("approval mode requires confirmation", "zh-Hans") => "当前审批模式要求你确认该命令。",
-        ("approval mode requires confirmation", "ru") => {
-            "Текущий режим одобрения требует подтверждения этой команды."
-        }
-        ("approval mode requires confirmation", "ar") => {
-            "يتطلب وضع الموافقة الحالي تأكيد هذا الأمر."
-        }
-        ("approval mode requires confirmation", "fr") => {
-            "Le mode d'approbation actuel exige que vous confirmiez cette commande."
-        }
-        ("approval mode requires confirmation", "es") => {
-            "El modo de aprobación actual requiere que confirmes este comando."
-        }
-        ("approval mode requires confirmation", _) => {
-            "Current approval mode requires you to confirm this command."
-        }
-        (EMPTY_COMMAND, "zh-Hans") => "命令为空。",
-        (EMPTY_COMMAND, "ru") => "Команда пуста.",
-        (EMPTY_COMMAND, "ar") => "الأمر فارغ.",
-        (EMPTY_COMMAND, "fr") => "La commande est vide.",
-        (EMPTY_COMMAND, "es") => "El comando está vacío.",
-        (EMPTY_COMMAND, _) => "The command is empty.",
-        ("background command", "zh-Hans") => "该命令将在后台运行，需要你确认。",
-        ("background command", "ru") => {
-            "Эта команда будет выполняться в фоне и требует подтверждения."
-        }
-        ("background command", "ar") => "سيعمل هذا الأمر في الخلفية ويتطلب تأكيدك.",
-        ("background command", "fr") => {
-            "Cette commande s'exécutera en arrière-plan et nécessite votre confirmation."
-        }
-        ("background command", "es") => {
-            "Este comando se ejecutará en segundo plano y requiere tu confirmación."
-        }
-        ("background command", _) => {
-            "This command will run in the background and needs your confirmation."
-        }
-        ("complex shell syntax", "zh-Hans") => {
-            "该命令包含复杂的 shell 语法，需要你确认实际要执行的操作。"
-        }
-        ("complex shell syntax", "ru") => {
-            "Эта команда использует сложный синтаксис shell, поэтому нужно подтвердить, что именно будет выполнено."
-        }
-        ("complex shell syntax", "ar") => {
-            "يستخدم هذا الأمر صياغة shell معقدة، لذلك تحتاج إلى تأكيد ما سيتم تنفيذه فعلاً."
-        }
-        ("complex shell syntax", "fr") => {
-            "Cette commande utilise une syntaxe shell complexe ; vous devez confirmer ce qui sera réellement exécuté."
-        }
-        ("complex shell syntax", "es") => {
-            "Este comando usa sintaxis de shell compleja, por lo que debes confirmar qué se ejecutará."
-        }
-        ("complex shell syntax", _) => {
-            "This command uses complex shell syntax, so you need to confirm what will run."
-        }
-        (SENSITIVE_PATH, "zh-Hans") => "该命令可能涉及敏感路径、密钥或凭据等敏感信息。",
-        (SENSITIVE_PATH, "ru") => {
-            "Эта команда может затрагивать чувствительные пути или секретные значения."
-        }
-        (SENSITIVE_PATH, "ar") => "قد يمس هذا الأمر مسارات حساسة أو قيماً سرية.",
-        (SENSITIVE_PATH, "fr") => {
-            "Cette commande peut toucher des chemins sensibles ou des valeurs secrètes."
-        }
-        (SENSITIVE_PATH, "es") => "Este comando puede afectar rutas sensibles o valores secretos.",
-        (SENSITIVE_PATH, _) => "This command may touch sensitive paths or secret values.",
-        ("path outside the active workspace", "zh-Hans") => "该命令将访问当前工作区之外的路径。",
-        ("path outside the active workspace", "ru") => {
-            "Эта команда обратится к пути вне активной рабочей области."
-        }
-        ("path outside the active workspace", "ar") => {
-            "سيصل هذا الأمر إلى مسار خارج مساحة العمل النشطة."
-        }
-        ("path outside the active workspace", "fr") => {
-            "Cette commande accédera à un chemin en dehors de l'espace de travail actif."
-        }
-        ("path outside the active workspace", "es") => {
-            "Este comando accederá a una ruta fuera del espacio de trabajo activo."
-        }
-        ("path outside the active workspace", _) => {
-            "This command will access a path outside the active workspace."
-        }
-        ("unknown command", "zh-Hans") => "无法识别这个命令的风险。",
-        ("unknown command", "ru") => "Не удалось определить риск этой команды.",
-        ("unknown command", "ar") => "تعذر تحديد مخاطر هذا الأمر.",
-        ("unknown command", "fr") => "Le risque de cette commande n'a pas pu être identifié.",
-        ("unknown command", "es") => "No se pudo identificar el riesgo de este comando.",
-        ("unknown command", _) => "The risk of this command could not be identified.",
-        ("network, write, or system-changing command", "zh-Hans") => {
-            "该命令可能会访问网络、写入文件或更改系统状态。"
-        }
-        ("network, write, or system-changing command", "ru") => {
-            "Эта команда может обращаться к сети, записывать файлы или изменять состояние системы."
-        }
-        ("network, write, or system-changing command", "ar") => {
-            "قد يصل هذا الأمر إلى الشبكة أو يكتب ملفات أو يغيّر حالة النظام."
-        }
-        ("network, write, or system-changing command", "fr") => {
-            "Cette commande peut accéder au réseau, écrire des fichiers ou modifier l'état du système."
-        }
-        ("network, write, or system-changing command", "es") => {
-            "Este comando puede acceder a la red, escribir archivos o cambiar el estado del sistema."
-        }
-        ("network, write, or system-changing command", _) => {
-            "This command may access the network, write files, or change system state."
-        }
-        ("git command may change state or access the network", "zh-Hans") => {
-            "该 Git 命令可能会修改仓库状态或访问网络。"
-        }
-        ("git command may change state or access the network", "ru") => {
-            "Эта команда git может изменить состояние репозитория или обратиться к сети."
-        }
-        ("git command may change state or access the network", "ar") => {
-            "قد يغيّر أمر git هذا حالة المستودع أو يصل إلى الشبكة."
-        }
-        ("git command may change state or access the network", "fr") => {
-            "Cette commande git peut modifier l'état du dépôt ou accéder au réseau."
-        }
-        ("git command may change state or access the network", "es") => {
-            "Este comando de git puede cambiar el estado del repositorio o acceder a la red."
-        }
-        ("git command may change state or access the network", _) => {
-            "This git command may change repository state or access the network."
-        }
-        ("unclassified command", "zh-Hans") => "无法确定该命令是否安全。",
-        ("unclassified command", "ru") => "Неясно, безопасна ли эта команда.",
-        ("unclassified command", "ar") => "من غير الواضح ما إذا كان هذا الأمر آمناً.",
-        ("unclassified command", "fr") => "Il n'est pas clair si cette commande est sûre.",
-        ("unclassified command", "es") => "No está claro si este comando es seguro.",
-        ("unclassified command", _) => "It is unclear whether this command is safe.",
-        ("model classified the command as risky", "zh-Hans") => "风险模型判定该命令需要你确认。",
-        ("model classified the command as risky", "ru") => {
-            "Модель оценки риска решила, что эта команда требует подтверждения."
-        }
-        ("model classified the command as risky", "ar") => {
-            "قرر نموذج المخاطر أن هذا الأمر يحتاج إلى تأكيدك."
-        }
-        ("model classified the command as risky", "fr") => {
-            "Le modèle de risque a déterminé que cette commande nécessite votre confirmation."
-        }
-        ("model classified the command as risky", "es") => {
-            "El modelo de riesgo determinó que este comando necesita tu confirmación."
-        }
-        ("model classified the command as risky", _) => {
-            "The risk model determined that this command needs your confirmation."
-        }
-        _ => return reason.to_string(),
-    };
-    text.to_string()
 }
 
 fn shell_risk_output_schema() -> Value {
@@ -802,15 +850,27 @@ fn extract_json_object(content: &str) -> Option<&str> {
     Some(&trimmed[start..=end])
 }
 
+#[cfg(test)]
 fn shell_approval_decision(
     args: &CommandArgs,
     mode: ApprovalMode,
     workspace: &str,
 ) -> ApprovalDecision {
+    match static_shell_ask_reason(args, mode, workspace) {
+        None => ApprovalDecision::Allow,
+        Some(reason) => ApprovalDecision::Ask(reason.key().to_string()),
+    }
+}
+
+fn static_shell_ask_reason(
+    args: &CommandArgs,
+    mode: ApprovalMode,
+    workspace: &str,
+) -> Option<StaticAskReason> {
     match mode {
-        ApprovalMode::FullAccess => return ApprovalDecision::Allow,
+        ApprovalMode::FullAccess => return None,
         ApprovalMode::RequestApproval => {
-            return ApprovalDecision::Ask("approval mode requires confirmation".to_string());
+            return Some(StaticAskReason::ApprovalModeRequiresConfirmation);
         }
         ApprovalMode::OnRisk | ApprovalMode::Custom => {}
     }
@@ -819,46 +879,184 @@ fn shell_approval_decision(
     // (background, shell syntax) cannot mask them.
     let command = args.command.trim();
     if command.is_empty() {
-        return ApprovalDecision::Ask(EMPTY_COMMAND.to_string());
+        return Some(StaticAskReason::EmptyCommand);
     }
-    if references_sensitive_path(command) {
-        return ApprovalDecision::Ask(SENSITIVE_PATH.to_string());
+    let parsed = ParsedCommand::parse(command);
+    if references_sensitive_path_parsed(command, &parsed) {
+        return Some(StaticAskReason::SensitivePath);
     }
 
     if args.background {
-        return ApprovalDecision::Ask("background command".to_string());
+        return Some(StaticAskReason::BackgroundCommand);
     }
     if has_risky_shell_syntax(command) {
-        return ApprovalDecision::Ask("complex shell syntax".to_string());
+        return Some(StaticAskReason::ComplexShellSyntax);
     }
-    if expands_variable(command)
-        || references_external_path(command, workspace)
+    if parsed.expands_variable
+        || references_external_path_parsed(&parsed, workspace)
         || args
             .cwd
             .as_deref()
             .is_some_and(|cwd| cwd_is_external(cwd, workspace))
     {
-        return ApprovalDecision::Ask("path outside the active workspace".to_string());
+        return Some(StaticAskReason::ExternalPath);
     }
 
-    let Some(program) = shell_program(command) else {
-        return ApprovalDecision::Ask("unknown command".to_string());
+    let Some(program) = parsed.effective_program() else {
+        return Some(StaticAskReason::UnknownCommand);
     };
     if is_network_or_write_program(&program) {
-        return ApprovalDecision::Ask("network, write, or system-changing command".to_string());
+        return Some(StaticAskReason::NetworkWriteOrSystem);
     }
     if program == "git" {
-        return git_approval_decision(command);
+        return git_ask_reason(&parsed.effective_tokens);
     }
-    if is_read_only_program(&program, command) {
-        return ApprovalDecision::Allow;
+    if is_read_only_program(&program, command, &parsed.effective_tokens) {
+        return None;
     }
 
-    ApprovalDecision::Ask("unclassified command".to_string())
+    Some(StaticAskReason::UnclassifiedCommand)
+}
+
+/// Single-pass tokenization of a shell command, preserving raw tokens (for
+/// Windows backslash paths) alongside POSIX backslash-unescaped tokens (so
+/// quote-splitting like `cat .''env` or `find . -\delete` cannot hide flags or
+/// secret filenames).
+struct ParsedCommand {
+    tokens: Vec<String>,
+    effective_tokens: Vec<String>,
+    expands_variable: bool,
+}
+
+impl ParsedCommand {
+    fn parse(command: &str) -> Self {
+        let mut tokens = Vec::new();
+        let mut unix_tokens = Vec::new();
+        let mut raw_cur = String::new();
+        let mut unix_cur = String::new();
+        let mut saw_token_quote = false;
+        let mut quote: Option<char> = None;
+        let mut expands_var_unwrapped = false;
+        let mut expands_var_any = false;
+
+        let mut chars = command.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let check_dollar = |next: Option<&char>| {
+                next.is_some_and(|n| n.is_alphabetic() || matches!(n, '_' | '{'))
+            };
+            match quote {
+                Some('\'') => {
+                    if ch == '\'' {
+                        quote = None;
+                    } else {
+                        if ch == '$' && check_dollar(chars.peek()) {
+                            expands_var_any = true;
+                        }
+                        raw_cur.push(ch);
+                        unix_cur.push(ch);
+                    }
+                }
+                Some('"') => {
+                    if ch == '"' {
+                        quote = None;
+                    } else if ch == '\\'
+                        && chars
+                            .peek()
+                            .is_some_and(|n| matches!(n, '"' | '\\' | '$' | '`'))
+                    {
+                        let escaped = chars.next().expect("peeked");
+                        raw_cur.push('\\');
+                        raw_cur.push(escaped);
+                        unix_cur.push(escaped);
+                    } else {
+                        if ch == '$' && check_dollar(chars.peek()) {
+                            expands_var_unwrapped = true;
+                            expands_var_any = true;
+                        }
+                        raw_cur.push(ch);
+                        unix_cur.push(ch);
+                    }
+                }
+                Some(_) => unreachable!(),
+                None => {
+                    if ch == '\'' || ch == '"' {
+                        quote = Some(ch);
+                        saw_token_quote = true;
+                    } else if ch.is_whitespace() {
+                        if !raw_cur.is_empty() || saw_token_quote {
+                            let raw_tok = std::mem::take(&mut raw_cur);
+                            let unix_tok = std::mem::take(&mut unix_cur);
+                            unix_tokens.push(if is_windows_backslash_token(&raw_tok) {
+                                raw_tok.clone()
+                            } else {
+                                unix_tok
+                            });
+                            tokens.push(raw_tok);
+                            saw_token_quote = false;
+                        }
+                    } else if ch == '\\' {
+                        raw_cur.push('\\');
+                        if let Some(escaped) = chars.next() {
+                            raw_cur.push(escaped);
+                            unix_cur.push(escaped);
+                        }
+                    } else {
+                        if ch == '$' && check_dollar(chars.peek()) {
+                            expands_var_unwrapped = true;
+                            expands_var_any = true;
+                        }
+                        raw_cur.push(ch);
+                        unix_cur.push(ch);
+                    }
+                }
+            }
+        }
+        if !raw_cur.is_empty() || saw_token_quote {
+            let unix_tok = if is_windows_backslash_token(&raw_cur) {
+                raw_cur.clone()
+            } else {
+                unix_cur
+            };
+            tokens.push(raw_cur);
+            unix_tokens.push(unix_tok);
+        }
+
+        let wrapped = tokens.first().is_some_and(|token| {
+            matches!(
+                normalize_program_token(token).as_str(),
+                "cmd" | "powershell" | "pwsh"
+            )
+        });
+        Self {
+            tokens,
+            effective_tokens: unix_tokens,
+            expands_variable: if wrapped {
+                expands_var_any
+            } else {
+                expands_var_unwrapped
+            },
+        }
+    }
+
+    fn effective_program(&self) -> Option<String> {
+        effective_program_from_tokens(&self.effective_tokens)
+    }
+}
+
+fn is_windows_backslash_token(token: &str) -> bool {
+    let trimmed = trim_shell_token(token);
+    let bytes = trimmed.as_bytes();
+    let has_drive = bytes.get(0..3).is_some_and(|p| {
+        p[0].is_ascii_alphabetic() && p[1] == b':' && matches!(p[2], b'\\' | b'/')
+    });
+    let is_unc = trimmed.starts_with("\\\\");
+    let is_win_env = trimmed.starts_with('%') && trimmed[1..].contains("%\\");
+    let is_win_ps_env = trimmed.to_ascii_lowercase().starts_with("$env:") && trimmed.contains('\\');
+    has_drive || is_unc || is_win_env || is_win_ps_env
 }
 
 fn shell_program(command: &str) -> Option<String> {
-    effective_program_from_tokens(&shell_tokens(command))
+    ParsedCommand::parse(command).effective_program()
 }
 
 fn effective_program_from_tokens(tokens: &[String]) -> Option<String> {
@@ -891,38 +1089,6 @@ fn powershell_command_token(tokens: &[String]) -> Option<&str> {
         .map(String::as_str)
 }
 
-fn shell_tokens(command: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-
-    for ch in command.chars() {
-        if let Some(quote_ch) = quote {
-            if ch == quote_ch {
-                quote = None;
-            } else {
-                current.push(ch);
-            }
-            continue;
-        }
-
-        if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-        } else if ch.is_whitespace() {
-            if !current.is_empty() {
-                tokens.push(std::mem::take(&mut current));
-            }
-        } else {
-            current.push(ch);
-        }
-    }
-
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
-}
-
 fn normalize_program_token(token: &str) -> String {
     let token = trim_shell_token(token);
     let basename = token
@@ -946,99 +1112,104 @@ fn has_risky_shell_syntax(command: &str) -> bool {
     .any(|token| command.contains(token))
 }
 
+const SENSITIVE_NEEDLES: [&str; 28] = [
+    ".anda",
+    ".env",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".netrc",
+    "_netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    ".zsh_history",
+    ".bash_history",
+    ".sh_history",
+    "keychain",
+    "secret",
+    "token",
+    "password",
+    "credential",
+    "programdata",
+    "ntuser.dat",
+    "consolehost_history.txt",
+    "system32/config",
+    "dpapi",
+];
+
+fn str_has_sensitive_needle(candidate: &str, check_appdata: bool) -> bool {
+    let normalized = normalize_path_separators(&candidate.to_ascii_lowercase());
+    if check_appdata
+        && normalized.contains("appdata")
+        && !normalized.contains("/appdata/local/temp")
+    {
+        return true;
+    }
+    SENSITIVE_NEEDLES
+        .iter()
+        .any(|needle| normalized.contains(needle))
+}
+
 /// Whether a command or path names something secret-like: on_risk always
 /// asks before touching one.
 pub fn references_sensitive_path(command: &str) -> bool {
-    let lower = command.to_ascii_lowercase();
-    let normalized = normalize_path_separators(&lower);
-    if normalized.contains("appdata") && !normalized.contains("/appdata/local/temp") {
-        return true;
-    }
-    [
-        ".env",
-        ".ssh",
-        ".gnupg",
-        ".aws",
-        ".kube",
-        "id_rsa",
-        "id_ed25519",
-        "keychain",
-        "secret",
-        "token",
-        "password",
-        "credential",
-        "programdata",
-        "ntuser.dat",
-        "consolehost_history.txt",
-        "system32\\config",
-        "system32/config",
-        "dpapi",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    let parsed = ParsedCommand::parse(command);
+    references_sensitive_path_parsed(command, &parsed)
 }
 
-/// Whether the shell expands a variable, such as `$HOME`, `${VAR}` or
-/// `$env:USERPROFILE`: what the command then names is not visible here. `$1`
-/// and a trailing `$` are for awk programs and patterns.
-fn expands_variable(command: &str) -> bool {
-    // A wrapped shell expands what the outer quotes protect.
-    let wrapped = shell_tokens(command).first().is_some_and(|token| {
-        matches!(
-            normalize_program_token(token).as_str(),
-            "cmd" | "powershell" | "pwsh"
-        )
-    });
-    let mut quote = None;
-    let mut chars = command.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\'' | '"' if quote.is_none() => quote = Some(ch),
-            _ if quote == Some(ch) => quote = None,
-            '$' if (quote != Some('\'') || wrapped)
-                && chars
-                    .peek()
-                    .is_some_and(|next| next.is_alphabetic() || matches!(next, '_' | '{')) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
+fn references_sensitive_path_parsed(command: &str, parsed: &ParsedCommand) -> bool {
+    str_has_sensitive_needle(command, true)
+        || parsed
+            .tokens
+            .iter()
+            .any(|tok| str_has_sensitive_needle(tok, true))
+        || parsed
+            .effective_tokens
+            .iter()
+            .any(|tok| str_has_sensitive_needle(tok, false))
 }
 
-fn references_external_path(command: &str, workspace: &str) -> bool {
+fn references_external_path_parsed(parsed: &ParsedCommand, workspace: &str) -> bool {
     let workspace = workspace.trim();
     // Only these read `/b` as a switch; elsewhere `/etc` is a directory.
-    let windows_switches = shell_program(command).is_some_and(|program| {
+    let windows_switches = parsed.effective_program().is_some_and(|program| {
         matches!(
             program.as_str(),
             "cmd" | "dir" | "findstr" | "where" | "type" | "tasklist" | "systeminfo"
         )
     });
-    for token in shell_tokens(command) {
-        let token = trim_shell_token(&token);
-        if windows_switches && is_windows_switch_token(token) {
-            continue;
-        }
-        if token.chars().any(char::is_whitespace) && references_external_path(token, workspace) {
-            return true;
-        }
-        // An option can carry its path: `--file=/path` or `-f/path`.
-        let value = token.split_once('=').map(|(_, value)| value);
-        let attached = token
-            .strip_prefix('-')
-            .filter(|option| !option.starts_with('-'))
-            .and_then(|option| option.get(1..))
-            // `awk -F/` names a separator.
-            .filter(|value| *value != "/");
-        if [Some(token), value, attached]
-            .into_iter()
-            .flatten()
-            .any(|path| path_is_external(path, workspace))
-        {
-            return true;
+    for token_set in [&parsed.tokens, &parsed.effective_tokens] {
+        for token in token_set {
+            let token = trim_shell_token(token);
+            if windows_switches && is_windows_switch_token(token) {
+                continue;
+            }
+            if token.chars().any(char::is_whitespace)
+                && references_external_path_parsed(&ParsedCommand::parse(token), workspace)
+            {
+                return true;
+            }
+            // An option can carry its path: `--file=/path` or `-f/path`.
+            let value = token.split_once('=').map(|(_, value)| value);
+            let attached = token
+                .strip_prefix('-')
+                .filter(|option| !option.starts_with('-'))
+                .and_then(|option| option.get(1..))
+                // `awk -F/` names a separator.
+                .filter(|value| *value != "/");
+            if [Some(token), value, attached]
+                .into_iter()
+                .flatten()
+                .any(|path| path_is_external(path, workspace))
+            {
+                return true;
+            }
         }
     }
     false
@@ -1243,11 +1414,43 @@ fn is_network_or_write_program(program: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 fn git_approval_decision(command: &str) -> ApprovalDecision {
-    let tokens = shell_tokens(command);
-    let subcommand = tokens.get(1).map(String::as_str).unwrap_or_default();
+    match git_ask_reason(&ParsedCommand::parse(command).effective_tokens) {
+        None => ApprovalDecision::Allow,
+        Some(reason) => ApprovalDecision::Ask(reason.key().to_string()),
+    }
+}
+
+fn git_ask_reason(tokens: &[String]) -> Option<StaticAskReason> {
+    let mut idx = 1;
+    while let Some(arg) = tokens.get(idx).map(String::as_str) {
+        if matches!(
+            arg,
+            "--no-pager" | "--no-optional-locks" | "-p" | "--paginate"
+        ) {
+            idx += 1;
+            continue;
+        }
+        if arg == "-C" {
+            // The directory operand itself is already checked by `references_external_path_parsed`.
+            if tokens.get(idx + 1).is_none() {
+                return Some(StaticAskReason::GitStateOrNetwork);
+            }
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Some(StaticAskReason::GitSideEffectOption);
+        }
+        break;
+    }
+
+    let subcommand = tokens.get(idx).map(String::as_str).unwrap_or_default();
+    let rest = tokens.get(idx + 1..).unwrap_or_default();
+
     if subcommand == "branch"
-        && !tokens.iter().skip(2).all(|arg| {
+        && !rest.iter().all(|arg| {
             matches!(
                 arg.as_str(),
                 "--list"
@@ -1262,13 +1465,18 @@ fn git_approval_decision(command: &str) -> ApprovalDecision {
             )
         })
     {
-        return ApprovalDecision::Ask(
-            "git command may change state or access the network".to_string(),
-        );
+        return Some(StaticAskReason::GitStateOrNetwork);
     }
-    // Even these write a file, or run a program the repository configures. Git
-    // also takes an option by any unambiguous prefix.
-    let side_effect = tokens.iter().skip(2).any(|token| {
+    // Even read-only subcommands can write files or run repository-configured
+    // helpers through options, and Git accepts unambiguous long-option prefixes.
+    let side_effect = rest.iter().any(|token| {
+        if token == "-c"
+            || token.starts_with("-c") && token.contains('=')
+            || token.starts_with("--config-env")
+            || token.starts_with("--exec")
+        {
+            return true;
+        }
         let name = token.split('=').next().unwrap_or(token);
         name.len() > 4
             && name != "--text"
@@ -1277,36 +1485,36 @@ fn git_approval_decision(command: &str) -> ApprovalDecision {
                 .any(|option| option.starts_with(name))
     });
     if side_effect {
-        return ApprovalDecision::Ask("git option may write files or run programs".to_string());
+        return Some(StaticAskReason::GitSideEffectOption);
     }
     if matches!(
         subcommand,
         "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files"
     ) {
-        ApprovalDecision::Allow
+        None
     } else {
-        ApprovalDecision::Ask("git command may change state or access the network".to_string())
+        Some(StaticAskReason::GitStateOrNetwork)
     }
 }
 
-fn is_read_only_program(program: &str, command: &str) -> bool {
+fn is_read_only_program(program: &str, command: &str, tokens: &[String]) -> bool {
     match program {
         "pwd" | "ls" | "grep" | "cat" | "head" | "tail" | "wc" | "du" | "df" | "ps" | "which"
         | "type" | "uname" | "date" | "whoami" | "dir" | "findstr" | "where" | "hostname"
         | "ver" | "tasklist" | "systeminfo" | "get-childitem" | "gci" | "get-content" | "gc"
         | "select-string" | "get-location" | "gl" | "get-command" | "get-process" | "gps"
         | "get-service" | "get-item" | "gi" | "get-itemproperty" | "gp" | "measure-object" => true,
-        "find" => !find_has_side_effect_args(command),
-        "fd" => !fd_has_side_effect_args(command),
-        "rg" => !rg_has_side_effect_args(command),
-        "sed" => sed_invocation_is_read_only(command),
-        "awk" => awk_invocation_is_read_only(command),
+        "find" => !find_has_side_effect_args(tokens),
+        "fd" => !fd_has_side_effect_args(tokens),
+        "rg" => !rg_has_side_effect_args(tokens),
+        "sed" => sed_invocation_is_read_only(tokens),
+        "awk" => awk_invocation_is_read_only(command, tokens),
         _ => false,
     }
 }
 
-fn find_has_side_effect_args(command: &str) -> bool {
-    shell_tokens(command).iter().any(|token| {
+fn find_has_side_effect_args(tokens: &[String]) -> bool {
+    tokens.iter().any(|token| {
         matches!(
             token.as_str(),
             "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fls"
@@ -1314,8 +1522,8 @@ fn find_has_side_effect_args(command: &str) -> bool {
     })
 }
 
-fn fd_has_side_effect_args(command: &str) -> bool {
-    shell_tokens(command).iter().any(|token| {
+fn fd_has_side_effect_args(tokens: &[String]) -> bool {
+    tokens.iter().any(|token| {
         let attached_short_exec = token.strip_prefix('-').is_some_and(|short_options| {
             !short_options.starts_with('-')
                 && short_options
@@ -1329,17 +1537,17 @@ fn fd_has_side_effect_args(command: &str) -> bool {
     })
 }
 
-fn rg_has_side_effect_args(command: &str) -> bool {
-    shell_tokens(command).iter().any(|token| {
+fn rg_has_side_effect_args(tokens: &[String]) -> bool {
+    tokens.iter().any(|token| {
         let name = token.split('=').next().unwrap_or(token);
         matches!(name, "--pre" | "--hostname-bin")
     })
 }
 
-fn awk_invocation_is_read_only(command: &str) -> bool {
+fn awk_invocation_is_read_only(command: &str, tokens: &[String]) -> bool {
     // Options that load code from files or edit in place make the program
     // uninspectable here; those must go through approval.
-    if shell_tokens(command).iter().skip(1).any(|token| {
+    if tokens.iter().skip(1).any(|token| {
         token.starts_with("-f")
             || token.starts_with("--file")
             || token.starts_with("-i")
@@ -1352,16 +1560,18 @@ fn awk_invocation_is_read_only(command: &str) -> bool {
         return false;
     }
     // `system()` escapes to a shell; `@load`/`@include` pull in external code.
-    let compact: String = command
-        .chars()
+    let compact: String = tokens
+        .iter()
+        .skip(1)
+        .flat_map(|t| t.chars())
+        .chain(command.chars())
         .filter(|ch| !ch.is_whitespace())
         .collect::<String>()
         .to_ascii_lowercase();
     !(compact.contains("system(") || compact.contains("@load") || compact.contains("@include"))
 }
 
-fn sed_invocation_is_read_only(command: &str) -> bool {
-    let tokens = shell_tokens(command);
+fn sed_invocation_is_read_only(tokens: &[String]) -> bool {
     let mut scripts: Vec<String> = Vec::new();
     let mut saw_script_operand = false;
     let mut expect_expression = false;
@@ -1618,7 +1828,7 @@ mod tests {
 
     fn command_seqs(ledger: &ShellApprovalLedger) -> Vec<u64> {
         ledger
-            .0
+            .inner
             .lock()
             .entries
             .iter()
@@ -1982,7 +2192,7 @@ mod tests {
         let context = |workspace: &str| {
             format!(r#"{{"type":"context","workspace":"{workspace}","language":"en"}}"#)
         };
-        let ledger = ledger.0.lock();
+        let ledger = ledger.inner.lock();
         let texts: Vec<&str> = ledger.entries.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(texts[0], context("/w1"));
         assert_eq!(texts[1], r#"{"type":"command","seq":9,"command":"cmd 9"}"#);
@@ -2052,7 +2262,7 @@ mod tests {
             seqs.windows(2).all(|pair| pair[1] == pair[0] + 1),
             "{seqs:?}"
         );
-        let mut ledger = ledger.0.lock();
+        let mut ledger = ledger.inner.lock();
         assert!(ledger.chars <= LEDGER_MAX_CHARS);
 
         ledger.compact();
@@ -2516,8 +2726,125 @@ mod tests {
             "git branch --list",
             "git branch -a",
             "git branch --show-current",
+            "git --no-pager diff --stat",
+            "git --no-optional-locks status",
+            "git -C src log -n 3",
         ] {
-            assert_eq!(git_approval_decision(command), ApprovalDecision::Allow);
+            assert_eq!(
+                shell_approval_decision(&self::command(command), ApprovalMode::OnRisk, "/work"),
+                ApprovalDecision::Allow,
+                "{command}"
+            );
         }
+        for command in [
+            "git -c core.pager=sh log",
+            "git log -c diff.external=sh",
+            "git --config-env=core.pager=PAGER log",
+            "git --exec-path=/tmp status",
+            "git --git-dir=/tmp/.git status",
+            "git -C ../outside status",
+        ] {
+            assert!(
+                matches!(
+                    shell_approval_decision(&self::command(command), ApprovalMode::OnRisk, "/work"),
+                    ApprovalDecision::Ask(_)
+                ),
+                "{command}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_policy_blocks_quote_concatenated_and_backslash_escaped_secrets_and_flags() {
+        let requests = Requests::default();
+        let models = scripted_models(&requests, &[]);
+        for secret_cmd in [
+            "cat .''env",
+            r#"cat ".""env""#,
+            r"cat ./\.\e\n\v",
+            "cat id_''ed25519",
+            "cat ~/.anda/config.yaml",
+            "cat .npmrc",
+            "cat .netrc",
+            "cat .git-credentials",
+            "cat ~/.zsh_history",
+        ] {
+            let ledger = ShellApprovalLedger::default();
+            let approval = decide(
+                &ledger,
+                &models,
+                &command(secret_cmd),
+                "/work",
+                Some("zh-Hans"),
+            )
+            .await;
+            assert_eq!(
+                approval.decision,
+                ApprovalDecision::Ask("该命令可能涉及敏感路径、密钥或凭据等敏感信息。".to_string()),
+                "{secret_cmd}"
+            );
+            assert_eq!(approval.ledger_seq, None);
+        }
+        assert!(requests.lock().unwrap().is_empty());
+
+        for escaped_side_effect in [
+            r"find . -\delete",
+            r"sed -\i 's/a/b/' file.txt",
+            r"git diff --\output=out.txt",
+            r"cat /et\c/passwd",
+        ] {
+            assert!(
+                matches!(
+                    shell_approval_decision(
+                        &command(escaped_side_effect),
+                        ApprovalMode::OnRisk,
+                        "/work"
+                    ),
+                    ApprovalDecision::Ask(_)
+                ),
+                "{escaped_side_effect}"
+            );
+        }
+
+        // Git side-effect option localization is covered across locales.
+        let zh_git = decide(
+            &ShellApprovalLedger::default(),
+            &Models::default(),
+            &command("git diff --output=out.txt"),
+            "/work",
+            Some("zh-Hans"),
+        )
+        .await;
+        assert_eq!(
+            zh_git.decision,
+            ApprovalDecision::Ask("该 Git 选项可能会写入文件或运行外部程序。".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_ledger_serializes_concurrent_classifications_and_deduplicates() {
+        let requests = Requests::default();
+        let models = scripted_models(&requests, &[ALLOW, ALLOW]);
+        let ledger = ShellApprovalLedger::default();
+        let same_a = command("cargo check");
+        let same_b = command("cargo check");
+        let other = command("cargo clippy");
+
+        let (ra, rb, rc) = tokio::join!(
+            decide(&ledger, &models, &same_a, "/work", Some("en")),
+            decide(&ledger, &models, &same_b, "/work", Some("en")),
+            decide(&ledger, &models, &other, "/work", Some("en")),
+        );
+        assert_eq!(ra.decision, ApprovalDecision::Allow);
+        assert_eq!(rb.decision, ApprovalDecision::Allow);
+        assert_eq!(rc.decision, ApprovalDecision::Allow);
+
+        // `same_a` and `same_b` coalesced to a single model call, and `seq` stays monotonic.
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(command_seqs(&ledger), vec![1, 2]);
+        let (first_lines, second_lines) =
+            (request_lines(&recorded[0]), request_lines(&recorded[1]));
+        assert!(second_lines.starts_with(&first_lines));
     }
 }

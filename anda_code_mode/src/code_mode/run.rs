@@ -1,6 +1,6 @@
 use super::{
-    CodeMode, CodeModeHooks, Failure, ToolEffects, route,
-    worker::{ARG, CPU_SECONDS, FRAME_LIMIT, OUTPUT_LIMIT, SOURCE_LIMIT, STDOUT_LIMIT},
+    CodeMode, CodeModeHooks, CodeModeLimits, Failure, ToolEffects, route,
+    worker::{ARG, CPU_LIMIT_ENV, CPU_SECONDS, FRAME_LIMIT, SOURCE_LIMIT},
 };
 use crate::write_file_atomically;
 use anda_core::{
@@ -15,10 +15,13 @@ use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -28,12 +31,15 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+const STANDBY_CAPACITY: usize = 2;
+const MUTATING_LANES: usize = 4;
+const READ_ONLY_LANES: usize = 32;
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Receipt {
     child_id: u32,
     tool: String,
     status: String,
-    argument_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target: Option<String>,
     /// The tool declares that this call changes nothing.
@@ -41,8 +47,7 @@ struct Receipt {
     read_only: bool,
 }
 /// A run's journal is this record on the first line and then a line for each
-/// new state of a [`Receipt`]. Earlier releases rewrote the record, with every
-/// receipt in it, instead.
+/// new state of a [`Receipt`].
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
     run_id: String,
@@ -124,18 +129,19 @@ fn interrupted_note(summaries: &[Value]) -> String {
 
 struct Journal {
     path: Option<PathBuf>,
+    max_calls: usize,
     record: Mutex<RecordState>,
-    digest_key: [u8; 48],
 }
 struct RecordState {
     record: Record,
     /// The journal, once a call that may change something was prepared.
     log: Option<tokio::fs::File>,
-    synced: bool,
+    dir_synced: bool,
+    pending_lines: Vec<u8>,
 }
 impl Journal {
-    /// Appends the receipts' states. A stop or restart finds them from here
-    /// on; `sync` makes them survive a power loss as well.
+    /// Queues and flushes receipt updates, coalescing buffered lines written by
+    /// sibling tasks in the same batch before syncing to disk.
     async fn append(
         &self,
         state: &mut RecordState,
@@ -154,8 +160,7 @@ impl Journal {
                 calls: Vec::new(),
                 ..state.record.clone()
             };
-            // Renamed into place, a journal always has its record.
-            write_file_atomically(path, &serde_json::to_vec(&record)?, false)
+            write_file_atomically(path, &serde_json::to_vec(&record)?, sync)
                 .await
                 .map_err(Failure::io)?;
             state.log = Some(
@@ -165,67 +170,63 @@ impl Journal {
                     .await?,
             );
         }
-        let log = state.log.as_mut().expect("the journal was opened above");
-        let mut lines = Vec::new();
         for receipt in receipts {
-            // A line break first keeps a line that failed halfway apart.
-            lines.push(b'\n');
-            serde_json::to_writer(&mut lines, receipt)?;
+            state.pending_lines.push(b'\n');
+            serde_json::to_writer(&mut state.pending_lines, receipt)?;
         }
-        log.write_all(&lines).await?;
-        log.flush().await?;
-        if sync {
-            log.sync_data().await?;
-            if !state.synced {
-                // The directory entry of a new file is separate.
-                #[cfg(unix)]
-                tokio::fs::File::open(parent).await?.sync_all().await?;
-                state.synced = true;
+        if !state.pending_lines.is_empty() {
+            let log = state.log.as_mut().expect("the journal was opened above");
+            log.write_all(&state.pending_lines).await?;
+            state.pending_lines.clear();
+            log.flush().await?;
+            if sync {
+                log.sync_data().await?;
+                if !state.dir_synced {
+                    #[cfg(unix)]
+                    tokio::fs::File::open(parent).await?.sync_all().await?;
+                    state.dir_synced = true;
+                }
             }
         }
         Ok(())
     }
+
     async fn start_batch(
         &self,
         calls: &[(String, Value)],
         effects: &ToolEffects,
-    ) -> Result<Vec<u32>, Failure> {
+        hooks: &dyn CodeModeHooks,
+    ) -> Result<Vec<(u32, bool)>, Failure> {
         let mut state = self.record.lock().await;
-        if state.record.calls.len() + calls.len() > 128 {
+        if state.record.calls.len() + calls.len() > self.max_calls {
             return Err(Failure::new(
                 "resource_limit",
-                "a script may make 128 tool calls; this one did not run",
+                format!(
+                    "a script may make {} tool calls; this one did not run",
+                    self.max_calls
+                ),
             ));
         }
         let mut ids = Vec::with_capacity(calls.len());
+        let start_idx = state.record.calls.len();
         for (name, args) in calls {
             let id = state.record.calls.len() as u32 + 1;
-            let mut canonical = args.clone();
-            canonical.sort_all_objects();
-            let mut bytes = self.digest_key.to_vec();
-            serde_json::to_writer(&mut bytes, &(name, canonical))?;
-            let argument_digest = crate::hash(&bytes);
-            let target = if name.eq_ignore_ascii_case("send_im_message") {
-                let mut bytes = self.digest_key.to_vec();
-                serde_json::to_writer(
-                    &mut bytes,
-                    &(&args["channel"], &args["recipient"], &args["thread"]),
-                )?;
-                Some(crate::hash(&bytes)[..16].to_owned())
-            } else {
+            let read_only = effects(name, args) == ToolEffect::ReadOnly;
+            let target = if read_only {
                 None
+            } else {
+                hooks.receipt_target(name, args)
             };
             state.record.calls.push(Receipt {
                 child_id: id,
                 tool: name.clone(),
                 status: "prepared".into(),
-                argument_digest,
                 target,
-                read_only: effects(name, args) == ToolEffect::ReadOnly,
+                read_only,
             });
-            ids.push(id);
+            ids.push((id, read_only));
         }
-        let prepared: Vec<_> = state.record.calls[state.record.calls.len() - calls.len()..]
+        let prepared: Vec<_> = state.record.calls[start_idx..]
             .iter()
             .filter(|call| !call.read_only)
             .cloned()
@@ -235,22 +236,43 @@ impl Journal {
         }
         Ok(ids)
     }
-    async fn status(&self, id: u32, status: &str) -> Result<(), Failure> {
+
+    async fn status(&self, id: u32, status: &str, sync: bool) -> Result<(), Failure> {
         let mut state = self.record.lock().await;
         let Some(call) = state.record.calls.get_mut(id.saturating_sub(1) as usize) else {
             return Ok(());
         };
         call.status = status.into();
-        // A call that changes nothing needs no receipt.
         if call.read_only {
             return Ok(());
         }
         let receipt = call.clone();
-        // The intent is on disk before the tool runs. Losing the outcome only
-        // turns it into an unknown one.
-        self.append(&mut state, &[receipt], status == "dispatching")
-            .await
+        self.append(&mut state, &[receipt], sync).await
     }
+
+    /// Marks every non-read-only call in `ids` as `dispatching` with a single
+    /// `fdatasync` before a batch without interactive approvals begins.
+    async fn mark_batch_dispatching(&self, ids: &[(u32, bool)]) -> Result<(), Failure> {
+        if ids.iter().all(|(_, ro)| *ro) {
+            return Ok(());
+        }
+        let mut state = self.record.lock().await;
+        let mut receipts = Vec::new();
+        for &(id, read_only) in ids {
+            if read_only {
+                continue;
+            }
+            if let Some(call) = state.record.calls.get_mut(id.saturating_sub(1) as usize) {
+                call.status = "dispatching".into();
+                receipts.push(call.clone());
+            }
+        }
+        if !receipts.is_empty() {
+            self.append(&mut state, &receipts, true).await?;
+        }
+        Ok(())
+    }
+
     async fn close(&self) {
         self.record.lock().await.log = None;
     }
@@ -285,13 +307,13 @@ impl Pipes {
         };
         match sent.await {
             Ok(()) => Ok(()),
-            Err(err) => Err(self.exited(err).await),
+            Err(err) => Err(self.exited(err, CPU_SECONDS).await),
         }
     }
-    async fn read(&mut self) -> Result<Value, Failure> {
+    async fn read(&mut self, cpu_seconds: u64) -> Result<Value, Failure> {
         let mut header = [0; 5];
         if let Err(err) = self.output.read_exact(&mut header).await {
-            return Err(self.exited(err).await);
+            return Err(self.exited(err, cpu_seconds).await);
         }
         if header[0] != super::worker::VERSION {
             return Err(Failure::new(
@@ -305,33 +327,29 @@ impl Pipes {
         }
         let mut bytes = vec![0; len];
         if let Err(err) = self.output.read_exact(&mut bytes).await {
-            return Err(self.exited(err).await);
+            return Err(self.exited(err, cpu_seconds).await);
         }
         Ok(serde_json::from_slice(&bytes)?)
     }
-    /// Why the worker closed its pipe.
-    async fn exited(&mut self, err: std::io::Error) -> Failure {
+    async fn exited(&mut self, err: std::io::Error, cpu_seconds: u64) -> Failure {
         let status = tokio::time::timeout(Duration::from_secs(2), &mut self.exit)
             .await
             .ok()
             .and_then(Result::ok);
         match status {
-            Some(status) => exit_failure(status),
+            Some(status) => exit_failure(status, cpu_seconds),
             None => Failure::new("worker_exited", format!("worker closed its pipe: {err}")),
         }
     }
 }
 
-/// A worker that reaches a limit in native code dies without a report.
-fn exit_failure(status: ExitStatus) -> Failure {
+fn exit_failure(status: ExitStatus, cpu_seconds: u64) -> Failure {
     #[cfg(unix)]
     let (cpu, memory) = {
         use std::os::unix::process::ExitStatusExt;
         let signal = status.signal();
         (signal == Some(libc::SIGXCPU), signal == Some(libc::SIGABRT))
     };
-    // The job object ends the process with ERROR_NOT_ENOUGH_QUOTA. Rust
-    // aborts through __fastfail when an allocation fails.
     #[cfg(windows)]
     let (cpu, memory) = (
         status.code() == Some(1816),
@@ -341,7 +359,7 @@ fn exit_failure(status: ExitStatus) -> Failure {
     if cpu {
         Failure::new(
             "resource_limit",
-            format!("the script used up its {CPU_SECONDS} s of CPU time. {lost}"),
+            format!("the script used up its {cpu_seconds} s of CPU time. {lost}"),
         )
     } else if memory {
         Failure::new(
@@ -356,10 +374,7 @@ fn exit_failure(status: ExitStatus) -> Failure {
     }
 }
 
-/// One frame with every result. A result that no longer fits becomes an error
-/// of its own, so the script keeps the others.
 fn results_frame(items: &[Value]) -> Result<Vec<u8>, Failure> {
-    // Leaves room for each item to become such an error.
     let budget = FRAME_LIMIT - 512 * (items.len() + 1);
     let mut frame = br#"{"op":"results","items":["#.to_vec();
     for (index, item) in items.iter().enumerate() {
@@ -391,7 +406,9 @@ struct WorkerRun {
     owner: Principal,
     route: Value,
     hooks: Arc<dyn CodeModeHooks>,
-    lanes: Arc<tokio::sync::Semaphore>,
+    limits: CodeModeLimits,
+    mutating_lanes: Arc<tokio::sync::Semaphore>,
+    read_lanes: Arc<tokio::sync::Semaphore>,
     pipes: Arc<Mutex<Pipes>>,
     journal: Arc<Journal>,
     effects: ToolEffects,
@@ -402,6 +419,9 @@ pub struct CallSite {
     run: WorkerRun,
     /// Read the existing contents from the same roots as write_file.
     pub read_for_append: bool,
+    open_read: bool,
+    read_only: bool,
+    pre_marked_dispatching: bool,
     pub batch_id: Option<String>,
     pub child_id: u32,
     siblings: Arc<Mutex<()>>,
@@ -420,19 +440,45 @@ impl CallSite {
         self.permit.lock().take();
     }
     pub async fn resume(&self, ctx: &BaseCtx) -> Result<(), BoxError> {
-        let permit = self.run.lanes.clone().acquire_owned().await?;
+        let lanes = if self.read_only {
+            &self.run.read_lanes
+        } else {
+            &self.run.mutating_lanes
+        };
+        let permit = lanes.clone().acquire_owned().await?;
+        if self.run.owner != *ctx.caller()
+            || self.run.route != route(&self.run.hooks.live_request_meta(ctx))
+        {
+            return Err("script request identity or route changed".into());
+        }
+        let already_had_permit = self.permit.lock().replace(permit).is_some();
+        if !self.pre_marked_dispatching || already_had_permit {
+            self.mark("dispatching").await?;
+        }
+        Ok(())
+    }
+    async fn resume_initial(&self, ctx: &BaseCtx) -> Result<(), BoxError> {
+        let lanes = if self.read_only {
+            &self.run.read_lanes
+        } else {
+            &self.run.mutating_lanes
+        };
+        let permit = lanes.clone().acquire_owned().await?;
         if self.run.owner != *ctx.caller()
             || self.run.route != route(&self.run.hooks.live_request_meta(ctx))
         {
             return Err("script request identity or route changed".into());
         }
         *self.permit.lock() = Some(permit);
-        self.mark("dispatching").await
+        if !self.pre_marked_dispatching {
+            self.mark("dispatching").await?;
+        }
+        Ok(())
     }
     pub async fn mark(&self, status: &str) -> Result<(), BoxError> {
         self.run
             .journal
-            .status(self.child_id, status)
+            .status(self.child_id, status, status == "dispatching")
             .await
             .map_err(|e| e.message.into())
     }
@@ -445,15 +491,17 @@ impl CodeMode {
         let cancel = CancellationToken::new();
         let _guard = cancel.clone().drop_guard();
         let permit = self.slots.clone().acquire_owned().await?;
-        let worker_exe = self.standby.worker_exe.clone();
+        let worker_exe = self.standby.worker_exe().cloned();
+        let empty_dir = self.standby.empty_dir().to_path_buf();
+        let cpu_seconds = self.limits.cpu_seconds;
         let check = async {
-            let mut pipes = spawn(worker_exe, permit, cancel).await?;
+            let mut pipes = spawn(worker_exe, empty_dir, cpu_seconds, permit, cancel).await?;
             pipes
                 .send(&serde_json::to_vec(
                     &json!({"op":"check_isolation","file":sentinel.path()}),
                 )?)
                 .await?;
-            let result = pipes.read().await?;
+            let result = pipes.read(cpu_seconds).await?;
             if result["op"] == "failed" {
                 return Err(Failure::new(
                     "isolation_failed",
@@ -480,7 +528,7 @@ impl CodeMode {
     pub(super) async fn run(
         &self,
         ctx: &BaseCtx,
-        request: Value,
+        mut request: Value,
     ) -> Result<ToolOutput<Value>, Failure> {
         let source = request["source"].as_str().unwrap_or_default();
         if source.trim().is_empty() || source.len() > SOURCE_LIMIT {
@@ -489,6 +537,7 @@ impl CodeMode {
                 "provide 1..65536 bytes of Python",
             ));
         }
+        request["limits"] = self.limits.as_json();
         let dispatch = ctx.get_state::<CallableDispatch>().ok_or_else(|| {
             Failure::new(
                 "scope_denied",
@@ -552,7 +601,7 @@ impl CodeMode {
             .unwrap_or_else(|| {
                 Arc::new(Journal {
                     path,
-                    digest_key: self.digest_key,
+                    max_calls: self.limits.max_calls,
                     record: Mutex::new(RecordState {
                         record: Record {
                             run_id: id.clone(),
@@ -564,15 +613,19 @@ impl CodeMode {
                             revision: request["revision"].as_str().map(str::to_owned),
                         },
                         log: None,
-                        synced: false,
+                        dir_synced: false,
+                        pending_lines: Vec::new(),
                     }),
                 })
             });
         let pipes = self.standby.acquire(permit, cancel.clone()).await?;
-        let lanes = site
-            .as_ref()
-            .map(|s| s.run.lanes.clone())
-            .unwrap_or_else(|| Arc::new(tokio::sync::Semaphore::new(4)));
+        let (mutating_lanes, read_lanes) = match &site {
+            Some(s) => (s.run.mutating_lanes.clone(), s.run.read_lanes.clone()),
+            None => (
+                Arc::new(tokio::sync::Semaphore::new(MUTATING_LANES)),
+                Arc::new(tokio::sync::Semaphore::new(READ_ONLY_LANES)),
+            ),
+        };
         let root_id = site.as_ref().map(|s| s.run.id.clone()).unwrap_or(id);
         let run = WorkerRun {
             id: root_id,
@@ -580,14 +633,14 @@ impl CodeMode {
             owner: *ctx.caller(),
             route: route(&meta),
             hooks: self.hooks.clone(),
-            lanes,
+            limits: self.limits,
+            mutating_lanes,
+            read_lanes,
             pipes: Arc::new(Mutex::new(pipes)),
             journal,
             effects: self.effects.clone(),
             accounting: Default::default(),
         };
-        // The conversation's own run counts as running until it returns, so a
-        // stop that drops it can report its receipts.
         let owned = ctx
             .get_state::<FinishedRuns>()
             .filter(|done| *done.agent == ctx.agent);
@@ -622,18 +675,13 @@ impl CodeMode {
         output.tools_usage = accounting.tools;
         output.artifacts = accounting.artifacts;
         if site.is_none() {
-            // Release the append handle before retiring or removing the file.
             run.journal.close().await;
         }
         if site.is_none()
             && let Some(path) = &run.journal.path
         {
             match &owned {
-                // The conversation writer retires the journal only after
-                // the outer result is durable.
                 Some(done) => done.returned(path, dispatch.call_id.clone()),
-                // A subagent's result reaches its own runner, never this
-                // conversation's history, so its receipts close with the run.
                 None => remove_receipt(path.clone()).await,
             }
         }
@@ -647,8 +695,6 @@ impl CodeMode {
         conversation: &Conversation,
     ) -> bool {
         ctx.set_state(FinishedRuns::new(&ctx.agent));
-        // The replay history drops unanswered calls. Read the saved messages
-        // so recovery can still match the original call IDs.
         let recorded: Vec<Message> = conversation
             .messages
             .iter()
@@ -706,17 +752,50 @@ impl CodeMode {
             return Ok(Some("This conversation does not retain Code Mode receipts. Ask the user to reconcile any interrupted operations before continuing.".into()));
         }
         let path = self.home.join("runs").join(conv.to_string());
-        let mut entries = match tokio::fs::read_dir(path).await {
+        let mut entries = match tokio::fs::read_dir(&path).await {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         let mut summaries = Vec::new();
         while let Some(e) = entries.next_entry().await? {
-            if e.path().extension().is_none_or(|v| v != "json") || !e.file_type().await?.is_file() {
+            let entry_path = e.path();
+            if entry_path.extension().is_none_or(|v| v != "json") || !e.file_type().await?.is_file()
+            {
                 continue;
             }
-            let mut rec = Record::parse(&tokio::fs::read(e.path()).await?)?;
+            let bytes = match tokio::fs::read(&entry_path).await {
+                Ok(b) => b,
+                Err(err) => {
+                    log::warn!(
+                        "ignoring unreadable Code Mode receipt {}: {err}",
+                        entry_path.display()
+                    );
+                    continue;
+                }
+            };
+            let mut rec = match Record::parse(&bytes) {
+                Ok(rec) => rec,
+                Err(err) => {
+                    log::warn!(
+                        "retiring corrupt Code Mode receipt {}: {err}",
+                        entry_path.display()
+                    );
+                    summaries.push(json!({
+                        "run_id": run_id(&entry_path),
+                        "status": "corrupt_receipt",
+                    }));
+                    if let Some(done) = ctx.get_state::<FinishedRuns>() {
+                        done.track(entry_path, RunCompletion::UserReply);
+                    } else {
+                        remove_receipt(entry_path).await;
+                    }
+                    if summaries.len() >= 16 {
+                        break;
+                    }
+                    continue;
+                }
+            };
             if rec.conversation_id != conv
                 || rec.caller != ctx.caller().to_text()
                 || rec.route != route(meta)
@@ -729,28 +808,30 @@ impl CodeMode {
                         if call == id && settles(output, &rec.run_id))
                 })
             }) {
-                remove_receipt(e.path()).await;
+                remove_receipt(entry_path).await;
                 continue;
             }
             rec.reconcile();
             if !rec.needs_reconciling() {
-                remove_receipt(e.path()).await;
+                remove_receipt(entry_path).await;
                 continue;
             }
             summaries.push(rec.summary());
             if let Some(done) = ctx.get_state::<FinishedRuns>() {
-                done.track(e.path(), RunCompletion::UserReply);
+                done.track(entry_path, RunCompletion::UserReply);
             }
             if summaries.len() >= 16 {
                 break;
             }
         }
         if summaries.is_empty() {
+            let _ = tokio::fs::remove_dir(&path).await;
             return Ok(None);
         }
         Ok(Some(interrupted_note(&summaries)))
     }
 }
+
 /// Runs the conversation writer retires once their result is durable. Only
 /// the agent that owns the conversation writes results to its history.
 #[derive(Clone)]
@@ -763,11 +844,8 @@ struct FinishedRun {
     completion: RunCompletion,
 }
 enum RunCompletion {
-    /// The run has not returned. A stop drops it.
     Running,
-    /// The run returned its output for this call.
     ToolResult(Option<String>),
-    /// Recovery or a stop reported the run; the user's reply settles it.
     UserReply,
 }
 impl FinishedRuns {
@@ -797,10 +875,6 @@ impl FinishedRuns {
             }),
         }
     }
-    /// A stop drops running scripts, and the engine discards results it has
-    /// not recorded yet. It answers their calls without the children's
-    /// outcomes, so this returns a note on the runs that leave the user
-    /// something to check.
     pub async fn report_interrupted(&self, history: &[Message]) -> Option<String> {
         let recorded = |id: &str, path: &Path| {
             history.iter().flat_map(|m| &m.content).any(|p| {
@@ -820,7 +894,6 @@ impl FinishedRuns {
             .collect();
         let mut summaries = Vec::new();
         for path in dropped {
-            // A run that made no tool calls never wrote its journal.
             let Some(mut rec) = tokio::fs::read(&path)
                 .await
                 .ok()
@@ -864,7 +937,6 @@ impl FinishedRuns {
     }
 }
 
-/// Root runs name their journal after the run.
 fn run_id(path: &Path) -> &str {
     path.file_stem()
         .and_then(|stem| stem.to_str())
@@ -872,10 +944,13 @@ fn run_id(path: &Path) -> &str {
 }
 
 async fn remove_receipt(path: PathBuf) {
-    if let Err(err) = tokio::fs::remove_file(path).await
+    if let Err(err) = tokio::fs::remove_file(&path).await
         && err.kind() != std::io::ErrorKind::NotFound
     {
         log::warn!("retiring Code Mode run: {err}");
+    }
+    if let Some(parent) = path.parent() {
+        let _ = tokio::fs::remove_dir(parent).await;
     }
 }
 
@@ -899,76 +974,100 @@ impl RecoveryHold {
         }))
     }
     pub fn pending_report(&self) -> Option<&str> {
-        (self.0.status.load(std::sync::atomic::Ordering::Acquire) == HOLD_PENDING_REPORT)
-            .then_some(&self.0.note)
+        (self.0.status.load(Ordering::Acquire) == HOLD_PENDING_REPORT).then_some(&self.0.note)
     }
     pub fn waiting(&self) -> bool {
-        self.0.status.load(std::sync::atomic::Ordering::Acquire) != HOLD_RELEASED
+        self.0.status.load(Ordering::Acquire) != HOLD_RELEASED
     }
     pub fn report_delivered(&self) {
         let _ = self.0.status.compare_exchange(
             HOLD_PENDING_REPORT,
             HOLD_WAITING_FOR_REPLY,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
+            Ordering::AcqRel,
+            Ordering::Acquire,
         );
     }
     pub fn user_replied(&self) {
         let _ = self.0.status.compare_exchange(
             HOLD_WAITING_FOR_REPLY,
             HOLD_RELEASED,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
+            Ordering::AcqRel,
+            Ordering::Acquire,
         );
     }
 }
 
 pub(super) struct StandbyWorker {
     worker_exe: Option<PathBuf>,
-    parked: parking_lot::Mutex<Option<(Pipes, CancellationToken)>>,
-    spawning: std::sync::atomic::AtomicBool,
+    empty_dir: PathBuf,
+    cpu_seconds: u64,
+    parked: parking_lot::Mutex<VecDeque<(Pipes, CancellationToken)>>,
+    spawning: AtomicUsize,
 }
 
 impl Drop for StandbyWorker {
     fn drop(&mut self) {
-        if let Some((_, cancel)) = self.parked.get_mut().take() {
+        for (_, cancel) in self.parked.get_mut().drain(..) {
             cancel.cancel();
         }
     }
 }
 
 impl StandbyWorker {
-    pub(super) fn new(worker_exe: Option<PathBuf>) -> Self {
+    pub(super) fn new(worker_exe: Option<PathBuf>, empty_dir: PathBuf, cpu_seconds: u64) -> Self {
         Self {
             worker_exe,
-            parked: parking_lot::Mutex::new(None),
-            spawning: std::sync::atomic::AtomicBool::new(false),
+            empty_dir,
+            cpu_seconds,
+            parked: parking_lot::Mutex::new(VecDeque::with_capacity(STANDBY_CAPACITY)),
+            spawning: AtomicUsize::new(0),
         }
     }
 
+    pub(super) fn worker_exe(&self) -> Option<&PathBuf> {
+        self.worker_exe.as_ref()
+    }
+
+    pub(super) fn empty_dir(&self) -> &Path {
+        &self.empty_dir
+    }
+
     pub(super) fn replenish_in_background(self: &Arc<Self>) {
-        if self.parked.lock().is_some()
-            || self
-                .spawning
-                .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            return;
-        }
-        let pool = self.clone();
-        tokio::spawn(async move {
-            let cancel = CancellationToken::new();
-            let spawned = spawn_raw(pool.worker_exe.clone(), None, cancel.clone()).await;
-            pool.spawning
-                .store(false, std::sync::atomic::Ordering::Release);
-            if let Ok(pipes) = spawned {
-                let mut guard = pool.parked.lock();
-                if guard.is_none() {
-                    *guard = Some((pipes, cancel));
-                } else {
-                    cancel.cancel();
-                }
+        loop {
+            let parked_len = self.parked.lock().len();
+            let inflight = self.spawning.load(Ordering::Acquire);
+            if parked_len + inflight >= STANDBY_CAPACITY {
+                return;
             }
-        });
+            if self
+                .spawning
+                .compare_exchange(inflight, inflight + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            let pool = self.clone();
+            tokio::spawn(async move {
+                let cancel = CancellationToken::new();
+                let spawned = spawn_raw(
+                    pool.worker_exe.clone(),
+                    pool.empty_dir.clone(),
+                    pool.cpu_seconds,
+                    None,
+                    cancel.clone(),
+                )
+                .await;
+                pool.spawning.fetch_sub(1, Ordering::AcqRel);
+                if let Ok(pipes) = spawned {
+                    let mut guard = pool.parked.lock();
+                    if guard.len() < STANDBY_CAPACITY {
+                        guard.push_back((pipes, cancel));
+                    } else {
+                        cancel.cancel();
+                    }
+                }
+            });
+        }
     }
 
     async fn acquire(
@@ -976,9 +1075,12 @@ impl StandbyWorker {
         permit: OwnedSemaphorePermit,
         run_cancel: CancellationToken,
     ) -> Result<Pipes, Failure> {
-        let taken = self.parked.lock().take();
-        self.replenish_in_background();
-        if let Some((mut pipes, worker_cancel)) = taken {
+        loop {
+            let taken = self.parked.lock().pop_front();
+            self.replenish_in_background();
+            let Some((mut pipes, worker_cancel)) = taken else {
+                break;
+            };
             if matches!(
                 pipes.exit.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty)
@@ -992,24 +1094,35 @@ impl StandbyWorker {
             }
             worker_cancel.cancel();
         }
-        spawn(self.worker_exe.clone(), permit, run_cancel).await
+        spawn(
+            self.worker_exe.clone(),
+            self.empty_dir.clone(),
+            self.cpu_seconds,
+            permit,
+            run_cancel,
+        )
+        .await
     }
 }
 
 async fn spawn(
     worker_exe: Option<PathBuf>,
+    empty_dir: PathBuf,
+    cpu_seconds: u64,
     permit: OwnedSemaphorePermit,
     cancel: CancellationToken,
 ) -> Result<Pipes, Failure> {
-    spawn_raw(worker_exe, Some(permit), cancel).await
+    spawn_raw(worker_exe, empty_dir, cpu_seconds, Some(permit), cancel).await
 }
 
 async fn spawn_raw(
     worker_exe: Option<PathBuf>,
+    empty_dir: PathBuf,
+    cpu_seconds: u64,
     permit: Option<OwnedSemaphorePermit>,
     cancel: CancellationToken,
 ) -> Result<Pipes, Failure> {
-    let empty = tempfile::tempdir()?;
+    tokio::fs::create_dir_all(&empty_dir).await?;
     let executable = match worker_exe {
         Some(path) => path,
         None => std::env::current_exe()?,
@@ -1020,14 +1133,19 @@ async fn spawn_raw(
         // mimalloc normally reserves a 1 GiB arena before Rust main. Direct
         // mappings keep each guest allocation inside the OS address-space limit.
         .env(super::worker::ALLOCATOR_OPTION, "1")
-        .current_dir(empty.path())
+        .current_dir(&empty_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    if cpu_seconds != CPU_SECONDS {
+        cmd.env(CPU_LIMIT_ENV, cpu_seconds.to_string());
+    }
     #[cfg(windows)]
     let profile = {
-        let profile = super::windows_profile::Profile::create().map_err(Failure::io)?;
+        let profile = super::windows_profile::Profile::acquire_async()
+            .await
+            .map_err(Failure::io)?;
         profile.configure(cmd.as_std_mut());
         profile
     };
@@ -1040,7 +1158,6 @@ async fn spawn_raw(
         aborted: None,
     };
     tokio::spawn(async move {
-        let _empty = empty;
         let _permit = permit;
         #[cfg(windows)]
         let _profile = profile;
@@ -1071,16 +1188,11 @@ impl WorkerRun {
         let reply = match self.exchange(ctx, dispatch, request, stack).await {
             Ok(reply) => reply,
             Err(err) => {
-                // A nested invocation shares the pipe with its parent. If
-                // the host stopped mid-exchange, the worker is still waiting
-                // for a reply to that invocation and cannot resume its parent.
                 self.pipes.lock().await.aborted = Some(err.clone());
                 return Err(err);
             }
         };
         if reply["op"] == "failed" {
-            // What the script got done: its output, the line it stopped at and
-            // the beginning of a result over the limit.
             let mut data = serde_json::Map::new();
             for (key, name) in [
                 ("line", "line"),
@@ -1107,10 +1219,10 @@ impl WorkerRun {
         let value = &reply["value"];
         if !inspect {
             let bytes = serde_json::to_vec(&value["value"])?.len();
-            if bytes > OUTPUT_LIMIT
+            if bytes > self.limits.max_output_bytes
                 || value["stdout"]
                     .as_str()
-                    .is_some_and(|s| s.len() > STDOUT_LIMIT)
+                    .is_some_and(|s| s.len() > self.limits.max_stdout_bytes)
             {
                 return Err(Failure {
                     code: "resource_limit".into(),
@@ -1136,19 +1248,25 @@ impl WorkerRun {
             .send(&serde_json::to_vec(&request)?)
             .await?;
         loop {
-            let message = self.pipes.lock().await.read().await?;
+            let message = self
+                .pipes
+                .lock()
+                .await
+                .read(self.limits.cpu_seconds)
+                .await?;
             match message["op"].as_str() {
                 Some("done" | "failed") => return Ok(message),
                 Some("calls") if !inspect => {
                     let calls: Vec<(String, Value)> =
                         serde_json::from_value(message["calls"].clone())?;
-                    if calls.len() > 128 {
+                    if calls.len() > self.limits.max_calls {
                         return Err(Failure::new(
                             "resource_limit",
                             "batch exceeds root call budget",
                         ));
                     }
                     let batch = message["batch"].as_bool() == Some(true);
+                    let open_read = message["open_read"].as_bool() == Some(true);
                     if !batch && calls.len() != 1 {
                         return Err(Failure::new("invalid_arguments", "invalid sequential call"));
                     }
@@ -1164,9 +1282,12 @@ impl WorkerRun {
                             "every call needs a tool name and a named argument object",
                         ));
                     }
-                    let ids = match self.journal.start_batch(&calls, &self.effects).await {
+                    let ids = match self
+                        .journal
+                        .start_batch(&calls, &self.effects, self.hooks.as_ref())
+                        .await
+                    {
                         Ok(ids) => ids,
-                        // The script can still return what it has.
                         Err(err) if err.code == "resource_limit" => {
                             let refused = vec![json!({"error":err}); calls.len()];
                             let reply = results_frame(&refused)?;
@@ -1175,10 +1296,23 @@ impl WorkerRun {
                         }
                         Err(err) => return Err(err),
                     };
-                    for ((name, args), id) in calls.into_iter().zip(ids) {
+                    // Group-commit `dispatching` in one `fdatasync` for small
+                    // batches (up to MUTATING_LANES) where every call acquires
+                    // an execution lane immediately; an interactive approval
+                    // card still transitions its receipt back to `"prepared"`.
+                    let non_ro_count = ids.iter().filter(|(_, ro)| !*ro).count();
+                    let pre_marked = non_ro_count > 1 && non_ro_count <= MUTATING_LANES;
+                    if pre_marked {
+                        self.journal.mark_batch_dispatching(&ids).await?;
+                    }
+                    for ((name, args), (id, read_only)) in calls.into_iter().zip(ids) {
+                        let is_read_file = name.eq_ignore_ascii_case("read_file");
                         let site = CallSite {
                             run: self.clone(),
-                            read_for_append: name == "read_file" && message["for_append"] == true,
+                            read_for_append: is_read_file && message["for_append"] == true,
+                            open_read: is_read_file && open_read,
+                            read_only,
+                            pre_marked_dispatching: pre_marked && !read_only,
                             batch_id: batch_id.clone(),
                             child_id: id,
                             siblings: siblings.clone(),
@@ -1187,9 +1321,10 @@ impl WorkerRun {
                         };
                         jobs.push(self.child(ctx, dispatch, name, args, site));
                     }
-                    // Poll all approvals. Each call separately takes one of the four
-                    // execution permits and releases it while a card is waiting.
-                    let items: Vec<_> = stream::iter(jobs).buffered(128).collect().await;
+                    let items: Vec<_> = stream::iter(jobs)
+                        .buffered(self.limits.max_calls)
+                        .collect()
+                        .await;
                     let reply = results_frame(&items)?;
                     self.pipes.lock().await.send(&reply).await?;
                 }
@@ -1225,7 +1360,7 @@ impl WorkerRun {
             }
             Err(_) => "failed",
         };
-        if let Err(e) = self.journal.status(id, status).await {
+        if let Err(e) = self.journal.status(id, status, false).await {
             return json!({"error":e});
         }
         match result {
@@ -1233,6 +1368,28 @@ impl WorkerRun {
             Err(e) => json!({"error":e}),
         }
     }
+
+    fn classify_err(&self, err: &BoxError) -> Failure {
+        let message = err.to_string();
+        let code = self.hooks.classify_dispatch_error(err).unwrap_or_else(|| {
+            if message.contains("action denied:")
+                || (message.contains("approval for the") && message.contains("expired:"))
+            {
+                "approval_denied"
+            } else if message.contains("approval_required")
+                || message.contains("nobody can")
+                || message.contains("requires user approval")
+            {
+                "approval_required"
+            } else if message.contains("external users may only") {
+                "scope_denied"
+            } else {
+                "tool_error"
+            }
+        });
+        Failure::new(code, message)
+    }
+
     async fn dispatch_child(
         &self,
         ctx: &BaseCtx,
@@ -1259,32 +1416,37 @@ impl WorkerRun {
             ));
         }
         let child = ctx.with_caller(*ctx.caller());
-        site.resume(&child)
+        site.resume_initial(&child)
             .await
             .map_err(|err| Failure::new("scope_denied", err.to_string()))?;
         child.set_state(site.clone());
-        let result = Box::pin(dispatch.call(&child, name.clone(), args)).await;
-        // Background work may keep a context clone alive after the tool has
-        // returned. The execution lane belongs to this dispatch only.
-        site.release();
-        let mut output = result.map_err(|err| {
-            let message = err.to_string();
-            let code = if message.contains("action denied:")
-                || (message.contains("approval for the") && message.contains("expired:"))
-            {
-                "approval_denied"
-            } else if message.contains("approval_required")
-                || message.contains("nobody can")
-                || message.contains("requires user approval")
-            {
-                "approval_required"
-            } else if message.contains("external users may only") {
-                "scope_denied"
-            } else {
-                "tool_error"
+
+        if site.open_read
+            && let Some(path) = args.get("path").and_then(Value::as_str)
+            && let Some(fast_res) = self
+                .hooks
+                .read_file_for_open(
+                    &child,
+                    path,
+                    site.read_for_append,
+                    self.limits.max_bulk_read_bytes,
+                )
+                .await
+        {
+            site.release();
+            let payload = fast_res.map_err(|err| self.classify_err(&err))?;
+            let mut accounting = self.accounting.lock().await;
+            let usage = Usage {
+                requests: 1,
+                ..Default::default()
             };
-            Failure::new(code, message)
-        })?;
+            accounting.tools.entry(name).or_default().accumulate(&usage);
+            return Ok(payload);
+        }
+
+        let result = Box::pin(dispatch.call(&child, name.clone(), args)).await;
+        site.release();
+        let mut output = result.map_err(|err| self.classify_err(&err))?;
         {
             let mut accounting = self.accounting.lock().await;
             accounting.usage.accumulate(&output.usage);
@@ -1308,8 +1470,6 @@ impl WorkerRun {
         if output.is_error == Some(true) || !error.is_null() {
             let mut data =
                 json!({"details":error.get("data"),"partial_result":output.output.get("result")});
-            // The engine answers wrong arguments with the tool's `parameters`,
-            // or with a hint how to look up a large schema.
             for (key, value) in [
                 ("hint", error.get("hint").or(output.output.get("hint"))),
                 ("parameters", output.output.get("parameters")),
@@ -1318,8 +1478,6 @@ impl WorkerRun {
                     data[key] = value.clone();
                 }
             }
-            // A multi-file patch can fail after earlier writes committed.
-            // Preserve each path's applied flag without echoing the full diff.
             if name == anda_engine::extension::fs::ApplyPatchTool::NAME
                 && let Some(changes) = output.output.get("changes")
             {
@@ -1348,6 +1506,46 @@ impl WorkerRun {
 mod tests {
     use super::*;
 
+    struct DummyHooks;
+    impl CodeModeHooks for DummyHooks {
+        fn live_request_meta(&self, _: &BaseCtx) -> RequestMeta {
+            RequestMeta::default()
+        }
+        fn is_external_user(&self, _: &BaseCtx) -> bool {
+            false
+        }
+        fn may_persist_receipts(&self, _: &BaseCtx) -> bool {
+            true
+        }
+        fn is_tool_visible(&self, _: &BaseCtx, _: &str) -> bool {
+            true
+        }
+        fn is_tool_deferred(&self, _: &BaseCtx, _: &str) -> bool {
+            false
+        }
+        fn proxied_tool_name(&self, _: &str, _: &Value) -> Option<String> {
+            None
+        }
+        fn resolve_workspace<'a>(
+            &'a self,
+            _: &'a BaseCtx,
+            _: &'a RequestMeta,
+            default_workspace: &'a Path,
+        ) -> anda_core::BoxFut<'a, Result<PathBuf, BoxError>> {
+            Box::pin(async move { Ok(default_workspace.to_path_buf()) })
+        }
+        fn approve_script_change<'a>(
+            &'a self,
+            _: &'a BaseCtx,
+            _: &'a str,
+            _: &'a str,
+            _: Option<&'a str>,
+            _: Option<&'a str>,
+        ) -> anda_core::BoxFut<'a, Result<(), BoxError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
     #[test]
     fn a_result_over_the_batch_limit_fails_alone() {
         let large = "x".repeat(5 * 1024 * 1024);
@@ -1370,7 +1568,7 @@ mod tests {
         let path = dir.path().join("42/run.json");
         let journal = Journal {
             path: Some(path.clone()),
-            digest_key: [1; 48],
+            max_calls: 128,
             record: Mutex::new(RecordState {
                 record: Record {
                     run_id: "run".into(),
@@ -1382,31 +1580,42 @@ mod tests {
                     revision: None,
                 },
                 log: None,
-                synced: false,
+                dir_synced: false,
+                pending_lines: Vec::new(),
             }),
         };
         let effects: ToolEffects = Arc::new(|name, _| match name {
             "read" => ToolEffect::ReadOnly,
             _ => ToolEffect::Undeclared,
         });
+        let hooks = DummyHooks;
         let call = |name: &str| (name.to_string(), json!({"id":1}));
         journal
-            .start_batch(&[call("read")], &effects)
+            .start_batch(&[call("read")], &effects, &hooks)
             .await
             .unwrap();
-        journal.status(1, "completed").await.unwrap();
+        journal.status(1, "completed", false).await.unwrap();
         assert!(!path.exists());
 
-        let ids = journal
-            .start_batch(&[call("send"), call("read"), call("save")], &effects)
+        let ids: Vec<u32> = journal
+            .start_batch(
+                &[call("send"), call("read"), call("save")],
+                &effects,
+                &hooks,
+            )
             .await
-            .unwrap();
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
         assert_eq!(ids, [2, 3, 4]);
         for (id, status) in [(2, "dispatching"), (2, "completed"), (4, "dispatching")] {
-            journal.status(id, status).await.unwrap();
+            journal
+                .status(id, status, status == "dispatching")
+                .await
+                .unwrap();
         }
         let mut bytes = std::fs::read(&path).unwrap();
-        // A power loss can cut the last line short.
         bytes.extend_from_slice(b"\n{\"child_id\":4,\"tool\":\"sa");
         let mut record = Record::parse(&bytes).unwrap();
         record.reconcile();

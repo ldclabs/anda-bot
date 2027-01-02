@@ -22,28 +22,27 @@ fn limits(resource: libc::c_int, soft: libc::rlim_t, hard: libc::rlim_t) -> std:
 /// Signals the process at `seconds` of CPU time. The hard limit leaves room
 /// for a worker that handles the signal to report it.
 #[cfg(unix)]
-pub(super) fn limit_cpu(seconds: u64) -> std::io::Result<()> {
-    let hard = (super::worker::CPU_SECONDS + 2) as libc::rlim_t;
-    limits(libc::RLIMIT_CPU as _, seconds as libc::rlim_t, hard)
+pub(super) fn limit_cpu(seconds: u64, hard_seconds: u64) -> std::io::Result<()> {
+    limits(
+        libc::RLIMIT_CPU as _,
+        seconds as libc::rlim_t,
+        hard_seconds as libc::rlim_t,
+    )
 }
 
 #[cfg(target_os = "linux")]
 fn limit_address_space() -> Result<(), BoxError> {
-    // RLIMIT_AS includes the executable and shared libraries. Account for
-    // the startup mappings and fit new mappings in the remaining budget.
+    // RLIMIT_AS includes the executable and shared libraries, which are
+    // already part of `virtual_size`. Bound additional mappings to 256 MiB.
     let statm = std::fs::read_to_string("/proc/self/statm")?;
     let page_size = libc::rlim_t::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
     let mut pages = statm
         .split_ascii_whitespace()
         .map(str::parse::<libc::rlim_t>);
     let virtual_size = pages.next().ok_or("missing worker virtual size")?? * page_size;
-    let resident = pages.next().ok_or("missing worker resident size")?? * page_size;
     let memory_budget: libc::rlim_t = 256 * 1024 * 1024;
-    let remaining = memory_budget
-        .checked_sub(resident)
-        .ok_or("worker exceeds its memory limit at startup")?;
     let address_limit = virtual_size
-        .checked_add(remaining)
+        .checked_add(memory_budget)
         .ok_or("worker address space limit overflowed")?;
     limit(libc::RLIMIT_AS as _, address_limit)?;
     Ok(())
@@ -82,20 +81,23 @@ fn close_inherited_fds() {
     }
 }
 
-pub(super) fn enter() -> Result<(), BoxError> {
+pub(super) fn enter(cpu_seconds: u64) -> Result<(), BoxError> {
+    #[cfg(not(any(unix, windows)))]
+    let _ = cpu_seconds;
     #[cfg(unix)]
     {
         // A daemon dependency may have opened a descriptor without CLOEXEC.
         // The dedicated worker owns only stdin, stdout and stderr.
         close_inherited_fds();
-        limit_cpu(super::worker::CPU_SECONDS)?;
+        limit_cpu(cpu_seconds, cpu_seconds + 2)?;
         limit(libc::RLIMIT_CORE as _, 0)?;
         #[cfg(target_os = "linux")]
         limit_address_space()?;
         #[cfg(target_os = "macos")]
         {
             // dyld's shared cache occupies hundreds of GiB of virtual address
-            // space at entry. Bound additional mappings against that baseline.
+            // space at entry (`pti_virtual_size` already includes all startup
+            // mappings). Bound additional mappings to 256 MiB above that baseline.
             let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
             let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
             if unsafe {
@@ -111,16 +113,16 @@ pub(super) fn enter() -> Result<(), BoxError> {
                 return Err(std::io::Error::last_os_error().into());
             }
             let info = unsafe { info.assume_init() };
-            let budget = (256u64 * 1024 * 1024)
-                .checked_sub(info.pti_resident_size)
-                .ok_or("worker exceeds its memory limit at startup")?;
             let address_limit = info
                 .pti_virtual_size
-                .checked_add(budget)
+                .checked_add(256u64 * 1024 * 1024)
                 .ok_or("worker address space limit overflowed")?;
             limit(libc::RLIMIT_AS as _, address_limit)?;
         }
     }
+    #[cfg(windows)]
+    return platform(cpu_seconds);
+    #[cfg(not(windows))]
     platform()
 }
 

@@ -622,3 +622,133 @@ fn code_mode_worker_refuses_allocations_above_budget() {
         }
     }
 }
+
+#[test]
+fn code_mode_worker_supports_data_stdlib_path_helpers_and_json_edge_cases() {
+    let result = execute(json!({"op":"exec","source":r#"
+import base64, csv, difflib, fnmatch, hashlib, ipaddress, json, statistics, unicodedata, urllib.parse
+from urllib import parse as url_parse
+from io import StringIO
+from pathlib import Path
+
+# base64 & hashlib
+b64 = base64.urlsafe_b64encode(b"\xfb\xff").decode()
+raw = base64.urlsafe_b64decode(b64)
+h = hashlib.sha256(b"an")
+h2 = h.copy()
+h2.update(b"da")
+
+# csv with embedded comma & newline
+buf = StringIO()
+w = csv.DictWriter(buf, fieldnames=["name", "note"], lineterminator="\n")
+w.writeheader()
+w.writerow({"name": "panda", "note": "a, \"b\"\nc"})
+rows = list(csv.DictReader(StringIO(buf.getvalue())))
+
+# statistics, difflib, fnmatch, ipaddress, unicodedata, urllib.parse (incl. non-ASCII IDNA NFKC)
+stats = [
+    round(statistics.mean([1, 2, 3, 4]), 4),
+    statistics.median([1, 3, 5, 7]),
+    round(statistics.stdev([2, 4, 4, 4, 5, 5, 7, 9]), 4),
+    statistics.linear_regression([1, 2, 3], [2, 4, 6]).slope,
+]
+matched = fnmatch.filter(["a.rs", "b.py", "c.rs"], "*.rs")
+diff_ratio = round(difflib.SequenceMatcher(None, "abcd", "abxd").ratio(), 2)
+net_hosts = ipaddress.ip_network("192.168.1.0/30").num_addresses
+parsed_url = urllib.parse.urlparse("https://例子.com/path?x=1&x=2")
+qs = url_parse.parse_qs(parsed_url.query)
+nfkc = unicodedata.normalize("NFKC", "ﬁ")
+
+# Cross-platform Path helpers
+win_p = Path(r"C:\work\sub\report.tar.gz")
+rel_p = Path("dir/item.txt")
+path_info = [
+    win_p.as_posix(),
+    win_p.name,
+    win_p.stem,
+    win_p.suffix,
+    str(win_p.parent),
+    list(win_p.parts),
+    str(rel_p.with_suffix(".md")),
+    str(rel_p.with_name("other.json")),
+]
+
+# json.dumps edge cases & json.loads("null")
+bad_type = None
+try:
+    json.dumps({1})
+except TypeError:
+    bad_type = "TypeError"
+
+json_edges = [
+    json.loads("null"),
+    json.dumps(float("nan")),
+    json.dumps(2 ** 70),
+    json.dumps({True: 1, None: 2}),
+    bad_type,
+]
+
+return {
+    "raw": list(raw),
+    "sha256": h2.hexdigest(),
+    "csv": rows,
+    "stats": stats,
+    "matched": matched,
+    "diff": diff_ratio,
+    "net": net_hosts,
+    "qs": qs,
+    "nfkc": nfkc,
+    "path": path_info,
+    "json": json_edges,
+}
+"#}));
+    assert_eq!(result["op"], "done", "{result}");
+    let val = &result["value"]["value"];
+    assert_eq!(val["raw"], json!([251, 255]));
+    assert_eq!(
+        val["sha256"],
+        "34a16967e4ecf1607892e53ce0fdfd9b158a007181a1e038021b31a1bea039ed"
+    );
+    assert_eq!(
+        val["csv"],
+        json!([{"name": "panda", "note": "a, \"b\"\nc"}])
+    );
+    assert_eq!(val["stats"], json!([2.5, 4.0, 2.1381, 2.0]));
+    assert_eq!(val["matched"], json!(["a.rs", "c.rs"]));
+    assert_eq!(val["diff"], json!(0.75));
+    assert_eq!(val["net"], json!(4));
+    assert_eq!(val["qs"], json!({"x": ["1", "2"]}));
+    assert_eq!(val["nfkc"], json!("fi"));
+    assert_eq!(
+        val["path"],
+        json!([
+            "C:/work/sub/report.tar.gz",
+            "report.tar.gz",
+            "report.tar",
+            ".gz",
+            "C:/work/sub",
+            ["C:/", "work", "sub", "report.tar.gz"],
+            "dir/item.md",
+            "dir/other.json",
+        ])
+    );
+    assert_eq!(
+        val["json"],
+        json!([
+            null,
+            "NaN",
+            "1180591620717411303424",
+            "{\"true\":1,\"null\":2}",
+            "TypeError"
+        ])
+    );
+
+    // Network submodules under urllib remain blocked.
+    for blocked in ["import urllib.request", "from urllib import request"] {
+        assert_eq!(
+            execute(json!({"op": "exec", "source": blocked}))["code"],
+            "script_error",
+            "{blocked}"
+        );
+    }
+}

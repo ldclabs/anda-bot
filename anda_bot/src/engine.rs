@@ -726,6 +726,7 @@ impl Engines {
             let mode = code_mode::new_code_mode(
                 cfg.home_dir.clone(),
                 default_workspace.clone(),
+                cfg.workspaces.clone(),
                 cfg.owner,
                 cli_workspaces.clone(),
                 root_secret.into(),

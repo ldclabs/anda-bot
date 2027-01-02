@@ -138,11 +138,18 @@ impl Fixture {
     async fn open(home: &Path) -> Self {
         let owner = Principal::anonymous();
         let grants = CliWorkspaceGrants::new(owner);
-        let mode = new_code_mode(home.into(), home.into(), owner, grants.clone(), [1; 48])
-            .with_effects(Arc::new(|name, _| match name {
-                "read_file" | "search_content" => ToolEffect::ReadOnly,
-                _ => ToolEffect::Undeclared,
-            }));
+        let mode = new_code_mode(
+            home.into(),
+            home.into(),
+            vec![home.into()],
+            owner,
+            grants.clone(),
+            [1; 48],
+        )
+        .with_effects(Arc::new(|name, _| match name {
+            "read_file" | "search_content" => ToolEffect::ReadOnly,
+            _ => ToolEffect::Undeclared,
+        }));
         let model = Arc::new(FixtureModel(Default::default()));
         let calls = Arc::new(AtomicUsize::new(0));
         let mut builder = EngineBuilder::new()
@@ -623,7 +630,7 @@ async fn code_mode_subagent_runs_close_their_receipts() {
     );
     assert_eq!(bot.calls.load(Ordering::SeqCst), 1);
     let runs = bot.mode.home().join("runs/42");
-    assert!(std::fs::read_dir(&runs).unwrap().next().is_none());
+    assert!(!runs.exists());
     done.acknowledge(&[], true).await;
 }
 
@@ -677,7 +684,7 @@ async fn code_mode_stop_reports_the_calls_of_a_dropped_run() {
     done.acknowledge(&[], false).await;
     assert!(std::fs::read_dir(&runs).unwrap().next().is_some());
     done.acknowledge(&[], true).await;
-    assert!(std::fs::read_dir(&runs).unwrap().next().is_none());
+    assert!(!runs.exists());
 }
 
 #[tokio::test]
@@ -763,7 +770,7 @@ async fn code_mode_stop_reports_results_the_engine_discarded() {
     done.acknowledge(&[], false).await;
     assert!(std::fs::read_dir(&runs).unwrap().next().is_some());
     done.acknowledge(&[], true).await;
-    assert!(std::fs::read_dir(&runs).unwrap().next().is_none());
+    assert!(!runs.exists());
 }
 
 #[tokio::test]
@@ -820,7 +827,7 @@ async fn code_mode_admission_and_oversized_results_preserve_receipts() {
     })
     .unwrap();
     done.acknowledge(&[stored], false).await;
-    assert!(std::fs::read_dir(&path).unwrap().next().is_none());
+    assert!(!path.exists());
 }
 
 #[tokio::test]
@@ -1054,9 +1061,9 @@ return [len(lines), lines[-1], len(open('odd.txt').read()), refused]
         .await
         .unwrap();
     assert_eq!(written, odd);
-    // At least two pages for log.txt and one for odd.txt. The rejected
-    // outside read does not count as a successful request.
-    assert!(output.tools_usage["read_file"].requests >= 3, "{output:?}");
+    // Whole-file direct open() reads each file in one call (log.txt + odd.txt).
+    // The rejected outside read does not count as a successful request.
+    assert_eq!(output.tools_usage["read_file"].requests, 2, "{output:?}");
 }
 
 #[tokio::test]
@@ -1112,44 +1119,138 @@ return list(original[-10:])
 }
 
 #[tokio::test]
-async fn code_mode_reads_paged_text_whose_exact_bytes_it_cannot_rebuild() {
+async fn code_mode_direct_open_handles_mixed_newlines_single_line_json_and_binary() {
     let dir = tempfile::tempdir().unwrap();
     let bot = Fixture::open(dir.path()).await;
-    let path = dir.path().join("log.txt");
-    // One other line ending after the first page is not in the pages.
+    let mixed_path = dir.path().join("mixed.txt");
     let original = format!("{}odd\r\nlast\n", "a row\n".repeat(50_000));
-    tokio::fs::write(&path, &original).await.unwrap();
+    tokio::fs::write(&mixed_path, &original).await.unwrap();
+
+    // Mixed line endings, >256 KiB single-line compact JSON, and >256 KiB binary
+    // files roundtrip and append in single-frame direct reads up to 4 MiB.
     let code = r#"
-lines = open('log.txt').readlines()
-try:
-    open('log.txt', 'a')
-except OSError as error:
-    refused = str(error)
-return [len(lines), lines[-2:], 'line endings' in refused]
+import json
+from pathlib import Path
+
+with open('mixed.txt', 'a') as f:
+    f.write('end\n')
+lines = open('mixed.txt').readlines()
+
+big_obj = {'payload': 'x' * 300_000, 'items': list(range(50))}
+with open('single_line.json', 'w') as out:
+    json.dump(big_obj, out)
+loaded = json.load(open('single_line.json'))
+
+raw_blob = bytes([i % 251 for i in range(300_000)])
+Path('blob.bin').write_bytes(raw_blob)
+read_blob = Path('blob.bin').read_bytes()
+
+return [len(lines), lines[-2:], len(loaded['payload']), loaded['items'][-1], read_blob == raw_blob]
 "#;
-    let output = bot.call(EXEC, json!({"code":code}), None).await;
+    let output = bot.call(EXEC, json!({"code": code}), None).await;
     assert_eq!(
         output.output["result"]["value"],
-        json!([50_002, ["odd\n", "last\n"], true]),
+        json!([50_003, ["last\n", "end\n"], 300_000, 49, true]),
         "{output:?}"
     );
-    assert!(tokio::fs::read(&path).await.unwrap() == original.as_bytes());
+    assert_eq!(
+        tokio::fs::read(&mixed_path).await.unwrap(),
+        format!("{original}end\n").as_bytes()
+    );
 }
 
 #[tokio::test]
-async fn code_mode_does_not_append_to_an_incomplete_read() {
+async fn code_mode_refuses_open_above_4_mib_without_partial_append() {
     let dir = tempfile::tempdir().unwrap();
     let bot = Fixture::open(dir.path()).await;
-    let path = dir.path().join("wide.txt");
-    let original = format!("\n{}\nlast", "x".repeat(270_000));
-    tokio::fs::write(&path, &original).await.unwrap();
-    let code = "with open('wide.txt', 'a') as f:\n    f.write('!')";
-    let output = bot.call(EXEC, json!({"code":code}), None).await;
+    let path = dir.path().join("huge.txt");
+    let oversized = vec![b'x'; 4 * 1024 * 1024 + 64];
+    tokio::fs::write(&path, &oversized).await.unwrap();
+    let code = "with open('huge.txt', 'a') as f:\n    f.write('!')";
+    let output = bot.call(EXEC, json!({"code": code}), None).await;
     assert!(
         output.output["error"]["message"]
             .as_str()
-            .is_some_and(|s| s.contains("line 2 is too long")),
+            .is_some_and(|s| s.contains("exceeds the 4 MiB open() limit")),
         "{output:?}"
     );
-    assert!(tokio::fs::read(&path).await.unwrap() == original.as_bytes());
+    assert_eq!(tokio::fs::read(&path).await.unwrap().len(), oversized.len());
+}
+
+#[tokio::test]
+async fn code_mode_retires_corrupt_receipts_and_cleans_empty_run_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let bot = Fixture::open(dir.path()).await;
+    let conv_dir = bot.mode.home().join("runs").join("77");
+    tokio::fs::create_dir_all(&conv_dir).await.unwrap();
+    let corrupt_file = conv_dir.join("broken_run.json");
+    tokio::fs::write(&corrupt_file, b"").await.unwrap();
+
+    let done = FinishedRuns::new(&bot.ctx.base.agent);
+    bot.ctx.base.set_state(done.clone());
+    let note = bot
+        .mode
+        .recovery(&bot.ctx.base, bot.ctx.meta(), 77, &[])
+        .await
+        .unwrap()
+        .expect("corrupt receipt produces a recovery summary");
+    assert!(note.contains("corrupt_receipt"), "{note}");
+    assert!(corrupt_file.exists());
+
+    // Once the user replies, the corrupt receipt and its empty conversation directory are retired.
+    done.acknowledge(&[], true).await;
+    assert!(!corrupt_file.exists());
+    assert!(!conv_dir.exists());
+    let after = bot
+        .mode
+        .recovery(&bot.ctx.base, bot.ctx.meta(), 77, &[])
+        .await
+        .unwrap();
+    assert!(after.is_none(), "{after:?}");
+}
+
+#[tokio::test]
+async fn code_mode_registers_strict_literal_enum_parameters() {
+    let dir = tempfile::tempdir().unwrap();
+    let bot = Fixture::open(dir.path()).await;
+    let src = "def pick_mode(mode: Literal['fast', 'full'] = 'fast', tier: Literal[1, 2] | None = None) -> str:\n    \"\"\"Select execution mode.\"\"\"\n    return f'{mode}:{tier}'";
+    let created = bot.call(REGISTER, save(src, None), None).await;
+    assert_eq!(created.output["result"]["status"], "created", "{created:?}");
+    let def = bot
+        .ctx
+        .definitions(Some(&["script__pick_mode".into()]))
+        .await
+        .pop()
+        .unwrap();
+    crate::util::json_schema::assert_openai_strict_parameters(&def.parameters);
+    assert_eq!(
+        def.parameters["properties"]["mode"]["enum"],
+        json!(["fast", "full"])
+    );
+    assert_eq!(
+        def.parameters["properties"]["tier"]["enum"],
+        json!([1, 2, null])
+    );
+
+    let ok = bot
+        .call(
+            EXEC,
+            json!({"code": "return [tools.script__pick_mode(), tools.script__pick_mode(mode='full', tier=2)]"}),
+            None,
+        )
+        .await;
+    assert_eq!(
+        ok.output["result"]["value"],
+        json!(["fast:None", "full:2"]),
+        "{ok:?}"
+    );
+
+    let bad = bot
+        .call(
+            EXEC,
+            json!({"code": "return tools.script__pick_mode(mode='invalid')"}),
+            None,
+        )
+        .await;
+    assert_eq!(bad.output["error"]["code"], "invalid_arguments", "{bad:?}");
 }

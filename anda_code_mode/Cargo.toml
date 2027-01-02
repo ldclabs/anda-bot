@@ -14,10 +14,19 @@ default = ["python"]
 python = [
   "dep:rustpython-vm",
   "dep:rustpython-host_env",
+  "dep:rustpython-unicode",
+  "dep:rustpython-pylib",
+  "dep:rustpython-compiler",
+  "dep:rustpython-compiler-core",
   "dep:pymath",
   "dep:malachite-bigint",
   "dep:num-traits",
 ]
+
+[build-dependencies]
+rustpython-compiler = { workspace = true, optional = true }
+rustpython-compiler-core = { workspace = true, optional = true }
+rustpython-pylib = { workspace = true, optional = true }
 
 [dependencies]
 anda_core = { workspace = true }
@@ -30,6 +39,7 @@ malachite-bigint = { workspace = true, optional = true }
 num-traits = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 pymath = { workspace = true, optional = true }
+rustpython-unicode = { workspace = true, optional = true }
 rustpython-vm = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }

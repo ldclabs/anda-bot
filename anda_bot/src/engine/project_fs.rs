@@ -12,7 +12,7 @@
 //! edit and write tools keep their own roots, since they have no approval
 //! card and on_risk asks before the shell writes to a project.
 
-use anda_core::{BoxError, FunctionDefinition, Resource, Tool, ToolOutput};
+use anda_core::{BoxError, FunctionDefinition, Resource, StateFeatures, Tool, ToolOutput};
 use anda_engine::{
     context::BaseCtx,
     extension::fs::{ReadFileTool, SearchContentTool, SearchFileTool},
@@ -217,6 +217,189 @@ async fn refuse_secret(project: &Path, path: &str) -> Result<(), BoxError> {
         .into());
     }
     Ok(())
+}
+
+/// Whole-file read backing Python `open()` and `pathlib.Path` up to `max_bytes`
+/// under the exact same workspace, project-grant, approval-mode, symlink,
+/// hard-link, and secret-refusal rules as [`ProjectFsTool<ReadFileTool>`].
+#[cfg(feature = "code-mode")]
+pub(crate) async fn read_for_code_mode_open(
+    configured_roots: &[PathBuf],
+    grants: &CliWorkspaceGrants,
+    ctx: &BaseCtx,
+    requested_path: &str,
+    for_append: bool,
+    max_bytes: usize,
+) -> Result<serde_json::Value, BoxError> {
+    use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
+    use serde_json::json;
+
+    if !crate::engine::MemoryPolicy::current(ctx).allows_tool(ReadFileTool::NAME) {
+        return Err("This tool is disabled by the conversation's persistent memory policy.".into());
+    }
+
+    let trimmed = requested_path.trim();
+    if trimmed.is_empty() {
+        return Err("File path must not be empty".into());
+    }
+
+    let scope = approval_scope(ctx);
+    let project = call_workspace(Some(grants), ctx).await?;
+    let mut reject_note: Option<String> = None;
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(project_dir) = &project {
+        match scope.mode {
+            ApprovalMode::RequestApproval => {
+                reject_note = Some(format!(
+                    "This chat asks before every tool call, so read_file does not open its project directory {}; read files there with the shell, which asks the user first",
+                    project_dir.display()
+                ));
+            }
+            ApprovalMode::OnRisk | ApprovalMode::Custom => {
+                refuse_secret(project_dir, trimmed).await?;
+                if !for_append {
+                    roots.push(project_dir.clone());
+                    if let Some(named) =
+                        live_request_meta(ctx).get_extra_as::<PathBuf>(keys::WORKSPACE)
+                    {
+                        roots.push(named);
+                    }
+                }
+            }
+            ApprovalMode::FullAccess => {
+                if !for_append {
+                    roots.push(project_dir.clone());
+                    if let Some(named) =
+                        live_request_meta(ctx).get_extra_as::<PathBuf>(keys::WORKSPACE)
+                    {
+                        roots.push(named);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut canon_configured = Vec::with_capacity(configured_roots.len());
+    for root in configured_roots {
+        if let Ok(canon) = tokio::fs::canonicalize(root).await {
+            canon_configured.push((root.clone(), canon));
+        }
+    }
+
+    // Prioritize an untrusted request narrowing hint only when it stays inside a configured root.
+    if let Some(narrowed) = ctx.meta().get_extra_as::<PathBuf>(keys::WORKSPACE)
+        && let Ok(canon_narrowed) = tokio::fs::canonicalize(&narrowed).await
+        && canon_configured
+            .iter()
+            .any(|(_, canon_root)| canon_narrowed.starts_with(canon_root))
+    {
+        roots.push(narrowed);
+    }
+    roots.extend(configured_roots.iter().cloned());
+
+    let req_path = Path::new(trimmed);
+    let mut resolved_file: Option<PathBuf> = None;
+    let mut escape_err: Option<String> = None;
+
+    for root in &roots {
+        let Ok(canon_root) = tokio::fs::canonicalize(root).await else {
+            continue;
+        };
+        let candidate = if req_path.is_absolute() {
+            if !req_path.starts_with(root) && !req_path.starts_with(&canon_root) {
+                continue;
+            }
+            req_path.to_path_buf()
+        } else {
+            root.join(req_path)
+        };
+        match tokio::fs::canonicalize(&candidate).await {
+            Ok(canon_target) => {
+                if canon_target.starts_with(&canon_root) {
+                    resolved_file = Some(canon_target);
+                    break;
+                }
+                escape_err = Some(format!(
+                    "Access denied: {trimmed} resolves outside workspace {}",
+                    canon_root.display()
+                ));
+            }
+            Err(_) => continue,
+        }
+    }
+
+    let Some(target) = resolved_file else {
+        if let Some(err) = escape_err {
+            return Err(err.into());
+        }
+        let ws_list = roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let base_msg = format!("File not found: {trimmed} (workspaces: {ws_list})");
+        return Err(match reject_note {
+            Some(note) => format!("{base_msg}. {note}").into(),
+            None => base_msg.into(),
+        });
+    };
+
+    let meta = tokio::fs::metadata(&target).await?;
+    if !meta.is_file() {
+        return Err(format!("{trimmed} is not a regular file").into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err("Access to multiply-linked files is not allowed".into());
+        }
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "{trimmed} ({} bytes) exceeds the {} MiB open() limit; use tools.read_file with start_line and limit, or use the shell tool",
+            meta.len(),
+            max_bytes / (1024 * 1024)
+        )
+        .into());
+    }
+
+    let data = tokio::fs::read(&target).await?;
+    if data.len() > max_bytes {
+        return Err(format!(
+            "{trimmed} ({} bytes) exceeds the {} MiB open() limit; use tools.read_file with start_line and limit, or use the shell tool",
+            data.len(),
+            max_bytes / (1024 * 1024)
+        )
+        .into());
+    }
+
+    if !data.contains(&0) {
+        match String::from_utf8(data) {
+            Ok(utf8_text) => return Ok(json!({"raw_utf8": utf8_text})),
+            Err(err) => {
+                let bytes = err.into_bytes();
+                let raw_b64 = BASE64_STANDARD.encode(&bytes);
+                if let Some(enc) = anda_core::platform_text_encoding()
+                    && let Some(decoded) =
+                        anda_core::text_from_bytes_with_encoding(&bytes, Some(enc))
+                {
+                    return Ok(json!({
+                        "raw_b64": raw_b64,
+                        "encoding": anda_core::text_encoding_label(enc),
+                        "text": decoded,
+                    }));
+                }
+                return Ok(json!({"raw_b64": raw_b64, "encoding": "base64"}));
+            }
+        }
+    }
+
+    Ok(json!({
+        "raw_b64": BASE64_STANDARD.encode(&data),
+        "encoding": "base64",
+    }))
 }
 
 #[cfg(test)]

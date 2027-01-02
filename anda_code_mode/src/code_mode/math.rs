@@ -2,9 +2,7 @@
 //!
 //! Adapted from RustPython 0.6.0 (`rustpython-stdlib/src/math.rs`) so the
 //! worker gains `math` without the rest of `rustpython-stdlib`. Keep it in
-//! step with `rustpython-vm` when upgrading. Changes: shared helpers replace
-//! repeated argument handling, and fast paths without an effect on results are
-//! gone.
+//! step with `rustpython-vm` when upgrading.
 //!
 //! MIT License
 //!
@@ -29,7 +27,6 @@
 //! OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
 //! USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-// The inner module's name is the Python module's name.
 #![allow(clippy::module_inception)]
 
 pub(crate) use math::module_def;
@@ -62,308 +59,155 @@ fn float_repr(value: f64) -> String {
     }
 }
 
-#[rustpython_vm::pymodule]
-mod math {
-    use malachite_bigint::BigInt;
-    use num_traits::{Signed, ToPrimitive};
-    use rustpython_vm::{
-        AsObject, FromArgs, PyObject, PyObjectRef, PyRef, PyResult, VirtualMachine,
-        builtins::{PyFloat, PyInt, PyIntRef, PyStrInterned, try_bigint_to_f64, try_f64_to_bigint},
-        function::{
-            ArgIndex, ArgIntoFloat, ArgIterable, Either, NameCoordinates, NameIntegers,
-            OptionalArg, PosArgs,
-        },
-        identifier,
-    };
+macro_rules! define_math_module {
+    (
+        unary: [$($u_fn:ident),* $(,)?],
+        pure: [$($p_fn:ident -> $p_ret:ty),* $(,)?],
+        dom: [$($d_fn:ident => $d_fmt:literal),* $(,)?],
+    ) => {
+        #[rustpython_vm::pymodule]
+        mod math {
+            use malachite_bigint::BigInt;
+            use num_traits::{Signed, ToPrimitive};
+            use rustpython_vm::{
+                AsObject, FromArgs, PyObject, PyObjectRef, PyRef, PyResult, VirtualMachine,
+                builtins::{
+                    PyFloat, PyInt, PyIntRef, PyStrInterned, try_bigint_to_f64, try_f64_to_bigint,
+                },
+                function::{
+                    ArgIndex, ArgIntoFloat, ArgIterable, Either, NameCoordinates, NameIntegers,
+                    OptionalArg, PosArgs,
+                },
+                identifier,
+            };
 
-    use super::{float_repr, pymath_exception};
+            use super::{float_repr, pymath_exception};
 
-    #[pyattr(name = "e")]
-    const E: f64 = core::f64::consts::E;
-    #[pyattr(name = "pi")]
-    const PI: f64 = core::f64::consts::PI;
-    #[pyattr(name = "tau")]
-    const TAU: f64 = core::f64::consts::TAU;
-    #[pyattr(name = "inf")]
-    const INF: f64 = f64::INFINITY;
-    #[pyattr(name = "nan")]
-    const NAN: f64 = f64::NAN;
+            #[pyattr(name = "e")]
+            const E: f64 = core::f64::consts::E;
+            #[pyattr(name = "pi")]
+            const PI: f64 = core::f64::consts::PI;
+            #[pyattr(name = "tau")]
+            const TAU: f64 = core::f64::consts::TAU;
+            #[pyattr(name = "inf")]
+            const INF: f64 = f64::INFINITY;
+            #[pyattr(name = "nan")]
+            const NAN: f64 = f64::NAN;
 
-    fn map1(
-        x: ArgIntoFloat,
-        f: fn(f64) -> Result<f64, pymath::Error>,
-        vm: &VirtualMachine,
-    ) -> PyResult<f64> {
-        f(x.into_float()).map_err(|e| pymath_exception(e, vm))
-    }
-
-    fn map1_dom(
-        x: ArgIntoFloat,
-        f: fn(f64) -> Result<f64, pymath::Error>,
-        dom_msg: fn(f64) -> String,
-        vm: &VirtualMachine,
-    ) -> PyResult<f64> {
-        let v = x.into_float();
-        f(v).map_err(|e| match e {
-            pymath::Error::EDOM => vm.new_value_error(dom_msg(v)),
-            _ => pymath_exception(e, vm),
-        })
-    }
-
-    fn map_log(
-        x: PyObjectRef,
-        big_f: fn(&BigInt) -> Result<f64, pymath::Error>,
-        flt_f: fn(f64) -> Result<f64, pymath::Error>,
-        vm: &VirtualMachine,
-    ) -> PyResult<f64> {
-        if let Some(i) = x.downcast_ref::<PyInt>() {
-            return big_f(i.as_bigint()).map_err(|e| match e {
-                pymath::Error::EDOM => vm.new_value_error("expected a positive input"),
-                _ => pymath_exception(e, vm),
-            });
-        }
-        let v = x.try_float(vm)?.to_f64();
-        flt_f(v).map_err(|e| match e {
-            pymath::Error::EDOM => {
-                vm.new_value_error(format!("expected a positive input, got {}", float_repr(v)))
+            fn map1(
+                x: ArgIntoFloat,
+                f: fn(f64) -> Result<f64, pymath::Error>,
+                vm: &VirtualMachine,
+            ) -> PyResult<f64> {
+                f(x.into_float()).map_err(|e| pymath_exception(e, vm))
             }
-            _ => pymath_exception(e, vm),
-        })
-    }
 
-    fn round_op(
-        x: PyObjectRef,
-        attr: &'static PyStrInterned,
-        op: fn(f64) -> f64,
-        vm: &VirtualMachine,
-    ) -> PyResult {
-        if let Some(f) = x.downcast_ref_if_exact::<PyFloat>(vm) {
-            return Ok(vm
-                .ctx
-                .new_int(try_f64_to_bigint(op(f.to_f64()), vm)?)
-                .into());
-        }
-        if x.class().has_attr(attr) {
-            return try_magic(attr, vm, &x);
-        }
-        if let Some(v) = x.try_float_opt(vm) {
-            return Ok(vm
-                .ctx
-                .new_int(try_f64_to_bigint(op(v?.to_f64()), vm)?)
-                .into());
-        }
-        Err(vm.new_type_error(format!("must be real number, not {}", x.class().name())))
-    }
+            fn map1_dom(
+                x: ArgIntoFloat,
+                f: fn(f64) -> Result<f64, pymath::Error>,
+                dom_msg: fn(f64) -> String,
+                vm: &VirtualMachine,
+            ) -> PyResult<f64> {
+                let v = x.into_float();
+                f(v).map_err(|e| match e {
+                    pymath::Error::EDOM => vm.new_value_error(dom_msg(v)),
+                    _ => pymath_exception(e, vm),
+                })
+            }
 
-    fn try_magic(name: &'static PyStrInterned, vm: &VirtualMachine, value: &PyObject) -> PyResult {
-        vm.get_method_or_type_error(value.to_owned(), name, || {
-            format!(
-                "type '{}' doesn't define '{}' method",
-                value.class().name(),
-                name.as_str()
-            )
-        })?
-        .call((), vm)
-    }
+            fn map_log(
+                x: PyObjectRef,
+                big_f: fn(&BigInt) -> Result<f64, pymath::Error>,
+                flt_f: fn(f64) -> Result<f64, pymath::Error>,
+                vm: &VirtualMachine,
+            ) -> PyResult<f64> {
+                if let Some(i) = x.downcast_ref::<PyInt>() {
+                    return big_f(i.as_bigint()).map_err(|e| match e {
+                        pymath::Error::EDOM => vm.new_value_error("expected a positive input"),
+                        _ => pymath_exception(e, vm),
+                    });
+                }
+                let v = x.try_float(vm)?.to_f64();
+                flt_f(v).map_err(|e| match e {
+                    pymath::Error::EDOM => vm.new_value_error(format!(
+                        "expected a positive input, got {}",
+                        float_repr(v)
+                    )),
+                    _ => pymath_exception(e, vm),
+                })
+            }
 
-    #[pyfunction]
-    fn fabs(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1(x, pymath::math::fabs, vm)
-    }
-    #[pyfunction]
-    fn isfinite(x: ArgIntoFloat) -> bool {
-        pymath::math::isfinite(x.into_float())
-    }
-    #[pyfunction]
-    fn isinf(x: ArgIntoFloat) -> bool {
-        pymath::math::isinf(x.into_float())
-    }
-    #[pyfunction]
-    fn isnan(x: ArgIntoFloat) -> bool {
-        pymath::math::isnan(x.into_float())
-    }
-    #[pyfunction]
-    fn copysign(x: ArgIntoFloat, y: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
+            fn round_op(
+                x: PyObjectRef,
+                attr: &'static PyStrInterned,
+                op: fn(f64) -> f64,
+                vm: &VirtualMachine,
+            ) -> PyResult {
+                if let Some(f) = x.downcast_ref_if_exact::<PyFloat>(vm) {
+                    return Ok(vm
+                        .ctx
+                        .new_int(try_f64_to_bigint(op(f.to_f64()), vm)?)
+                        .into());
+                }
+                if x.class().has_attr(attr) {
+                    return try_magic(attr, vm, &x);
+                }
+                if let Some(v) = x.try_float_opt(vm) {
+                    return Ok(vm
+                        .ctx
+                        .new_int(try_f64_to_bigint(op(v?.to_f64()), vm)?)
+                        .into());
+                }
+                Err(vm.new_type_error(format!("must be real number, not {}", x.class().name())))
+            }
+
+            fn try_magic(
+                name: &'static PyStrInterned,
+                vm: &VirtualMachine,
+                value: &PyObject,
+            ) -> PyResult {
+                vm.get_method_or_type_error(value.to_owned(), name, || {
+                    format!(
+                        "type '{}' doesn't define '{}' method",
+                        value.class().name(),
+                        name.as_str()
+                    )
+                })?
+                .call((), vm)
+            }
+
+            $(
+                #[pyfunction]
+                fn $u_fn(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
+                    map1(x, pymath::math::$u_fn, vm)
+                }
+            )*
+
+            $(
+                #[pyfunction]
+                fn $p_fn(x: ArgIntoFloat) -> $p_ret {
+                    pymath::math::$p_fn(x.into_float())
+                }
+            )*
+
+            $(
+                #[pyfunction]
+                fn $d_fn(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
+                    map1_dom(x, pymath::math::$d_fn, |v| format!($d_fmt, float_repr(v)), vm)
+                }
+            )*
+
+            #[pyfunction]
+            fn copysign(x: ArgIntoFloat, y: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
         pymath::math::copysign(x.into_float(), y.into_float()).map_err(|e| pymath_exception(e, vm))
-    }
-    #[pyfunction]
-    fn exp(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1(x, pymath::math::exp, vm)
-    }
-    #[pyfunction]
-    fn exp2(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1(x, pymath::math::exp2, vm)
-    }
-    #[pyfunction]
-    fn expm1(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1(x, pymath::math::expm1, vm)
-    }
-    #[pyfunction]
-    fn log1p(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1(x, pymath::math::log1p, vm)
-    }
-    #[pyfunction]
-    fn log2(x: PyObjectRef, vm: &VirtualMachine) -> PyResult<f64> {
-        map_log(x, pymath::math::log2_bigint, pymath::math::log2, vm)
-    }
-    #[pyfunction]
-    fn log10(x: PyObjectRef, vm: &VirtualMachine) -> PyResult<f64> {
-        map_log(x, pymath::math::log10_bigint, pymath::math::log10, vm)
     }
     #[pyfunction]
     fn pow(x: ArgIntoFloat, y: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
         pymath::math::pow(x.into_float(), y.into_float()).map_err(|e| pymath_exception(e, vm))
     }
     #[pyfunction]
-    fn sqrt(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1_dom(
-            x,
-            pymath::math::sqrt,
-            |v| format!("expected a nonnegative input, got {}", float_repr(v)),
-            vm,
-        )
-    }
-    #[pyfunction]
-    fn cbrt(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1(x, pymath::math::cbrt, vm)
-    }
-    #[pyfunction]
-    fn acos(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1_dom(
-            x,
-            pymath::math::acos,
-            |v| {
-                format!(
-                    "expected a number in range from -1 up to 1, got {}",
-                    float_repr(v)
-                )
-            },
-            vm,
-        )
-    }
-    #[pyfunction]
-    fn asin(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1_dom(
-            x,
-            pymath::math::asin,
-            |v| {
-                format!(
-                    "expected a number in range from -1 up to 1, got {}",
-                    float_repr(v)
-                )
-            },
-            vm,
-        )
-    }
-    #[pyfunction]
-    fn atan(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1(x, pymath::math::atan, vm)
-    }
-    #[pyfunction]
     fn atan2(y: ArgIntoFloat, x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
         pymath::math::atan2(y.into_float(), x.into_float()).map_err(|e| pymath_exception(e, vm))
-    }
-    #[pyfunction]
-    fn cos(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1_dom(
-            x,
-            pymath::math::cos,
-            |v| format!("expected a finite input, got {}", float_repr(v)),
-            vm,
-        )
-    }
-    #[pyfunction]
-    fn sin(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1_dom(
-            x,
-            pymath::math::sin,
-            |v| format!("expected a finite input, got {}", float_repr(v)),
-            vm,
-        )
-    }
-    #[pyfunction]
-    fn tan(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1_dom(
-            x,
-            pymath::math::tan,
-            |v| format!("expected a finite input, got {}", float_repr(v)),
-            vm,
-        )
-    }
-    #[pyfunction]
-    fn degrees(x: ArgIntoFloat) -> f64 {
-        pymath::math::degrees(x.into_float())
-    }
-    #[pyfunction]
-    fn radians(x: ArgIntoFloat) -> f64 {
-        pymath::math::radians(x.into_float())
-    }
-    #[pyfunction]
-    fn acosh(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1(x, pymath::math::acosh, vm)
-    }
-    #[pyfunction]
-    fn asinh(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1(x, pymath::math::asinh, vm)
-    }
-    #[pyfunction]
-    fn atanh(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1_dom(
-            x,
-            pymath::math::atanh,
-            |v| format!("expected a number between -1 and 1, got {}", float_repr(v)),
-            vm,
-        )
-    }
-    #[pyfunction]
-    fn cosh(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1(x, pymath::math::cosh, vm)
-    }
-    #[pyfunction]
-    fn sinh(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1(x, pymath::math::sinh, vm)
-    }
-    #[pyfunction]
-    fn tanh(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1(x, pymath::math::tanh, vm)
-    }
-    #[pyfunction]
-    fn erf(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1(x, pymath::math::erf, vm)
-    }
-    #[pyfunction]
-    fn erfc(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1(x, pymath::math::erfc, vm)
-    }
-    #[pyfunction]
-    fn gamma(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1_dom(
-            x,
-            pymath::math::gamma,
-            |v| {
-                format!(
-                    "expected a noninteger or positive integer, got {}",
-                    float_repr(v)
-                )
-            },
-            vm,
-        )
-    }
-    #[pyfunction]
-    fn lgamma(x: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
-        map1(x, pymath::math::lgamma, vm)
-    }
-    #[pyfunction]
-    fn frexp(x: ArgIntoFloat) -> (f64, i32) {
-        pymath::math::frexp(x.into_float())
-    }
-    #[pyfunction]
-    fn modf(x: ArgIntoFloat) -> (f64, f64) {
-        pymath::math::modf(x.into_float())
-    }
-    #[pyfunction]
-    fn ulp(x: ArgIntoFloat) -> f64 {
-        pymath::math::ulp(x.into_float())
     }
     #[pyfunction(name = "fmod")]
     fn py_fmod(x: ArgIntoFloat, y: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
@@ -372,6 +216,14 @@ mod math {
     #[pyfunction]
     fn remainder(x: ArgIntoFloat, y: ArgIntoFloat, vm: &VirtualMachine) -> PyResult<f64> {
         pymath::math::remainder(x.into_float(), y.into_float()).map_err(|e| pymath_exception(e, vm))
+    }
+    #[pyfunction]
+    fn log2(x: PyObjectRef, vm: &VirtualMachine) -> PyResult<f64> {
+        map_log(x, pymath::math::log2_bigint, pymath::math::log2, vm)
+    }
+    #[pyfunction]
+    fn log10(x: PyObjectRef, vm: &VirtualMachine) -> PyResult<f64> {
+        map_log(x, pymath::math::log10_bigint, pymath::math::log10, vm)
     }
     #[pyfunction]
     fn hypot(coordinates: PosArgs<ArgIntoFloat, NameCoordinates>) -> f64 {
@@ -537,8 +389,6 @@ mod math {
     ) -> PyResult<PyObjectRef> {
         let (mut p_iter, mut q_iter) = (p.iter(vm)?, q.iter(vm)?);
         let mut acc: PyObjectRef = vm.ctx.new_int(0).into();
-        // Consecutive float pairs are summed together in extended precision:
-        // adding them one by one would round after every step.
         let (mut p_floats, mut q_floats) = (Vec::new(), Vec::new());
         loop {
             let pair = match (p_iter.next(), q_iter.next()) {
@@ -569,8 +419,6 @@ mod math {
         }
     }
 
-    /// The values of a float/float or float/int pair. Subclasses are left out,
-    /// for they may define their own arithmetic.
     fn float_pair(a: &PyObject, b: &PyObject, vm: &VirtualMachine) -> Option<(f64, f64)> {
         let int_type = vm.ctx.types.int_type;
         if a.class().is(int_type) && b.class().is(int_type) {
@@ -592,21 +440,13 @@ mod math {
     }
     #[pyfunction]
     fn gcd(args: PosArgs<ArgIndex, NameIntegers>) -> BigInt {
-        let ints: Vec<_> = args
-            .into_vec()
-            .into_iter()
-            .map(|x| x.into_int_ref())
-            .collect();
+        let ints: Vec<_> = args.into_vec().into_iter().map(|x| x.into_int_ref()).collect();
         let refs: Vec<_> = ints.iter().map(|x| x.as_bigint()).collect();
         pymath::math::integer::gcd(&refs)
     }
     #[pyfunction]
     fn lcm(args: PosArgs<ArgIndex, NameIntegers>) -> BigInt {
-        let ints: Vec<_> = args
-            .into_vec()
-            .into_iter()
-            .map(|x| x.into_int_ref())
-            .collect();
+        let ints: Vec<_> = args.into_vec().into_iter().map(|x| x.into_int_ref()).collect();
         let refs: Vec<_> = ints.iter().map(|x| x.as_bigint()).collect();
         pymath::math::integer::lcm(&refs)
     }
@@ -684,4 +524,33 @@ mod math {
         }
         Ok(pymath::math::comb_bigint(n_big, ki as u64).into())
     }
+}
+    };
+}
+
+define_math_module! {
+    unary: [
+        fabs, exp, exp2, expm1, log1p, cbrt, atan, acosh, asinh, cosh, sinh, tanh, erf, erfc,
+        lgamma,
+    ],
+    pure: [
+        isfinite -> bool,
+        isinf -> bool,
+        isnan -> bool,
+        degrees -> f64,
+        radians -> f64,
+        frexp -> (f64, i32),
+        modf -> (f64, f64),
+        ulp -> f64,
+    ],
+    dom: [
+        sqrt => "expected a nonnegative input, got {}",
+        acos => "expected a number in range from -1 up to 1, got {}",
+        asin => "expected a number in range from -1 up to 1, got {}",
+        cos => "expected a finite input, got {}",
+        sin => "expected a finite input, got {}",
+        tan => "expected a finite input, got {}",
+        atanh => "expected a number between -1 and 1, got {}",
+        gamma => "expected a noninteger or positive integer, got {}",
+    ],
 }

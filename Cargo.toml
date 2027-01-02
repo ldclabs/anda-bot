@@ -107,6 +107,10 @@ rustpython-vm = { version = "=0.6.0", default-features = false, features = [
 rustpython-host_env = { version = "=0.6.0", default-features = false, features = [
   "ctypes",
 ] }
+rustpython-pylib = { version = "=0.6.0", default-features = false }
+rustpython-compiler = { version = "=0.6.0", default-features = false }
+rustpython-compiler-core = { version = "=0.6.0", default-features = false }
+rustpython-unicode = { version = "=0.6.0", default-features = false }
 # The Code Mode `math` module, copied from rustpython-stdlib 0.6.0.
 pymath = { version = "=0.2.0", default-features = false, features = [
   "mul_add",

@@ -106,7 +106,7 @@ impl Drop for Attributes {
     }
 }
 
-pub(super) fn enter() -> Result<(), BoxError> {
+pub(super) fn enter(cpu_seconds: u64) -> Result<(), BoxError> {
     // Each successful Win32 call initializes the indicated output handle or
     // buffer. OwnedHandle closes acquired handles on every return path.
     unsafe {
@@ -145,7 +145,7 @@ pub(super) fn enter() -> Result<(), BoxError> {
             | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
             | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         limits.BasicLimitInformation.ActiveProcessLimit = 1;
-        limits.BasicLimitInformation.PerProcessUserTimeLimit = 5 * 10_000_000;
+        limits.BasicLimitInformation.PerProcessUserTimeLimit = (cpu_seconds as i64) * 10_000_000;
         limits.ProcessMemoryLimit = 256 * 1024 * 1024;
         checked(SetInformationJobObject(
             job.as_raw_handle(),
@@ -172,18 +172,30 @@ pub(super) fn enter() -> Result<(), BoxError> {
             GetStdHandle(STD_OUTPUT_HANDLE),
             GetStdHandle(STD_ERROR_HANDLE),
         ];
+        let mut unique_handles = Vec::with_capacity(3);
         for h in handles {
-            checked(SetHandleInformation(
-                h,
-                HANDLE_FLAG_INHERIT,
-                HANDLE_FLAG_INHERIT,
-            ))?;
+            if !h.is_null() && !unique_handles.contains(&h) {
+                checked(SetHandleInformation(
+                    h,
+                    HANDLE_FLAG_INHERIT,
+                    HANDLE_FLAG_INHERIT,
+                ))?;
+                unique_handles.push(h);
+            }
         }
         let job_list = [job.as_raw_handle()];
         let opt_out = 1u32; // PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT (LPAC).
         let mut attributes = Attributes::new(4)?;
         attributes.add(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities)?;
-        attributes.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
+        checked(UpdateProcThreadAttribute(
+            attributes.0.as_mut_ptr().cast(),
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            unique_handles.as_ptr().cast(),
+            unique_handles.len() * size_of::<HANDLE>(),
+            null_mut(),
+            null_mut(),
+        ))?;
         attributes.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, &job_list)?;
         attributes.add(
             PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
@@ -201,11 +213,22 @@ pub(super) fn enter() -> Result<(), BoxError> {
         let application = wide(std::env::current_exe()?.as_os_str());
         let mut command = wide(OsStr::new(&format!("anda {}", super::super::worker::ARG)));
         // CreateProcessW resolves the AppContainer's storage from LOCALAPPDATA.
+        // Forward the bounded allocator and CPU limit settings into the confined child.
         let local_app_data =
             std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is required for AppContainer")?;
-        let mut entry = OsString::from("LOCALAPPDATA=");
-        entry.push(local_app_data);
-        let mut env = wide(&entry);
+        let mut env = Vec::new();
+        let mut push_env = |key: &str, val: &OsStr| {
+            let mut entry = OsString::from(key);
+            entry.push("=");
+            entry.push(val);
+            env.extend(wide(&entry));
+        };
+        push_env("LOCALAPPDATA", &local_app_data);
+        push_env(super::super::worker::ALLOCATOR_OPTION, OsStr::new("1"));
+        push_env(
+            super::super::worker::CPU_LIMIT_ENV,
+            OsStr::new(&cpu_seconds.to_string()),
+        );
         env.push(0);
         let mut info = PROCESS_INFORMATION::default();
         checked(CreateProcessW(
