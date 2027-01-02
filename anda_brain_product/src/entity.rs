@@ -11,10 +11,16 @@ use super::{
 };
 use anda_brain::space::Space;
 use anda_core::{BoxError, Principal};
-use anda_kip::{OperationStatus, Request, Response, TopLevelStatus};
+use anda_kip::{
+    Command, Execution, ExecutionMode, Operation, OperationStatus, Request, Response,
+    TopLevelStatus, parse_kip,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use serde_json::{Map, Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::LazyLock,
+};
 
 /// Rows read from the Nexus per query page.
 const KIP_PAGE: usize = 50;
@@ -47,6 +53,19 @@ const OWNER: &str = r#"FIND(?e.id, ?e.name, ?e.schema_ref, ?e.key) WHERE { ?e {t
 const SEARCH: &str = "SEARCH CONCEPT :query LIMIT :limit";
 const ACTOR: &str = r#"FIND(?e.id) WHERE { ?e {type: "Person", key: :key} } LIMIT 1"#;
 
+static CLAIMS_AST: LazyLock<Command> =
+    LazyLock::new(|| parse_kip(CLAIMS).expect("static CLAIMS KIP"));
+static CLAIMS_CURSOR_AST: LazyLock<Command> =
+    LazyLock::new(|| parse_kip(&format!("{CLAIMS} CURSOR :cursor")).expect("static CLAIMS cursor"));
+static BELIEF_AST: LazyLock<Command> =
+    LazyLock::new(|| parse_kip(BELIEF).expect("static BELIEF KIP"));
+static CONCEPT_AST: LazyLock<Command> =
+    LazyLock::new(|| parse_kip(CONCEPT).expect("static CONCEPT KIP"));
+static OWNER_AST: LazyLock<Command> = LazyLock::new(|| parse_kip(OWNER).expect("static OWNER KIP"));
+static SEARCH_AST: LazyLock<Command> =
+    LazyLock::new(|| parse_kip(SEARCH).expect("static SEARCH KIP"));
+static ACTOR_AST: LazyLock<Command> = LazyLock::new(|| parse_kip(ACTOR).expect("static ACTOR KIP"));
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityQuery {
@@ -55,12 +74,21 @@ pub struct EntityQuery {
     pub id: Option<String>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
+    /// Optional lifecycle state filter (e.g. `"active"`).
+    #[serde(default)]
+    pub state: Option<String>,
+    /// Optional edge direction filter (`"outgoing"` or `"incoming"`).
+    #[serde(default)]
+    pub direction: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntitySearchQuery {
     pub query: String,
+    /// Optional Concept type local name filter (e.g. `"Person"`, `"Project"`).
+    #[serde(default)]
+    pub entity_type: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -144,6 +172,12 @@ struct Scan {
     size_limited: bool,
 }
 
+#[derive(Default)]
+struct ClaimFilter {
+    state: Option<String>,
+    outgoing: Option<bool>,
+}
+
 pub async fn page(
     host: &Host,
     activity: &ActivityStore,
@@ -154,12 +188,23 @@ pub async fn page(
     if !(1..=50).contains(&limit) {
         return Err("invalid_request".into());
     }
+    let filter = ClaimFilter {
+        state: match query.state.as_deref().map(str::trim) {
+            Some(s) if s.is_empty() || s.len() > 64 || s.chars().any(char::is_control) => {
+                return Err("invalid_request".into());
+            }
+            other => other.map(str::to_string),
+        },
+        outgoing: match query.direction.as_deref().map(str::trim) {
+            Some("outgoing") => Some(true),
+            Some("incoming") => Some(false),
+            Some(_) => return Err("invalid_request".into()),
+            None => None,
+        },
+    };
     let space = host.space().await?;
-    let entity = match &query.id {
-        Some(id) => concept(&space, id, caller).await?,
-        None => owner(&space, caller).await?,
-    }
-    .ok_or("entity_not_found")?;
+    let (entity, viewer) = entity_and_viewer(&space, query.id.as_deref(), caller).await?;
+    let entity = entity.ok_or("entity_not_found")?;
     let start = match &query.cursor {
         Some(text) => {
             let cursor: EntityCursor = serde_json::from_str(text).map_err(|_| "invalid_cursor")?;
@@ -174,9 +219,17 @@ pub async fn page(
             skip: 0,
         },
     };
-    let viewer = viewer(&space, caller).await;
     let mut resolver = activity.source_resolver(caller);
-    let scan = scan(&space, &mut resolver, &viewer, start, limit, SCAN_BUDGET).await?;
+    let scan = scan(
+        &space,
+        &mut resolver,
+        &viewer,
+        start,
+        limit,
+        SCAN_BUDGET,
+        &filter,
+    )
+    .await?;
     // Nothing the owner may see names this entity: say so without its name.
     // The caller and the Brain's own actors are known, so they open empty.
     if query.cursor.is_none()
@@ -259,10 +312,29 @@ pub async fn search(
     if text.len() > 8192 {
         return Err("payload_too_large".into());
     }
+    let type_filter = match query.entity_type.as_deref().map(str::trim) {
+        Some(t) if t.is_empty() || t.len() > 128 || t.chars().any(char::is_control) => {
+            return Err("invalid_request".into());
+        }
+        other => other,
+    };
     let space = host.space().await?;
-    let response = kip(
+    let caller_key = caller.to_string();
+    let response = kip_ops(
         &space,
-        json!({"kip":"2.0","operations":[{"command":SEARCH,"parameters":{"query":text,"limit":SEARCH_HITS}}]}),
+        vec![
+            kip_op(
+                &SEARCH_AST,
+                Map::from_iter([
+                    ("query".into(), text.into()),
+                    ("limit".into(), SEARCH_HITS.into()),
+                ]),
+            ),
+            actor_op(&caller_key),
+            actor_op("$self"),
+            actor_op("$system"),
+        ],
+        true,
     )
     .await?;
     let hits = succeeded(&response, 0)?
@@ -270,32 +342,62 @@ pub async fn search(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let viewer = viewer(&space, caller).await;
-    let mut resolver = activity.source_resolver(caller);
-    let mut items = Vec::new();
+    let viewer = viewer_from_response(&response, 1);
+    let mut candidates = Vec::new();
+    let mut seen_ids = HashSet::new();
     for hit in hits {
         let Some(entity) = hit.get("element").and_then(|e| view(e, caller)) else {
             continue;
         };
-        if items.iter().any(|item: &EntityView| item.id == entity.id) {
+        if let Some(expected_type) = type_filter
+            && !entity.type_name.eq_ignore_ascii_case(expected_type)
+        {
             continue;
         }
-        let visible = entity.about_owner
-            || !scan(
-                &space,
-                &mut resolver,
-                &viewer,
-                EntityCursor {
-                    entity: entity.id.clone(),
-                    kip: None,
-                    skip: 0,
-                },
-                1,
-                SEARCH_SCAN_BUDGET,
-            )
-            .await?
-            .claims
-            .is_empty();
+        if seen_ids.insert(entity.id.clone()) {
+            candidates.push(entity);
+        }
+    }
+    // Batch the first `SEARCH_SCAN_BUDGET` claims of every non-owner candidate
+    // into one KIP request instead of running up to 20 serial KIP queries.
+    let probe_indices: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entity)| (!entity.about_owner).then_some(idx))
+        .collect();
+    let mut probe_rows: HashMap<usize, Vec<Value>> = HashMap::new();
+    if !probe_indices.is_empty() {
+        let ops: Vec<Operation> = probe_indices
+            .iter()
+            .map(|&idx| {
+                kip_op(
+                    &CLAIMS_AST,
+                    Map::from_iter([
+                        ("id".into(), candidates[idx].id.clone().into()),
+                        ("limit".into(), SEARCH_SCAN_BUDGET.into()),
+                    ]),
+                )
+            })
+            .collect();
+        let batch = kip_ops(&space, ops, true).await?;
+        for (op_idx, &cand_idx) in probe_indices.iter().enumerate() {
+            let rows = succeeded(&batch, op_idx)?
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            probe_rows.insert(cand_idx, rows);
+        }
+    }
+    let mut resolver = activity.source_resolver(caller);
+    let mut items = Vec::new();
+    for (idx, entity) in candidates.into_iter().enumerate() {
+        let visible = if entity.about_owner {
+            true
+        } else if let Some(rows) = probe_rows.get(&idx) {
+            has_visible_claim(&space, &mut resolver, &viewer, rows).await?
+        } else {
+            false
+        };
         if visible {
             items.push(entity);
             if items.len() == SEARCH_RESULTS {
@@ -309,6 +411,31 @@ pub async fn search(
     })
 }
 
+async fn has_visible_claim(
+    space: &Space,
+    resolver: &mut SourceResolver<'_>,
+    viewer: &Viewer,
+    rows: &[Value],
+) -> Result<bool, BoxError> {
+    let mut seen = HashSet::new();
+    for row in rows.iter().take(SEARCH_SCAN_BUDGET) {
+        let Some(id) = row.get(0).and_then(Value::as_str) else {
+            continue;
+        };
+        let outgoing = row.get(1).is_none_or(Value::is_null);
+        if !seen.insert((id.to_string(), outgoing)) {
+            continue;
+        }
+        let Ok(native) = space.product_record(id).await else {
+            continue;
+        };
+        if catalog::is_visible(&native, resolver, viewer).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Collects up to `limit` visible claims from `start`, inspecting at most
 /// `budget` rows, and returns where the next page resumes.
 async fn scan(
@@ -318,6 +445,7 @@ async fn scan(
     start: EntityCursor,
     limit: usize,
     budget: usize,
+    filter: &ClaimFilter,
 ) -> Result<Scan, BoxError> {
     let mut result = Scan::default();
     let mut position = start;
@@ -325,12 +453,25 @@ async fn scan(
     let mut scanned = 0;
     let mut bytes = 1024; // Envelope, entity header, reason and cursor.
     loop {
-        let mut request = json!({"kip":"2.0","operations":[{"command":CLAIMS,"parameters":{"id":position.entity,"limit":KIP_PAGE}}]});
-        if let Some(cursor) = &position.kip {
-            request["operations"][0]["command"] = format!("{CLAIMS} CURSOR :cursor").into();
-            request["operations"][0]["parameters"]["cursor"] = cursor.clone().into();
-        }
-        let response = kip(space, request).await?;
+        let op = if let Some(cursor) = &position.kip {
+            kip_op(
+                &CLAIMS_CURSOR_AST,
+                Map::from_iter([
+                    ("id".into(), position.entity.clone().into()),
+                    ("limit".into(), KIP_PAGE.into()),
+                    ("cursor".into(), cursor.clone().into()),
+                ]),
+            )
+        } else {
+            kip_op(
+                &CLAIMS_AST,
+                Map::from_iter([
+                    ("id".into(), position.entity.clone().into()),
+                    ("limit".into(), KIP_PAGE.into()),
+                ]),
+            )
+        };
+        let response = kip_ops(space, vec![op], false).await?;
         let rows = succeeded(&response, 0)
             .map_err(|error| {
                 if position.kip.is_some() {
@@ -377,6 +518,9 @@ async fn scan(
             };
             // The incoming branch binds the subject; the outgoing leaves it null.
             let outgoing = row.get(1).is_none_or(Value::is_null);
+            if filter.outgoing.is_some_and(|want| want != outgoing) {
+                continue;
+            }
             if !seen.insert((id.to_string(), outgoing)) {
                 continue;
             }
@@ -384,6 +528,16 @@ async fn scan(
                 result.hidden = true;
                 continue;
             };
+            if let Some(expected_state) = filter.state.as_deref() {
+                let effective_state = if native.storage_state == "active" {
+                    native.status.as_str()
+                } else {
+                    native.storage_state.as_str()
+                };
+                if effective_state != expected_state {
+                    continue;
+                }
+            }
             let proposition_id = native.proposition_id.clone();
             let other_id = if outgoing {
                 &native.object
@@ -427,6 +581,15 @@ async fn scan(
             }
         }
         match kip_next {
+            Some(kip) if scanned >= budget => {
+                result.scan_limited = true;
+                result.next = Some(EntityCursor {
+                    entity: position.entity,
+                    kip: Some(kip),
+                    skip: 0,
+                });
+                return Ok(result);
+            }
             Some(kip) => {
                 position = EntityCursor {
                     entity: position.entity,
@@ -448,16 +611,16 @@ async fn beliefs(
     if propositions.is_empty() {
         return HashMap::new();
     }
-    let operations: Vec<Value> = propositions
+    let operations: Vec<Operation> = propositions
         .iter()
-        .map(|id| json!({"command":BELIEF,"parameters":{"id":id}}))
+        .map(|id| {
+            kip_op(
+                &BELIEF_AST,
+                Map::from_iter([("id".into(), id.clone().into())]),
+            )
+        })
         .collect();
-    let Ok(response) = kip(
-        space,
-        json!({"kip":"2.0","operations":operations,"execution":{"mode":"independent"}}),
-    )
-    .await
-    else {
+    let Ok(response) = kip_ops(space, operations, true).await else {
         return HashMap::new();
     };
     let mut beliefs = HashMap::new();
@@ -489,26 +652,80 @@ async fn beliefs(
     beliefs
 }
 
-async fn concept(
+/// Resolves the target entity header and `Viewer` in one batched KIP request.
+async fn entity_and_viewer(
     space: &Space,
-    id: &str,
+    id: Option<&str>,
     caller: Principal,
-) -> Result<Option<EntityView>, BoxError> {
-    if let Some(actor) = brain_actor(id) {
-        // The designated `$self` may carry no key of its own: name it here.
-        let view = header(space, OWNER, json!({"key":id}), caller).await?;
-        return Ok(view.map(|view| EntityView {
-            actor: Some(actor.into()),
-            ..view
-        }));
+) -> Result<(Option<EntityView>, Viewer), BoxError> {
+    let caller_key = caller.to_string();
+    match id {
+        None => {
+            let response = kip_ops(
+                space,
+                vec![
+                    kip_op(
+                        &OWNER_AST,
+                        Map::from_iter([("key".into(), caller_key.into())]),
+                    ),
+                    actor_op("$self"),
+                    actor_op("$system"),
+                ],
+                true,
+            )
+            .await?;
+            let entity = header_from_response(&response, 0, caller)?;
+            let viewer = Viewer {
+                owner: entity.as_ref().map(|e| e.id.clone()),
+                brain: [
+                    actor_id_from_response(&response, 1),
+                    actor_id_from_response(&response, 2),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+            };
+            Ok((entity, viewer))
+        }
+        Some(id) => {
+            let (header_op, actor_tag) = if let Some(actor) = brain_actor(id) {
+                (
+                    kip_op(&OWNER_AST, Map::from_iter([("key".into(), id.into())])),
+                    Some(actor),
+                )
+            } else {
+                if !id
+                    .strip_prefix("C-")
+                    .is_some_and(|seq| !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    return Err("invalid_request".into());
+                }
+                (
+                    kip_op(&CONCEPT_AST, Map::from_iter([("id".into(), id.into())])),
+                    None,
+                )
+            };
+            let response = kip_ops(
+                space,
+                vec![
+                    header_op,
+                    actor_op(&caller_key),
+                    actor_op("$self"),
+                    actor_op("$system"),
+                ],
+                true,
+            )
+            .await?;
+            let entity = header_from_response(&response, 0, caller)?.map(|mut view| {
+                if let Some(actor) = actor_tag {
+                    view.actor = Some(actor.into());
+                }
+                view
+            });
+            let viewer = viewer_from_response(&response, 1);
+            Ok((entity, viewer))
+        }
     }
-    if !id
-        .strip_prefix("C-")
-        .is_some_and(|seq| !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Err("invalid_request".into());
-    }
-    header(space, CONCEPT, json!({"id":id}), caller).await
 }
 
 /// Who reads a claim: the caller's own Person Concept, and the Brain's own
@@ -522,46 +739,52 @@ pub(crate) struct Viewer {
 /// Resolved in one request. A failed lookup leaves the record projection to
 /// actor keys alone rather than failing the page.
 pub(super) async fn viewer(space: &Space, caller: Principal) -> Viewer {
-    let keys = [caller.to_string(), "$self".into(), "$system".into()];
-    let operations: Vec<Value> = keys
-        .iter()
-        .map(|key| json!({"command":ACTOR,"parameters":{"key":key}}))
-        .collect();
-    let Ok(response) = kip(
+    let caller_key = caller.to_string();
+    let Ok(response) = kip_ops(
         space,
-        json!({"kip":"2.0","operations":operations,"execution":{"mode":"independent"}}),
+        vec![
+            actor_op(&caller_key),
+            actor_op("$self"),
+            actor_op("$system"),
+        ],
+        true,
     )
     .await
     else {
         return Viewer::default();
     };
-    let id = |index: usize| {
-        succeeded(&response, index)
-            .ok()
-            .and_then(|rows| rows.as_array()?.first()?.as_str().map(str::to_string))
-    };
+    viewer_from_response(&response, 0)
+}
+
+fn actor_op(key: &str) -> Operation {
+    kip_op(&ACTOR_AST, Map::from_iter([("key".into(), key.into())]))
+}
+
+fn actor_id_from_response(response: &Response, index: usize) -> Option<String> {
+    succeeded(response, index)
+        .ok()
+        .and_then(|rows| rows.as_array()?.first()?.as_str().map(str::to_string))
+}
+
+fn viewer_from_response(response: &Response, start: usize) -> Viewer {
     Viewer {
-        owner: id(0),
-        brain: [id(1), id(2)].into_iter().flatten().collect(),
+        owner: actor_id_from_response(response, start),
+        brain: [
+            actor_id_from_response(response, start + 1),
+            actor_id_from_response(response, start + 2),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
     }
 }
 
-async fn owner(space: &Space, caller: Principal) -> Result<Option<EntityView>, BoxError> {
-    header(space, OWNER, json!({"key":caller.to_string()}), caller).await
-}
-
-async fn header(
-    space: &Space,
-    command: &str,
-    parameters: Value,
+fn header_from_response(
+    response: &Response,
+    index: usize,
     caller: Principal,
 ) -> Result<Option<EntityView>, BoxError> {
-    let response = kip(
-        space,
-        json!({"kip":"2.0","operations":[{"command":command,"parameters":parameters}]}),
-    )
-    .await?;
-    let row = succeeded(&response, 0)?
+    let row = succeeded(response, index)?
         .as_array()
         .and_then(|rows| rows.first())
         .cloned();
@@ -607,8 +830,30 @@ fn view(element: &Value, caller: Principal) -> Option<EntityView> {
     })
 }
 
-async fn kip(space: &Space, request: Value) -> Result<Response, BoxError> {
-    let request: Request = serde_json::from_value(request)?;
+fn kip_op(ast: &Command, parameters: Map<String, Value>) -> Operation {
+    Operation {
+        ast: Some(ast.clone()),
+        parameters: Some(parameters),
+        ..Default::default()
+    }
+}
+
+async fn kip_ops(
+    space: &Space,
+    operations: Vec<Operation>,
+    independent: bool,
+) -> Result<Response, BoxError> {
+    let request = Request {
+        operations,
+        execution: independent.then_some(Execution {
+            mode: ExecutionMode::Independent,
+            on_error: None,
+            isolation: None,
+            idempotency_key: None,
+            extensions: None,
+        }),
+        ..Default::default()
+    };
     space.execute_kip_readonly(request).await
 }
 

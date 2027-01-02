@@ -150,15 +150,39 @@ struct ActivityCursor {
     version: u32,
 }
 
+#[derive(Hash, PartialEq, Eq)]
+struct SourceCacheKey {
+    evidence_id: String,
+    payload_digest: Option<String>,
+    formation_conversation: Option<u64>,
+    product_operation: Option<String>,
+    message_index: Option<usize>,
+    observed_at: Option<String>,
+}
+
+impl From<&anda_brain::product::RecordSource> for SourceCacheKey {
+    fn from(source: &anda_brain::product::RecordSource) -> Self {
+        Self {
+            evidence_id: source.evidence_id.clone(),
+            payload_digest: source.payload_digest.clone(),
+            formation_conversation: source.formation_conversation,
+            product_operation: source.product_operation.clone(),
+            message_index: source.message_index,
+            observed_at: source.observed_at.clone(),
+        }
+    }
+}
+
 /// A caller-bound cache that lives for one list or mutation request. Nothing
 /// survives into another request, where ownership and message digests may differ.
 pub(crate) struct SourceResolver<'a> {
     activity: &'a ActivityStore,
     caller: Principal,
-    formations: HashMap<u64, Option<FormationSubmission>>,
+    space: Option<Arc<anda_brain::space::Space>>,
+    formations: HashMap<u64, Option<Arc<FormationSubmission>>>,
     conversations: HashMap<u64, Option<anda_engine::memory::Conversation>>,
     messages: HashMap<(u64, usize), (String, Option<String>, bool)>,
-    resolved: HashMap<String, Option<MemorySource>>,
+    resolved: HashMap<SourceCacheKey, Option<MemorySource>>,
 }
 
 impl ActivityStore {
@@ -166,6 +190,7 @@ impl ActivityStore {
         SourceResolver {
             activity: self,
             caller,
+            space: None,
             formations: HashMap::new(),
             conversations: HashMap::new(),
             messages: HashMap::new(),
@@ -183,7 +208,7 @@ impl SourceResolver<'_> {
         source: &anda_brain::product::RecordSource,
     ) -> Result<Option<MemorySource>, BoxError> {
         // Include every native source coordinate, not just the evidence ID.
-        let key = anda_cognitive_nexus::content_digest(&serde_json::to_value(source)?)?;
+        let key = SourceCacheKey::from(source);
         if let Some(value) = self.resolved.get(&key) {
             return Ok(value.clone());
         }
@@ -197,12 +222,13 @@ impl SourceResolver<'_> {
         source: &anda_brain::product::RecordSource,
     ) -> Result<Option<MemorySource>, BoxError> {
         if source.product_operation.is_some() {
-            if let Some(host) = self.activity.client.embedded_host()
-                && let Some(text) = host
-                    .space()
-                    .await?
-                    .product_correction_source(self.caller, source)
-                    .await?
+            if self.space.is_none()
+                && let Some(host) = self.activity.client.embedded_host()
+            {
+                self.space = Some(host.space().await?);
+            }
+            if let Some(space) = &self.space
+                && let Some(text) = space.product_correction_source(self.caller, source).await?
             {
                 return Ok(Some(MemorySource {
                     kind: "correction".into(),
@@ -239,7 +265,7 @@ impl SourceResolver<'_> {
             let row = if rows.len() == 1 {
                 self.activity
                     .journal
-                    .read::<FormationSubmission>(&rows[0].journal_key)
+                    .read_cached_formation(&rows[0].journal_key)
                     .await?
             } else {
                 None
@@ -360,7 +386,7 @@ impl ActivityStore {
         key: &str,
         existing: Option<ActivityIndex>,
         row: &FormationSubmission,
-    ) -> Result<(), BoxError> {
+    ) -> Result<bool, BoxError> {
         let native_id = row
             .brain_conversation
             .map(|id| id.to_string())
@@ -380,15 +406,20 @@ impl ActivityStore {
                 && old.order.as_deref()
                     == Some(activity_order(&old.user, row.submitted_at, key).as_str())
         }) {
-            return Ok(());
+            return Ok(true);
         }
         let user = if let Some(old) = &existing {
             old.user.clone()
         } else {
-            let conversation = self
+            let conversation = match self
                 .conversations
                 .get_conversation(row.bot_conversation)
-                .await?;
+                .await
+            {
+                Ok(conversation) => conversation,
+                Err(DBError::NotFound { .. }) => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
             if row
                 .provenance
                 .as_ref()
@@ -410,7 +441,8 @@ impl ActivityStore {
                 ..Default::default()
             },
         )
-        .await
+        .await?;
+        Ok(true)
     }
 
     async fn indexed(&self, key: &str) -> Result<Option<ActivityIndex>, BoxError> {
@@ -473,7 +505,9 @@ impl ActivityStore {
     /// repairs the rebuildable index; rows already indexed skip the
     /// conversation read.
     pub async fn reconcile(&self) -> Result<(), BoxError> {
+        use futures::StreamExt;
         let mut poll = self.reconciliation.lock().await;
+        let startup_scan = !poll.is_scanned();
         let (keys, dirty) = match poll.keys(&self.journal, &["formation/", "recall/"]).await {
             Ok(res) => res,
             Err(error) => {
@@ -484,9 +518,43 @@ impl ActivityStore {
         if !keys.is_empty() {
             self.initialized.store(false, Ordering::SeqCst);
         }
+        // On the one-time startup scan, load existing index rows in one
+        // concurrent pass instead of issuing one DB BTree query per history key.
+        let mut preloaded: Option<HashMap<String, ActivityIndex>> =
+            if startup_scan && !keys.is_empty() && !self.index.is_empty() {
+                let ids = self.index.ids();
+                let mut map = HashMap::with_capacity(ids.len());
+                let loaded: Vec<_> = futures::stream::iter(ids)
+                    .map(|id| self.index.get_as::<ActivityIndex>(id))
+                    .buffered(16)
+                    .collect()
+                    .await;
+                for row in loaded.into_iter().flatten() {
+                    map.entry(row.journal_key.clone()).or_insert(row);
+                }
+                Some(map)
+            } else {
+                None
+            };
         let mut first_error = None;
         for (index, key) in keys.iter().enumerate() {
-            match self.reconcile_one(key, dirty.contains(key)).await {
+            let is_dirty = dirty.contains(key);
+            let preloaded_existing = preloaded.as_mut().map(|map| map.remove(key.as_str()));
+            if !is_dirty && let Some(Some(old)) = &preloaded_existing {
+                let settled = if key.starts_with("formation/") {
+                    old.terminal == Some(true) && old.order.is_some()
+                } else {
+                    old.order.is_some()
+                };
+                if settled {
+                    poll.finish(key, false);
+                    continue;
+                }
+            }
+            match self
+                .reconcile_one_with_existing(key, is_dirty, preloaded_existing)
+                .await
+            {
                 Ok(refresh) => poll.finish(key, refresh),
                 Err(error) => {
                     first_error.get_or_insert_with(|| format!("{key}: {error}"));
@@ -505,9 +573,17 @@ impl ActivityStore {
     }
 
     /// Indexes one journal entry; `true` when it needs another refresh.
-    async fn reconcile_one(&self, key: &str, dirty: bool) -> Result<bool, BoxError> {
+    async fn reconcile_one_with_existing(
+        &self,
+        key: &str,
+        dirty: bool,
+        preloaded: Option<Option<ActivityIndex>>,
+    ) -> Result<bool, BoxError> {
+        let existing = match preloaded {
+            Some(row) => row,
+            None => self.indexed(key).await?,
+        };
         if key.starts_with("formation/") {
-            let existing = self.indexed(key).await?;
             if !dirty
                 && existing
                     .as_ref()
@@ -519,7 +595,7 @@ impl ActivityStore {
                 return Ok(false);
             };
             let needs_refresh = |row: &FormationSubmission| {
-                row.brain_conversation.is_some()
+                (row.brain_conversation.is_some() || row.receipt_ref.is_some())
                     && !matches!(
                         row.state,
                         FormationState::Completed
@@ -539,14 +615,30 @@ impl ActivityStore {
                 Ok(())
             };
             // A status outage must not hide an already accepted source mapping.
-            self.index_submission_with_existing(key, existing, &row)
+            let conversation_exists = self
+                .index_submission_with_existing(key, existing, &row)
                 .await?;
+            if row.state == FormationState::Completed
+                && let (Some(receipt), Some(provenance)) = (&row.receipt_ref, &row.provenance)
+                && let Err(error) = self
+                    .journal
+                    .acknowledge_session_receipt_if_present(
+                        &provenance.caller,
+                        &row.bot_conversation.to_string(),
+                        receipt,
+                    )
+                    .await
+            {
+                log::debug!("formation {key}: settled receipt cleanup skipped: {error}");
+            }
+            if !conversation_exists {
+                return Ok(false);
+            }
             refreshed?;
             Ok(needs_refresh(&row))
         } else {
             // A delivery never changes once indexed with its order key, so
             // the startup scan skips its journal read.
-            let existing = self.indexed(key).await?;
             if existing.as_ref().is_some_and(|old| old.order.is_some()) {
                 return Ok(false);
             }
@@ -556,7 +648,11 @@ impl ActivityStore {
             let Some(id) = row.bot_conversation else {
                 return Ok(false);
             };
-            let conversation = self.conversations.get_conversation(id).await?;
+            let conversation = match self.conversations.get_conversation(id).await {
+                Ok(conversation) => conversation,
+                Err(DBError::NotFound { .. }) => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
             if conversation.user.to_string() != row.caller {
                 return Ok(false);
             }
@@ -632,50 +728,100 @@ impl ActivityStore {
                 }
             }
         };
+        use futures::StreamExt;
         let prefix = format!("{user}/");
-        let allowed: Option<HashSet<_>> = if let Some(id) = conversation {
-            Some(
-                self.index
-                    .query_all_ids(eq("conversation", Fv::U64(id)))
-                    .await?
+        let upper_bound = cursor
+            .before
+            .clone()
+            .unwrap_or_else(|| format!("{prefix}~"));
+        let rows: Vec<ActivityIndex> = if let Some(id) = conversation {
+            let matching_ids = self
+                .index
+                .query_all_ids(eq("conversation", Fv::U64(id)))
+                .await?;
+            if matching_ids.len() <= 500 {
+                // Direct fetch avoids scanning the caller's entire historical
+                // `order` BTree when filtering to one conversation.
+                let eligible: Vec<_> = matching_ids
                     .into_iter()
-                    .collect(),
-            )
+                    .filter(|doc_id| *doc_id <= cursor.upper)
+                    .collect();
+                let loaded: Vec<_> = futures::stream::iter(eligible)
+                    .map(|doc_id| self.index.get_as::<ActivityIndex>(doc_id))
+                    .buffered(16)
+                    .collect()
+                    .await;
+                let mut filtered = Vec::with_capacity(loaded.len());
+                for row in loaded {
+                    let row = row?;
+                    if row.order.as_deref().is_some_and(|order| {
+                        order >= prefix.as_str() && order < upper_bound.as_str()
+                    }) {
+                        filtered.push(row);
+                    }
+                }
+                filtered.sort_by(|a, b| b.order.cmp(&a.order).then_with(|| b._id.cmp(&a._id)));
+                filtered.truncate(limit);
+                filtered
+            } else {
+                let allowed: HashSet<_> = matching_ids.into_iter().collect();
+                let mut ids = Vec::new();
+                self.index
+                    .get_btree_index(&["order"])?
+                    .try_range_query_ids(
+                        RangeQuery::And(vec![
+                            Box::new(RangeQuery::Ge(Fv::Text(prefix.clone()))),
+                            Box::new(RangeQuery::Lt(Fv::Text(upper_bound))),
+                        ]),
+                        true,
+                        |matches| {
+                            for id in matches.iter().rev() {
+                                if *id <= cursor.upper && allowed.contains(id) {
+                                    ids.push(*id);
+                                    if ids.len() == limit {
+                                        return false;
+                                    }
+                                }
+                            }
+                            true
+                        },
+                    )?;
+                let loaded: Vec<_> = futures::stream::iter(ids)
+                    .map(|id| self.index.get_as::<ActivityIndex>(id))
+                    .buffered(16)
+                    .collect()
+                    .await;
+                loaded.into_iter().collect::<Result<Vec<_>, _>>()?
+            }
         } else {
-            None
-        };
-        let mut ids = Vec::new();
-        self.index
-            .get_btree_index(&["order"])?
-            .try_range_query_ids(
-                RangeQuery::And(vec![
-                    Box::new(RangeQuery::Ge(Fv::Text(prefix.clone()))),
-                    Box::new(RangeQuery::Lt(Fv::Text(
-                        cursor
-                            .before
-                            .clone()
-                            .unwrap_or_else(|| format!("{prefix}~")),
-                    ))),
-                ]),
-                true,
-                |matches| {
-                    for id in matches.iter().rev() {
-                        if *id <= cursor.upper
-                            && allowed.as_ref().is_none_or(|ids| ids.contains(id))
-                        {
-                            ids.push(*id);
-                            if ids.len() == limit {
-                                return false;
+            let mut ids = Vec::new();
+            self.index
+                .get_btree_index(&["order"])?
+                .try_range_query_ids(
+                    RangeQuery::And(vec![
+                        Box::new(RangeQuery::Ge(Fv::Text(prefix.clone()))),
+                        Box::new(RangeQuery::Lt(Fv::Text(upper_bound))),
+                    ]),
+                    true,
+                    |matches| {
+                        for id in matches.iter().rev() {
+                            if *id <= cursor.upper {
+                                ids.push(*id);
+                                if ids.len() == limit {
+                                    return false;
+                                }
                             }
                         }
-                    }
-                    true
-                },
-            )?;
-        let mut rows = Vec::with_capacity(ids.len());
-        for id in ids {
-            rows.push(self.index.get_as::<ActivityIndex>(id).await?);
-        }
+                        true
+                    },
+                )?;
+            let loaded: Vec<_> = futures::stream::iter(ids)
+                .map(|id| self.index.get_as::<ActivityIndex>(id))
+                .buffered(16)
+                .collect()
+                .await;
+            loaded.into_iter().collect::<Result<Vec<_>, _>>()?
+        };
         let next_cursor = if rows.len() == limit {
             Some(serde_json::to_string(&ActivityCursor {
                 before: rows.last().and_then(|row| row.order.clone()),
@@ -684,96 +830,141 @@ impl ActivityStore {
         } else {
             None
         };
+        // Preload missing conversations and journal blobs concurrently while
+        // preserving exact page order.
+        let mut missing_convs = Vec::new();
+        let mut seen_convs: HashSet<u64> = conversations.keys().copied().collect();
+        for row in &rows {
+            if seen_convs.insert(row.conversation) {
+                missing_convs.push(row.conversation);
+            }
+        }
+        let fetched_convs: Vec<_> = futures::stream::iter(missing_convs)
+            .map(|id| async move {
+                let conv = self
+                    .conversations
+                    .get_conversation(id)
+                    .await
+                    .ok()
+                    .filter(|conv| conv.user == caller);
+                (id, conv)
+            })
+            .buffered(8)
+            .collect()
+            .await;
+        for (id, conv) in fetched_convs {
+            conversations.insert(id, conv);
+        }
+        enum PageBlob {
+            MissingConversation,
+            Recall(Option<Box<super::RecallDelivery>>),
+            Formation(Option<Arc<FormationSubmission>>),
+        }
+        let loaded_rows: Vec<(ActivityIndex, PageBlob)> = futures::stream::iter(rows)
+            .map(|row| {
+                let has_conv = conversations
+                    .get(&row.conversation)
+                    .is_some_and(Option::is_some);
+                async move {
+                    if !has_conv {
+                        return Ok::<_, BoxError>((row, PageBlob::MissingConversation));
+                    }
+                    let blob = if row.journal_key.starts_with("recall/") {
+                        PageBlob::Recall(
+                            self.journal
+                                .read::<super::RecallDelivery>(&row.journal_key)
+                                .await?
+                                .map(Box::new),
+                        )
+                    } else {
+                        PageBlob::Formation(
+                            self.journal.read_cached_formation(&row.journal_key).await?,
+                        )
+                    };
+                    Ok((row, blob))
+                }
+            })
+            .buffered(8)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
         let mut items = Vec::new();
         let mut partial = !self.initialized.load(Ordering::SeqCst);
-        for row in rows {
+        let caller_str = caller.to_string();
+        for (row, blob) in loaded_rows {
             // Neither index ownership nor its cached state is authoritative.
-            let conv = match conversations.entry(row.conversation) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                    self.conversations
-                        .get_conversation(row.conversation)
-                        .await
-                        .ok()
-                        .filter(|conv| conv.user == caller),
-                ),
-            };
-            let Some(conv) = conv.as_ref() else {
-                partial = true;
-                continue;
-            };
-            if row.journal_key.starts_with("recall/") {
-                let Some(recall) = self
-                    .journal
-                    .read::<super::RecallDelivery>(&row.journal_key)
-                    .await?
-                else {
-                    partial = true;
-                    continue;
-                };
-                if recall.caller == caller.to_string() && recall.bot_conversation == Some(conv._id)
-                {
-                    items.push(MemoryActivity {
-                        id: row.journal_key,
-                        conversation: conv._id.to_string(),
-                        state: if recall.failed {
-                            "recall_failed"
-                        } else {
-                            "recalled"
-                        }
-                        .into(),
-                        submitted_at: recall.delivered_at,
-                        last_checked_at: Some(recall.delivered_at),
-                        stale: false,
-                        source_messages: vec![],
-                        provenance_complete: false,
-                    });
-                }
-                continue;
-            }
-            let Some(submission) = self
-                .journal
-                .read::<FormationSubmission>(&row.journal_key)
-                .await?
+            let Some(conv) = conversations
+                .get(&row.conversation)
+                .and_then(Option::as_ref)
             else {
                 partial = true;
                 continue;
             };
-            if submission.bot_conversation != conv._id
-                || submission
-                    .provenance
-                    .as_ref()
-                    .is_some_and(|p| p.caller != caller.to_string())
-            {
-                partial = true;
-                continue;
+            match blob {
+                PageBlob::MissingConversation => {
+                    partial = true;
+                }
+                PageBlob::Recall(Some(recall)) => {
+                    if recall.caller == caller_str && recall.bot_conversation == Some(conv._id) {
+                        items.push(MemoryActivity {
+                            id: row.journal_key,
+                            conversation: conv._id.to_string(),
+                            state: if recall.failed {
+                                "recall_failed"
+                            } else {
+                                "recalled"
+                            }
+                            .into(),
+                            submitted_at: recall.delivered_at,
+                            last_checked_at: Some(recall.delivered_at),
+                            stale: false,
+                            source_messages: vec![],
+                            provenance_complete: false,
+                        });
+                    }
+                }
+                PageBlob::Recall(None) | PageBlob::Formation(None) => {
+                    partial = true;
+                }
+                PageBlob::Formation(Some(submission)) => {
+                    if submission.bot_conversation != conv._id
+                        || submission
+                            .provenance
+                            .as_ref()
+                            .is_some_and(|p| p.caller != caller_str)
+                    {
+                        partial = true;
+                        continue;
+                    }
+                    let mut view = project(&row.journal_key, &submission);
+                    if submission.state == FormationState::Pending
+                        && submission.provenance.is_some()
+                        && self.journal.submission_in_flight(&row.journal_key)
+                    {
+                        view.state = "submitting".into();
+                    }
+                    // A changed source is no longer a valid message-level receipt.
+                    view.source_messages.retain(|source| {
+                        source
+                            .index
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|i| conv.messages.get(i))
+                            .and_then(|v| anda_cognitive_nexus::content_digest(v).ok())
+                            .is_some_and(|digest| digest == source.content_digest)
+                    });
+                    if view.source_messages.len()
+                        != submission
+                            .provenance
+                            .as_ref()
+                            .map_or(0, |p| p.source_messages.len())
+                    {
+                        view.provenance_complete = false;
+                    }
+                    items.push(view);
+                }
             }
-            let mut view = project(&row.journal_key, &submission);
-            if submission.state == FormationState::Pending
-                && submission.provenance.is_some()
-                && self.journal.submission_in_flight(&row.journal_key)
-            {
-                view.state = "submitting".into();
-            }
-            // A changed source is no longer a valid message-level receipt.
-            view.source_messages.retain(|source| {
-                source
-                    .index
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|i| conv.messages.get(i))
-                    .and_then(|v| anda_cognitive_nexus::content_digest(v).ok())
-                    .is_some_and(|digest| digest == source.content_digest)
-            });
-            if view.source_messages.len()
-                != submission
-                    .provenance
-                    .as_ref()
-                    .map_or(0, |p| p.source_messages.len())
-            {
-                view.provenance_complete = false;
-            }
-            items.push(view);
         }
         Ok(ActivityPage {
             schema_version: 1,
@@ -1369,5 +1560,166 @@ mod tests {
             assert_eq!(store.index.schema().version(), 2);
             db.close().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn reconcile_drops_deleted_conversations_instead_of_stalling_forever() {
+        let (store, _db, owner, id) = fixture().await;
+        let mut row = submission(id);
+        row.state = FormationState::Completed;
+        store
+            .journal
+            .write(&format!("formation/{id}/0"), &row)
+            .await
+            .unwrap();
+        store
+            .journal
+            .record_recall(&crate::RecallDelivery {
+                invocation: "deleted-conv-recall".into(),
+                caller: owner.to_string(),
+                bot_conversation: Some(id),
+                bot_turn: None,
+                tool_call: None,
+                brain_conversation: None,
+                receipt: None,
+                delivered_at: 10,
+                failed: false,
+                usage: Default::default(),
+                tools_usage: Default::default(),
+                accounting_complete: false,
+            })
+            .await
+            .unwrap();
+        // Delete the conversation before reconciliation ever runs.
+        store.conversations.delete_conversation(id).await.unwrap();
+        store.reconcile().await.unwrap();
+        let page = store.page(owner, ActivityQuery::default()).await.unwrap();
+        assert!(page.items.is_empty());
+        assert!(page.complete, "reconciliation must finish cleanly");
+        assert!(page.partial_reason.is_none());
+        let reads = store.journal.read_count();
+        store.reconcile().await.unwrap();
+        assert_eq!(store.journal.read_count(), reads);
+    }
+
+    #[tokio::test]
+    async fn conversation_filtered_page_and_terminal_formation_cache_work_and_invalidate() {
+        let (store, _, owner, id) = fixture().await;
+        let conversation = store.conversations.get_conversation(id).await.unwrap();
+        let digest = anda_cognitive_nexus::content_digest(&conversation.messages[0]).unwrap();
+        for (start, at, native) in [(0, 100, 71), (1, 200, 72), (2, 300, 73)] {
+            let mut row = submission(id);
+            row.window_start = start;
+            row.window_end = start + 1;
+            row.submitted_at = at;
+            row.brain_conversation = Some(native);
+            row.state = FormationState::Completed;
+            row.provenance = Some(FormationProvenance {
+                policy_revision: None,
+                version: 1,
+                caller: owner.to_string(),
+                session: None,
+                source_identity: None,
+                source: "cli".into(),
+                reply_target: None,
+                thread: None,
+                external_user: false,
+                counterparty: Some(owner.to_string()),
+                input_digest: Some("input".into()),
+                source_messages: vec![SourceMessageRef {
+                    conversation: id.to_string(),
+                    index: "0".into(),
+                    role: "user".into(),
+                    content_digest: digest.clone(),
+                    submitted_digest: Some(digest.clone()),
+                }],
+            });
+            store
+                .journal
+                .write(&format!("formation/{id}/{start}"), &row)
+                .await
+                .unwrap();
+        }
+        store.reconcile().await.unwrap();
+        let mut cursor = None;
+        let mut times = Vec::new();
+        loop {
+            let page = store
+                .page(
+                    owner,
+                    ActivityQuery {
+                        conversation: Some(id.to_string()),
+                        limit: Some(2),
+                        cursor,
+                    },
+                )
+                .await
+                .unwrap();
+            times.extend(page.items.into_iter().map(|item| item.submitted_at));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(times, vec![300, 200, 100]);
+
+        // Repeat SourceResolver calls reuse the bounded terminal formation
+        // cache across requests, and a subsequent write invalidates it.
+        let source = anda_brain::product::RecordSource {
+            evidence_id: "E-1".into(),
+            payload_digest: Some(digest),
+            formation_conversation: Some(71),
+            product_operation: None,
+            message_index: Some(0),
+            observed_at: None,
+        };
+        assert!(
+            store
+                .source_resolver(owner)
+                .resolve(&source)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let reads = store.journal.read_count();
+        assert!(
+            store
+                .source_resolver(owner)
+                .resolve(&source)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store.journal.read_count(),
+            reads,
+            "second request must serve immutable terminal formation from cache"
+        );
+        let mut updated: FormationSubmission = store
+            .journal
+            .read(&format!("formation/{id}/0"))
+            .await
+            .unwrap()
+            .unwrap();
+        updated.submitted_at = 999;
+        store
+            .journal
+            .write(&format!("formation/{id}/0"), &updated)
+            .await
+            .unwrap();
+        let reads_after_write = store.journal.read_count();
+        assert!(
+            store
+                .source_resolver(owner)
+                .resolve(&source)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store.journal.read_count(),
+            reads_after_write + 1,
+            "write must invalidate cached formation entry"
+        );
     }
 }

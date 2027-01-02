@@ -191,6 +191,8 @@ pub(crate) struct WatchIntent {
     pub caller: String,
     pub record_id: String,
     pub summary: String,
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 impl Capability {

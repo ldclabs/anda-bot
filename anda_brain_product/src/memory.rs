@@ -241,6 +241,62 @@ impl Host {
         })
     }
 
+    /// Records a new observation receipt for `conversation`'s recall barrier,
+    /// pruning already-completed receipts once the backlog grows so long
+    /// conversations or agent notebooks never overflow `MAX_AFTER`.
+    pub(crate) async fn record_observation_receipt(
+        &self,
+        journal: &Journal,
+        namespace: &str,
+        conversation: u64,
+        receipt_ref: &str,
+    ) -> Result<(), BoxError> {
+        const PRUNE_THRESHOLD: usize = wire::MAX_AFTER / 2;
+        let stream = conversation.to_string();
+        let current = journal.memory_session(namespace, &stream).await?;
+        let mut completed = Vec::new();
+        let mut failed_or_missing = Vec::new();
+        if current.outstanding().len() >= PRUNE_THRESHOLD {
+            let space = self.space().await?;
+            let states = futures::future::join_all(current.outstanding().iter().map(|receipt| {
+                let space = space.clone();
+                let receipt = receipt.clone();
+                async move {
+                    let result = space.memory_receipt_state(namespace, &receipt).await;
+                    (receipt, result)
+                }
+            }))
+            .await;
+            for (receipt, state) in states {
+                match state {
+                    Ok((progress, _))
+                        if matches!(progress.phase, Phase::Processed | Phase::Available) =>
+                    {
+                        completed.push(receipt);
+                    }
+                    Ok((progress, _)) if progress.phase == Phase::Failed => {
+                        failed_or_missing.push(receipt);
+                    }
+                    Err(error) if error.code == anda_kip::KipErrorCode::NotFoundOrNotVisible => {
+                        failed_or_missing.push(receipt);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        journal
+            .update_memory_session(namespace, &stream, |session| {
+                if !completed.is_empty() {
+                    session.acknowledge_recall(&completed);
+                }
+                if session.outstanding().len() >= wire::MAX_AFTER && !failed_or_missing.is_empty() {
+                    session.acknowledge_recall(&failed_or_missing);
+                }
+                Ok(session.record_receipt(crate::DEFAULT_SPACE_ID, receipt_ref)?)
+            })
+            .await
+    }
+
     /// Waits until each of the conversation's outstanding receipts leaves
     /// `recorded`, or the wait ends. A receipt that no longer exists (an
     /// erased source) is accounted for; nothing is acknowledged here.
@@ -254,23 +310,35 @@ impl Host {
         let session = journal
             .memory_session(namespace, &conversation.to_string())
             .await?;
+        let mut remaining: Vec<String> = session.outstanding().to_vec();
+        if remaining.is_empty() {
+            return Ok(Barrier::default());
+        }
+        let space = self.space().await?;
         let until = Instant::now() + wait;
         let mut barrier = Barrier::default();
-        for receipt in session.outstanding() {
-            loop {
-                match self.memory_receipt(namespace, receipt).await {
-                    Ok(state) if state.progress.phase != Phase::Recorded => {
-                        barrier.settled.push(state.progress);
-                        break;
+        let mut poll_delay = Duration::from_millis(50);
+        const MAX_POLL_DELAY: Duration = Duration::from_millis(400);
+        loop {
+            let states = futures::future::join_all(remaining.iter().map(|receipt| {
+                let space = space.clone();
+                let receipt = receipt.clone();
+                async move {
+                    let result = space.memory_receipt_state(namespace, &receipt).await;
+                    (receipt, result)
+                }
+            }))
+            .await;
+            let mut still_pending = Vec::new();
+            for (receipt, state) in states {
+                match state {
+                    Ok((progress, _)) if progress.phase != Phase::Recorded => {
+                        barrier.settled.push(progress);
                     }
-                    Ok(_) if Instant::now() >= until => {
-                        barrier.pending.push(receipt.clone());
-                        break;
-                    }
-                    Ok(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+                    Ok(_) => still_pending.push(receipt),
                     Err(error) if error.code == anda_kip::KipErrorCode::NotFoundOrNotVisible => {
                         barrier.settled.push(Progress {
-                            receipt_ref: receipt.clone(),
+                            receipt_ref: receipt,
                             phase: Phase::Failed,
                             disposition: None,
                             resolved_seq: None,
@@ -278,11 +346,22 @@ impl Host {
                             reason: Some("receipt no longer exists".into()),
                             error: None,
                         });
-                        break;
                     }
                     Err(error) => return Err(error.into()),
                 }
             }
+            if still_pending.is_empty() {
+                break;
+            }
+            let now = Instant::now();
+            if now >= until {
+                barrier.pending = still_pending;
+                break;
+            }
+            let sleep_for = poll_delay.min(until.saturating_duration_since(now));
+            tokio::time::sleep(sleep_for).await;
+            poll_delay = (poll_delay * 2).min(MAX_POLL_DELAY);
+            remaining = still_pending;
         }
         Ok(barrier)
     }
@@ -296,6 +375,8 @@ impl Host {
     /// neither attention nor active context to surface.
     pub async fn session_briefing(&self, namespace: &str) -> Result<Option<String>, BoxError> {
         let journal = self.journal.as_ref().ok_or("memory journal unavailable")?;
+        let lock = journal.formation_lock(&format!("attention-read/{namespace}"));
+        let _guard = lock.lock().await;
         let session = journal.memory_session(namespace, "attention").await?;
         let mut request = session.recall(RecallInput {
             mode: Some(RecallMode::Resume),
@@ -336,6 +417,8 @@ impl Host {
         max_tokens: u64,
     ) -> Result<Vec<wire::AttentionItem>, BoxError> {
         let journal = self.journal.as_ref().ok_or("memory journal unavailable")?;
+        let lock = journal.formation_lock(&format!("attention-read/{namespace}"));
+        let _guard = lock.lock().await;
         let session = journal.memory_session(namespace, "attention").await?;
         let mut request = session.recall(RecallInput {
             mode: Some(RecallMode::Attention),
@@ -352,7 +435,9 @@ impl Host {
         }
         let briefing: Briefing =
             serde_json::from_value(response.result.ok_or("attention returned no briefing")?)?;
-        if let Some(cursor) = &briefing.attention_cursor {
+        if matches!(response.status, Status::Succeeded | Status::Partial)
+            && let Some(cursor) = &briefing.attention_cursor
+        {
             journal
                 .update_memory_session(namespace, "attention", |session| {
                     Ok(session.acknowledge_attention(cursor)?)
@@ -459,6 +544,45 @@ impl Journal {
         Ok(MemorySession::new(snapshot)?)
     }
 
+    /// Removes one settled receipt from an existing session without creating a
+    /// new session file or writing when the receipt is already absent.
+    pub(crate) async fn acknowledge_session_receipt_if_present(
+        &self,
+        namespace: &str,
+        stream: &str,
+        receipt_ref: &str,
+    ) -> Result<(), BoxError> {
+        let key = Self::memory_session_key(namespace, stream)?;
+        let Some(stored) = self.read::<StoredSession>(&key).await? else {
+            return Ok(());
+        };
+        if stored.namespace != namespace
+            || !stored.snapshot.outstanding.iter().any(|r| r == receipt_ref)
+        {
+            return Ok(());
+        }
+        let lock = self.formation_lock(&key);
+        let _guard = lock.lock().await;
+        let Some(stored) = self.read::<StoredSession>(&key).await? else {
+            return Ok(());
+        };
+        if stored.namespace != namespace
+            || !stored.snapshot.outstanding.iter().any(|r| r == receipt_ref)
+        {
+            return Ok(());
+        }
+        let mut session = MemorySession::new(stored.snapshot)?;
+        session.acknowledge_recall(&[receipt_ref]);
+        self.write(
+            &key,
+            &StoredSession {
+                namespace: namespace.into(),
+                snapshot: session.snapshot(),
+            },
+        )
+        .await
+    }
+
     /// Applies one change to a kept session and saves it.
     pub async fn update_memory_session(
         &self,
@@ -526,7 +650,8 @@ fn render_session_briefing(briefing: &Briefing, max_chars: usize) -> (Option<Str
 
     let mut attention_opened = false;
     let mut omitted_attention = 0usize;
-    for item in briefing.attention.as_deref().unwrap_or_default() {
+    let attention_items = briefing.attention.as_deref().unwrap_or_default();
+    for (idx, item) in attention_items.iter().enumerate() {
         let summary = compact_text(&item.summary, BRIEFING_ITEM_MAX_CHARS);
         if summary.is_empty() {
             continue;
@@ -539,8 +664,11 @@ fn render_session_briefing(briefing: &Briefing, max_chars: usize) -> (Option<Str
         };
         let line_cost = line.chars().count() + 1;
         if used + heading_cost + line_cost > attention_budget {
-            omitted_attention += 1;
-            continue;
+            omitted_attention += attention_items[idx..]
+                .iter()
+                .filter(|item| !item.summary.trim().is_empty())
+                .count();
+            break;
         }
         if !attention_opened {
             push_bounded_line(&mut lines, &mut used, "Attention:".into(), attention_budget);
@@ -737,5 +865,50 @@ mod tests {
         assert!(!all_attention_shown);
         let text = rendered.unwrap();
         assert!(text.contains("more attention item(s): call brain_attention"));
+    }
+
+    #[test]
+    fn session_briefing_preserves_chronological_order_when_attention_overflows() {
+        let mut briefing = empty_briefing();
+        briefing.attention = Some(vec![
+            AttentionItem {
+                reference: "W-0".into(),
+                kind: AttentionKind::CommitmentDue,
+                summary: "First item fits".into(),
+                raised_seq: 1,
+                due_at: None,
+                target_refs: vec![],
+                priority: None,
+            },
+            AttentionItem {
+                reference: "W-1".into(),
+                kind: AttentionKind::CommitmentDue,
+                summary: "Second item is deliberately much longer so that it overflows the bounded attention budget".into(),
+                raised_seq: 2,
+                due_at: None,
+                target_refs: vec![],
+                priority: None,
+            },
+            AttentionItem {
+                reference: "W-2".into(),
+                kind: AttentionKind::CommitmentDue,
+                summary: "Tiny".into(),
+                raised_seq: 3,
+                due_at: None,
+                target_refs: vec![],
+                priority: None,
+            },
+        ]);
+
+        let (rendered, all_attention_shown) = render_session_briefing(&briefing, 240);
+        assert!(!all_attention_shown);
+        let text = rendered.unwrap();
+        assert!(text.contains("W-0"));
+        assert!(!text.contains("W-1"));
+        assert!(
+            !text.contains("W-2"),
+            "must not skip W-1 to render later W-2 out of order: {text}"
+        );
+        assert!(text.contains("(2 more attention item(s): call brain_attention)"));
     }
 }

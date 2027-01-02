@@ -119,6 +119,9 @@ pub struct Client {
     host: Option<super::Host>,
     journal: Option<super::Journal>,
     recall_gate: Option<RecallGateFn>,
+    /// Cached `$self` Concept ID (immutable protected Space configuration §5.6)
+    /// so `self_knowledge` skips `DESCRIBE PRIMER` on repeated session starts.
+    self_concept_id: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
 impl Client {
@@ -137,6 +140,7 @@ impl Client {
                     env!("CARGO_PKG_VERSION")
                 ))
                 .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
                 .retry(reqwest::retry::never())
                 .build()
                 .expect("failed to build Brain HTTP client"),
@@ -155,6 +159,7 @@ impl Client {
             host: None,
             journal: None,
             recall_gate: None,
+            self_concept_id: Default::default(),
         }
     }
 
@@ -276,9 +281,10 @@ impl Client {
     }
 
     pub async fn runtime_status(&self) -> Result<RuntimeStatus, BoxError> {
-        if let Some((host, caller)) = self
-            .embedded_runtime_caller(anda_brain::types::TokenScope::Read)
+        if let Some((host, space, Some(caller))) = self
+            .embedded_auth(anda_brain::types::TokenScope::Read)
             .await?
+            && (host.has_subject(caller) || space.memory_runtime().is_none())
         {
             return host.status(caller).await.map_err(runtime_http_error);
         }
@@ -410,6 +416,13 @@ impl Client {
     /// Primer names it by id only, so its identity and core memory are read
     /// by that id. `{}` when the Space has designated none or cannot see it.
     pub async fn self_knowledge(&self) -> Result<Json, BoxError> {
+        let cached = self.self_concept_id.lock().clone();
+        if let Some(id) = cached {
+            if let Some(found) = self.fetch_self_concept(&id).await? {
+                return Ok(found);
+            }
+            *self.self_concept_id.lock() = None;
+        }
         let primer = self.describe_primer().await?;
         let Some(id) = primer
             .pointer("/cognitive_identity/self_concept/id")
@@ -417,6 +430,14 @@ impl Client {
         else {
             return Ok(json!({}));
         };
+        let found = self.fetch_self_concept(id).await?;
+        if found.is_some() {
+            *self.self_concept_id.lock() = Some(id.to_string());
+        }
+        Ok(found.unwrap_or_else(|| json!({})))
+    }
+
+    async fn fetch_self_concept(&self, id: &str) -> Result<Option<Json>, BoxError> {
         let mut request = KipRequest::single(
             "FIND(?self.id, ?self.key, ?self.name, ?self.attributes) WHERE {?self CONCEPT {id: :id}} LIMIT 1",
         );
@@ -427,10 +448,13 @@ impl Client {
             .and_then(|rows| rows.first())
             .and_then(Json::as_array);
         Ok(match row.map(Vec::as_slice) {
-            Some([id, key, name, attributes]) => {
-                json!({"id": id, "key": key, "name": name, "attributes": attributes})
-            }
-            _ => json!({}),
+            Some([id, key, name, attributes]) => Some(json!({
+                "id": id,
+                "key": key,
+                "name": name,
+                "attributes": attributes,
+            })),
+            _ => None,
         })
     }
 
@@ -446,10 +470,9 @@ impl Client {
     }
 
     pub async fn user_info(&self, user: String, name: Option<String>) -> Result<Json, BoxError> {
-        if name.is_none()
-            && let Some(space) = self
-                .embedded_space(anda_brain::types::TokenScope::Write)
-                .await?
+        if let Some(space) = self
+            .embedded_space(anda_brain::types::TokenScope::Write)
+            .await?
         {
             let mut request = KipRequest::single(
                 "FIND(?person) WHERE {?person CONCEPT {type: \"Person\", key: :key}} LIMIT 1",
@@ -463,6 +486,8 @@ impl Client {
                 .as_array()
                 .and_then(|rows| rows.first())
                 .filter(|v| !v.is_null())
+                && (name.is_none()
+                    || existing.get("name").and_then(Json::as_str) == name.as_deref())
             {
                 return Ok(existing.clone());
             }
@@ -1201,7 +1226,7 @@ mod tests {
         );
 
         // Designated but not visible, and never designated: nothing to render.
-        let client = serve(designated, json!([])).await;
+        let client = serve(designated.clone(), json!([])).await;
         assert_eq!(client.self_knowledge().await.unwrap(), json!({}));
         let client = serve(
             json!({"cognitive_identity": {"self_concept": null}}),
@@ -1209,6 +1234,33 @@ mod tests {
         )
         .await;
         assert_eq!(client.self_knowledge().await.unwrap(), json!({}));
+
+        // Repeated calls reuse the cached `$self` id instead of running DESCRIBE PRIMER again.
+        let primer_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = primer_calls.clone();
+        let app = Router::new().route(
+            "/v1/anda_bot/execute_kip_readonly",
+            routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let designated = designated.clone();
+                let counter = counter.clone();
+                async move {
+                    let command = body["operations"][0]["command"].as_str().unwrap();
+                    let result = if command == "DESCRIBE PRIMER" {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        designated
+                    } else {
+                        json!([["C-21", "$self", "$self", {"handle": "安达"}]])
+                    };
+                    axum::Json(serde_json::to_value(KipResponse::ok(result)).unwrap())
+                }
+            }),
+        );
+        let client = Client::new(spawn_brain_mock(app).await, None);
+        for _ in 0..3 {
+            let info = client.self_knowledge().await.unwrap();
+            assert_eq!(info["id"], "C-21");
+        }
+        assert_eq!(primer_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

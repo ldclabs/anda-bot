@@ -183,7 +183,13 @@ impl MemoryMcpServer {
                 let args: SearchArgs = parse(args)?;
                 let page = self
                     .service
-                    .entity_search(owner, EntitySearchQuery { query: args.query })
+                    .entity_search(
+                        owner,
+                        EntitySearchQuery {
+                            query: args.query,
+                            ..Default::default()
+                        },
+                    )
                     .await?;
                 let items: Vec<Value> = page
                     .items
@@ -213,6 +219,7 @@ impl MemoryMcpServer {
                             id: args.id,
                             cursor: args.cursor,
                             limit: Some(limit),
+                            ..Default::default()
                         },
                     )
                     .await?;
@@ -327,6 +334,9 @@ fn message(error: &BoxError) -> String {
             "Nothing in memory you can see is about this entity.".into()
         }
         "invalid_cursor" => "The cursor no longer applies; start again without it.".into(),
+        "idempotency_conflict" => {
+            "This idempotency_key was already used with different note content or topic.".into()
+        }
         "unsupported_capability" => "This memory capability is not available.".into(),
         _ => match text.strip_prefix("recall_failed: ") {
             Some(reason) => format!("Recall did not complete: {reason}"),

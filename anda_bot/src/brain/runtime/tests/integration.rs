@@ -1080,6 +1080,7 @@ async fn memory_record_pages_resume_before_unreturned_large_source_quotes() {
                 crate::brain::catalog::RecordQuery {
                     cursor,
                     limit: Some(50),
+                    ..Default::default()
                 },
             )
             .await
@@ -1523,6 +1524,27 @@ async fn memory_watch_pages_ignore_cancelled_history_and_bind_cursors_to_callers
         vec!["watch-52", "watch-53"]
     );
     assert!(last.complete);
+    // Re-running watches returns the same active page while skipping already-
+    // cancelled history marked on the first pass.
+    let again = service
+        .watches(
+            keys[0].id(),
+            WatchQuery {
+                limit: Some(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        again
+            .items
+            .iter()
+            .map(|watch| watch.operation_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["watch-50", "watch-51", "watch-52", "watch-53"]
+    );
+    assert!(again.complete);
     assert!(last.next_cursor.is_none());
     space.close().await.unwrap();
 }
@@ -1826,6 +1848,25 @@ async fn memory_product_misrecordings_repair_and_deletions_report_their_erasure(
         .unwrap();
     assert_eq!(again.memory.unwrap().receipt_ref, receipt);
 
+    // Blank misrecording reports are rejected at prepare time.
+    assert_eq!(
+        service
+            .prepare_change(
+                owner,
+                ChangeRequest {
+                    operation_id: "host-repair-blank".into(),
+                    record_id: id.clone(),
+                    expected_revision: before.revision.clone(),
+                    kind: anda_brain::product::ChangeKind::Misrecorded,
+                    new_value: Some("   ".into()),
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+        "invalid_request"
+    );
+
     // A deletion runs as a semantic `forget` and keeps its ErasurePlan report.
     let remove = ChangeRequest {
         operation_id: "host-erase".into(),
@@ -1854,6 +1895,19 @@ async fn memory_product_misrecordings_repair_and_deletions_report_their_erasure(
             | anda_kip::memory::binding::ForgetStatus::Partial
     ));
     assert!(erasure.plan_ref.starts_with("plan-"));
+    let plan = service
+        .erasure_plan(owner, &erasure.plan_ref)
+        .await
+        .unwrap();
+    assert_eq!(plan["plan_ref"], erasure.plan_ref);
+    assert_eq!(
+        service
+            .erasure_plan(Ed25519Key::new([99; 32]).id(), &erasure.plan_ref)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "not_found"
+    );
     assert!(service.record(owner, &id).await.is_err());
     // The native preview was released, not committed a second time.
     assert_eq!(
@@ -1911,6 +1965,7 @@ async fn memory_entity_pages_show_owner_visible_claims_with_their_beliefs() {
                 id: id.map(str::to_string),
                 cursor,
                 limit,
+                ..Default::default()
             },
         )
     };
@@ -2000,8 +2055,15 @@ async fn memory_entity_pages_show_owner_visible_claims_with_their_beliefs() {
         "invalid_request"
     );
 
-    let search =
-        |text: &str| service.entity_search(fixture.owner, EntitySearchQuery { query: text.into() });
+    let search = |text: &str| {
+        service.entity_search(
+            fixture.owner,
+            EntitySearchQuery {
+                query: text.into(),
+                ..Default::default()
+            },
+        )
+    };
     let names = |page: crate::brain::entity::EntitySearchPage| {
         page.items
             .into_iter()
@@ -2020,6 +2082,101 @@ async fn memory_entity_pages_show_owner_visible_claims_with_their_beliefs() {
     assert!(names(search("Owner").await.unwrap()).contains(&"Owner".to_string()));
     assert_eq!(
         search("  ").await.unwrap_err().to_string(),
+        "invalid_request"
+    );
+    // Optional filters on entity search, entity page, and record list.
+    assert!(
+        names(
+            service
+                .entity_search(
+                    fixture.owner,
+                    EntitySearchQuery {
+                        query: "Payments".into(),
+                        entity_type: Some("Person".into()),
+                    },
+                )
+                .await
+                .unwrap()
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        names(
+            service
+                .entity_search(
+                    fixture.owner,
+                    EntitySearchQuery {
+                        query: "Owner".into(),
+                        entity_type: Some("Person".into()),
+                    },
+                )
+                .await
+                .unwrap()
+        ),
+        ["Owner"]
+    );
+    let (outgoing_only, _) = service
+        .entity(
+            fixture.owner,
+            EntityQuery {
+                direction: Some("outgoing".into()),
+                state: Some("active".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!outgoing_only.items.is_empty());
+    assert!(
+        outgoing_only
+            .items
+            .iter()
+            .all(|claim| claim.direction == "outgoing" && claim.record.state == "active")
+    );
+    assert_eq!(
+        service
+            .entity(
+                fixture.owner,
+                EntityQuery {
+                    direction: Some("sideways".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+        "invalid_request"
+    );
+    let (prefs_only, _) = service
+        .records(
+            fixture.owner,
+            crate::brain::catalog::RecordQuery {
+                kind: Some("preference".into()),
+                state: Some("active".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!prefs_only.items.is_empty());
+    assert!(
+        prefs_only
+            .items
+            .iter()
+            .all(|rec| rec.kind == "preference" && rec.state == "active")
+    );
+    assert_eq!(
+        service
+            .records(
+                fixture.owner,
+                crate::brain::catalog::RecordQuery {
+                    kind: Some("invalid".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
         "invalid_request"
     );
     fixture.space.close().await.unwrap();
@@ -2074,6 +2231,7 @@ async fn memory_views_show_the_brains_own_unsourced_claims_read_only() {
             RecordQuery {
                 cursor: None,
                 limit: Some(50),
+                ..Default::default()
             },
         )
         .await
@@ -2248,6 +2406,27 @@ async fn agent_notes_are_the_agents_statements_and_stay_verifiable_by_the_owner(
     let replay = agents.remember(&writer, note.clone()).await.unwrap();
     assert!(replay.replayed);
     assert_eq!(replay.note_id, receipt.note_id);
+    // Reusing the same key with different content or topic is a conflict.
+    let mut conflicting = note.clone();
+    conflicting.content = "Different note content under the same key.".into();
+    assert_eq!(
+        agents
+            .remember(&writer, conflicting)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "idempotency_conflict"
+    );
+    let mut conflicting_topic = note.clone();
+    conflicting_topic.topic = Some("different-topic".into());
+    assert_eq!(
+        agents
+            .remember(&writer, conflicting_topic)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "idempotency_conflict"
+    );
     assert_eq!(
         agents
             .remember(&reader, note.clone())
@@ -2337,6 +2516,7 @@ async fn agent_notes_are_the_agents_statements_and_stay_verifiable_by_the_owner(
             RecordQuery {
                 cursor: None,
                 limit: Some(50),
+                ..Default::default()
             },
         )
         .await

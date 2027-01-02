@@ -179,7 +179,7 @@ impl AndaBot {
         let _memory_guard = if policy.may_read()
             && let Some(access) = &self.inner.memory_access
         {
-            let guard = access.gate.lock().await;
+            let guard = access.gate.read().await;
             let epoch = crate::util::boxed(access.epoch_locked()).await?;
             if ctx
                 .base

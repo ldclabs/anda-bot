@@ -48,7 +48,9 @@ const RETIRED_RETENTION_MS: u64 = 30 * DAY_MS;
 /// How often a grant's last use is saved.
 const LAST_USED_RESOLUTION_MS: u64 = 3600 * 1000;
 /// Notes kept in one notebook conversation before the next one starts.
-const NOTES_PER_CONVERSATION: usize = 200;
+/// Kept below `anda_kip::memory::binding::MAX_AFTER` (128) so a full notebook
+/// never overflows a conversation's recall barrier even without intermediate recalls.
+const NOTES_PER_CONVERSATION: usize = 100;
 /// How long a recall waits for the agent's own notes still being processed.
 /// Shorter than the Bot's: an agent asks often and is told what is pending.
 const NOTE_BARRIER: Duration = Duration::from_secs(5);
@@ -190,7 +192,7 @@ struct StoredGrant {
 #[derive(Clone)]
 pub struct AgentGrants {
     journal: Journal,
-    registry: Arc<tokio::sync::Mutex<Registry>>,
+    registry: Arc<tokio::sync::RwLock<Registry>>,
 }
 
 impl AgentGrants {
@@ -201,13 +203,13 @@ impl AgentGrants {
             .unwrap_or_default();
         Ok(Self {
             journal,
-            registry: Arc::new(tokio::sync::Mutex::new(registry)),
+            registry: Arc::new(tokio::sync::RwLock::new(registry)),
         })
     }
 
     /// Every grant still listed, newest first.
     pub async fn list(&self, now_ms: u64) -> GrantList {
-        let registry = self.registry.lock().await;
+        let registry = self.registry.read().await;
         let mut items: Vec<AgentGrant> = registry
             .grants
             .iter()
@@ -311,7 +313,24 @@ impl AgentGrants {
             return None;
         }
         let digest = token_digest(token);
-        let mut registry = self.registry.lock().await;
+        {
+            let registry = self.registry.read().await;
+            let stored = registry
+                .grants
+                .iter()
+                .find(|stored| stored.token_digest == digest)?;
+            if !stored.grant.is_active(now_ms) {
+                return None;
+            }
+            if stored
+                .grant
+                .last_used_at
+                .is_some_and(|at| now_ms < at.saturating_add(LAST_USED_RESOLUTION_MS))
+            {
+                return Some(stored.grant.clone());
+            }
+        }
+        let mut registry = self.registry.write().await;
         let index = registry
             .grants
             .iter()
@@ -335,7 +354,7 @@ impl AgentGrants {
     }
 
     async fn notebook(&self, client: &str) -> Option<u64> {
-        self.registry.lock().await.notebooks.get(client).copied()
+        self.registry.read().await.notebooks.get(client).copied()
     }
 
     async fn set_notebook(&self, client: &str, conversation: u64) -> Result<(), BoxError> {
@@ -351,7 +370,7 @@ impl AgentGrants {
         &self,
         change: impl FnOnce(&mut Registry) -> Result<T, BoxError>,
     ) -> Result<T, BoxError> {
-        let mut registry = self.registry.lock().await;
+        let mut registry = self.registry.write().await;
         let mut next = registry.clone();
         let value = change(&mut next)?;
         self.journal.write(REGISTRY_KEY, &next).await?;
@@ -417,6 +436,8 @@ struct NoteRef {
     index: usize,
     #[serde(default)]
     topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_digest: Option<String>,
 }
 
 type ConversationChangedFn = Arc<dyn Fn(&str) + Send + Sync>;
@@ -573,6 +594,13 @@ impl AgentAccess {
             )),
             None => None,
         };
+        let input_digest = if key.is_some() {
+            Some(anda_cognitive_nexus::content_digest(
+                &json!({"content": content, "topic": topic}),
+            )?)
+        } else {
+            None
+        };
         let journal = self.client.journal().ok_or("unsupported_capability")?;
         // One writer per agent: notes keep their order in the notebook, and
         // an idempotency key is checked and claimed atomically.
@@ -586,6 +614,20 @@ impl AgentAccess {
             let value = conversation
                 .and_then(|c| c.messages.get(note.index).cloned())
                 .ok_or("note_not_found")?;
+            let conflict = match &note.input_digest {
+                Some(saved) => input_digest.as_deref() != Some(saved.as_str()),
+                None => {
+                    note.topic.as_deref() != topic
+                        || serde_json::from_value::<Message>(value.clone())
+                            .ok()
+                            .and_then(|m| m.text())
+                            .as_deref()
+                            != Some(content)
+                }
+            };
+            if conflict {
+                return Err("idempotency_conflict".into());
+            }
             return self.submit(&journal, grant, &note, value, true).await;
         }
 
@@ -606,6 +648,7 @@ impl AgentAccess {
             conversation: conversation._id,
             index: conversation.messages.len(),
             topic: topic.map(str::to_string),
+            input_digest,
         };
         conversation.messages.push(value.clone());
         conversation.updated_at = now_ms;
@@ -1011,5 +1054,28 @@ mod tests {
             error(agents.remember(&grant, note("k".repeat(129))).await),
             "invalid_request"
         );
+    }
+
+    #[tokio::test]
+    async fn grants_verify_uses_read_fast_path_within_resolution_window() {
+        let journal = journal();
+        let grants = AgentGrants::load(journal).await.unwrap();
+        let issued = grants
+            .create(request("claude-code", AgentScope::Read), 1_000)
+            .await
+            .unwrap();
+        let first = grants.verify(&issued.token, 2_000).await.unwrap();
+        assert_eq!(first.last_used_at, Some(2_000));
+        let (a, b) = tokio::join!(
+            grants.verify(&issued.token, 2_500),
+            grants.verify(&issued.token, 3_000),
+        );
+        assert_eq!(a.unwrap().last_used_at, Some(2_000));
+        assert_eq!(b.unwrap().last_used_at, Some(2_000));
+        let later = grants
+            .verify(&issued.token, 2_000 + LAST_USED_RESOLUTION_MS)
+            .await
+            .unwrap();
+        assert_eq!(later.last_used_at, Some(2_000 + LAST_USED_RESOLUTION_MS));
     }
 }

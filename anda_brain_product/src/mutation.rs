@@ -169,7 +169,7 @@ impl MutationService {
     ) -> Result<ChangeView, BoxError> {
         let key = key(caller, &input.operation_id)?;
         let digest = anda_cognitive_nexus::content_digest(&serde_json::to_value(&input)?)?;
-        let _gate = self.access.gate.lock().await;
+        let _gate = self.access.gate.write().await;
         if let Some(old) = self
             .journal
             .read::<StoredChange>(&format!("changes/{key}"))
@@ -191,6 +191,11 @@ impl MutationService {
             // the extraction the owner reports as never said.
             if !before.allowed_actions.iter().any(|a| a == "misrecorded") {
                 return Err("unsupported_scope".into());
+            }
+            if let Some(text) = &input.new_value
+                && (text.trim().is_empty() || text.len() > 8192)
+            {
+                return Err("invalid_request".into());
             }
             let view = ChangeView {
                 schema_version: 1,
@@ -251,10 +256,11 @@ impl MutationService {
             return Err(error);
         }
         let mut affected_records = Vec::new();
+        let viewer = super::entity::viewer(&space, caller).await;
         for target in &native.preview.targets {
             if target.kind == "assertion" {
                 let record =
-                    super::catalog::get_with_resolver(&self.access.host, &mut resolver, &target.id)
+                    super::catalog::get_in_space(&space, &viewer, &mut resolver, &target.id)
                         .await?;
                 affected_records.push(ChangeRecordSummary {
                     id: record.id,
@@ -310,7 +316,7 @@ impl MutationService {
 
     pub async fn discard(&self, caller: Principal, id: &str) -> Result<(), BoxError> {
         let key = key(caller, id)?;
-        let _guard = self.access.gate.lock().await;
+        let _guard = self.access.gate.write().await;
         let space = self
             .access
             .host
@@ -409,7 +415,7 @@ impl MutationService {
         id: &str,
         key: &str,
     ) -> Result<ChangeView, BoxError> {
-        let _gate = self.access.gate.lock().await;
+        let _gate = self.access.gate.write().await;
         let mut record = self.read(caller, id).await?;
         if confirmed_and_clean(&record)
             || matches!(record.view.state.as_str(), "failed" | "blocked")
@@ -555,9 +561,49 @@ impl MutationService {
         key: &str,
         mut record: StoredChange,
     ) -> Result<ChangeView, BoxError> {
-        use anda_kip::memory::binding::Operation;
+        use anda_kip::{KipError, KipErrorCode, memory::binding::Operation};
         let namespace = caller.to_string();
         let operation = format!("anda-bot/change/{}", record.input.operation_id);
+        let host = &self.access.host;
+        // Once Brain accepted the revise intent and returned a receipt, poll
+        // the receipt directly instead of re-staging and re-sending `Revise`
+        // (which also stays resilient if the source is later suppressed).
+        if let Some(memory) = &record.view.memory
+            && !memory.receipt_ref.is_empty()
+        {
+            let receipt_ref = memory.receipt_ref.clone();
+            let prev_phase = memory.phase.clone();
+            let prev_state = record.view.state.clone();
+            let state = match host.memory_receipt(&namespace, &receipt_ref).await {
+                Ok(state) => state,
+                Err(error) if error.code == KipErrorCode::NotFoundOrNotVisible => {
+                    record.view.state = "failed".into();
+                    record.view.error = Some("receipt no longer exists".into());
+                    return self.finish_memory_change(key, record).await;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let phase = phase_name(state.progress.phase);
+            let next_state = match state.progress.phase {
+                anda_kip::memory::binding::Phase::Recorded => "committing",
+                anda_kip::memory::binding::Phase::Failed => "failed",
+                _ => "confirmed",
+            };
+            if prev_phase == phase && prev_state == next_state {
+                return Ok(record.view);
+            }
+            record.view.memory = Some(MemoryChange {
+                receipt_ref,
+                phase,
+                erasure: None,
+            });
+            record.view.state = next_state.into();
+            record.view.error = state
+                .progress
+                .reason
+                .filter(|_| record.view.state == "failed");
+            return self.finish_memory_change(key, record).await;
+        }
         let before = record.view.before.as_ref().ok_or("revision_conflict")?;
         if record.view.state == "prepared" {
             if anda_engine::unix_ms() > record.view.expires_at {
@@ -580,12 +626,13 @@ impl MutationService {
             ),
             None => format!("That memory is wrong: I never said \"{}\".", before.text),
         };
-        record.view.state = "committing".into();
-        self.journal
-            .write(&format!("changes/{key}"), &record)
-            .await?;
-        let host = &self.access.host;
-        let staged = host
+        if record.view.state != "committing" {
+            record.view.state = "committing".into();
+            self.journal
+                .write(&format!("changes/{key}"), &record)
+                .await?;
+        }
+        let staged = match host
             .stage_memory_source(
                 &namespace,
                 anda_brain::memory_interface::StageSourceInput {
@@ -614,7 +661,29 @@ impl MutationService {
                     context: None,
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(staged) => staged,
+            Err(error) => {
+                let permanent = matches!(
+                    error.downcast_ref::<anda_brain::product::SourceAdmissionError>(),
+                    Some(anda_brain::product::SourceAdmissionError::Suppressed)
+                ) || error.downcast_ref::<KipError>().is_some_and(|e| {
+                    matches!(
+                        e.code,
+                        KipErrorCode::InvalidRequestEnvelope
+                            | KipErrorCode::ResultLimitExceeded
+                            | KipErrorCode::IdempotencyConflict
+                    )
+                });
+                if permanent {
+                    record.view.state = "failed".into();
+                    record.view.error = Some(error.to_string().chars().take(512).collect());
+                    return self.finish_memory_change(key, record).await;
+                }
+                return Err(error);
+            }
+        };
         let response = host
             .memory(
                 &namespace,
@@ -662,10 +731,12 @@ impl MutationService {
         mut record: StoredChange,
     ) -> Result<ChangeView, BoxError> {
         use anda_kip::memory::binding::{ForgetResult, ForgetStatus, Operation};
-        record.view.state = "committing".into();
-        self.journal
-            .write(&format!("changes/{key}"), &record)
-            .await?;
+        if record.view.state != "committing" {
+            record.view.state = "committing".into();
+            self.journal
+                .write(&format!("changes/{key}"), &record)
+                .await?;
+        }
         let response = self
             .access
             .host

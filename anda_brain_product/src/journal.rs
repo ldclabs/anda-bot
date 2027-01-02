@@ -9,12 +9,15 @@ use std::{
     sync::{Arc, Weak},
 };
 
+const TERMINAL_FORMATION_CACHE_CAP: usize = 512;
+
 #[derive(Clone)]
 pub struct Journal {
     store: Arc<dyn ObjectStore>,
     formation_locks: Arc<parking_lot::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
     changed: Arc<parking_lot::Mutex<BTreeSet<String>>>,
     reads: Arc<std::sync::atomic::AtomicUsize>,
+    terminal_formations: Arc<parking_lot::Mutex<HashMap<String, Arc<FormationSubmission>>>>,
 }
 
 /// An in-process read optimization, not an execution queue. The durable journal
@@ -29,6 +32,10 @@ pub(super) struct JournalPoll {
 }
 
 impl JournalPoll {
+    pub fn is_scanned(&self) -> bool {
+        self.scanned
+    }
+
     /// Returns pending keys to reconcile and the subset marked dirty in-process
     /// since the last poll (as opposed to keys discovered by the one-time
     /// startup directory scan).
@@ -195,6 +202,41 @@ impl Journal {
             formation_locks: Default::default(),
             changed: Default::default(),
             reads: Default::default(),
+            terminal_formations: Default::default(),
+        }
+    }
+
+    /// Reads a formation row, serving immutable terminal rows from a bounded
+    /// in-process cache invalidated on any write/delete to the same key.
+    pub(super) async fn read_cached_formation(
+        &self,
+        key: &str,
+    ) -> Result<Option<Arc<FormationSubmission>>, BoxError> {
+        if let Some(cached) = self.terminal_formations.lock().get(key).cloned() {
+            return Ok(Some(cached));
+        }
+        let Some(row) = self.read::<FormationSubmission>(key).await? else {
+            return Ok(None);
+        };
+        let terminal = matches!(
+            row.state,
+            FormationState::Completed | FormationState::Suppressed
+        ) || (row.state == FormationState::Failed
+            && row.brain_conversation.is_some());
+        let row = Arc::new(row);
+        if terminal {
+            let mut cache = self.terminal_formations.lock();
+            if cache.len() >= TERMINAL_FORMATION_CACHE_CAP && !cache.contains_key(key) {
+                cache.clear();
+            }
+            cache.insert(key.into(), row.clone());
+        }
+        Ok(Some(row))
+    }
+
+    pub(super) fn invalidate_formation_cache(&self, key: &str) {
+        if key.starts_with("formation/") {
+            self.terminal_formations.lock().remove(key);
         }
     }
 
@@ -241,6 +283,7 @@ impl Journal {
         self.store
             .put(&Path::from(format!("bot-brain/v1/{key}")), bytes.into())
             .await?;
+        self.invalidate_formation_cache(key);
         self.mark_changed(key);
         Ok(())
     }
@@ -260,6 +303,87 @@ impl Journal {
             .await
         {
             Ok(_) => {
+                self.invalidate_formation_cache(key);
+                self.mark_changed(key);
+                Ok(true)
+            }
+            Err(
+                object_store::Error::AlreadyExists { .. }
+                | object_store::Error::Precondition { .. },
+            ) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub(super) async fn delete(&self, key: &str) -> Result<(), BoxError> {
+        match self
+            .store
+            .delete(&Path::from(format!("bot-brain/v1/{key}")))
+            .await
+        {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {
+                self.invalidate_formation_cache(key);
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Typed formation write that checks `is_splittable_rejected` directly
+    /// without re-deserializing the freshly serialized JSON bytes.
+    async fn write_formation(
+        &self,
+        key: &str,
+        row: &FormationSubmission,
+        clear_rejected_marker: bool,
+    ) -> Result<(), BoxError> {
+        let bytes = serde_json::to_vec(row)?;
+        let splittable = row.is_splittable_rejected();
+        if splittable && let Some(suffix) = key.strip_prefix("formation/") {
+            let marker = Path::from(format!("bot-brain/v1/rejected/{suffix}"));
+            self.store.put(&marker, Vec::<u8>::new().into()).await?;
+        }
+        self.store
+            .put(&Path::from(format!("bot-brain/v1/{key}")), bytes.into())
+            .await?;
+        if clear_rejected_marker
+            && !splittable
+            && let Some(suffix) = key.strip_prefix("formation/")
+        {
+            let marker = Path::from(format!("bot-brain/v1/rejected/{suffix}"));
+            let _ = self.store.delete(&marker).await;
+        }
+        self.invalidate_formation_cache(key);
+        self.mark_changed(key);
+        Ok(())
+    }
+
+    async fn create_formation(
+        &self,
+        key: &str,
+        row: &FormationSubmission,
+    ) -> Result<bool, BoxError> {
+        let bytes = serde_json::to_vec(row)?;
+        if row.is_splittable_rejected()
+            && let Some(suffix) = key.strip_prefix("formation/")
+        {
+            let marker = Path::from(format!("bot-brain/v1/rejected/{suffix}"));
+            self.store.put(&marker, Vec::<u8>::new().into()).await?;
+        }
+        match self
+            .store
+            .put_opts(
+                &Path::from(format!("bot-brain/v1/{key}")),
+                bytes.into(),
+                PutOptions {
+                    mode: PutMode::Create,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(_) => {
+                self.invalidate_formation_cache(key);
                 self.mark_changed(key);
                 Ok(true)
             }
@@ -425,22 +549,28 @@ impl Journal {
         bind_input_digest(&mut submission, &input)?;
         // The row holds the attempt about to be observed: a new window is
         // created with it, a replayed or replaced one is saved first.
-        let created = self.create(key, &submission).await?;
+        let created = self.create_formation(key, &submission).await?;
+        let mut was_splittable_rejected = false;
         if !created {
             let mut existing: FormationSubmission = self
                 .read(key)
                 .await?
                 .ok_or("formation journal disappeared")?;
-            if existing.state == FormationState::Suppressed {
+            if matches!(
+                existing.state,
+                FormationState::Suppressed | FormationState::Completed
+            ) {
                 return Ok(existing);
             }
-            if existing.brain_conversation.is_some() {
+            if existing.brain_conversation.is_some()
+                || (existing.receipt_ref.is_some() && existing.state != FormationState::Failed)
+            {
                 self.refresh_formation_unlocked(client, &mut existing)
                     .await?;
                 return Ok(existing);
             }
-            let rejected =
-                existing.state == FormationState::Failed || existing.receipt_ref.is_some();
+            was_splittable_rejected = existing.is_splittable_rejected();
+            let rejected = existing.state == FormationState::Failed;
             submission = FormationSubmission {
                 attempt: existing.attempt + u32::from(rejected),
                 state: FormationState::Pending,
@@ -464,7 +594,9 @@ impl Journal {
         let mut replaced = false;
         let outcome = loop {
             if save {
-                self.write(key, &submission).await?;
+                self.write_formation(key, &submission, was_splittable_rejected)
+                    .await?;
+                was_splittable_rejected = false;
             }
             let timestamp = submission.observed_at.clone();
             let observed = anda_brain::types::FormationInputRef {
@@ -509,16 +641,12 @@ impl Journal {
                 apply_progress(&mut submission, &state.progress);
                 if state.progress.phase == anda_kip::memory::binding::Phase::Recorded
                     && let Some(provenance) = &submission.provenance
-                    && let Err(error) = self
-                        .update_memory_session(
+                    && let Err(error) = host
+                        .record_observation_receipt(
+                            self,
                             &provenance.caller,
-                            &submission.bot_conversation.to_string(),
-                            |session| {
-                                Ok(
-                                    session
-                                        .record_receipt(crate::DEFAULT_SPACE_ID, &receipt_ref)?,
-                                )
-                            },
+                            submission.bot_conversation,
+                            &receipt_ref,
                         )
                         .await
                 {
@@ -542,10 +670,17 @@ impl Journal {
             }
         }
         submission.updated_at = Some(anda_engine::unix_ms());
-        self.write(key, &submission).await?;
+        self.write_formation(key, &submission, was_splittable_rejected)
+            .await?;
         match submission.state {
-            FormationState::Suppressed => Ok(submission),
-            _ if submission.brain_conversation.is_some() || refused => Ok(submission),
+            FormationState::Suppressed | FormationState::Completed => Ok(submission),
+            _ if submission.brain_conversation.is_some()
+                || (submission.receipt_ref.is_some()
+                    && submission.state != FormationState::Failed)
+                || refused =>
+            {
+                Ok(submission)
+            }
             state => Err(format!(
                 "formation {key}: {state:?}: {}",
                 submission.error.as_deref().unwrap_or("no reason given")
@@ -599,7 +734,8 @@ impl Journal {
                 .then_some(FormationFailure::NativeFailed);
         }
         submission.updated_at = Some(anda_engine::unix_ms());
-        self.write(&formation_key(submission), submission).await
+        self.write_formation(&formation_key(submission), submission, false)
+            .await
     }
 }
 
@@ -697,6 +833,9 @@ impl RecallTurn {
         args: &anda_brain::types::RecallInput,
     ) -> (Option<u64>, Option<String>, Option<String>) {
         let state = self.0.lock();
+        if state.conversation == 0 {
+            return (None, None, None);
+        }
         let args = serde_json::to_value(args).unwrap_or_default();
         let matches: Vec<_> = state
             .calls
@@ -855,5 +994,51 @@ mod tests {
         assert_eq!(trace.identify(&args).2.as_deref(), Some("proxy-id"));
         trace.prepare(9, &[call, proxy]);
         assert_eq!(trace.identify(&args).2, None);
+    }
+
+    #[test]
+    fn recall_turn_returns_none_before_prepare() {
+        let trace = RecallTurn::default();
+        let args: anda_brain::types::RecallInput =
+            serde_json::from_value(json!({"query":"hello","context":null,"budget":null})).unwrap();
+        assert_eq!(trace.identify(&args), (None, None, None));
+    }
+
+    #[tokio::test]
+    async fn acknowledge_session_receipt_if_present_is_noop_when_absent_and_cleans_when_present() {
+        let journal = Journal::new(Arc::new(object_store::memory::InMemory::new()));
+        journal
+            .acknowledge_session_receipt_if_present("owner", "42", "rcpt-1")
+            .await
+            .unwrap();
+        // Absent session does not create a session file.
+        assert!(
+            journal
+                .memory_session("owner", "42")
+                .await
+                .unwrap()
+                .outstanding()
+                .is_empty()
+        );
+        journal
+            .update_memory_session("owner", "42", |session| {
+                session.record_receipt(crate::DEFAULT_SPACE_ID, "rcpt-1")?;
+                session.record_receipt(crate::DEFAULT_SPACE_ID, "rcpt-2")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        journal
+            .acknowledge_session_receipt_if_present("owner", "42", "rcpt-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            journal
+                .memory_session("owner", "42")
+                .await
+                .unwrap()
+                .outstanding(),
+            &["rcpt-2".to_string()]
+        );
     }
 }

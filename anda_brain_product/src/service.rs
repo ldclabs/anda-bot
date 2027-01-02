@@ -103,7 +103,10 @@ impl MemoryService {
                 budget: Some(request.budget),
             })
             .await
-            .map_err(|_| "search_result_unknown")?;
+            .map_err(|error| {
+                log::warn!("memory search failed for {caller}: {error}");
+                "search_result_unknown"
+            })?;
         let budget = result.memory_budget.ok_or("unsupported_capability")?;
         Ok(SearchResult {
             schema_version: 1,
@@ -166,7 +169,13 @@ impl MemoryService {
         caller: anda_core::Principal,
         input: WatchRequest,
     ) -> Result<anda_brain::runtime_api::RecordWatch, BoxError> {
-        if input.operation_id.is_empty() || input.operation_id.len() > 128 {
+        if input.operation_id.is_empty()
+            || input.operation_id.len() > 128
+            || !input
+                .operation_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        {
             return Err("invalid_request".into());
         }
         let host = self
@@ -174,23 +183,39 @@ impl MemoryService {
             .embedded_host()
             .ok_or("unsupported_capability")?;
         let journal = self.client.journal().ok_or("unsupported_capability")?;
+        if !host.has_subject(caller) {
+            return Err(anda_brain::runtime_api::RuntimeError::Forbidden.into());
+        }
+        if !host.runtime_installed().await? {
+            return Err(anda_brain::runtime_api::RuntimeError::Unavailable(
+                "runtime bindings are not installed".into(),
+            )
+            .into());
+        }
         let key = format!(
             "record-watch/{}",
             &anda_cognitive_nexus::content_digest(
                 &serde_json::json!({"caller":caller.to_string(),"operation":input.operation_id})
             )?[7..]
         );
+        let mut created = false;
         let intent = match journal.read::<WatchIntent>(&key).await? {
             Some(intent) => intent,
             None => {
                 let record = self.record(caller, &input.record_id).await?;
+                let summary: String = record.text.chars().take(512).collect();
+                if summary.trim().is_empty() {
+                    return Err("invalid_request".into());
+                }
                 let intent = WatchIntent {
                     operation_id: input.operation_id.clone(),
                     caller: caller.to_string(),
                     record_id: record.id,
-                    summary: record.text.chars().take(512).collect(),
+                    summary,
+                    cancelled: false,
                 };
                 if journal.create(&key, &intent).await? {
+                    created = true;
                     intent
                 } else {
                     // A concurrent request recorded it first; its intent wins.
@@ -204,19 +229,57 @@ impl MemoryService {
         if intent.caller != caller.to_string() || intent.record_id != input.record_id {
             return Err("idempotency_conflict".into());
         }
-        host.watch_record(caller, input.operation_id, input.record_id, intent.summary)
+        match host
+            .watch_record(caller, input.operation_id, input.record_id, intent.summary)
             .await
+        {
+            Ok(watch) => Ok(watch),
+            Err(error) => {
+                if created {
+                    let definite_refusal = matches!(
+                        error.downcast_ref::<anda_brain::runtime_api::RuntimeError>(),
+                        Some(
+                            anda_brain::runtime_api::RuntimeError::Unauthorized
+                                | anda_brain::runtime_api::RuntimeError::Forbidden
+                                | anda_brain::runtime_api::RuntimeError::Invalid(_)
+                                | anda_brain::runtime_api::RuntimeError::Unavailable(_)
+                                | anda_brain::runtime_api::RuntimeError::NotFound
+                        )
+                    ) || error.to_string() == "invalid record watch";
+                    if definite_refusal {
+                        let _ = journal.delete(&key).await;
+                    }
+                }
+                Err(error)
+            }
+        }
     }
     pub async fn cancel_watch(
         &self,
         caller: anda_core::Principal,
         id: String,
     ) -> Result<anda_brain::runtime_api::RecordWatch, BoxError> {
-        self.client
+        let watch = self
+            .client
             .embedded_host()
             .ok_or("unsupported_capability")?
-            .cancel_record_watch(caller, id)
-            .await
+            .cancel_record_watch(caller, id.clone())
+            .await?;
+        if watch.state == "cancelled"
+            && let Some(journal) = self.client.journal()
+            && let Ok(digest) = anda_cognitive_nexus::content_digest(
+                &serde_json::json!({"caller":caller.to_string(),"operation":id}),
+            )
+        {
+            let key = format!("record-watch/{}", &digest[7..]);
+            if let Ok(Some(mut intent)) = journal.read::<WatchIntent>(&key).await
+                && !intent.cancelled
+            {
+                intent.cancelled = true;
+                let _ = journal.write(&key, &intent).await;
+            }
+        }
+        Ok(watch)
     }
 
     pub async fn watches(
@@ -224,7 +287,7 @@ impl MemoryService {
         caller: anda_core::Principal,
         query: WatchQuery,
     ) -> Result<WatchPage, BoxError> {
-        use futures::TryStreamExt;
+        use futures::{StreamExt, TryStreamExt};
         use std::collections::BTreeSet;
         let limit = query.limit.unwrap_or(50);
         if !(1..=50).contains(&limit) {
@@ -268,23 +331,84 @@ impl MemoryService {
         let mut last = after;
         let mut items = Vec::new();
         let mut incomplete = false;
-        for key in keys.into_iter().take(1000) {
+        let key_list: Vec<String> = keys.into_iter().take(1000).collect();
+        let mut cancelled_updates: Vec<(String, WatchIntent)> = Vec::new();
+        'chunks: for chunk in key_list.chunks(16) {
             if items.len() == limit {
                 more = true;
                 break;
             }
-            last = key.clone();
-            let Some(intent) = journal.read::<WatchIntent>(&key).await? else {
-                continue;
+            let intents: Vec<(String, Option<WatchIntent>)> = futures::stream::iter(chunk.to_vec())
+                .map(|key| {
+                    let journal = journal.clone();
+                    async move {
+                        let intent = journal.read::<WatchIntent>(&key).await?;
+                        Ok::<_, BoxError>((key, intent))
+                    }
+                })
+                .buffered(8)
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut active_ops = Vec::new();
+            let mut op_slots = Vec::with_capacity(intents.len());
+            for (_, intent) in &intents {
+                if let Some(intent) = intent
+                    && !intent.cancelled
+                    && intent.caller == caller_text
+                    && !intent.operation_id.is_empty()
+                {
+                    op_slots.push(Some(active_ops.len()));
+                    active_ops.push(intent.operation_id.clone());
+                } else {
+                    op_slots.push(None);
+                }
+            }
+            let mut batch_results = if active_ops.is_empty() {
+                Ok(Vec::new())
+            } else {
+                host.record_watches_batch(caller, &active_ops).await
             };
-            if intent.caller != caller_text || intent.operation_id.is_empty() {
-                continue;
+            for ((key, intent), slot) in intents.into_iter().zip(op_slots) {
+                if items.len() == limit {
+                    more = true;
+                    break 'chunks;
+                }
+                last = key.clone();
+                let Some(slot) = slot else {
+                    continue;
+                };
+                match &mut batch_results {
+                    Ok(results) => {
+                        match std::mem::replace(&mut results[slot], Err("consumed".into())) {
+                            Ok(watch) if watch.state != "cancelled" => items.push(watch),
+                            Ok(_) => {
+                                if let Some(mut intent) = intent {
+                                    intent.cancelled = true;
+                                    cancelled_updates.push((key, intent));
+                                }
+                            }
+                            Err(_) => incomplete = true,
+                        }
+                    }
+                    Err(_) => incomplete = true,
+                }
             }
-            match host.record_watch(caller, &intent.operation_id).await {
-                Ok(watch) if watch.state != "cancelled" => items.push(watch),
-                Ok(_) => {}
-                Err(_) => incomplete = true,
-            }
+        }
+        // Best-effort backfill of `cancelled = true` so subsequent calls skip
+        // historical cancelled watches without querying Brain again.
+        if !cancelled_updates.is_empty() {
+            let _: Vec<_> = futures::stream::iter(cancelled_updates)
+                .map(|(key, intent)| {
+                    let journal = journal.clone();
+                    async move {
+                        let _ = journal.write(&key, &intent).await;
+                    }
+                })
+                .buffer_unordered(8)
+                .collect()
+                .await;
         }
         Ok(WatchPage {
             schema_version: 1,
@@ -355,6 +479,20 @@ impl MemoryService {
             .as_ref()
             .ok_or("unsupported_capability")?
             .discard(caller, id)
+            .await
+    }
+
+    /// Reads the governed ErasurePlan report behind a `forget` deletion so
+    /// callers can inspect host surfaces and partial/blocked reasons.
+    pub async fn erasure_plan(
+        &self,
+        caller: anda_core::Principal,
+        plan_ref: &str,
+    ) -> Result<serde_json::Value, BoxError> {
+        self.client
+            .embedded_host()
+            .ok_or("unsupported_capability")?
+            .erasure_plan(caller, plan_ref)
             .await
     }
 

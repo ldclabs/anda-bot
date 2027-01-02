@@ -121,6 +121,31 @@ impl Host {
         let (runtime, caller) = self.runtime(caller).await?;
         runtime.record_watch(&caller, operation_id).await
     }
+
+    /// Reads multiple record watches for `caller` with a single runtime auth
+    /// lookup and bounded concurrency, preserving input order.
+    pub(crate) async fn record_watches_batch(
+        &self,
+        caller: Principal,
+        operation_ids: &[String],
+    ) -> Result<Vec<Result<anda_brain::runtime_api::RecordWatch, BoxError>>, BoxError> {
+        use futures::StreamExt;
+        if operation_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (runtime, caller) = self.runtime(caller).await?;
+        let caller = Arc::new(caller);
+        let results = futures::stream::iter(operation_ids.to_vec())
+            .map(|operation_id| {
+                let runtime = runtime.clone();
+                let caller = caller.clone();
+                async move { runtime.record_watch(&caller, &operation_id).await }
+            })
+            .buffered(8)
+            .collect()
+            .await;
+        Ok(results)
+    }
     pub async fn cancel_record_watch(
         &self,
         caller: Principal,
@@ -173,5 +198,28 @@ impl Host {
             .recall_receipts()
             .for_conversation(conversation)
             .await
+    }
+
+    /// Reads the governed ErasurePlan audit report behind a `forget` change
+    /// for its owner, exposing host copy surfaces and partial/blocked details.
+    pub async fn erasure_plan(
+        &self,
+        caller: Principal,
+        plan_ref: &str,
+    ) -> Result<serde_json::Value, BoxError> {
+        if caller == Principal::anonymous() {
+            return Err(RuntimeError::Unauthorized.into());
+        }
+        if plan_ref.is_empty() || plan_ref.len() > 256 {
+            return Err("invalid_request".into());
+        }
+        self.space()
+            .await?
+            .memory_plan(&caller.to_string(), plan_ref)
+            .await
+            .map_err(|error| match error.code {
+                anda_kip::KipErrorCode::NotFoundOrNotVisible => "not_found".into(),
+                _ => error.into(),
+            })
     }
 }
