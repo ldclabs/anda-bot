@@ -350,6 +350,7 @@ impl TinyAsrRuntime {
         let mut partial_words: Vec<anda_tinyasr::Word> = Vec::new();
         let mut last_caption = String::new();
         let mut lid_buffer: Vec<f32> = Vec::new();
+        let mut lid_speech = auto_lid.as_ref().map(|(lid, _)| lid.speech_collector());
         let mut next_lid_idx: usize = 0;
         let mut confident_lock = auto_lid.is_none();
 
@@ -387,9 +388,13 @@ impl TinyAsrRuntime {
                         continue;
                     }
 
-                    if auto_lid.is_some() && lid_buffer.len() < MAX_LIVE_LID_BUFFER_SAMPLES {
+                    if let (Some((lid, _)), Some(collector)) = (&auto_lid, &mut lid_speech)
+                        && lid_buffer.len() < MAX_LIVE_LID_BUFFER_SAMPLES
+                    {
                         let remaining = MAX_LIVE_LID_BUFFER_SAMPLES - lid_buffer.len();
-                        lid_buffer.extend_from_slice(&samples[..samples.len().min(remaining)]);
+                        let added = &samples[..samples.len().min(remaining)];
+                        lid_buffer.extend_from_slice(added);
+                        collector.push(lid, added);
                     }
 
                     apply_session_events(
@@ -399,24 +404,24 @@ impl TinyAsrRuntime {
                     );
 
                     // Progressive `tinylid` verification at 1 s, 2 s, 5 s, 10 s, 20 s of voiced speech.
-                    if let Some((ref lid, ref candidates)) = auto_lid
+                    if let (Some((lid, candidates)), Some(collector)) = (&auto_lid, &lid_speech)
                         && next_lid_idx < LIVE_LID_CHECKPOINTS.len()
                     {
                         let (target_secs, min_prob) = LIVE_LID_CHECKPOINTS[next_lid_idx];
                         let min_raw_samples = (target_secs * TARGET_SAMPLE_RATE as f32) as usize;
-                        if lid_buffer.len() >= min_raw_samples
-                            && let Some(voiced) = lid.speech(&lid_buffer)
-                        {
-                            let voiced_secs = voiced.len() as f32 / TARGET_SAMPLE_RATE as f32;
+                        if lid_buffer.len() >= min_raw_samples {
+                            let voiced_len = collector.voiced_samples(lid_buffer.len());
+                            let voiced_secs = voiced_len as f32 / TARGET_SAMPLE_RATE as f32;
                             if voiced_secs >= target_secs {
                                 while next_lid_idx < LIVE_LID_CHECKPOINTS.len()
                                     && voiced_secs >= LIVE_LID_CHECKPOINTS[next_lid_idx].0
                                 {
                                     next_lid_idx += 1;
                                 }
+                                let voiced = collector.extract(&lid_buffer);
                                 let refs: Vec<&str> =
                                     candidates.iter().map(String::as_str).collect();
-                                if let Some((detected, prob)) = lid.detect(&lid_buffer, &refs) {
+                                if let Some((detected, prob)) = lid.detect_voiced(&voiced, &refs) {
                                     self.remember_confident_language(&detected, prob);
                                     if prob >= min_prob {
                                         confident_lock = true;
@@ -447,10 +452,15 @@ impl TinyAsrRuntime {
                 if switch_target.is_none()
                     && !confident_lock
                     && !lid_buffer.is_empty()
-                    && let Some((ref lid, ref candidates)) = auto_lid
+                    && let (Some((lid, candidates)), Some(collector)) = (&auto_lid, &lid_speech)
                 {
+                    let voiced = if lid.has_vad() {
+                        collector.extract(&lid_buffer)
+                    } else {
+                        lid_buffer.clone()
+                    };
                     let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-                    if let Some((detected, prob)) = lid.detect(&lid_buffer, &refs) {
+                    if let Some((detected, prob)) = lid.detect_voiced(&voiced, &refs) {
                         self.remember_confident_language(&detected, prob);
                         if prob >= FINAL_LID_MIN_PROB
                             && detected != current_lang
@@ -521,23 +531,22 @@ fn apply_file_biasing(
     initial_prompt: Option<&str>,
     hotwords: &[String],
 ) {
-    if !hotwords.is_empty() {
-        let refs: Vec<&str> = hotwords.iter().map(String::as_str).collect();
-        tr.set_context_phrases(&refs, anda_tinyasr::DEFAULT_CONTEXT_SCORE);
-        if let Some(prompt) = initial_prompt
-            && !prompt.trim().is_empty()
-        {
-            // Combine prompt vocabulary with higher-weight explicit hotwords.
-            let joined_hotwords = hotwords.join(" ");
-            tr.set_context(
-                &[(&joined_hotwords, 2.0), (prompt, 1.2)],
-                anda_tinyasr::DEFAULT_CONTEXT_SCORE,
-            );
+    let refs: Vec<&str> = hotwords.iter().map(String::as_str).collect();
+    let prompt_src = initial_prompt
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| (p, 1.5));
+    match (refs.is_empty(), prompt_src) {
+        (false, Some(src)) => {
+            tr.set_context_with_phrases(&refs, &[src], anda_tinyasr::DEFAULT_CONTEXT_SCORE);
         }
-    } else if let Some(prompt) = initial_prompt
-        && !prompt.trim().is_empty()
-    {
-        tr.set_context(&[(prompt, 1.5)], anda_tinyasr::DEFAULT_CONTEXT_SCORE);
+        (false, None) => {
+            tr.set_context_phrases(&refs, anda_tinyasr::DEFAULT_CONTEXT_SCORE);
+        }
+        (true, Some(src)) => {
+            tr.set_context(&[src], anda_tinyasr::DEFAULT_CONTEXT_SCORE);
+        }
+        (true, None) => {}
     }
 }
 
@@ -546,22 +555,22 @@ fn apply_session_biasing(
     initial_prompt: Option<&str>,
     hotwords: &[String],
 ) {
-    if !hotwords.is_empty() {
-        let refs: Vec<&str> = hotwords.iter().map(String::as_str).collect();
-        session.set_context_phrases(&refs, anda_tinyasr::DEFAULT_CONTEXT_SCORE);
-        if let Some(prompt) = initial_prompt
-            && !prompt.trim().is_empty()
-        {
-            let joined_hotwords = hotwords.join(" ");
-            session.set_context(
-                &[(&joined_hotwords, 2.0), (prompt, 1.2)],
-                anda_tinyasr::DEFAULT_CONTEXT_SCORE,
-            );
+    let refs: Vec<&str> = hotwords.iter().map(String::as_str).collect();
+    let prompt_src = initial_prompt
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| (p, 1.5));
+    match (refs.is_empty(), prompt_src) {
+        (false, Some(src)) => {
+            session.set_context_with_phrases(&refs, &[src], anda_tinyasr::DEFAULT_CONTEXT_SCORE);
         }
-    } else if let Some(prompt) = initial_prompt
-        && !prompt.trim().is_empty()
-    {
-        session.set_context(&[(prompt, 1.5)], anda_tinyasr::DEFAULT_CONTEXT_SCORE);
+        (false, None) => {
+            session.set_context_phrases(&refs, anda_tinyasr::DEFAULT_CONTEXT_SCORE);
+        }
+        (true, Some(src)) => {
+            session.set_context(&[src], anda_tinyasr::DEFAULT_CONTEXT_SCORE);
+        }
+        (true, None) => {}
     }
 }
 

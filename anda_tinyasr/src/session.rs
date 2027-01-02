@@ -1,82 +1,89 @@
-//! Live recognition: the logic of the web demo's worker (asr/tinyzipf/web/demo_template.html).
+//! Live streaming speech recognition session.
 //!
-//! One streaming pass (320 ms chunks) over all the audio gives the live text; the "open" region (after the last
-//! frozen sentence) is re-decoded with full context at every short pause and every 0.32 s of new audio (less often on a
-//! slow device), with left context before it. Speech / silence: Silero VAD. A sentence ends when the model's
-//! end-of-turn head says the speaker has finished (read at 0.24 s of silence, from a second pass over the turn; a "no"
-//! again at 0.48 s), after 3 s of silence anyway, or when the re-decode writes . ? ! and the next sentence has already
-//! started; `finish` freezes everything (the last sentence's end: see `close_last`). The language is fixed for the
-//! session: to change it, start another one.
+//! Combines a low-latency causal streaming pass (`Stream`) for immediate partial tail words with an incremental
+//! fbank-cached full-context second pass over the open sentence, Silero VAD speech gating, and end-of-turn (`eou_head`)
+//! detection that shares its encoder output and greedy decode with sentence finalization.
 
-use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
-
+use crate::context::ContextGraph;
+use crate::fbank::{BINS, Fbank};
+use crate::kernels::sanitize_pcm;
 use crate::model::Token;
-
-#[cfg(not(feature = "std"))]
-use crate::compat::F64Ext;
+use crate::pool::give;
 use crate::text::{
-    W, balance_quotes, cap, end_mark, is_end, norm, show_quotes, since, spans, trim_trail, units,
-    words,
+    W, balance_quotes, cap, end_mark, heard_until, is_end, norm, show_quotes, since, spans,
+    trim_trail, units, words,
 };
 use crate::vad::{CHUNK, VadState};
 use crate::{Event, Models, Options, Word};
 
 pub(crate) const SR: i64 = 16000;
-/// 40 ms frames: the unit of all cuts and of the VAD flags.
+/// 40 ms frames (`640` samples = `4` 10 ms fbank frames): the unit of all cuts and VAD flags.
 pub(crate) const FR: i64 = 640;
-/// Left context of every re-decode.
+const FB_PER_FR: usize = 4;
+const FB_STRIDE: usize = FB_PER_FR * BINS;
+/// Left context of forced mid-sentence cuts (4 s).
 const CTX: i64 = 4 * SR;
 /// Frames of quiet that count as a pause (0.32 s).
 const PAUSE: i64 = 8;
 /// Silence the end-of-turn head is asked after (0.24 s).
 pub(crate) const PAD: i64 = 6;
-/// Re-decode at least this often (0.32 s) while there is new audio: the stream's words are often corrected by the
-/// re-decode, so this is how soon the right word shows. A slow device re-decodes less often: the gap after each one is
-/// twice its time (at most ~1/3 of real time).
+/// Periodic re-decode interval (0.32 s).
 const REFRESH: i64 = 5120;
-/// Frames of speech (0.2 s) a re-decode waits for when a sound begins.
+/// Speech onset guard (0.2 s).
 const ONSET: usize = 5;
-/// Frames of speech (0.4 s) behind words that stay when the next re-decode writes nothing.
+/// Speech frames behind words preserved when a subsequent re-decode returns empty (0.4 s).
 const HEARD: usize = 10;
-/// Audio a re-decode must have heard after a sentence end it writes before that sentence is frozen (s).
+/// Audio required after a sentence end inside a re-decode before freezing it (s).
 const SURE: f64 = 1.5;
-/// Small timing skew allowed for the first word after a committed sentence.
+/// Timing skew allowed for the first word after a committed sentence (s).
 const CUT_SKEW: f64 = 0.25;
-/// Re-decoded length that forces a cut at the longest pause.
+/// Re-decoded length that forces a cut at the longest pause (20 s).
 pub(crate) const CAP: i64 = 20 * SR;
-/// Silence after the audio of a full pass (the model writes the last word only once it has heard some).
+/// Trailing silence appended to a full pass (0.8 s = 20 frames).
 pub(crate) const TAIL: usize = 12800;
-/// Minimum leading silence frames (0.32 s) before the first speech of a full pass (unpadded starts and tight
-/// post-EOU cuts otherwise drop leading words or return empty).
+/// Minimum leading silence frames (0.32 s) before the first voiced frame of a full pass.
 const LEAD_MIN: usize = 8;
 
-/// A re-decoded region that has passed the bound with no word written on it: the VAD hears speech the model writes
-/// nothing on (a language the model does not have, a noise it takes for speech), so no cut ever comes and the region
-/// would grow for the whole session.
+static ZERO_FRAME_PCM: [f32; FR as usize] = [0.0; FR as usize];
+
 fn silent_past_bound(dec_len: i64, words: usize) -> bool {
     dec_len > CAP && words == 0
+}
+
+struct EouCache {
+    pos: i64,
+    map: Vec<i64>,
+    enc: Vec<f32>,
+    te: usize,
+    greedy_toks: Vec<Token>,
+}
+
+impl Drop for EouCache {
+    fn drop(&mut self) {
+        let enc = core::mem::take(&mut self.enc);
+        give(enc);
+    }
 }
 
 pub struct Session<'m> {
     m: &'m Models,
     opt: Options,
-    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     t_start: std::time::Instant,
-    lang: usize, // its place among the model's languages
+    lang: usize,
     stream: crate::model::Stream<'m>,
     stoks: Vec<Token>,
-    pending: Vec<f32>, // input not making a whole frame yet
-    aud: Vec<f32>,     // kept audio, whole frames
-    vf: Vec<bool>,     // their voiced flags
-    last_end: f64,     // end of the last committed word (s)
-    aud0: i64,         // sample of aud[0]
-    pos: i64,          // samples received (whole frames)
+    pending: Vec<f32>,
+    aud: Vec<f32>,
+    fbank_cache: Vec<f32>, // `4 * BINS` per 40 ms frame in `aud`
+    fbank_valid: Vec<bool>,
+    vf: Vec<bool>,
+    last_end: f64,
+    aud0: i64,
+    pos: i64,
     open0: i64,
     open: Vec<W>,
-    sure: Vec<W>, // the words of `open` that the re-decode before it wrote too
-    heard: usize, // frames of speech the last re-decode that wrote words had
+    sure: Vec<W>,
+    heard: usize,
     full_at: i64,
     full_dirty: bool,
     quiet: i64,
@@ -85,6 +92,7 @@ pub struct Session<'m> {
     v_on: bool,
     spoke: bool,
     eou: bool,
+    eou_cache: Option<EouCache>,
     turn0: i64,
     gap: f64,
     ctx_len: i64,
@@ -94,26 +102,29 @@ pub struct Session<'m> {
     last_shown: String,
     finished: bool,
     ev: Vec<Event>,
-    unfinished: bool, // in a pause the end-of-turn head says the speaker goes on after
-    skip_stream: bool, // second-pass only (enabled dynamically when falling behind)
-    stream_secs: f64, // cumulative wall time spent in stream.accept()
-    stream_aud: i64,  // cumulative samples passed to stream.accept()
-    open_ends: Vec<(f64, String)>, // sentence ends the last re-decode wrote (end s, word)
-    prev_ends: Vec<(f64, String)>, // and the one before it
-    last_frozen: Vec<(f64, String)>, // last few frozen words (end s, norm) to dedup late stream tail after freeze
-    committed: Vec<Vec<Word>>, // kept only when tinypar is set, to format with full context at finish()
-    ctx_graph: Option<crate::context::ContextGraph>, // context biasing for full-context re-decodes
+    unfinished: bool,
+    skip_stream: bool,
+    stream_secs: f64,
+    stream_aud: i64,
+    open_ends: Vec<(f64, String)>,
+    prev_ends: Vec<(f64, String)>,
+    last_frozen: Vec<(f64, String)>,
+    committed: Vec<Vec<Word>>,
+    ctx_graph: Option<ContextGraph>,
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        self.eou_cache = None;
+        crate::pool::clear();
+    }
 }
 
 impl<'m> Session<'m> {
-    /// `lang`: the one language to recognize in: a code of [`Models::langs`], or a plain language the model has variants
-    /// of ("uz": its first, "uz-Latn"). No language (""), a list, or a language the model does not have is an
-    /// error: to choose among several, run [`crate::lid::Model::detect`] first and pass its answer.
     pub fn new(m: &'m Models, lang: &str, opt: Options) -> Result<Session<'m>, String> {
         let lang = m.one_lang(lang)?;
         Ok(Session {
             m,
-            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             t_start: std::time::Instant::now(),
             opt,
             lang,
@@ -121,6 +132,8 @@ impl<'m> Session<'m> {
             stoks: Vec::new(),
             pending: Vec::new(),
             aud: Vec::new(),
+            fbank_cache: Vec::new(),
+            fbank_valid: Vec::new(),
             vf: Vec::new(),
             last_end: 0.0,
             aud0: 0,
@@ -137,6 +150,7 @@ impl<'m> Session<'m> {
             v_on: false,
             spoke: false,
             eou: false,
+            eou_cache: None,
             turn0: 0,
             gap: 0.0,
             ctx_len: 0,
@@ -158,8 +172,7 @@ impl<'m> Session<'m> {
         })
     }
 
-    /// Bias full-context re-decodes toward rare / OOV words automatically extracted from prioritized raw text sources
-    /// `(text, weight)`. Pass `score <= 0.0` for [`crate::DEFAULT_CONTEXT_SCORE`], or empty `sources` to clear.
+    /// Bias recognition toward rare / OOV words extracted from prioritized raw text sources `(text, weight)`.
     pub fn set_context(&mut self, sources: &[(&str, f32)], score: f32) {
         if sources.is_empty()
             || sources
@@ -172,21 +185,42 @@ impl<'m> Session<'m> {
         self.ctx_graph = self.m.asr.build_context(self.lang, sources, score);
     }
 
-    /// Bias full-context re-decodes toward explicit hotword phrases. Pass empty `phrases` to clear.
+    /// Bias recognition toward explicit hotword phrases.
     pub fn set_context_phrases(&mut self, phrases: &[&str], score: f32) {
-        if phrases.is_empty() {
+        if phrases.is_empty() || phrases.iter().all(|p| p.trim().is_empty()) {
             self.ctx_graph = None;
             return;
         }
         self.ctx_graph = self.m.asr.build_context_phrases(self.lang, phrases, score);
     }
 
-    /// The session's language: the model's own code for the one given.
+    /// Bias recognition toward both explicit hotword `phrases` and prioritized prompt `sources` simultaneously.
+    pub fn set_context_with_phrases(
+        &mut self,
+        phrases: &[&str],
+        sources: &[(&str, f32)],
+        score: f32,
+    ) {
+        let has_phrases = phrases.iter().any(|p| !p.trim().is_empty());
+        let has_sources = sources
+            .iter()
+            .any(|(s, w)| !s.trim().is_empty() && *w > 0.0);
+        if !has_phrases && !has_sources {
+            self.ctx_graph = None;
+            return;
+        }
+        self.ctx_graph = self
+            .m
+            .asr
+            .build_context_combined(self.lang, phrases, sources, score);
+    }
+
+    /// The session's language code.
     pub fn lang(&self) -> &str {
         self.m.code(self.lang)
     }
 
-    /// Feed 16 kHz audio (any length); returns what changed.
+    /// Feed 16 kHz audio (any length); returns emitted events.
     pub fn push(&mut self, x: &[f32]) -> Vec<Event> {
         let m = self.m;
         m.with_threads(|| self.push_here(x))
@@ -196,20 +230,23 @@ impl<'m> Session<'m> {
         if self.finished {
             return Vec::new();
         }
-        self.pending.extend_from_slice(x);
+        let clean = sanitize_pcm(x);
+        self.pending.extend_from_slice(&clean);
         let n = self.pending.len() / FR as usize * FR as usize;
         let frames: Vec<f32> = self.pending.drain(..n).collect();
-        for f in frames.chunks_exact(FR as usize) {
+        for f in frames.as_chunks::<{ FR as usize }>().0 {
             self.frame(f);
         }
         core::mem::take(&mut self.ev)
     }
 
-    /// End of audio: everything is frozen (the last `Commit`), then nothing more happens.
+    /// End of audio: everything is frozen and temporary thread-local buffers are released.
     #[cold]
     pub fn finish(&mut self) -> Vec<Event> {
         let m = self.m;
-        m.with_threads(|| self.finish_here())
+        let ev = m.with_threads(|| self.finish_here());
+        crate::pool::clear();
+        ev
     }
 
     fn finish_here(&mut self) -> Vec<Event> {
@@ -221,8 +258,9 @@ impl<'m> Session<'m> {
             self.frame(&rest);
         }
         self.finished = true;
+        self.eou_cache = None;
         if !self.skip_stream {
-            self.stream.finish();
+            self.stream.finish(self.ctx_graph.as_ref());
         }
         self.redecode(true);
         self.close_last();
@@ -252,17 +290,11 @@ impl<'m> Session<'m> {
         if let Some(c) = &self.opt.clock {
             return Some(c());
         }
-        // std::time::Instant panics on wasm32-unknown-unknown: the browser passes its clock
-        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-        return Some(self.t_start.elapsed().as_secs_f64());
-        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-        None
+        Some(self.t_start.elapsed().as_secs_f64())
     }
 
-    /// Words out with the given texts, timed by [`spans`] from `from` (s).
     fn out(&self, ws: &[W], texts: impl Iterator<Item = String>, from: f64) -> Vec<Word> {
         let f0 = self.aud0 / FR;
-        // the given texts (capitals) on the words; Khmer words cut into timed syllables, Chinese into characters
         let mut ws: Vec<W> = ws
             .iter()
             .zip(texts)
@@ -292,34 +324,66 @@ impl<'m> Session<'m> {
         words(&self.m.asr.pieces, &self.stoks, 0.0)
     }
 
-    /// Frames [a, b) of the kept buffer, with their voiced flags. Clamped: at a sentence end the current frame's
-    /// flag is not stored yet (it then counts as unvoiced).
-    fn frames(&self, a: i64, b: i64) -> (&[f32], &[bool]) {
+    #[allow(clippy::type_complexity)]
+    fn frames_with_fbank(&self, a: i64, b: i64) -> (&[f32], &[bool], &[f32], &[bool]) {
         let f0 = self.aud0 / FR;
-        let (na, nv) = (self.aud.len() / FR as usize, self.vf.len());
+        let (na, nv, nf) = (
+            self.aud.len() / FR as usize,
+            self.vf.len(),
+            self.fbank_valid.len(),
+        );
         let (i, j) = ((a - f0) as usize, ((b - f0) as usize).min(na));
         (
             &self.aud[i * FR as usize..j * FR as usize],
             &self.vf[i.min(nv)..j.min(nv)],
+            &self.fbank_cache[i.min(nf) * FB_STRIDE..j.min(nf) * FB_STRIDE],
+            &self.fbank_valid[i.min(nf)..j.min(nf)],
         )
     }
 
-    /// Samples [a, b) from the kept buffer.
     fn audio(&self, a: i64, b: i64) -> &[f32] {
         let lo = (a - self.aud0).clamp(0, self.aud.len() as i64) as usize;
         let hi = (b - self.aud0).clamp(lo as i64, self.aud.len() as i64) as usize;
         &self.aud[lo..hi]
     }
 
-    /// Keep only the audio a re-decode can still need (open region + left context).
+    fn push_frame_fbank(&mut self, f: &[f32; FR as usize]) {
+        self.aud.extend_from_slice(f);
+        self.fbank_cache
+            .resize(self.fbank_cache.len() + FB_STRIDE, 0.0);
+        self.fbank_valid.push(false);
+        let n = self.aud.len() / FR as usize;
+        if n >= 3 {
+            let k = n - 2;
+            if !self.fbank_valid[k] {
+                let fr = FR as usize;
+                let three = &self.aud[(k - 1) * fr..(k + 2) * fr];
+                let dst = &mut self.fbank_cache[k * FB_STRIDE..(k + 1) * FB_STRIDE];
+                for sub in 0..FB_PER_FR {
+                    self.m.asr.fbank.frame(
+                        three,
+                        0,
+                        4 + sub,
+                        &mut dst[sub * BINS..(sub + 1) * BINS],
+                    );
+                }
+                self.fbank_valid[k] = true;
+            }
+        }
+    }
+
     fn trim(&mut self) {
         let keep = (self.open0 - CTX).max(0);
         let k = ((keep - self.aud0) / FR).max(0) as usize;
         let k = k.min(self.aud.len() / FR as usize);
-        self.aud.drain(..k * FR as usize);
-        self.vf.drain(..k.min(self.vf.len()));
-        self.aud0 += k as i64 * FR;
-        // stream tokens before that too, up to a word start (the words after it come out the same)
+        if k > 0 {
+            self.aud.drain(..k * FR as usize);
+            self.fbank_cache
+                .drain(..k.min(self.fbank_valid.len()) * FB_STRIDE);
+            self.fbank_valid.drain(..k.min(self.fbank_valid.len()));
+            self.vf.drain(..k.min(self.vf.len()));
+            self.aud0 += k as i64 * FR;
+        }
         let first = |t: &Token| t.frame as i64 * FR >= keep;
         let word = |t: &Token| {
             self.m
@@ -339,8 +403,6 @@ impl<'m> Session<'m> {
         }
     }
 
-    /// Capital after . ? ! (the re-decode sees the frozen sentence as left context and often continues it in
-    /// lowercase).
     fn cap_first(&self, ws: &[W]) -> Vec<Word> {
         self.out(
             ws,
@@ -355,11 +417,8 @@ impl<'m> Session<'m> {
         )
     }
 
-    /// Frozen words go out once (commit); the open region and the live tail on every change.
     #[cold]
     fn display(&mut self) {
-        // stream words after the last word the re-decode wrote (not after the audio it saw: if it wrote nothing for
-        // the end, the stream's words stay)
         let o0 = self.open0 as f64 / SR as f64;
         let after = self.open.last().map_or(o0, |w| w.te + 0.04);
         let mut tw: Vec<W> = self
@@ -367,9 +426,6 @@ impl<'m> Session<'m> {
             .into_iter()
             .filter(|w| w.t >= after && w.t >= o0)
             .collect();
-        // the full pass times a word earlier than the stream: the stream's copy of the re-decode's last words (or
-        // a partial word piece like "дума" after "думаешь?") can pass the time filter and show twice. Stream words
-        // that repeat or prefix-match the last open (or just-frozen) words within 0.8 s go
         let (lw_te, last): (Option<f64>, Vec<String>) = if let Some(lw) = self.open.last() {
             (
                 Some(lw.te),
@@ -403,20 +459,17 @@ impl<'m> Session<'m> {
             }
             tw.drain(..k);
         }
-        // the tail's first letter is capitalized as one string (the first word with a letter)
         let mut open = self.cap_first(&self.open);
-        let from = open.last().map_or(self.last_end, |w| w.end as f64); // the tail goes on after the open words
+        let from = open.last().map_or(self.last_end, |w| w.end as f64);
         let mut tail: Vec<Word> = self.out(&tw, tw.iter().map(|w| w.w.clone()), from);
-        if self.open.is_empty() && self.ended {
-            if let Some(w) = tail
+        if self.open.is_empty()
+            && self.ended
+            && let Some(w) = tail
                 .iter_mut()
                 .find(|w| w.text.chars().any(|c| c.is_alphanumeric()))
-            {
-                w.text = cap(&w.text);
-            }
+        {
+            w.text = cap(&w.text);
         }
-        // a pause the end-of-turn head says the speaker goes on after: "..." on the last word shown (no mark or a
-        // plain full stop) until speech comes back; shown only, never committed
         let lang = &self.m.asr.langs[self.lang];
         if let Some(w) = if tail.is_empty() {
             open.last_mut()
@@ -451,39 +504,45 @@ impl<'m> Session<'m> {
     }
 
     fn redecode(&mut self, final_pass: bool) {
-        // left context, by how the last sentence was cut: none after an end of utterance, 1 s after a dot inside a
-        // re-decode, 4 s after a forced cut mid-sentence
         let a = self.aud0.max(self.open0 - self.ctx_len) / FR;
-        let b = self.pos / FR; // frames (cuts and the buffer are frame aligned)
+        let b = self.pos / FR;
         if b * FR - self.open0 < SR / 5 {
             return;
         }
-        let (x, map) = {
-            let (fr, v) = self.frames(a, b);
-            compress(fr, v, a)
+        let (feats, n_fb, map) = {
+            let (fr, v, fb_data, fb_valid) = self.frames_with_fbank(a, b);
+            compress_fbank(&self.m.asr.fbank, fr, v, a, fb_data, fb_valid, true)
         };
         self.dec_len = map.len() as i64 * FR;
         if map.is_empty() {
+            give(feats);
             return;
         }
         let t0 = self.now();
-        // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later);
-        // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish use opt.beam
         let beam = if self.opt.low_cpu && !final_pass {
             1
         } else {
             self.opt.beam
         };
-        let tk = self
-            .m
-            .asr
-            .full(&x, self.lang, beam, true, self.ctx_graph.as_ref());
-        let secs = match (t0, self.now()) {
-            (Some(a), Some(b)) => b - a,
-            _ => x.len() as f64 / SR as f64 * self.opt.decode_rtf as f64,
+        let tk = match self.m.asr.encode_feats(&feats, n_fb, self.lang) {
+            Some((enc, te)) => {
+                let toks =
+                    self.m
+                        .asr
+                        .search(&enc, te, self.lang, beam, true, self.ctx_graph.as_ref());
+                give(enc);
+                toks
+            }
+            None => Vec::new(),
         };
-        if !self.skip_stream && x.len() >= SR as usize {
-            let rtf = secs / (x.len() as f64 / SR as f64);
+        give(feats);
+        let audio_len = map.len() * FR as usize + TAIL;
+        let secs = match (t0, self.now()) {
+            (Some(t_a), Some(t_b)) => t_b - t_a,
+            _ => audio_len as f64 / SR as f64 * self.opt.decode_rtf as f64,
+        };
+        if !self.skip_stream && audio_len >= SR as usize {
+            let rtf = secs / (audio_len as f64 / SR as f64);
             if rtf > 0.45 {
                 self.skip_stream = true;
                 self.stoks.clear();
@@ -497,7 +556,38 @@ impl<'m> Session<'m> {
             2.0
         };
         self.gap = mult * secs * SR as f64;
-        // output frames are 40 ms = one input frame: back to the original timeline
+        self.apply_redecode_tokens(&tk, &map, a, b, None);
+    }
+
+    fn redecode_from_eou_cache(&mut self, mut cached: EouCache) {
+        let a = self.open0 / FR;
+        let b = cached.pos / FR;
+        self.dec_len = cached.map.len() as i64 * FR;
+        if cached.map.is_empty() {
+            return;
+        }
+        let greedy = core::mem::take(&mut cached.greedy_toks);
+        let tk = self.m.asr.search_with_greedy(
+            &cached.enc,
+            cached.te,
+            self.lang,
+            self.opt.beam,
+            true,
+            self.ctx_graph.as_ref(),
+            Some(greedy),
+        );
+        let heard_stop = Some(cached.pos as f64 / SR as f64);
+        self.apply_redecode_tokens(&tk, &cached.map, a, b, heard_stop);
+    }
+
+    fn apply_redecode_tokens(
+        &mut self,
+        tk: &[Token],
+        map: &[i64],
+        a: i64,
+        b: i64,
+        heard_stop: Option<f64>,
+    ) {
         let tk: Vec<Token> = tk
             .iter()
             .map(|t| Token {
@@ -507,7 +597,6 @@ impl<'m> Session<'m> {
             .collect();
         let all = words(&self.m.asr.pieces, &tk, 0.0);
         let prev = core::mem::take(&mut self.open);
-        // the left context's own words are dropped
         let o0 = self.open0 as f64 / SR as f64 - 0.02;
         let mut open = Vec::new();
         for w in all {
@@ -517,11 +606,9 @@ impl<'m> Session<'m> {
                 open.extend(since(vec![w], o0));
             }
         }
-        // a re-decode never takes away words that two in a row wrote: if it wrote fewer words than the last one, those
-        // before its first word stay. A word only one of them wrote goes: over the first moments of a sound the model
-        // often guesses words nobody said, and the next re-decode, hearing more, writes others. One that writes nothing at
-        // all says nothing about them (the model goes blank on some short sentences): they stay, if they came from
-        // enough speech
+        if let (Some(t), Some(w)) = (heard_stop, open.last_mut()) {
+            heard_until(w, t);
+        }
         let wrote = !open.is_empty();
         let near = |w: &W, l: &[W]| {
             l.iter()
@@ -540,7 +627,8 @@ impl<'m> Session<'m> {
             open = keep;
         }
         if wrote {
-            self.heard = self.frames(a, b).1.iter().filter(|v| **v).count();
+            let (_, v, _, _) = self.frames_with_fbank(a, b);
+            self.heard = v.iter().filter(|v| **v).count();
         }
         self.sure = open.iter().filter(|w| near(w, &prev)).cloned().collect();
         let ends = open
@@ -556,7 +644,42 @@ impl<'m> Session<'m> {
         self.commit(false);
     }
 
-    /// The first n open words are final; the open region restarts at sample `cut`, with `ctx` samples of left context.
+    fn run_eou_check(&mut self, eou_win: i64) -> Option<f32> {
+        // When `ctx_len == 0` and the open utterance fits in the window, compress `[open0..pos)` without `TAIL`
+        // (matching `file.rs`) so the exact same encoder output + greedy tokens can finalize the sentence at EOU!
+        if self.ctx_len == 0 && self.open0 >= self.aud0 && self.pos - self.open0 <= eou_win {
+            let a = self.open0 / FR;
+            let b = self.pos / FR;
+            let (feats, n_fb, map) = {
+                let (fr, v, fb_data, fb_valid) = self.frames_with_fbank(a, b);
+                compress_fbank(&self.m.asr.fbank, fr, v, a, fb_data, fb_valid, false)
+            };
+            let encoded = self.m.asr.encode_feats(&feats, n_fb, self.lang);
+            give(feats);
+            if let Some((enc, te)) = encoded {
+                let (greedy_toks, p) =
+                    self.m
+                        .asr
+                        .head_on_with_ctx(&enc, te, self.lang, self.ctx_graph.as_ref());
+                if p.is_some_and(|prob| prob > 0.5) {
+                    self.eou_cache = Some(EouCache {
+                        pos: self.pos,
+                        map,
+                        enc,
+                        te,
+                        greedy_toks,
+                    });
+                } else {
+                    give(enc);
+                }
+                return p;
+            }
+            return None;
+        }
+        let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
+        self.m.eou(self.audio(from, self.pos), self.lang)
+    }
+
     fn freeze(&mut self, n: usize, cut: i64, ctx: i64) {
         if n == 0 {
             return;
@@ -584,6 +707,9 @@ impl<'m> Session<'m> {
         self.open.drain(..n);
         self.open0 = b;
         self.ctx_len = ctx;
+        if self.ended || ctx == 0 {
+            self.turn0 = self.turn0.max(b);
+        }
         self.trim();
     }
 
@@ -606,28 +732,27 @@ impl<'m> Session<'m> {
             self.freeze(j + 1, cut, SR);
             return;
         }
-        // no dot: when the re-decoded audio passes CAP, cut at the longest pause between words
-        if self.dec_len > CAP && ws.len() > 1 {
-            if let Some(j) = longest_pause(ws) {
-                let cut = at(j);
-                self.freeze(j + 1, cut, CTX);
-            }
+        if self.dec_len > CAP
+            && ws.len() > 1
+            && let Some(j) = longest_pause(ws)
+        {
+            let cut = at(j);
+            self.freeze(j + 1, cut, CTX);
         }
-        // a region past the bound that the model wrote no words on is dropped, as end_sentence drops a noise the VAD
-        // took for speech: left open, every re-decode would cover all the audio since the session started
         let silent = silent_past_bound(self.dec_len, words);
         if silent {
             self.open0 = self.pos - FR;
             self.ctx_len = 0;
+            self.turn0 = self.turn0.max(self.open0);
             self.trim();
         }
     }
 
-    /// The sentence is over (end of utterance): freeze the open text, words the re-decode did not give taken from the
-    /// stream; a dot is added if the model wrote none.
     fn end_sentence(&mut self) {
-        let p0 = self.pos - self.quiet * FR; // where the pause began
-        if self.full_dirty || self.full_at < self.pos - FR {
+        let p0 = self.pos - self.quiet * FR;
+        if let Some(cached) = self.eou_cache.take() {
+            self.redecode_from_eou_cache(cached);
+        } else if self.full_dirty || self.full_at < self.pos - FR {
             self.redecode(true);
         }
         let o0 = self.open0 as f64 / SR as f64;
@@ -643,26 +768,22 @@ impl<'m> Session<'m> {
         self.unfinished = false;
         self.turn0 = self.pos;
         let Some(last) = self.open.last_mut() else {
-            // nothing said (a noise the VAD took for speech): done with this audio, as in file mode; left in the open
-            // region, it would be decoded again with the next sentence, and the model writes words on it
             self.open0 = self.pos - FR;
             self.ctx_len = 0;
             self.trim();
             return;
         };
         if !is_end(&last.w, &self.m.asr.langs[self.lang]) {
-            last.w = crate::compat::cat_char(
-                trim_trail(&last.w, &self.m.asr.langs[self.lang]),
-                end_mark(&self.m.asr.langs[self.lang]),
-            );
+            let trimmed = trim_trail(&last.w, &self.m.asr.langs[self.lang]);
+            let mark = end_mark(&self.m.asr.langs[self.lang]);
+            let mut s = String::with_capacity(trimmed.len() + mark.len_utf8());
+            s.push_str(trimmed);
+            s.push(mark);
+            last.w = s;
         }
         self.freeze(self.open.len(), self.pos - FR, 0);
     }
 
-    /// End of audio with the last sentence open: if it ends with no mark or a plain full stop, the end-of-turn head
-    /// (on the turn with at least 0.24 s of silence after it, as it hears a pause) decides: the speaker had finished,
-    /// a full stop (kept, or added); they were cut off mid-thought, "..." (the model writes a full stop on cut-off
-    /// speech too: the audio it decodes ends in silence). ? ! and "..." stay. Without the head the text stays.
     fn close_last(&mut self) {
         let lang = &self.m.asr.langs[self.lang];
         if self.open.last().is_none_or(|w| !open_end(&w.w, lang)) {
@@ -687,21 +808,18 @@ impl<'m> Session<'m> {
         }
     }
 
-    /// One 40 ms frame (the last one of the audio may be shorter; it is zero padded).
     fn frame(&mut self, fr: &[f32]) {
-        let mut f = vec![0.0; FR as usize];
+        let mut f = [0.0f32; FR as usize];
         f[..fr.len()].copy_from_slice(fr);
-        self.aud.extend_from_slice(&f);
+        self.push_frame_fbank(&f);
         self.pos += FR;
         if !self.skip_stream {
             let t0 = self.now();
-            let new = self.stream.accept(fr);
+            let new = self.stream.accept(fr, self.ctx_graph.as_ref());
             self.stoks.extend(new);
             if let (Some(a), Some(b)) = (t0, self.now()) {
                 self.stream_secs += b - a;
                 self.stream_aud += FR;
-                // if streaming alone takes >55% of real time over >= 1 s of audio, we can't keep up running both
-                // passes: drop streaming and rely on the full-context second pass directly
                 if self.stream_aud >= SR
                     && self.stream_secs / (self.stream_aud as f64 / SR as f64) > 0.55
                 {
@@ -710,7 +828,6 @@ impl<'m> Session<'m> {
                 }
             }
         }
-        // Silero, 32 ms chunks; speech from p > vad_on until p <= vad_off
         let (vad_on, vad_off) = (self.m.asr.vad_on, self.m.asr.vad_off);
         self.vbuf.extend_from_slice(&f);
         while self.vbuf.len() >= CHUNK {
@@ -719,22 +836,18 @@ impl<'m> Session<'m> {
             self.v_on = p > vad_on || (self.v_on && p > vad_off);
         }
         let voiced = self.v_on;
-        // end of utterance: the end-of-turn head at 0.24 s of silence (it was trained on 0-0.5 s of silence after the
-        // speech), from a second pass over the turn so far (<= 30 s); ended at P > 0.5, frozen at 0.48 s of silence so
-        // the re-decode hears the word's end (speech before that cancels it); a "no" is asked again at 0.48 s; or
-        // after 3 s of silence anyway (without the head: 1.6 s)
         if voiced {
             self.spoke = true;
             self.eou = false;
+            self.eou_cache = None;
             self.unfinished = false;
         } else if self.spoke {
             let q = self.quiet + 1;
-            self.quiet = q; // end_sentence reads where the pause began
+            self.quiet = q;
             let head = self.m.asr.has_head();
             let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
             if head && !self.opt.low_cpu && q == 6 {
-                let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
-                if let Some(p) = self.m.eou(self.audio(from, self.pos), self.lang) {
+                if let Some(p) = self.run_eou_check(eou_win) {
                     self.ev.push(Event::Eou {
                         at: self.pos as f32 / SR as f32,
                         p,
@@ -746,18 +859,16 @@ impl<'m> Session<'m> {
                     }
                 }
             } else if head && q == 12 {
-                // a "not done" at 0.24 s is asked again on the longer silence (still inside the head's 0-0.5 s);
-                // in low_cpu mode this is the single EOU check per pause, and its time counts toward `self.gap`
                 let mut end = self.eou;
                 if !end {
                     let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
+                    let x_len = (self.pos - from).max(0) as usize;
                     let t0 = if self.opt.low_cpu { self.now() } else { None };
-                    let x = self.audio(from, self.pos);
-                    if let Some(p) = self.m.eou(x, self.lang) {
+                    if let Some(p) = self.run_eou_check(eou_win) {
                         if self.opt.low_cpu {
                             let secs = match (t0, self.now()) {
                                 (Some(a), Some(b)) => b - a,
-                                _ => x.len() as f64 / SR as f64 * self.opt.decode_rtf as f64,
+                                _ => x_len as f64 / SR as f64 * self.opt.decode_rtf as f64,
                             };
                             self.gap += 3.0 * secs * SR as f64;
                         }
@@ -772,8 +883,11 @@ impl<'m> Session<'m> {
                 self.eou = false;
                 if end {
                     self.end_sentence();
+                } else {
+                    self.eou_cache = None;
                 }
             } else if q == if head { 75 } else { 40 } {
+                self.eou_cache = None;
                 self.end_sentence();
             }
             self.quiet = q - 1;
@@ -784,33 +898,31 @@ impl<'m> Session<'m> {
             self.full_dirty = true;
         }
         if self.stoks.len() > self.ntok {
-            self.full_dirty = true; // the stream heard something even if the VAD did not say so
+            self.full_dirty = true;
         }
-        // at most ~1/3 of real time on re-decodes (1/4 in low_cpu): the next one waits for 2x (3x) the audio the last one took
         let refresh = if self.opt.low_cpu {
             REFRESH * 2
         } else {
             REFRESH
         };
-        // not on the first moments of a sound: the model guesses whole words from 40 ms of it
         let onset = voiced && self.vf.iter().rev().take(ONSET).any(|v| !v);
-        if should_redecode(
-            self.full_dirty,
-            onset,
-            self.pos - self.open0,
-            self.pos - self.full_at,
-            self.gap,
-            self.quiet,
-            refresh,
-        ) {
+        if !self.eou
+            && should_redecode(
+                self.full_dirty,
+                onset,
+                self.pos - self.open0,
+                self.pos - self.full_at,
+                self.gap,
+                self.quiet,
+                refresh,
+            )
+        {
             self.redecode(false);
         }
         self.display();
     }
 }
 
-/// Whether `frame` should trigger a live re-decode. Once the open region reaches `CAP`, stop waiting for an
-/// unbounded adaptive `gap` after `CAP / 4` of new audio so a slow device keeps committing instead of growing memory.
 fn should_redecode(
     full_dirty: bool,
     onset: bool,
@@ -827,11 +939,7 @@ fn should_redecode(
         && (quiet >= PAUSE || since_full >= refresh)
 }
 
-/// What a full pass sees of frames starting at frame `a`: silence before the first speech cut to 1 s, pauses over
-/// 1.6 s to 0.8 + 0.8 s (Silero can mark speech ~0.5 s late; ~2 s of leading silence made the model write nothing for a
-/// whole sentence), and 0.8 s of silence after. Returns the audio and the original frame of each kept frame.
-pub(crate) fn compress(fr: &[f32], v: &[bool], a: i64) -> (Vec<f32>, Vec<i64>) {
-    let n = fr.len() / FR as usize;
+fn compress_plan(n: usize, v: &[bool], a: i64) -> (usize, Vec<usize>, Vec<i64>) {
     let voiced = |i: usize| v.get(i).copied().unwrap_or(false);
     let first = (0..n).find(|&i| voiced(i));
     let mut keep = Vec::new();
@@ -859,30 +967,121 @@ pub(crate) fn compress(fr: &[f32], v: &[bool], a: i64) -> (Vec<f32>, Vec<i64>) {
         }
         i = j;
     }
-    // Guarantee at least LEAD_MIN frames of quiet before the first voiced frame; clamp padded frame indices to the
-    // first kept real frame so `map` never goes negative (which would wrap `as u32`) or before `open0`.
     let pad = match first {
         Some(f) => LEAD_MIN.saturating_sub(keep.iter().position(|&k| k >= f).unwrap_or(keep.len())),
         None => 0,
     };
+    let first_frame = a + keep.first().copied().unwrap_or(0) as i64;
+    let map = core::iter::repeat_n(first_frame, pad)
+        .chain(keep.iter().map(|&k| a + k as i64))
+        .collect();
+    (pad, keep, map)
+}
+
+/// Pause-compressed PCM + frame map for batch / non-cached paths.
+pub(crate) fn compress(fr: &[f32], v: &[bool], a: i64) -> (Vec<f32>, Vec<i64>) {
+    let n = fr.len() / FR as usize;
+    let (pad, keep, map) = compress_plan(n, v, a);
     let mut x = Vec::with_capacity((pad + keep.len()) * FR as usize + TAIL);
     x.resize(pad * FR as usize, 0.0);
     for &k in &keep {
         x.extend_from_slice(&fr[k * FR as usize..(k + 1) * FR as usize]);
     }
     x.resize(x.len() + TAIL, 0.0);
-    let first_frame = a + keep.first().copied().unwrap_or(0) as i64;
-    let map = core::iter::repeat(first_frame)
-        .take(pad)
-        .chain(keep.into_iter().map(|k| a + k as i64))
-        .collect();
     (x, map)
 }
 
-/// The sentence end to cut at. It must be sure: the next sentence has started, the re-decode heard SURE of audio after it
-/// (up to `heard`, s), and the re-decode before wrote it there too (`prev`). One over a short stretch can end a sentence
-/// at a pause that more audio shows to go on; the open text is on screen either way. Normally only the last end is tried,
-/// `past_cap` the earlier ones too: in a lively talk the last one changes with every re-decode, and nothing would be cut.
+/// Build pause-compressed fbank features directly from incrementally cached per-frame fbanks (bit-identical to
+/// running `Fbank::frames` over `compress`, while computing FFTs only on the ~4–8 seam frames).
+fn compress_fbank(
+    fb: &Fbank,
+    fr: &[f32],
+    v: &[bool],
+    a: i64,
+    cache_data: &[f32],
+    cache_valid: &[bool],
+    include_tail: bool,
+) -> (Vec<f32>, usize, Vec<i64>) {
+    let fr_len = FR as usize;
+    let n = fr.len() / fr_len;
+    let (pad, keep, map) = compress_plan(n, v, a);
+    if map.is_empty() {
+        return (Vec::new(), 0, map);
+    }
+    let tail_fr = if include_tail { TAIL / fr_len } else { 0 };
+    let total_fr = pad + keep.len() + tail_fr;
+    let n_fb = total_fr * FB_PER_FR;
+    let mut feats = crate::pool::any(n_fb * BINS);
+
+    let is_zero_slot = |p: usize| p < pad || p >= pad + keep.len();
+    let slot_pcm = |p: usize| -> &[f32] {
+        if is_zero_slot(p) {
+            &ZERO_FRAME_PCM
+        } else {
+            let ki = keep[p - pad];
+            &fr[ki * fr_len..(ki + 1) * fr_len]
+        }
+    };
+    let zf = fb.zero_frame();
+
+    for pos_fr in 0..total_fr {
+        let dst = &mut feats[pos_fr * FB_STRIDE..(pos_fr + 1) * FB_STRIDE];
+        if !is_zero_slot(pos_fr) {
+            let out_idx = pos_fr - pad;
+            let ki = keep[out_idx];
+            if out_idx > 0
+                && keep[out_idx - 1] + 1 == ki
+                && out_idx + 1 < keep.len()
+                && keep[out_idx + 1] == ki + 1
+                && cache_valid.get(ki).copied().unwrap_or(false)
+            {
+                dst.copy_from_slice(&cache_data[ki * FB_STRIDE..(ki + 1) * FB_STRIDE]);
+                continue;
+            }
+        } else {
+            let left_zero = pos_fr == 0 || is_zero_slot(pos_fr - 1);
+            let right_zero = pos_fr + 1 == total_fr || is_zero_slot(pos_fr + 1);
+            if left_zero && right_zero {
+                for sub in 0..FB_PER_FR {
+                    dst[sub * BINS..(sub + 1) * BINS].copy_from_slice(zf);
+                }
+                continue;
+            }
+        }
+
+        if total_fr == 1 {
+            let s0 = slot_pcm(0);
+            for sub in 0..FB_PER_FR {
+                fb.frame(s0, 0, sub, &mut dst[sub * BINS..(sub + 1) * BINS]);
+            }
+        } else if pos_fr == 0 {
+            let mut two = [0.0f32; 2 * FR as usize];
+            two[..fr_len].copy_from_slice(slot_pcm(0));
+            two[fr_len..].copy_from_slice(slot_pcm(1));
+            for sub in 0..FB_PER_FR {
+                fb.frame(&two, 0, sub, &mut dst[sub * BINS..(sub + 1) * BINS]);
+            }
+        } else if pos_fr + 1 == total_fr {
+            let mut two = [0.0f32; 2 * FR as usize];
+            two[..fr_len].copy_from_slice(slot_pcm(total_fr - 2));
+            two[fr_len..].copy_from_slice(slot_pcm(total_fr - 1));
+            for sub in 0..FB_PER_FR {
+                fb.frame(&two, 0, 4 + sub, &mut dst[sub * BINS..(sub + 1) * BINS]);
+            }
+        } else {
+            let mut three = [0.0f32; 3 * FR as usize];
+            three[..fr_len].copy_from_slice(slot_pcm(pos_fr - 1));
+            three[fr_len..2 * fr_len].copy_from_slice(slot_pcm(pos_fr));
+            three[2 * fr_len..].copy_from_slice(slot_pcm(pos_fr + 1));
+            for sub in 0..FB_PER_FR {
+                fb.frame(&three, 0, 4 + sub, &mut dst[sub * BINS..(sub + 1) * BINS]);
+            }
+        }
+    }
+
+    (feats, n_fb, map)
+}
+
 fn sentence_cut(
     ws: &[W],
     prev: &[(f64, String)],
@@ -906,7 +1105,6 @@ fn sentence_cut(
     }
 }
 
-/// Index j of the longest gap between word j and j + 1.
 pub(crate) fn longest_pause(ws: &[W]) -> Option<usize> {
     let mut best = None;
     let mut g = 0.0;
@@ -920,19 +1118,20 @@ pub(crate) fn longest_pause(ws: &[W]) -> Option<usize> {
     best
 }
 
-/// A last word the end-of-turn head may still close: no . ? ! or a plain full stop (not "..."). Not Khmer: its chat
-/// style has no mark at the end of a message (and no "...").
 pub(crate) fn open_end(w: &str, lang: &crate::model::LangInfo) -> bool {
     lang.code != "km" && (!is_end(w, lang) || (w.ends_with(end_mark(lang)) && !w.ends_with("...")))
 }
 
-/// The last word of the audio closed: a full stop if the speaker had finished, else "..." (a full stop taken off).
 pub(crate) fn close(w: &str, finished: bool, lang: &crate::model::LangInfo) -> String {
     let base = trim_trail(w.trim_end_matches(end_mark(lang)), lang);
     if finished {
-        crate::compat::cat_char(base, end_mark(lang))
+        let mark = end_mark(lang);
+        let mut s = String::with_capacity(base.len() + mark.len_utf8());
+        s.push_str(base);
+        s.push(mark);
+        s
     } else {
-        crate::compat::cat2(base, "...")
+        format!("{base}...")
     }
 }
 
@@ -945,7 +1144,6 @@ mod tests {
     use super::*;
     use crate::model::LangInfo;
 
-    /// An unsure last sentence end holds the cut back, but not past CAP: then the last sure one is taken.
     #[test]
     fn sentence_cut_past_cap() {
         let en = LangInfo::new("en");
@@ -974,17 +1172,15 @@ mod tests {
         assert_eq!(
             (cut(&all, 22.0, false), cut(&all, 22.0, true)),
             (None, Some(2))
-        ); // the last one not heard out
+        );
         assert_eq!(
             (cut(&all[..2], 23.0, false), cut(&all[..2], 23.0, true)),
             (None, Some(2))
-        ); // or new
-        assert_eq!(cut(&[(6.5, "three."), (2.0, "On.")], 23.0, true), None); // moved, another word
+        );
+        assert_eq!(cut(&[(6.5, "three."), (2.0, "On.")], 23.0, true), None);
         assert_eq!(cut(&[], 23.0, true), None);
     }
 
-    /// The bound on a region the model writes nothing on: it fires only past CAP and only with no words at all, so a
-    /// region that has words keeps the pause cut above it.
     #[test]
     fn silent_region_bound() {
         assert!(!silent_past_bound(0, 0));
@@ -1014,13 +1210,96 @@ mod tests {
         let (x, map) = compress(&fr, &v, 100);
         assert_eq!(x.len(), 20 * FR as usize + TAIL);
         assert_eq!(map[0], 100);
-        let (x, map) = compress(&fr, &vec![false; 20], 0);
+        let (x, map) = compress(&fr, &[false; 20], 0);
         assert_eq!(x.len(), 20 * FR as usize + TAIL);
         assert_eq!(map.len(), 20);
     }
 
-    /// The end-of-turn rules' marks: no mark or a plain full stop is closed ("..." or the full stop); ? ! "..." stay;
-    /// Khmer is never closed.
+    #[test]
+    fn incremental_compress_fbank_matches_full_fbank_bit_for_bit() {
+        let fb = Fbank::new();
+        let n_frames = 120usize;
+        let fr_len = FR as usize;
+        let mut seed = 12345u32;
+        let mut aud = Vec::with_capacity(n_frames * fr_len);
+        let mut cache = Vec::new();
+        let mut valid = Vec::new();
+
+        for _ in 0..n_frames {
+            let mut f = [0.0f32; FR as usize];
+            for v in &mut f {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *v = ((*seed_ref(&seed) >> 8) as f32 / (1u32 << 24) as f32) * 1.6 - 0.8;
+            }
+            aud.extend_from_slice(&f);
+            cache.resize(cache.len() + FB_STRIDE, 0.0);
+            valid.push(false);
+            let cur_n = aud.len() / fr_len;
+            if cur_n >= 3 {
+                let k = cur_n - 2;
+                let three = &aud[(k - 1) * fr_len..(k + 2) * fr_len];
+                let dst = &mut cache[k * FB_STRIDE..(k + 1) * FB_STRIDE];
+                for sub in 0..FB_PER_FR {
+                    fb.frame(three, 0, 4 + sub, &mut dst[sub * BINS..(sub + 1) * BINS]);
+                }
+                valid[k] = true;
+            }
+        }
+        fn seed_ref(s: &u32) -> &u32 {
+            s
+        }
+
+        // Exercise:
+        // 1) immediate voiced start (`LEAD_MIN` zero-pad),
+        // 2) >40-frame mid-utterance silence gap (cut to 20 + 20 with seam in the middle),
+        // 3) trailing silence, both `include_tail = true` and `include_tail = false`,
+        // 4) post-trim sub-slice `a > 0`.
+        let mut vf = vec![false; n_frames];
+        vf[0..15].fill(true); // immediate onset -> 8 zero-pad frames
+        // 15..70 = 55 silent frames -> compressed to 20 + 20 frames with seam!
+        vf[70..112].fill(true);
+        // 112..120 = 8 trailing silent frames
+
+        for &(lo, hi, include_tail) in &[
+            (0usize, n_frames, true),
+            (0, n_frames, false),
+            (10, n_frames, true),
+            (72, 73, false), // 1 single voiced frame + pad
+        ] {
+            let sub_aud = &aud[lo * fr_len..hi * fr_len];
+            let sub_vf = &vf[lo..hi];
+            let sub_cache = &cache[lo * FB_STRIDE..hi * FB_STRIDE];
+            let sub_valid = &valid[lo..hi];
+
+            let (mut x_ref, map_ref) = compress(sub_aud, sub_vf, lo as i64);
+            if !include_tail {
+                x_ref.truncate(map_ref.len() * fr_len);
+            }
+            let want_n = Fbank::num_frames(x_ref.len());
+            let want = fb.frames(&x_ref, 0, want_n);
+
+            let (got, got_n, map_got) = compress_fbank(
+                &fb,
+                sub_aud,
+                sub_vf,
+                lo as i64,
+                sub_cache,
+                sub_valid,
+                include_tail,
+            );
+            assert_eq!(map_got, map_ref);
+            assert_eq!(got_n, want_n);
+            assert_eq!(got.len(), want.len());
+            for (idx, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "mismatch at lo={lo} hi={hi} tail={include_tail} idx={idx}: got {g}, want {w}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn closing_marks() {
         let (ru, km) = (
@@ -1046,7 +1325,6 @@ mod tests {
     #[test]
     fn overdue_redecode_does_not_wait_for_unbounded_gap() {
         let huge_gap = (80 * SR) as f64;
-        // Below CAP, still honors adaptive gap.
         assert!(!should_redecode(
             true,
             false,
@@ -1056,7 +1334,6 @@ mod tests {
             0,
             REFRESH
         ));
-        // At CAP, waits until CAP / 4 of new audio arrives since the last full pass.
         assert!(!should_redecode(
             true,
             false,
@@ -1075,7 +1352,6 @@ mod tests {
             0,
             REFRESH
         ));
-        // Still respects dirty and onset guards.
         assert!(!should_redecode(
             false,
             false,

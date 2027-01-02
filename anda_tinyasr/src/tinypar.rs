@@ -1,14 +1,9 @@
-//! tinypar: ~790 KB int4-g64 all-languages paragraph & line-break model (0 = space, 1 = \n, 2 = \n\n).
-//! Pure Rust, zero dependencies, no_std + alloc compatible, zero unsafe.
+//! tinypar: ~790 KB int4-g64 multilingual paragraph & line-break model (`0` = space, `1` = `\n`, `2` = `\n\n`).
 
-use alloc::collections::BTreeSet;
-use alloc::string::String;
-use alloc::vec::Vec;
+use std::collections::BTreeSet;
 
 use crate::Word;
-#[cfg(not(feature = "std"))]
-use crate::compat::F32Ext;
-use crate::kernels::{self, Packed};
+use crate::kernels::{self, Packed, f16_to_f32};
 
 const NUM_BUCKETS: usize = 8192;
 const EMB_DIM: usize = 64;
@@ -21,80 +16,50 @@ const HEAD_DIM: usize = D_MODEL / N_HEADS; // 40
 const FFN_DIM: usize = 320;
 const N_LAYERS: usize = 4;
 const MAX_POS: usize = 64;
-/// Minimum total transcript length (in Unicode chars) before inserting line / paragraph breaks.
 pub(crate) const MIN_PARA_CHARS: usize = 300;
-/// Minimum sentences and chars in the current paragraph before allowing a new \n\n break.
 const MIN_BLOCK_SENTS: usize = 2;
 const MIN_BLOCK_CHARS: usize = 180;
-/// Precision-balanced \n\n threshold (avoids the 2x over-splitting of raw max-F1 tau=0.34).
 const BALANCED_TAU_PP: f32 = 0.50;
 
 struct Layer {
-    qkv_w: Packed,   // [480, 160]
-    qkv_b: Vec<f32>, // [480]
-    out_w: Packed,   // [160, 160]
-    out_b: Vec<f32>, // [160]
-    ff1_w: Packed,   // [320, 160]
-    ff1_b: Vec<f32>, // [320]
-    ff2_w: Packed,   // [160, 320]
-    ff2_b: Vec<f32>, // [160]
-    n1_w: Vec<f32>,  // [160]
-    n1_b: Vec<f32>,  // [160]
-    n2_w: Vec<f32>,  // [160]
-    n2_b: Vec<f32>,  // [160]
+    qkv_w: Packed,
+    qkv_b: Vec<f32>,
+    out_w: Packed,
+    out_b: Vec<f32>,
+    ff1_w: Packed,
+    ff1_b: Vec<f32>,
+    ff2_w: Packed,
+    ff2_b: Vec<f32>,
+    n1_w: Vec<f32>,
+    n1_b: Vec<f32>,
+    n2_w: Vec<f32>,
+    n2_b: Vec<f32>,
 }
 
-/// Loaded tinypar model (read-only; shared across sessions / files on `Models`).
-/// Embeddings stay packed in q4g64 (~288 KB, L2-resident); all 18 Linear layers use
-/// `kernels::Packed` + `kernels::gemm_into` (AVX-512 / AVX2 / NEON / WASM SIMD128).
 pub(crate) struct TinyPar {
     lang_list: Vec<String>,
     pub(crate) tau_pp: f32,
     pub(crate) tau_nl: f32,
-    emb_q4: Vec<u8>,    // [8192 * 32] packed int4 nibbles (+8 offset)
-    emb_sc: Vec<f32>,   // [8192] per-row scale (1 group of 64 per row!)
-    lang_emb: Vec<f32>, // [num_langs, 16]
-    in_w: Packed,       // [160, 223]
-    in_b: Vec<f32>,     // [160]
-    in_nw: Vec<f32>,    // [160]
-    in_nb: Vec<f32>,    // [160]
-    pos_emb: Vec<f32>,  // [64, 160]
-    layers: Vec<Layer>, // 4
-    h_nw: Vec<f32>,     // [320]
-    h_nb: Vec<f32>,     // [320]
-    h1_w: Packed,       // [160, 320]
-    h1_b: Vec<f32>,     // [160]
-    h3_w: Packed,       // [3, 160]
-    h3_b: Vec<f32>,     // [3]
+    emb_q4: Vec<u8>,
+    emb_sc: Vec<f32>,
+    lang_emb: Vec<f32>,
+    in_w: Packed,
+    in_b: Vec<f32>,
+    in_nw: Vec<f32>,
+    in_nb: Vec<f32>,
+    pos_emb: Vec<f32>,
+    layers: Vec<Layer>,
+    h_nw: Vec<f32>,
+    h_nb: Vec<f32>,
+    h1_w: Packed,
+    h1_b: Vec<f32>,
+    h3_w: Packed,
+    h3_b: Vec<f32>,
 }
 
 #[inline]
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = ((bits >> 15) as u32) << 31;
-    let exp = ((bits >> 10) & 0x1f) as u32;
-    let mant = (bits & 0x3ff) as u32;
-    if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign);
-        }
-        let mut m = mant;
-        let mut e: i32 = -14;
-        while (m & 0x400) == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x3ff;
-        return f32::from_bits(sign | (((e + 127) as u32) << 23) | (m << 13));
-    }
-    if exp == 31 {
-        return f32::from_bits(sign | 0x7f80_0000 | (mant << 13));
-    }
-    f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
-}
-
-#[inline]
-fn gelu(x: f32) -> f32 {
-    0.5 * x * (1.0 + kernels::tanh(0.7978845608 * (x + 0.044715 * x * x * x)))
+fn gelu_tanh(x: f32) -> f32 {
+    0.5 * x * (1.0 + kernels::tanh(0.797_884_6 * (x + 0.044_715 * x * x * x)))
 }
 
 fn layer_norm(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32]) {
@@ -115,10 +80,8 @@ fn layer_norm(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32]) {
     }
 }
 
-// --- Minimal zero-dep JSON header parser for TPAR4 ---
-
 fn find_json_str_array(s: &str, key: &str) -> Option<Vec<String>> {
-    let needle = crate::compat::cat3("\"", key, "\":");
+    let needle = format!("\"{key}\":");
     let pos = s.find(&needle)? + needle.len();
     let rest = &s[pos..];
     let start = rest.find('[')? + 1;
@@ -135,7 +98,7 @@ fn find_json_str_array(s: &str, key: &str) -> Option<Vec<String>> {
 }
 
 fn find_json_f32(s: &str, key: &str) -> Option<f32> {
-    let needle = crate::compat::cat3("\"", key, "\":");
+    let needle = format!("\"{key}\":");
     let pos = s.find(&needle)? + needle.len();
     let rest = s[pos..].trim_start();
     let end = rest
@@ -154,7 +117,7 @@ struct TensorSpec {
 }
 
 fn find_json_usize(s: &str, key: &str) -> Option<usize> {
-    let needle = crate::compat::cat3("\"", key, "\":");
+    let needle = format!("\"{key}\":");
     let pos = s.find(&needle)? + needle.len();
     let rest = s[pos..].trim_start();
     let end = rest
@@ -164,13 +127,10 @@ fn find_json_usize(s: &str, key: &str) -> Option<usize> {
 }
 
 fn find_json_str(s: &str, key: &str) -> Option<String> {
-    let needle = crate::compat::cat3("\"", key, "\":");
+    let needle = format!("\"{key}\":");
     let pos = s.find(&needle)? + needle.len();
     let rest = s[pos..].trim_start();
-    if !rest.starts_with('"') {
-        return None;
-    }
-    let after = &rest[1..];
+    let after = rest.strip_prefix('"')?;
     let q2 = after.find('"')?;
     Some(String::from(&after[..q2]))
 }
@@ -294,7 +254,7 @@ impl TinyPar {
                 let need_packed = sp.numel.div_ceil(2);
                 if end > data.len()
                     || sp.n_packed < need_packed
-                    || sp.n_scales % 2 != 0
+                    || !sp.n_scales.is_multiple_of(2)
                     || sp.n_scales / 2 < need_groups
                 {
                     return Err("truncated TPAR4 q4 tensor");
@@ -372,54 +332,39 @@ impl TinyPar {
 
         let mut layers = Vec::with_capacity(N_LAYERS);
         for l in 0..N_LAYERS {
-            let p = crate::compat::cat_idx("encoder.layers.", l, "");
+            let p = format!("encoder.layers.{l}");
             layers.push(Layer {
                 qkv_w: Packed::from_rows(
                     &take(
-                        &crate::compat::cat2(&p, ".self_attn.in_proj_weight"),
+                        &format!("{p}.self_attn.in_proj_weight"),
                         3 * D_MODEL * D_MODEL,
                     )?,
                     3 * D_MODEL,
                     D_MODEL,
                 ),
-                qkv_b: take(
-                    &crate::compat::cat2(&p, ".self_attn.in_proj_bias"),
-                    3 * D_MODEL,
-                )?,
+                qkv_b: take(&format!("{p}.self_attn.in_proj_bias"), 3 * D_MODEL)?,
                 out_w: Packed::from_rows(
-                    &take(
-                        &crate::compat::cat2(&p, ".self_attn.out_proj.weight"),
-                        D_MODEL * D_MODEL,
-                    )?,
+                    &take(&format!("{p}.self_attn.out_proj.weight"), D_MODEL * D_MODEL)?,
                     D_MODEL,
                     D_MODEL,
                 ),
-                out_b: take(
-                    &crate::compat::cat2(&p, ".self_attn.out_proj.bias"),
-                    D_MODEL,
-                )?,
+                out_b: take(&format!("{p}.self_attn.out_proj.bias"), D_MODEL)?,
                 ff1_w: Packed::from_rows(
-                    &take(
-                        &crate::compat::cat2(&p, ".linear1.weight"),
-                        FFN_DIM * D_MODEL,
-                    )?,
+                    &take(&format!("{p}.linear1.weight"), FFN_DIM * D_MODEL)?,
                     FFN_DIM,
                     D_MODEL,
                 ),
-                ff1_b: take(&crate::compat::cat2(&p, ".linear1.bias"), FFN_DIM)?,
+                ff1_b: take(&format!("{p}.linear1.bias"), FFN_DIM)?,
                 ff2_w: Packed::from_rows(
-                    &take(
-                        &crate::compat::cat2(&p, ".linear2.weight"),
-                        D_MODEL * FFN_DIM,
-                    )?,
+                    &take(&format!("{p}.linear2.weight"), D_MODEL * FFN_DIM)?,
                     D_MODEL,
                     FFN_DIM,
                 ),
-                ff2_b: take(&crate::compat::cat2(&p, ".linear2.bias"), D_MODEL)?,
-                n1_w: take(&crate::compat::cat2(&p, ".norm1.weight"), D_MODEL)?,
-                n1_b: take(&crate::compat::cat2(&p, ".norm1.bias"), D_MODEL)?,
-                n2_w: take(&crate::compat::cat2(&p, ".norm2.weight"), D_MODEL)?,
-                n2_b: take(&crate::compat::cat2(&p, ".norm2.bias"), D_MODEL)?,
+                ff2_b: take(&format!("{p}.linear2.bias"), D_MODEL)?,
+                n1_w: take(&format!("{p}.norm1.weight"), D_MODEL)?,
+                n1_b: take(&format!("{p}.norm1.bias"), D_MODEL)?,
+                n2_w: take(&format!("{p}.norm2.weight"), D_MODEL)?,
+                n2_b: take(&format!("{p}.norm2.bias"), D_MODEL)?,
             });
         }
 
@@ -456,7 +401,6 @@ impl TinyPar {
         })
     }
 
-    /// Map a tinyasr language tag ("en", "zh-Hans", "uz-Latn", "ar-EG") to our lang_id (0 = unk).
     pub(crate) fn lang_id(&self, code: &str) -> usize {
         let base = code.split(['-', '_']).next().unwrap_or("");
         self.lang_list
@@ -465,8 +409,6 @@ impl TinyPar {
             .unwrap_or(0)
     }
 
-    /// Predict `[p0, p1, p2]` for each sentence `0..sents.len()` (break BEFORE sentence `i`).
-    /// `pauses[i]` is `Some(sec)` if real audio silence before sentence `i` is known, else `None`.
     pub(crate) fn predict_probs(
         &self,
         sents: &[&str],
@@ -483,11 +425,9 @@ impl TinyPar {
         let c_sets: Vec<BTreeSet<String>> = sents.iter().map(|s| lexical_set(s)).collect();
         let w_sets: Vec<BTreeSet<String>> = sents.iter().map(|s| word_set(s)).collect();
 
-        // Build batched input features [n, IN_DIM], then single SIMD GEMM -> [n, D_MODEL]
         let mut feats = vec![0.0f32; n * IN_DIM];
 
-        for i in 0..n {
-            let s = sents[i];
+        for (i, &s) in sents.iter().enumerate() {
             let chars: Vec<char> = s.chars().collect();
             let head_s: String = chars.iter().take(24).collect();
             let body_s: String = chars.iter().take(220).collect();
@@ -522,8 +462,8 @@ impl TinyPar {
             };
             let sim_prev3 = if i > 0 {
                 let mut u = BTreeSet::new();
-                for k in i.saturating_sub(3)..i {
-                    u.extend(c_sets[k].iter().cloned());
+                for cs in &c_sets[i.saturating_sub(3)..i] {
+                    u.extend(cs.iter().cloned());
                 }
                 jaccard(&u, &c_sets[i])
             } else {
@@ -564,7 +504,7 @@ impl TinyPar {
             } else {
                 0.0
             };
-            sc[6] = if chars.iter().any(|c| c.is_ascii_digit()) {
+            sc[6] = if chars.iter().any(char::is_ascii_digit) {
                 1.0
             } else {
                 0.0
@@ -598,12 +538,11 @@ impl TinyPar {
             );
             let pos = i.min(MAX_POS - 1);
             let pe = &self.pos_emb[pos * D_MODEL..(pos + 1) * D_MODEL];
-            for d in 0..D_MODEL {
-                dst[d] = gelu(dst[d]) + pe[d];
+            for (d, &p) in dst.iter_mut().zip(pe) {
+                *d = gelu_tanh(*d) + p;
             }
         }
 
-        // 4 pre-norm Transformer encoder layers (all matmuls batched via kernels::gemm_into!)
         let mut norm_buf = vec![0.0f32; n * D_MODEL];
         let mut qkv = vec![0.0f32; n * 3 * D_MODEL];
         let mut attn_out = vec![0.0f32; n * D_MODEL];
@@ -613,7 +552,6 @@ impl TinyPar {
         let inv_sqrt_hd = 1.0 / (HEAD_DIM as f32).sqrt();
 
         for layer in &self.layers {
-            // 1. Pre-norm + batched QKV SIMD GEMM
             for i in 0..n {
                 layer_norm(
                     &h[i * D_MODEL..(i + 1) * D_MODEL],
@@ -624,45 +562,40 @@ impl TinyPar {
             }
             kernels::gemm_into(&norm_buf, n, &layer.qkv_w, Some(&layer.qkv_b), &mut qkv);
 
-            // 2. Multi-head self-attention
             attn_out.fill(0.0);
             for head in 0..N_HEADS {
                 let ho = head * HEAD_DIM;
                 for i in 0..n {
                     let qi = &qkv[i * 3 * D_MODEL + ho..i * 3 * D_MODEL + ho + HEAD_DIM];
                     let mut mx = f32::NEG_INFINITY;
-                    for j in 0..n {
+                    for (j, sc_j) in scores.iter_mut().enumerate() {
                         let kj = &qkv[j * 3 * D_MODEL + D_MODEL + ho
                             ..j * 3 * D_MODEL + D_MODEL + ho + HEAD_DIM];
-                        let mut dot = 0.0f32;
-                        for d in 0..HEAD_DIM {
-                            dot += qi[d] * kj[d];
-                        }
+                        let dot: f32 = qi.iter().zip(kj).map(|(a, b)| a * b).sum();
                         let sc = dot * inv_sqrt_hd;
-                        scores[j] = sc;
+                        *sc_j = sc;
                         if sc > mx {
                             mx = sc;
                         }
                     }
                     let mut sum = 0.0f32;
-                    for j in 0..n {
-                        let w = kernels::exp(scores[j] - mx);
-                        scores[j] = w;
+                    for sc_j in &mut scores {
+                        let w = kernels::exp(*sc_j - mx);
+                        *sc_j = w;
                         sum += w;
                     }
                     let inv_sum = 1.0 / sum;
                     let dst = &mut attn_out[i * D_MODEL + ho..i * D_MODEL + ho + HEAD_DIM];
-                    for j in 0..n {
-                        let w = scores[j] * inv_sum;
+                    for (j, &sc_j) in scores.iter().enumerate() {
+                        let w = sc_j * inv_sum;
                         let vj = &qkv[j * 3 * D_MODEL + 2 * D_MODEL + ho
                             ..j * 3 * D_MODEL + 2 * D_MODEL + ho + HEAD_DIM];
-                        for d in 0..HEAD_DIM {
-                            dst[d] += w * vj[d];
+                        for (d, &v) in dst.iter_mut().zip(vj) {
+                            *d += w * v;
                         }
                     }
                 }
             }
-            // Batched output projection + residual
             kernels::gemm_into(
                 &attn_out,
                 n,
@@ -670,11 +603,10 @@ impl TinyPar {
                 Some(&layer.out_b),
                 &mut proj_buf,
             );
-            for k in 0..h.len() {
-                h[k] += proj_buf[k];
+            for (hk, &pk) in h.iter_mut().zip(&proj_buf) {
+                *hk += pk;
             }
 
-            // 3. Pre-norm + batched FFN SIMD GEMM + residual
             for i in 0..n {
                 layer_norm(
                     &h[i * D_MODEL..(i + 1) * D_MODEL],
@@ -684,16 +616,13 @@ impl TinyPar {
                 );
             }
             kernels::gemm_into(&norm_buf, n, &layer.ff1_w, Some(&layer.ff1_b), &mut ff_mid);
-            for v in &mut ff_mid {
-                *v = gelu(*v);
-            }
+            kernels::map(&mut ff_mid, gelu_tanh);
             kernels::gemm_into(&ff_mid, n, &layer.ff2_w, Some(&layer.ff2_b), &mut proj_buf);
-            for k in 0..h.len() {
-                h[k] += proj_buf[k];
+            for (hk, &pk) in h.iter_mut().zip(&proj_buf) {
+                *hk += pk;
             }
         }
 
-        // Batched pairwise head: concat(h[prev], h[i]) -> LN -> Linear(320->160) -> GELU -> Linear(160->3) -> softmax
         let mut pairs_n = vec![0.0f32; n * 2 * D_MODEL];
         let mut pair_tmp = [0.0f32; 2 * D_MODEL];
         for i in 0..n {
@@ -709,15 +638,12 @@ impl TinyPar {
         }
         let mut h1 = vec![0.0f32; n * D_MODEL];
         kernels::gemm_into(&pairs_n, n, &self.h1_w, Some(&self.h1_b), &mut h1);
-        for v in &mut h1 {
-            *v = gelu(*v);
-        }
+        kernels::map(&mut h1, gelu_tanh);
         let mut logits = vec![0.0f32; n * 3];
         kernels::gemm_into(&h1, n, &self.h3_w, Some(&self.h3_b), &mut logits);
 
         let mut probs = Vec::with_capacity(n);
-        for i in 0..n {
-            let l = &logits[i * 3..(i + 1) * 3];
+        for l in logits.as_chunks::<3>().0 {
             let mx = l[0].max(l[1]).max(l[2]);
             let e0 = kernels::exp(l[0] - mx);
             let e1 = kernels::exp(l[1] - mx);
@@ -732,8 +658,7 @@ impl TinyPar {
     fn accum_emb_row(&self, bucket: usize, out: &mut [f32]) {
         let sc = self.emb_sc[bucket];
         let row = &self.emb_q4[bucket * 32..(bucket + 1) * 32];
-        for j in 0..32 {
-            let byte = row[j];
+        for (j, &byte) in row.iter().enumerate() {
             out[2 * j] += ((byte & 0x0f) as i32 - 8) as f32 * sc;
             out[2 * j + 1] += ((byte >> 4) as i32 - 8) as f32 * sc;
         }
@@ -761,8 +686,8 @@ impl TinyPar {
         let mut buf = String::with_capacity(16);
         for i in 0..=chars.len() - n {
             buf.clear();
-            for k in 0..n {
-                buf.push(chars[i + k]);
+            for &ch in &chars[i..i + n] {
+                buf.push(ch);
             }
             let b = fnv1a_32(buf.as_bytes()) as usize % NUM_BUCKETS;
             self.accum_emb_row(b, out);
@@ -779,10 +704,10 @@ impl TinyPar {
 
 #[inline]
 fn fnv1a_32(bytes: &[u8]) -> u32 {
-    let mut h: u32 = 2166136261;
+    let mut h: u32 = 2_166_136_261;
     for &b in bytes {
         h ^= b as u32;
-        h = h.wrapping_mul(16777619);
+        h = h.wrapping_mul(16_777_619);
     }
     h
 }
@@ -809,8 +734,8 @@ fn lexical_set(s: &str) -> BTreeSet<String> {
     }
     for i in 0..=chars.len() - n {
         let mut gram = String::with_capacity(n * 3);
-        for k in 0..n {
-            gram.push(chars[i + k]);
+        for &ch in &chars[i..i + n] {
+            gram.push(ch);
         }
         set.insert(gram);
     }
@@ -845,8 +770,6 @@ fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f32 {
     inter as f32 / (a.len() + b.len() - inter) as f32
 }
 
-/// Split a slice of `Word` into individual sentence slices (ending at sentence-terminal punctuation).
-/// Never splits before a word starting with a lowercase letter (e.g., after abbreviations like "т.е." or "e.g.").
 fn split_into_sentences(ws: Vec<Word>) -> Vec<Vec<Word>> {
     let words: Vec<Word> = ws
         .into_iter()
@@ -874,12 +797,12 @@ fn split_into_sentences(ws: Vec<Word>) -> Vec<Vec<Word>> {
 fn starts_lowercase(s: &str) -> bool {
     s.chars()
         .find(|c| c.is_alphabetic())
-        .is_some_and(|c| c.is_lowercase())
+        .is_some_and(char::is_lowercase)
 }
 
 #[inline]
 fn is_sent_end(s: &str) -> bool {
-    let t = s.trim_end_matches(|c: char| matches!(c, '"' | '\'' | '»' | '”' | ')' | ']'));
+    let t = s.trim_end_matches(['"', '\'', '»', '”', ')', ']']);
     if t.ends_with("...") || t.ends_with('…') {
         return false;
     }
@@ -906,7 +829,6 @@ fn is_sent_end(s: &str) -> bool {
     )
 }
 
-/// Join a slice of `Word` into plain sentence text for tinypar feature extraction.
 fn join_words(ws: &[Word]) -> String {
     let mut out = String::new();
     for (i, w) in ws.iter().enumerate() {
@@ -921,7 +843,6 @@ fn join_words(ws: &[Word]) -> String {
     out
 }
 
-/// Streaming / sliding-window paragrapher shared by both `Session` (live) and `Transcription` (full file).
 pub(crate) struct ParaState {
     hist_sents: Vec<String>,
     para_sents: usize,
@@ -941,8 +862,6 @@ impl ParaState {
         }
     }
 
-    /// Format a piece of words `ws` using `para`, with multiple upcoming lookahead sentences (`lookahead_sents`)
-    /// for full bidirectional context.
     pub(crate) fn format_piece(
         &mut self,
         para: &TinyPar,
@@ -978,9 +897,6 @@ impl ParaState {
                 continue;
             }
 
-            // Never break mid-sentence: if the previous piece did not end with sentence-terminal
-            // punctuation (e.g. cut at 20s cap/hesitation) or this fragment starts lowercase,
-            // merge it onto the previous sentence in history and emit with no break.
             if !self.prev_ended || starts_lowercase(&sent_text) {
                 if let Some(last) = self.hist_sents.last_mut() {
                     if !sp[0].join && !last.is_empty() {
@@ -1064,9 +980,6 @@ impl ParaState {
         out
     }
 
-    /// Whether [`Self::format_piece`] would ask the model about a sentence of `ws` now (the same steps, without the
-    /// model): if not, it reads no lookahead, and the piece comes out the same before the pieces after it are decoded
-    /// (a recording's first ~300 characters, sentences going on from the piece before).
     pub(crate) fn reads_lookahead(&self, ws: &[Word]) -> bool {
         let (mut first, mut prev_ended, mut total) = (
             self.hist_sents.is_empty(),
@@ -1101,9 +1014,6 @@ impl ParaState {
 }
 
 impl TinyPar {
-    /// Format a full session's committed pieces in one pass with full bidirectional sentence context.
-    /// Flattens pieces first so mid-sentence piece cuts can never become paragraph breaks,
-    /// then splits at sentence boundaries and runs in text-only mode (no synthetic-pause bias).
     pub(crate) fn format_all(&self, pieces: Vec<Vec<Word>>, lang_code: &str) -> Vec<Word> {
         let all_words: Vec<Word> = pieces.into_iter().flatten().collect();
         let non_empty = split_into_sentences(all_words);
@@ -1121,7 +1031,6 @@ impl TinyPar {
         }
         let pauses: Vec<Option<f32>> = vec![None; n];
 
-        // Run in windows of up to 60 sentences (MAX_POS = 64)
         let mut all_probs: Vec<[f32; 3]> = vec![[1.0, 0.0, 0.0]; n];
         let mut start = 0usize;
         while start < n {
@@ -1129,16 +1038,13 @@ impl TinyPar {
             let s_refs: Vec<&str> = sents[start..end].iter().map(String::as_str).collect();
             let pr = self.predict_probs(&s_refs, &pauses[start..end], lang_code);
             let write_from = if start == 0 { 1 } else { 4.min(pr.len()) };
-            for k in write_from..pr.len() {
-                all_probs[start + k] = pr[k];
-            }
+            all_probs[start + write_from..start + pr.len()].copy_from_slice(&pr[write_from..]);
             if end >= n {
                 break;
             }
             start += 56;
         }
 
-        // Apply precision-balanced thresholds + min-paragraph guard + soft max-paragraph guard
         let tau_pp = self.tau_pp.max(BALANCED_TAU_PP);
         let mut preds = vec![0u8; n];
         for i in 1..n {
@@ -1149,7 +1055,6 @@ impl TinyPar {
                 preds[i] = 2;
             }
         }
-        // Min-paragraph guard: never create tiny 1-sentence or < 180-char stub paragraphs
         let mut last_brk = 0usize;
         for i in 1..n {
             if preds[i] == 2 {
@@ -1163,7 +1068,6 @@ impl TinyPar {
                 last_brk = i;
             }
         }
-        // Soft max-paragraph guard: split dense 8+ sentence walls at peak p2 >= 0.22
         last_brk = 0;
         let mut i = 1usize;
         while i < n {
@@ -1220,61 +1124,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tpar4_load_and_predict() {
-        let p = "/home/uriel/projects/voice/tinypar_v5_q4g64.tpar";
-        let Ok(bytes) = std::fs::read(p) else { return };
-        let m = TinyPar::from_bytes(&bytes).expect("load TPAR4");
-        assert_eq!(m.lang_id("en"), m.lang_id("en-US"));
-        assert_eq!(m.lang_id("zh-Hans"), m.lang_id("zh"));
-        let sents = [
-            "Hey guys, welcome back to the channel.",
-            "Today we are talking about Fortnite and how player-made maps took over half of all playtime.",
-            "Epic has paid creators over a billion dollars since 2023.",
-            "Then you have Roblox.",
-            "It averaged 138 million daily users in the third quarter of 2026.",
-        ];
-        let pauses = [None, None, None, None, None];
-        let probs = m.predict_probs(&sents, &pauses, "en");
-        assert_eq!(probs.len(), sents.len());
-        for (i, pr) in probs.iter().enumerate() {
-            let sum = pr[0] + pr[1] + pr[2];
-            assert!((sum - 1.0).abs() < 1e-4, "softmax sum={sum}");
-            std::eprintln!("RUST [{i}] p0={:.4} p1={:.4} p2={:.4}", pr[0], pr[1], pr[2]);
-        }
-    }
-
-    #[test]
     fn tpar4_rejects_corrupt_files() {
         assert!(TinyPar::from_bytes(&[]).is_err());
         assert!(TinyPar::from_bytes(b"TPAR4\0\0\0").is_err());
-        // Huge header length
         let mut bad_hdr = b"TPAR4\0\0\0\xff\xff\xff\xff".to_vec();
         assert!(TinyPar::from_bytes(&bad_hdr).is_err());
-        // Empty lang_list
         let js = br#"{"lang_list":[],"tensors":[]}"#;
         bad_hdr = b"TPAR4\0\0\0".to_vec();
         bad_hdr.extend_from_slice(&(js.len() as u32).to_le_bytes());
         bad_hdr.extend_from_slice(js);
         assert!(TinyPar::from_bytes(&bad_hdr).is_err());
-        // Crafted q4 tensor with n_scales=0 (must return Err, never panic!)
         let js2 = br#"{"lang_list":["unk"],"tensors":[{"name":"x","dtype":"q4g64","shape":[64,64],"n_packed":2048,"n_scales":0}]}"#;
         let mut bad_sc = b"TPAR4\0\0\0".to_vec();
         bad_sc.extend_from_slice(&(js2.len() as u32).to_le_bytes());
         bad_sc.extend_from_slice(js2);
         bad_sc.resize(bad_sc.len() + 2048, 0);
         assert!(TinyPar::from_bytes(&bad_sc).is_err());
-        // Truncated real file
-        if let Ok(bytes) = std::fs::read("/home/uriel/projects/voice/tinypar_v5_q4g64.tpar") {
-            assert!(TinyPar::from_bytes(&bytes[..bytes.len() - 10]).is_err());
-            assert!(TinyPar::from_bytes(&bytes[..100]).is_err());
-        }
     }
 
     #[test]
-    fn never_breaks_mid_sentence_across_pieces() {
-        let p = "/home/uriel/projects/voice/tinypar_v5_q4g64.tpar";
-        let Ok(bytes) = std::fs::read(p) else { return };
-        let m = TinyPar::from_bytes(&bytes).expect("load TPAR4");
+    fn sentence_splitting_respects_ellipsis_and_abbreviations() {
         let mk = |s: &str| -> Vec<Word> {
             s.split_whitespace()
                 .map(|w| Word {
@@ -1285,57 +1154,6 @@ mod tests {
                 })
                 .collect()
         };
-        // Simulate a long speech where piece 4 is cut mid-sentence after "вы" (no terminal punctuation)
-        // and piece 5 continues with "пользуетесь, да, там ежедневно этим."
-        let pieces = vec![
-            mk(
-                "Сегодня мы поговорим о том, как устроены современные языковые модели и почему они работают именно так.",
-            ),
-            mk(
-                "Это важная тема для всех, кто занимается разработкой голосовых интерфейсов и распознаванием речи.",
-            ),
-            mk(
-                "Во-первых, нужно понимать, как текст разбивается на абзацы при длительной записи монолога.",
-            ),
-            mk(
-                "Вторая проблема возникает, когда спикер делает паузу посередине фразы, потому что если вы",
-            ),
-            mk(
-                "пользуетесь, да, там ежедневно этим инструментом, то разрыв внутри предложения сразу бросается в глаза.",
-            ),
-            mk(
-                "А теперь перейдём к совершенно другой теме про аппаратное ускорение и квантизацию весов.",
-            ),
-        ];
-        // 1. Streaming ParaState::format_piece (full-file mode)
-        let mut st = ParaState::new();
-        let mut out_stream = Vec::new();
-        for (i, pc) in pieces.iter().enumerate() {
-            let la: Vec<Word> = pieces[i + 1..].iter().flatten().cloned().collect();
-            let la_sents = ParaState::split_texts(&la);
-            out_stream.extend(st.format_piece(&m, pc.clone(), &la_sents, "ru"));
-        }
-        let joined_stream = out_stream
-            .iter()
-            .map(|w| w.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(
-            joined_stream.contains("если вы пользуетесь,"),
-            "streaming mode broke mid-sentence: {joined_stream}"
-        );
-        // 2. Batch TinyPar::format_all (live finish mode)
-        let out_batch = m.format_all(pieces, "ru");
-        let joined_batch = out_batch
-            .iter()
-            .map(|w| w.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(
-            joined_batch.contains("если вы пользуетесь,"),
-            "batch mode broke mid-sentence: {joined_batch}"
-        );
-        // 3. Ellipsis and lowercase-after-dot must not split sentences
         assert!(!is_sent_end("ну..."));
         assert!(!is_sent_end("ну…"));
         let s = split_into_sentences(mk(

@@ -1,15 +1,6 @@
-//! Silero VAD v5 / v6 (16 kHz branch of silero_vad.onnx): speech probability per 512-sample chunk.
-//!
-//! STFT as a convolution (256-sample window, hop 128) -> magnitude -> 4 convolutions (k=3) with ReLU -> LSTM cell
-//! (128) -> ReLU -> linear -> sigmoid. The model sees 64 samples of the previous chunk before each chunk.
+//! Silero VAD v5 / v6 (16 kHz branch of `silero_vad.onnx`): speech probability per 512-sample chunk.
 
-use alloc::vec;
-use alloc::vec::Vec;
-
-use crate::kernels::{Packed, gemm, sigmoid, tanh};
-
-#[cfg(not(feature = "std"))]
-use crate::compat::F32Ext;
+use crate::kernels::{Packed, gemm, im2col_k3, sigmoid, tanh};
 use crate::onnx::Graph;
 
 pub const CHUNK: usize = 512;
@@ -32,7 +23,7 @@ pub struct Vad {
     out_b: f32,
 }
 
-/// The running state of one audio stream.
+/// Running state of one audio stream.
 #[derive(Clone)]
 pub struct VadState {
     h: Vec<f32>,
@@ -60,20 +51,17 @@ impl Vad {
     #[cold]
     pub fn from_onnx(b: &[u8]) -> Result<Vad, &'static str> {
         let g = Graph::parse(b)?;
-        // weights of the 16 kHz branch: v6 prefixes them with "16k/", v5 with "If_0_then_branch__Inline_0__"
         let pfx = if g.tensor("16k/stft.forward_basis_buffer").is_ok() {
             "16k/"
         } else {
             "If_0_then_branch__Inline_0__"
         };
         let w = |name: &str| -> Result<Vec<f32>, &'static str> {
-            let mut key = alloc::string::String::from(pfx);
-            key.push_str(name);
+            let key = format!("{pfx}{name}");
             Ok(g.tensor(&key)
                 .map_err(|_| "silero_vad.onnx: weights not found (Silero VAD v5 or v6 expected)")?
                 .f32s())
         };
-        // a weight of exactly n values
         let wn = |name: &str, n: usize| -> Result<Vec<f32>, &'static str> {
             let v = w(name)?;
             if v.len() == n {
@@ -90,16 +78,10 @@ impl Vad {
             .into_iter()
             .enumerate()
         {
-            let wt = wn(
-                &crate::compat::cat_idx("encoder.", i, ".reparam_conv.weight"),
-                cout * cin * 3,
-            )?;
+            let wt = wn(&format!("encoder.{i}.reparam_conv.weight"), cout * cin * 3)?;
             convs.push(Conv {
                 w: Packed::from_rows(&wt, cout, cin * 3),
-                b: wn(
-                    &crate::compat::cat_idx("encoder.", i, ".reparam_conv.bias"),
-                    cout,
-                )?,
+                b: wn(&format!("encoder.{i}.reparam_conv.bias"), cout)?,
                 stride,
             });
         }
@@ -121,36 +103,49 @@ impl Vad {
     /// Speech probability of the next 512 samples.
     pub fn chunk(&self, st: &mut VadState, x: &[f32]) -> f32 {
         assert_eq!(x.len(), CHUNK);
-        // context + chunk, reflect-padded by 64 on the right
-        let n = CTX + CHUNK;
-        let mut a = vec![0.0; n + 64];
+        const N: usize = CTX + CHUNK;
+        let mut a = [0.0f32; N + 64];
         a[..CTX].copy_from_slice(&st.ctx);
-        a[CTX..n].copy_from_slice(x);
-        for i in 0..64 {
-            a[n + i] = a[n - 2 - i];
+        for (dst, &v) in a[CTX..N].iter_mut().zip(x) {
+            *dst = if v.is_finite() { v } else { 0.0 };
         }
-        st.ctx.copy_from_slice(&x[CHUNK - CTX..]);
-        // STFT magnitudes: 4 frames x 129 bins (time-major)
+        for i in 0..64 {
+            a[N + i] = a[N - 2 - i];
+        }
+        st.ctx.copy_from_slice(&a[N - CTX..N]);
+
         let t = (a.len() - 256) / 128 + 1;
-        let mut frames = vec![0.0; t * 256];
-        for (i, f) in frames.chunks_exact_mut(256).enumerate() {
+        let mut frames = [0.0f32; 4 * 256];
+        for (i, f) in frames[..t * 256]
+            .as_chunks_mut::<256>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
             f.copy_from_slice(&a[i * 128..i * 128 + 256]);
         }
-        let spec = gemm(&frames, t, &self.basis, None);
+        let spec = gemm(&frames[..t * 256], t, &self.basis, None);
         let mut h: Vec<f32> = spec
-            .chunks_exact(258)
+            .as_chunks::<258>()
+            .0
+            .iter()
             .flat_map(|r| (0..129).map(move |k| (r[k] * r[k] + r[129 + k] * r[129 + k]).sqrt()))
             .collect();
-        let (mut frames, mut ch) = (t, 129);
+        crate::pool::give(spec);
+        let (mut n_frames, mut ch) = (t, 129);
         for c in &self.convs {
-            let out_t = (frames - 1) / c.stride + 1;
-            let col = im2col(&h, frames, ch, out_t, c.stride);
+            let out_t = (n_frames - 1) / c.stride + 1;
+            let col = im2col_k3(&h, n_frames, ch, out_t, c.stride);
+            crate::pool::give(h);
             h = gemm(&col, out_t, &c.w, Some(&c.b));
-            h.iter_mut().for_each(|v| *v = v.max(0.0));
-            (frames, ch) = (out_t, c.w.n);
+            crate::pool::give(col);
+            for v in &mut h {
+                *v = v.max(0.0);
+            }
+            (n_frames, ch) = (out_t, c.w.n);
         }
-        // one frame of 128 left: LSTM cell (gates i, f, g, o)
         let gi = gemm(&h[..H], 1, &self.w_ih, Some(&self.b));
+        crate::pool::give(h);
         let gh = gemm(&st.h, 1, &self.w_hh, None);
         for j in 0..H {
             let g = |k: usize| gi[k * H + j] + gh[k * H + j];
@@ -158,6 +153,8 @@ impl Vad {
             st.c[j] = f * st.c[j] + i * c;
             st.h[j] = o * tanh(st.c[j]);
         }
+        crate::pool::give(gi);
+        crate::pool::give(gh);
         let z: f32 =
             st.h.iter()
                 .zip(&self.out_w)
@@ -166,22 +163,4 @@ impl Vad {
                 + self.out_b;
         sigmoid(z)
     }
-}
-
-/// Rows of [channel][tap] for a k=3, pad=1 convolution over time-major input (frames x ch).
-pub fn im2col(x: &[f32], frames: usize, ch: usize, out_frames: usize, stride: usize) -> Vec<f32> {
-    let mut col = vec![0.0; out_frames * ch * 3];
-    for (t, row) in col.chunks_exact_mut(ch * 3).enumerate() {
-        for j in 0..3 {
-            let src = (t * stride + j) as isize - 1;
-            if src < 0 || src as usize >= frames {
-                continue;
-            }
-            let s = &x[src as usize * ch..(src as usize + 1) * ch];
-            for (i, v) in s.iter().enumerate() {
-                row[i * 3 + j] = *v;
-            }
-        }
-    }
-    col
 }

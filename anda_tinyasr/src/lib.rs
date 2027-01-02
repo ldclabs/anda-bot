@@ -1,61 +1,30 @@
-//! Whole on-device speech recognition with no dependencies: microphone audio in, words with times out.
+//! On-device multilingual speech recognition (`tinyasr` v10: Zapformer & Zipformer2 transducers, Silero VAD,
+//! `tinylid` spoken language identification, and `tinypar` paragraph formatting) with zero runtime dependencies.
 //!
-//! Two ways to recognize:
+//! Two recognition modes:
 //!
-//! - [`Session`]: live audio. A streaming pass (Zipformer2 transducer) gives text as you speak; the open
-//!   sentence is re-decoded with full context at pauses; Silero VAD tells speech from silence, and the model's
-//!   end-of-turn head whether the speaker has finished, which ends the sentence and makes its words final.
-//! - [`Transcription`]: a finished recording. Only the full-context pass, over sentence-sized pieces cut at pauses;
-//!   words come out piece by piece as they are decoded (an iterator).
+//! - [`Session`]: live streaming audio. A stateful causal streaming pass provides immediate partial words while an
+//!   incremental fbank-cached full-context pass refines the open sentence at pauses and periodic intervals.
+//! - [`Transcription`]: finished recordings fed in chunks. Runs the full-context pass piece-by-piece over bounded
+//!   sliding memory, sharing EOU encoder outputs with beam search.
 //!
-//! Both recognize in exactly one language, given when they are created. They never choose among several: spoken
-//! language identification does that, once, before recognition: [`lid`] (tinylid; C API in include/tinylid.h), see
-//! [`lid::Model::detect`].
-//!
-//! Every model is a file the caller hands over as bytes ([`Files`]): the recognizer (.tzf, int4, with its end-of-turn
-//! head; uncompressed - the host unzips a .tzf.gz) and Silero VAD straight from its ONNX file. Languages are codes the
-//! model file names (`"en"`, `"uz-Cyrl"`, ...; [`Models::langs`]), with their writing rules: the library knows none
-//! of its own. The host calls in from whatever thread it
-//! likes; the work runs on that thread, or on as many as the host allows ([`Models::set_threads`], or its own
-//! parallel-for: [`Models::set_parallel_for`]), with the same results.
-//!
-//! ```no_run
-//! # let read = |p: &str| std::fs::read(p).unwrap();
-//! let (asr, vad) = (read("model.tzf"), read("silero_vad.onnx"));
-//! let models = tinyasr::Models::load(tinyasr::Files { asr: &asr, vad: &vad }).unwrap();
-//! let mic: Vec<f32> = vec![0.0; 16000];
-//!
-//! // the language: known (`let lang = "en";`), or picked by tinylid among the ones this model has
-//! let mut lid = tinyasr::lid::Model::from_bytes(&read("tinylid.bin")).unwrap();
-//! lid.set_vad(&vad).unwrap();
-//! let lang = lid.detect(&mic, &models.langs()).map_or("en".to_string(), |(lang, _p)| lang);
-//!
-//! let mut s = tinyasr::Session::new(&models, &lang, Default::default()).unwrap();
-//! for e in s.push(&mic).into_iter().chain(s.finish()) {
-//!     if let tinyasr::Event::Commit(words) = e { println!("{words:?}") }
-//! }
-//! ```
+//! Both recognize in a single target language given at construction; use [`lid::Model::detect`] /
+//! [`lid::Model::detect_voiced`] to select among candidate languages.
 
-#![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
 #![deny(unsafe_code)]
-#![allow(clippy::all, dead_code)]
 
-#[macro_use] // vec! in every module, also without std
-extern crate alloc;
+use std::path::Path;
+use std::sync::Arc;
 
 /// Snapshot of upstream `models.json` bundled as an offline fallback manifest.
 pub const EMBEDDED_MODELS_JSON: &str = include_str!("../models.json");
 
-mod compat;
 mod context;
 mod fbank;
 mod file;
 mod kernels;
 pub mod lid;
 mod model;
-// a static library without std carries its allocator (the host's malloc) and panic handler
-#[cfg(all(not(feature = "std"), not(target_arch = "wasm32"), not(test)))]
-mod no_std_runtime;
 mod onnx;
 mod par;
 mod pool;
@@ -65,33 +34,22 @@ mod tinypar;
 mod vad;
 mod zapformer;
 
-use alloc::boxed::Box;
-use alloc::string::String;
-use alloc::vec::Vec;
-
 pub use context::DEFAULT_CONTEXT_SCORE;
 pub use file::Transcription;
 pub use session::Session;
 pub use vad::{Vad, VadState};
 
-/// Sample rate of all audio in and out (mono f32 in [-1, 1]).
+/// Sample rate of all input audio (mono `f32` in `[-1, 1]`).
 pub const SAMPLE_RATE: u32 = 16_000;
 
-/// Beam width of the full-context pass unless the host sets one ([`Options::beam`], [`Transcription::new`]); 1 is greedy.
+/// Default beam width of the full-context pass (`1` = greedy).
 pub const DEFAULT_BEAM: usize = 4;
 
-/// Version of the library (its API and the model files it reads: 10 recognizes in exactly one language,
-/// given to [`Session::new`] / [`Transcription::new`]; 9 added Zapformer `arch=1` + 2-layer causal gated
-/// Conv1d `dec_conv2_k` decoder support on top of v8's optional `tinypar` TPAR4 paragraph / line-break formatting,
-/// plus TZF7/6/5/4/3/2/1 and Silero VAD v5/v6); C: `tinyasr_version()`.
+/// Format version of the library and the `.tzf` model packs it reads (`v10`).
 pub fn version() -> u32 {
     10
 }
 
-/// The place of the one language to recognize in among a model's `codes`. `lang` is one of the codes (any case, `_` or
-/// `-`), or a plain language whose variants the model has ("uz": the first of "uz-Latn", "uz-Cyrl"; what tinylid says
-/// for them). Anything else is an error that says what to do: no language (even if the model has a single one), or a
-/// list of them.
 fn one_lang(codes: &[&str], lang: &str) -> Result<usize, String> {
     let lang = lang.trim();
     let same = |a: &str, b: &str| {
@@ -121,8 +79,7 @@ fn one_lang(codes: &[&str], lang: &str) -> Result<usize, String> {
     Err(e)
 }
 
-/// A recognized word: its text (with punctuation) and times (s from the start of the audio). `join`: written without a
-/// space before it (Khmer: a word is cut into syllables, Chinese into characters, each with its own times).
+/// A recognized word or character unit with punctuation and timestamps (`s` from start of audio).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Word {
     pub text: String,
@@ -131,36 +88,33 @@ pub struct Word {
     pub join: bool,
 }
 
-/// What recognition reports, in order.
+/// Streaming recognition events emitted in order by [`Session`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// Final words, after all earlier ones; they never change.
+    /// Final committed words; never change subsequently.
     Commit(Vec<Word>),
-    /// Replaces all committed words of the session (emitted at `finish` when `tinypar` is loaded, formatted with full context).
+    /// Replaces all committed words of the session (emitted at `finish` when `tinypar` formats paragraphs).
     Replace(Vec<Word>),
-    /// The words not final yet, replacing the previous `Partial`: `open` from the full-context re-decode, `tail` from
-    /// the streaming pass after it (newest, least sure).
+    /// Uncommitted words replacing the previous `Partial`: `open` from full-context re-decode, `tail` from live stream.
     Partial { open: Vec<Word>, tail: Vec<Word> },
-    /// Diagnostics: the end-of-turn head at a pause (time s, P(the speaker has finished)).
+    /// End-of-turn head diagnostic `(time_s, prob_finished)`.
     Eou { at: f32, p: f32 },
 }
 
-/// The model files, as bytes.
+/// In-memory model byte slices.
 pub struct Files<'a> {
-    /// The recognizer (.tzf, uncompressed). If it has no end-of-turn head (`eou_head.*`, v5.6 on), a sentence ends
-    /// only after 1.6 s of silence.
+    /// Uncompressed `.tzf` recognizer bytes.
     pub asr: &'a [u8],
-    /// silero_vad.onnx (v5 or v6).
+    /// `silero_vad.onnx` (v5 or v6) bytes.
     pub vad: &'a [u8],
 }
 
-/// The loaded models; read-only, so one instance can serve several sessions.
+/// Loaded read-only ASR + VAD (+ optional `tinypar`) bundle; safe to share across concurrent sessions.
 pub struct Models {
     asr: model::Model,
     vad: Vad,
     pub(crate) para: Option<tinypar::TinyPar>,
-    #[cfg(feature = "std")]
-    exec: Option<alloc::sync::Arc<par::Exec>>,
+    exec: Option<Arc<par::Pool>>,
 }
 
 impl Models {
@@ -169,18 +123,12 @@ impl Models {
             asr: crate::model::Model::from_bytes(f.asr)?,
             vad: Vad::from_onnx(f.vad)?,
             para: None,
-            #[cfg(feature = "std")]
             exec: None,
         })
     }
 
-    /// Load models directly from disk paths. The `.tzf` recognizer is streamed one tensor at a time so the full raw
-    /// file is never held in RAM alongside the packed model.
-    #[cfg(feature = "std")]
-    pub fn load_file(
-        asr: impl AsRef<std::path::Path>,
-        vad: impl AsRef<std::path::Path>,
-    ) -> Result<Models, &'static str> {
+    /// Stream-load `.tzf` weights directly from disk one tensor at a time without holding the whole file in RAM.
+    pub fn load_file(asr: impl AsRef<Path>, vad: impl AsRef<Path>) -> Result<Models, &'static str> {
         let vad_bytes = std::fs::read(vad).map_err(|_| "vad file: cannot read")?;
         Ok(Models {
             asr: crate::model::Model::from_file(asr.as_ref())?,
@@ -200,8 +148,7 @@ impl Models {
     }
 
     /// Bind an optional `tinypar` model from a file path. `None` disables paragraphing.
-    #[cfg(feature = "std")]
-    pub fn set_para_file(&mut self, para: Option<&std::path::Path>) -> Result<(), &'static str> {
+    pub fn set_para_file(&mut self, para: Option<&Path>) -> Result<(), &'static str> {
         self.para = match para {
             Some(p) => {
                 let bytes = std::fs::read(p).map_err(|_| "para file: cannot read")?;
@@ -216,77 +163,44 @@ impl Models {
         Ok(())
     }
 
-    /// Run the bigger steps on up to `threads` threads (1, the default: only the calling one). The extra threads
-    /// start on first use, from the thread that calls in, and inherit its CPU affinity (Linux, Android): pin that
-    /// thread to the cores you want them on. Results are the same for any number of threads.
-    #[cfg(feature = "std")]
+    /// Run heavy encoder / GEMM steps on up to `threads` threads (`1` = calling thread only).
     pub fn set_threads(&mut self, threads: usize) {
-        self.exec =
-            (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Pool(par::Pool::new(threads))));
+        self.exec = (threads > 1).then(|| Arc::new(par::Pool::new(threads)));
     }
 
-    /// Run the bigger steps through the host's parallel-for instead: `f(n, task)` must call `task(i)` for every i in
-    /// 0..n, possibly at the same time, and return when all have finished. `threads`: how many it runs at once (steps
-    /// too small to be worth splitting stay on one thread).
-    #[cfg(feature = "std")]
-    pub fn set_parallel_for(
-        &mut self,
-        threads: usize,
-        f: impl Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync + 'static,
-    ) {
-        self.exec = (threads > 1)
-            .then(|| alloc::sync::Arc::new(par::Exec::Host(alloc::boxed::Box::new(f), threads)));
-    }
-
-    /// Runs `body` with this instance's threads.
+    /// Execute `body` with this model's thread pool while keeping thread-local scratch buffers warm across calls.
     fn with_threads<R>(&self, body: impl FnOnce() -> R) -> R {
-        #[cfg(feature = "std")]
-        let r = par::enter(self.exec.as_ref(), body);
-        #[cfg(not(feature = "std"))]
-        let r = body();
-        pool::clear(); // the pass's temporary buffers
-        r
+        par::enter(self.exec.as_ref(), body)
     }
 
-    /// The languages of the recognizer: the codes its file names, in its order. A recognition takes one of them; to
-    /// find out which, hand them to tinylid ([`lid::Model::detect`]).
+    /// Supported language codes of the loaded recognizer in model order.
     pub fn langs(&self) -> Vec<&str> {
         self.asr.langs.iter().map(|l| l.code.as_str()).collect()
     }
 
-    /// See [`one_lang`].
     fn one_lang(&self, lang: &str) -> Result<usize, String> {
         one_lang(&self.langs(), lang)
     }
 
-    /// The code of the model's `k`-th language.
     fn code(&self, k: usize) -> &str {
         &self.asr.langs[k].code
     }
 
-    /// Streaming chunk of the recognizer (ms).
+    /// Streaming chunk duration of the recognizer (`ms`).
     pub fn chunk_ms(&self) -> u32 {
         (self.asr.chunk * 20) as u32
     }
 
-    /// P(the speaker has finished) at the end of `turn` (the audio since the last sentence end, with the pause); None
-    /// without the head or for a turn too short to decode.
     fn eou(&self, turn: &[f32], lang: usize) -> Option<f32> {
         self.asr.full_head(turn, lang).1
     }
 }
 
-/// Session settings.
+/// Live [`Session`] settings.
 pub struct Options {
-    /// A monotonic clock (s). Re-decodes are spaced by how long they took, to keep them under ~1/3 of real time on a
-    /// slow device; without a clock their time is estimated as `decode_rtf` x the audio.
     pub clock: Option<Box<dyn Fn() -> f64>>,
     pub decode_rtf: f32,
-    /// Beam width of the full-context pass (re-decodes of the open sentence); 1: greedy (fastest). Streaming text is
-    /// always greedy.
     pub beam: usize,
-    /// Save CPU in live sessions (for low/mid-range devices): run the end-of-turn head once per pause on a shorter
-    /// window, count its time against the re-decode budget, and space out periodic re-decodes.
     pub low_cpu: bool,
 }
 
@@ -308,17 +222,14 @@ mod tests {
     #[test]
     fn exactly_one_language() {
         let uz = ["en", "uz-Latn", "uz-Latin-Russian", "uz-Cyrl"];
-        // the model's own codes, each variant by itself
         for (k, c) in uz.iter().enumerate() {
             assert_eq!(one_lang(&uz, c), Ok(k));
         }
         assert_eq!(one_lang(&uz, " UZ_cyrl "), Ok(3));
         assert_eq!(one_lang(&["bg", "sr", "sr_latn"], "sr"), Ok(1));
         assert_eq!(one_lang(&["bg", "sr", "sr_latn"], "sr-Latn"), Ok(2));
-        // tinylid's plain code: the first variant
         assert_eq!(one_lang(&uz, "uz"), Ok(1));
         assert_eq!(one_lang(&["nl", "no-Bokmål", "no-Nynorsk"], "no"), Ok(1));
-        // also when the model has only one
         assert_eq!(one_lang(&["fa"], "fa"), Ok(0));
         assert!(one_lang(&["fa"], "").is_err());
         assert!(one_lang(&["fa"], "en").is_err());

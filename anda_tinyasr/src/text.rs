@@ -1,16 +1,9 @@
-//! Words out of tokens, and the demo's text touches: sentence ends, capitals, paired quotes.
-
-#[cfg(not(feature = "std"))]
-use crate::compat::F64Ext;
-use alloc::string::String;
-use alloc::vec::Vec;
+//! Token-to-word assembly, script-aware subword unit splitting, word span timing, and punctuation/quote formatting.
 
 use crate::model::{LangInfo, Token, Units};
 
-/// A word with the times (s) of its first and last token; `tw`: of its last token with a letter or digit (the model
-/// often writes trailing punctuation only once it has heard the pause after it); `lp`: log-probability of the last
-/// token; `ts`: each token's byte offset in `w` and time (for units inside a word, [`units`]); `join`: no space before
-/// it (a unit inside a word).
+/// A word with emission timestamps (`t`..`te` in seconds; `tw`: last alphanumeric token), log-probability,
+/// per-token byte offsets, and `join` flag (true = no leading space).
 #[derive(Clone, Debug, Default)]
 pub struct W {
     pub w: String,
@@ -22,14 +15,17 @@ pub struct W {
     pub join: bool,
 }
 
-/// The model's end-of-utterance token (v5.6): not text.
+/// End-of-utterance token ID (not emitted as text).
 pub const EOU_TOKEN: u32 = 12;
 
-/// Pieces -> words; "▁" starts a word, punctuation sticks to the word before. `t0`: time of frame 0 (s).
+/// Transducer emission lag (s) measured against reference word boundaries.
+const LAG: f64 = 0.32;
+
+/// Pieces -> words; `"▁"` starts a word, punctuation sticks to the preceding word.
 pub fn words(pieces: &[String], tk: &[Token], t0: f64) -> Vec<W> {
     let mut out: Vec<W> = Vec::new();
     for k in tk.iter().filter(|k| k.id != EOU_TOKEN) {
-        let p = pieces.get(k.id as usize).map_or("", |s| s.as_str());
+        let p = pieces.get(k.id as usize).map_or("", String::as_str);
         let t = t0 + k.frame as f64 * 0.04;
         match out.last_mut() {
             Some(last) if !p.starts_with('▁') => {
@@ -47,7 +43,7 @@ pub fn words(pieces: &[String], tk: &[Token], t0: f64) -> Vec<W> {
                 te: t,
                 tw: t,
                 lp: k.logp,
-                ts: alloc::vec![(0, t)],
+                ts: vec![(0, t)],
                 join: false,
             }),
         }
@@ -56,25 +52,21 @@ pub fn words(pieces: &[String], tk: &[Token], t0: f64) -> Vec<W> {
     out
 }
 
-/// A letter of a script written without spaces between words: Thai, Lao, Myanmar, Khmer, and [`wide`] without Hangul.
 fn unspaced(c: char) -> bool {
     let spaced =
         matches!(c, '\u{3130}'..='\u{318F}' | '\u{A960}'..='\u{A97F}' | '\u{AC00}'..='\u{D7FF}');
     c.is_alphabetic()
         && (matches!(c, '\u{0E00}'..='\u{0EFF}' | '\u{1000}'..='\u{109F}' | '\u{1780}'..='\u{17FF}')
-            || wide(c) && !spaced)
+            || (wide(c) && !spaced))
 }
 
-/// A vowel or tone sign of such a script: written after its consonant, never first.
 fn sign(c: char) -> bool {
     matches!(c, '\u{0E30}'..='\u{0E3A}' | '\u{0E45}'..='\u{0E4E}' | '\u{0EB0}'..='\u{0EBD}' | '\u{0EC6}'..='\u{0ECE}'
         | '\u{102B}'..='\u{103E}' | '\u{1056}'..='\u{1059}' | '\u{105E}'..='\u{1060}' | '\u{1062}'..='\u{1064}'
         | '\u{1067}'..='\u{106D}' | '\u{1071}'..='\u{1074}' | '\u{1082}'..='\u{108D}' | '\u{17B4}'..='\u{17D3}')
 }
 
-/// The words that start at `t0` (s) or later: what is left of a re-decode without its left context. In a script
-/// written without spaces a "word" can be a whole phrase that starts in the left context and goes on after it: that
-/// one is cut at its first token from `t0` on, instead of being dropped with everything it says after `t0`.
+/// Keep words starting at `t0` (s) or later, cutting unspaced-script phrases at the first token >= `t0`.
 pub fn since(ws: Vec<W>, t0: f64) -> Vec<W> {
     let cut = |w: W| {
         if w.t >= t0 {
@@ -86,7 +78,7 @@ pub fn since(ws: Vec<W>, t0: f64) -> Vec<W> {
                 && c.is_some_and(|c| {
                     c.is_alphanumeric() && !sign(c) && (unspaced(c) || p.is_some_and(unspaced))
                 })
-                && p != Some('\u{17D2}') // a Khmer subscript follows
+                && p != Some('\u{17D2}')
         })?;
         let ts =
             w.ts.iter()
@@ -104,13 +96,6 @@ pub fn since(ws: Vec<W>, t0: f64) -> Vec<W> {
     ws.into_iter().filter_map(cut).collect()
 }
 
-/// Timed units inside words, as the model file says for the language ([`Units`]): whole words; one per character
-/// (Chinese: [`char_units`]); or Khmer syllables. Khmer writes no spaces inside a phrase, so a "word" can be a whole
-/// phrase: split each word with Khmer letters into syllables, each timed by the tokens it falls in. First clusters (a consonant or independent vowel with its coeng
-/// subscripts and signs; ៗ ។ and closing punctuation stay with the cluster before; a Latin or digit run is one unit),
-/// then, from the right, a bare consonant cluster (no vowel sign, no subscript) becomes the final consonant of the
-/// syllable before it when that one has none yet: ម|ក|ដ|ល់ -> មក|ដល់, ម្ម|ក|រ -> ម្ម|ករ. Units after the first of a
-/// word have `join` (no space before). Other words pass unchanged.
 pub fn units(ws: Vec<W>, mode: Units) -> Vec<W> {
     match mode {
         Units::Word => ws,
@@ -118,9 +103,9 @@ pub fn units(ws: Vec<W>, mode: Units) -> Vec<W> {
             let mut out = Vec::with_capacity(ws.len());
             for w in ws {
                 if w.w.chars().any(wide) {
-                    char_units(w, &mut out)
+                    char_units(w, &mut out);
                 } else {
-                    out.push(w)
+                    out.push(w);
                 }
             }
             out
@@ -129,10 +114,9 @@ pub fn units(ws: Vec<W>, mode: Units) -> Vec<W> {
     }
 }
 
-/// Khmer syllables (see [`units`]).
 fn khmer_units(ws: Vec<W>) -> Vec<W> {
     let khmer = |c: char| ('\u{1780}'..='\u{17FF}').contains(&c);
-    let latin = |c: char| c.is_ascii_alphanumeric() || c.is_alphabetic() && !khmer(c);
+    let latin = |c: char| c.is_ascii_alphanumeric() || (c.is_alphabetic() && !khmer(c));
     let mut out = Vec::with_capacity(ws.len());
     for w in ws {
         if !w.w.chars().any(khmer) {
@@ -140,7 +124,6 @@ fn khmer_units(ws: Vec<W>) -> Vec<W> {
             continue;
         }
         let ch: Vec<(usize, char)> = w.w.char_indices().collect();
-        // clusters: [start, end) char ranges
         let mut cl: Vec<(usize, usize)> = Vec::new();
         let mut a = 0;
         for i in 1..=ch.len() {
@@ -159,7 +142,6 @@ fn khmer_units(ws: Vec<W>) -> Vec<W> {
                 a = i;
             }
         }
-        // a bare consonant: one consonant and only non-vowel signs (់ ៍ ...), no coeng, no vowel sign
         let bare = |(x, y): (usize, usize)| {
             ('\u{1780}'..='\u{17A2}').contains(&ch[x].1)
                 && ch[x + 1..y]
@@ -167,12 +149,9 @@ fn khmer_units(ws: Vec<W>) -> Vec<W> {
                     .all(|&(_, c)| matches!(c, '\u{17C9}'..='\u{17D1}' | '\u{17D3}' | '\u{17DD}'))
         };
         let has = |(x, y): (usize, usize), c: char| ch[x..y].iter().any(|&(_, d)| d == c);
-        // a cluster with the bantoc ់ is itself a final: it takes none
         let mut fin: Vec<bool> = cl.iter().map(|&r| has(r, '\u{17CB}')).collect();
         let mut keep = vec![true; cl.len()];
         for i in (1..cl.len()).rev() {
-            // before a subscript cluster, between two vowel-less consonants, a bare consonant starts its own syllable
-            // (រោង|ច|ក្រ); after a written vowel it is the final (ពឹង|ផ្អែក); with the bantoc ់ it is always a final
             let before_sub = cl
                 .get(i + 1)
                 .is_some_and(|&r| keep[i + 1] && has(r, '\u{17D2}'));
@@ -184,7 +163,7 @@ fn khmer_units(ws: Vec<W>) -> Vec<W> {
                 && khmer(ch[cl[i - 1].1 - 1].1)
                 && !matches!(ch[cl[i - 1].1 - 1].1, '\u{17D4}'..='\u{17DC}')
             {
-                cl[i - 1].1 = cl[i].1; // the final consonant of the syllable before
+                cl[i - 1].1 = cl[i].1;
                 fin[i - 1] = true;
                 keep[i] = false;
             }
@@ -205,7 +184,7 @@ fn khmer_units(ws: Vec<W>) -> Vec<W> {
                 te,
                 tw: te,
                 lp: w.lp,
-                ts: alloc::vec![(0, t)],
+                ts: vec![(0, t)],
                 join: k > 0 || w.join,
             });
         }
@@ -213,14 +192,10 @@ fn khmer_units(ws: Vec<W>) -> Vec<W> {
     out
 }
 
-/// A letter of a script written without spaces, one unit per character (CJK ideographs, kana and later blocks).
 fn wide(c: char) -> bool {
     c >= '\u{2E80}' && c.is_alphabetic()
 }
 
-/// No spaces (Chinese, [`Units::Char`]): each character is a unit, timed by the token it falls in; a run of other
-/// letters or digits (with . , : % inside or after it) is one unit; punctuation stays with the unit before, an opening
-/// quote or bracket goes with the unit after. Units after the first of a word have `join`.
 fn char_units(w: W, out: &mut Vec<W>) {
     let ch: Vec<(usize, char)> = w.w.char_indices().collect();
     let run = |c: char| c.is_alphanumeric() && !wide(c);
@@ -233,7 +208,7 @@ fn char_units(w: W, out: &mut Vec<W>) {
             !opening(p)
                 && (wide(c)
                     || opening(c)
-                    || run(c) && !(run(p) || matches!(p, '.' | ',' | ':' | '\'' | '-' | '%')))
+                    || (run(c) && !(run(p) || matches!(p, '.' | ',' | ':' | '\'' | '-' | '%'))))
         };
         if new {
             cl.push((a, i));
@@ -256,31 +231,20 @@ fn char_units(w: W, out: &mut Vec<W>) {
             te,
             tw: te,
             lp: w.lp,
-            ts: alloc::vec![(0, t)],
+            ts: vec![(0, t)],
             join: k > 0 || w.join,
         });
     }
 }
 
-/// Word times (s) for the output, from emission times. A transducer writes a word as its sound ends, not as it begins
-/// (its first emission is ~0.2–0.4 s after the word's start): so a word ends at its last emission and begins where the
-/// previous word ended (`from` for the first), with the unvoiced frames at both ends cut off — a word after a pause
-/// begins where the speech does. `voiced(frame)`: the VAD flag of a 40 ms frame, None when not known (kept).
+/// Compute output word `(start, end)` spans in seconds from emission times and VAD flags.
 pub fn spans(ws: &[W], mut from: f64, voiced: impl Fn(i64) -> Option<bool>) -> Vec<(f32, f32)> {
-    let lag = lag();
     let mut out: Vec<(i64, i64)> = Vec::with_capacity(ws.len());
     for w in ws {
-        // the emissions, moved back by the model's delay; never before the previous word
-        let a0 = (((w.t - lag) / 0.04).round() as i64).max((from / 0.04).round() as i64);
-        let mut b = ((w.tw.max(w.t) + 0.04 - lag) / 0.04).round() as i64;
+        let a0 = (((w.t - LAG) / 0.04).round() as i64).max((from / 0.04).round() as i64);
+        let mut b = ((w.tw.max(w.t) + 0.04 - LAG) / 0.04).round() as i64;
         let mut a = a0;
         b = b.max(a + 1);
-        #[cfg(feature = "std")]
-        if std::env::var("TINYASR_NOTRIM").is_ok() {
-            out.push((a, b));
-            from = b as f64 * 0.04;
-            continue;
-        }
         while b - a > 1 && voiced(a) == Some(false) {
             a += 1;
         }
@@ -290,7 +254,6 @@ pub fn spans(ws: &[W], mut from: f64, voiced: impl Fn(i64) -> Option<bool>) -> V
         out.push((a, b));
         from = b as f64 * 0.04;
     }
-    // words a short gap apart touch (no flicker between them in a highlight)
     for i in 1..out.len() {
         if out[i].0 - out[i - 1].1 <= 3 {
             out[i - 1].1 = out[i].0;
@@ -301,43 +264,21 @@ pub fn spans(ws: &[W], mut from: f64, voiced: impl Fn(i64) -> Option<bool>) -> V
         .collect()
 }
 
-#[cfg(feature = "std")]
-fn lag() -> f64 {
-    std::env::var("TINYASR_LAG")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(LAG)
-}
-#[cfg(not(feature = "std"))]
-fn lag() -> f64 {
-    LAG
-}
-
-/// The word was decoded from audio that stops at `t` (s), sooner after its sound than the model's delay: its last
-/// emission came early, so it counts as written at the audio's end (`spans` then ends it with the speech).
 pub fn heard_until(w: &mut W, t: f64) {
-    w.tw = w.tw.max(t + lag() - 0.04);
+    w.tw = w.tw.max(t + LAG - 0.04);
 }
 
-/// How late the transducer writes a word after its sound (s): measured on FLEURS against the speech's own starts and ends.
-const LAG: f64 = 0.32;
-
-/// Ends a sentence: . ? ! … (Khmer ។, Persian ؟) or one of the language's own ends from the model file
-/// ("lang.K.ends", Chinese 。？！), optionally followed by a closing quote.
 pub fn is_end(w: &str, lang: &LangInfo) -> bool {
     let w = w.strip_suffix(['"', '»']).unwrap_or(w);
     w.ends_with(['.', '?', '!', '…', '។', '؟'])
         || w.chars().next_back().is_some_and(|c| lang.ends.contains(c))
 }
 
-/// The full stop a sentence gets when the model wrote none (the language's, from the model file).
-pub fn end_mark(lang: &crate::model::LangInfo) -> char {
+pub fn end_mark(lang: &LangInfo) -> char {
     lang.full_stop
 }
 
-/// The quote marks as the language writes them: the model writes « » (two shared tokens), shown as the model file
-/// says for the language (Khmer: “ ”).
-pub fn show_quotes(w: String, lang: &crate::model::LangInfo) -> String {
+pub fn show_quotes(w: String, lang: &LangInfo) -> String {
     match lang.quotes {
         Some((a, b)) if w.contains(['«', '»']) => w
             .replace('«', a.encode_utf8(&mut [0; 4]))
@@ -346,15 +287,12 @@ pub fn show_quotes(w: String, lang: &crate::model::LangInfo) -> String {
     }
 }
 
-/// Without trailing , ; : — – - (Persian ، ؛) or the language's own marks from the model file ("lang.K.trim",
-/// Chinese ，、；：).
 pub fn trim_trail<'a>(w: &'a str, lang: &LangInfo) -> &'a str {
     w.trim_end_matches(|c: char| {
         matches!(c, ',' | ';' | ':' | '—' | '–' | '-' | '،' | '؛') || lang.trim.contains(c)
     })
 }
 
-/// The first letter in upper case (not after a digit: "20th").
 pub fn cap(w: &str) -> String {
     match w.char_indices().find(|(_, c)| c.is_alphanumeric()) {
         Some((i, c)) if c.is_alphabetic() => {
@@ -367,7 +305,6 @@ pub fn cap(w: &str) -> String {
     }
 }
 
-/// Lower case, letters and digits only (to compare words).
 pub fn norm(w: &str) -> String {
     w.to_lowercase()
         .chars()
@@ -375,12 +312,8 @@ pub fn norm(w: &str) -> String {
         .collect()
 }
 
-/// A frozen sentence keeps only quotes that pair up. The model (v5.6) puts quote marks in the right places but often picks
-/// the wrong direction, so the direction comes from the position first: a mark in front of a word opens, one after it
-/// closes; then unmatched marks are dropped.
 pub fn balance_quotes(ws: Vec<W>) -> Vec<W> {
     let edge = |s: &str, front: bool| -> usize {
-        // bytes of the leading (front) or trailing run of non-letters / non-digits
         if front {
             s.char_indices()
                 .find(|(_, c)| c.is_alphanumeric())
@@ -397,15 +330,15 @@ pub fn balance_quotes(ws: Vec<W>) -> Vec<W> {
         .into_iter()
         .map(|mut w| {
             let n = edge(&w.w, true);
-            w.w = crate::compat::cat2(&w.w[..n].replace('»', "«"), &w.w[n..]);
+            w.w = format!("{}{}", w.w[..n].replace('»', "«"), &w.w[n..]);
             let n = w.w.len() - edge(&w.w, false);
-            w.w = crate::compat::cat2(&w.w[..n], &w.w[n..].replace('«', "»"));
+            w.w = format!("{}{}", &w.w[..n], w.w[n..].replace('«', "»"));
             w
         })
         .collect();
     let mut open = Vec::new();
     for (i, w) in out.iter_mut().enumerate() {
-        let mut t = String::new();
+        let mut t = String::with_capacity(w.w.len());
         for c in w.w.chars() {
             match c {
                 '«' => {
@@ -452,21 +385,15 @@ mod tests {
 
     #[test]
     fn since_cuts_an_unspaced_phrase() {
-        // token starts at 1.0, 1.6, 2.0 s
         let w = |p: [&str; 3]| W {
             w: p.concat(),
             t: 1.0,
             te: 2.0,
             tw: 2.0,
-            ts: alloc::vec![(0, 1.0), (p[0].len(), 1.6), (p[0].len() + p[1].len(), 2.0)],
+            ts: vec![(0, 1.0), (p[0].len(), 1.6), (p[0].len() + p[1].len(), 2.0)],
             ..W::default()
         };
-        let left = |p, t0| {
-            since(alloc::vec![w(p)], t0)
-                .pop()
-                .map(|w| (w.w, w.t, w.join))
-        };
-        // the phrase goes on after the cut: only what was said before it goes
+        let left = |p, t0| since(vec![w(p)], t0).pop().map(|w| (w.w, w.t, w.join));
         assert_eq!(
             left(["แล้ว", "ลูก", "เห็บ"], 1.5),
             Some(("ลูกเห็บ".into(), 1.6, true))
@@ -475,23 +402,19 @@ mod tests {
             left(["我", "哋", "去"], 1.9),
             Some(("去".into(), 2.0, true))
         );
-        // whole, or all of it before the cut
         assert_eq!(
             left(["我", "哋", "去"], 0.9),
             Some(("我哋去".into(), 1.0, false))
         );
         assert_eq!(left(["我", "哋", "去"], 2.1), None);
-        // never starts with a vowel sign or punctuation
         assert_eq!(
             left(["ก", "ิน", "ข้าว"], 1.5),
             Some(("ข้าว".into(), 2.0, true))
         );
         assert_eq!(left(["我", "哋", "。"], 1.9), None);
-        // words written with spaces are dropped whole, as before
         assert_eq!(left(["spa", "zier", "en"], 1.5), None);
         assert_eq!(left(["안", "녕", "하"], 1.5), None);
-        // the kept tokens still time the units
-        let u = units(since(alloc::vec![w(["我", "哋", "去"])], 1.5), Units::Char);
+        let u = units(since(vec![w(["我", "哋", "去"])], 1.5), Units::Char);
         assert_eq!(
             u.iter().map(|w| (w.w.as_str(), w.t)).collect::<Vec<_>>(),
             [("哋", 1.6), ("去", 2.0)]

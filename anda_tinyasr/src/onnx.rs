@@ -1,9 +1,9 @@
-//! Just enough of the ONNX format (protobuf) to take weights out of a model file: every tensor of the file
-//! (initializers and Constant nodes, subgraphs included), by name.
+//! Minimal ONNX (protobuf) parser extracting initializers and Constant-node tensors (subgraphs included) by name.
 
-use alloc::collections::BTreeMap;
-use alloc::string::String;
-use alloc::vec::Vec;
+use std::collections::BTreeMap;
+
+const MAX_ONNX_ITEMS: usize = 4096;
+const MAX_TENSOR_ELEMS: usize = 64 << 20;
 
 pub struct Tensor {
     pub data: Data,
@@ -18,7 +18,6 @@ pub enum Data {
 }
 
 impl Tensor {
-    /// The values as f32 (integers converted).
     pub fn f32s(&self) -> Vec<f32> {
         match &self.data {
             Data::F32(v) => v.clone(),
@@ -32,12 +31,14 @@ impl Tensor {
 
 pub struct Graph {
     pub tensors: BTreeMap<String, Tensor>,
+    items: usize,
 }
 
 impl Graph {
     pub fn parse(b: &[u8]) -> Result<Graph, &'static str> {
         let mut g = Graph {
             tensors: BTreeMap::new(),
+            items: 0,
         };
         let mut found = false;
         for f in Fields(b) {
@@ -59,7 +60,14 @@ impl Graph {
             .ok_or("ONNX model: a weight is missing")
     }
 
-    /// `depth`: how deep in subgraphs (bounded, so a crafted file cannot exhaust the stack).
+    fn bump(&mut self) -> Result<(), &'static str> {
+        self.items += 1;
+        if self.items > MAX_ONNX_ITEMS {
+            return Err("ONNX model: too many nodes or tensors");
+        }
+        Ok(())
+    }
+
     fn graph(&mut self, b: &[u8], depth: usize) -> Result<(), &'static str> {
         if depth > 8 {
             return Err("ONNX model: subgraphs nested too deep");
@@ -67,8 +75,12 @@ impl Graph {
         for f in Fields(b) {
             let (num, v) = f?;
             match num {
-                1 => self.node(v.bytes()?, depth)?,
+                1 => {
+                    self.bump()?;
+                    self.node(v.bytes()?, depth)?;
+                }
                 5 => {
+                    self.bump()?;
                     let (name, t) = tensor(v.bytes()?)?;
                     self.tensors.insert(name, t);
                 }
@@ -78,7 +90,6 @@ impl Graph {
         Ok(())
     }
 
-    /// NodeProto (output 2, op_type 4, attribute 5): a Constant's value, and the tensors of subgraphs (If branches).
     fn node(&mut self, b: &[u8], depth: usize) -> Result<(), &'static str> {
         let (mut op, mut output, mut value) = (String::new(), None, None);
         for f in Fields(b) {
@@ -87,7 +98,6 @@ impl Graph {
                 2 if output.is_none() => output = Some(v.string()?),
                 4 => op = v.string()?,
                 5 => {
-                    // AttributeProto: t 5, g 6
                     for a in Fields(v.bytes()?) {
                         let (an, av) = a?;
                         match an {
@@ -107,7 +117,6 @@ impl Graph {
     }
 }
 
-/// TensorProto: dims 1, data_type 2, float_data 4, int32_data 5, int64_data 7, name 8, raw_data 9.
 fn tensor(b: &[u8]) -> Result<(String, Tensor), &'static str> {
     let (mut dims, mut ty, mut name) = (Vec::new(), 0, String::new());
     let (mut raw, mut floats, mut i32s, mut i64s): (&[u8], Vec<f32>, Vec<i64>, Vec<i64>) =
@@ -134,32 +143,52 @@ fn tensor(b: &[u8]) -> Result<(String, Tensor), &'static str> {
     let n = dims
         .iter()
         .try_fold(1usize, |a, &d| a.checked_mul(d))
+        .filter(|&n| n <= MAX_TENSOR_ELEMS)
         .ok_or("ONNX model: tensor too large")?;
-    let le4 = |c: &[u8]| [c[0], c[1], c[2], c[3]];
     let data = match ty {
-        1 if !raw.is_empty() => Data::F32(
-            raw.chunks_exact(4)
-                .map(|c| f32::from_le_bytes(le4(c)))
-                .collect(),
-        ),
+        1 if !raw.is_empty() => {
+            if !raw.len().is_multiple_of(4) {
+                return Err("ONNX model: unaligned raw float tensor");
+            }
+            Data::F32(
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f32::from_le_bytes(c))
+                    .collect(),
+            )
+        }
         1 => Data::F32(floats),
         2 if !raw.is_empty() => Data::U8(raw.to_vec()),
         2 => Data::U8(i32s.iter().map(|&x| x as u8).collect()),
         3 if !raw.is_empty() => Data::I8(raw.iter().map(|&x| x as i8).collect()),
         3 => Data::I8(i32s.iter().map(|&x| x as i8).collect()),
-        6 if !raw.is_empty() => Data::I32(
-            raw.chunks_exact(4)
-                .map(|c| i32::from_le_bytes(le4(c)))
-                .collect(),
-        ),
+        6 if !raw.is_empty() => {
+            if !raw.len().is_multiple_of(4) {
+                return Err("ONNX model: unaligned raw i32 tensor");
+            }
+            Data::I32(
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| i32::from_le_bytes(c))
+                    .collect(),
+            )
+        }
         6 => Data::I32(i32s.iter().map(|&x| x as i32).collect()),
-        7 if !raw.is_empty() => Data::I64(
-            raw.chunks_exact(8)
-                .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
-                .collect(),
-        ),
+        7 if !raw.is_empty() => {
+            if !raw.len().is_multiple_of(8) {
+                return Err("ONNX model: unaligned raw i64 tensor");
+            }
+            Data::I64(
+                raw.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&c| i64::from_le_bytes(c))
+                    .collect(),
+            )
+        }
         7 => Data::I64(i64s),
-        // other types (bool, strings) are never weights here
         _ => Data::U8(Vec::new()),
     };
     let t = Tensor { data };
@@ -175,8 +204,6 @@ fn tensor(b: &[u8]) -> Result<(String, Tensor), &'static str> {
     }
     Ok((name, t))
 }
-
-// ---- protobuf wire format
 
 enum Value<'a> {
     Varint(u64),
@@ -204,7 +231,6 @@ impl<'a> Value<'a> {
         }
     }
 
-    /// A repeated integer field, packed or one value.
     fn ints(&self, out: &mut Vec<i64>) -> Result<(), &'static str> {
         match self {
             Value::Varint(v) => out.push(*v as i64),
@@ -222,10 +248,12 @@ impl<'a> Value<'a> {
     fn floats(&self, out: &mut Vec<f32>) -> Result<(), &'static str> {
         match self {
             Value::Fixed32(v) => out.push(f32::from_bits(*v)),
-            Value::Bytes(b) => out.extend(
-                b.chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
-            ),
+            Value::Bytes(b) => {
+                if !b.len().is_multiple_of(4) {
+                    return Err("ONNX model: unaligned float array");
+                }
+                out.extend(b.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)));
+            }
             _ => return Err("ONNX model: unexpected field type"),
         }
         Ok(())
@@ -245,7 +273,6 @@ fn varint(b: &[u8], p: &mut usize) -> Result<u64, &'static str> {
     Err("ONNX model: bad varint")
 }
 
-/// The fields of one message: (field number, value).
 struct Fields<'a>(&'a [u8]);
 
 impl<'a> Iterator for Fields<'a> {
