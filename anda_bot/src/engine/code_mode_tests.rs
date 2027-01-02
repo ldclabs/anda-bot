@@ -1254,3 +1254,57 @@ async fn code_mode_registers_strict_literal_enum_parameters() {
         .await;
     assert_eq!(bad.output["error"]["code"], "invalid_arguments", "{bad:?}");
 }
+
+#[tokio::test]
+async fn code_mode_read_files_reads_multiple_files_concurrently_in_one_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..5 {
+        tokio::fs::write(dir.path().join(format!("f{i}.txt")), format!("row {i}\r\n"))
+            .await
+            .unwrap();
+    }
+    tokio::fs::write(dir.path().join("bin.dat"), [0u8, 1, 2, 255])
+        .await
+        .unwrap();
+    let bot = Fixture::open(dir.path()).await;
+    let code = r#"
+texts = read_files([f'f{i}.txt' for i in range(5)])
+blobs = read_files(['bin.dat'], binary=True)
+return [texts['f0.txt'], texts['f4.txt'], len(texts), list(blobs['bin.dat'])]
+"#;
+    let output = bot.call(EXEC, json!({"code": code}), None).await;
+    assert_eq!(
+        output.output["result"]["value"],
+        json!(["row 0\n", "row 4\n", 5, [0, 1, 2, 255]]),
+        "{output:?}"
+    );
+    assert_eq!(output.tools_usage["read_file"].requests, 6, "{output:?}");
+}
+
+#[tokio::test]
+async fn code_mode_register_supports_optional_and_list_strict_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let bot = Fixture::open(dir.path()).await;
+    let src = "def join_tags(tags: List[str], sep: Optional[str] = None) -> str:\n    \"\"\"Join tag strings.\"\"\"\n    return (sep or ',').join(tags)";
+    let created = bot.call(REGISTER, save(src, None), None).await;
+    assert_eq!(created.output["result"]["status"], "created", "{created:?}");
+    let def = bot
+        .ctx
+        .definitions(Some(&["script__join_tags".into()]))
+        .await
+        .pop()
+        .unwrap();
+    crate::util::json_schema::assert_openai_strict_parameters(&def.parameters);
+    let ok = bot
+        .call(
+            EXEC,
+            json!({"code": "return [tools.script__join_tags(tags=['a', 'b']), tools.script__join_tags(tags=['a', 'b'], sep='-')]"}),
+            None,
+        )
+        .await;
+    assert_eq!(
+        ok.output["result"]["value"],
+        json!(["a,b", "a-b"]),
+        "{ok:?}"
+    );
+}

@@ -23,7 +23,7 @@ pub struct Declaration {
 
 impl Declaration {
     /// Treat declarations coming back over the worker pipe like on-disk input.
-    fn validate(&self) -> Result<(), Failure> {
+    pub(super) fn validate(&self) -> Result<(), Failure> {
         valid_name(&self.name)?;
         let invalid = || Failure::new("invalid_source", "invalid saved Python declaration");
         let p = &self.parameters;

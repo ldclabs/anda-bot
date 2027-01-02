@@ -1,4 +1,6 @@
-"""Pure-Python RFC-4180 CSV reader and writer for isolated Code Mode scripts."""
+"""RFC-4180 CSV reader and writer backed by native Rust `_csv`."""
+
+import _csv
 
 QUOTE_MINIMAL = 0
 QUOTE_ALL = 1
@@ -34,18 +36,26 @@ class unix_dialect(Dialect):
     quoting = QUOTE_ALL
 
 
+_DIALECT_ATTRS = (
+    "delimiter",
+    "quotechar",
+    "escapechar",
+    "doublequote",
+    "skipinitialspace",
+    "lineterminator",
+    "quoting",
+    "strict",
+)
+
 _dialects = {"excel": excel, "excel-tab": excel_tab, "unix": unix_dialect}
 
 
 def register_dialect(name, dialect=Dialect, **fmtparams):
     if not isinstance(name, str):
         raise TypeError("dialect name must be a string")
-    attrs = {k: getattr(dialect, k) for k in ("delimiter", "quotechar", "escapechar",
-             "doublequote", "skipinitialspace", "lineterminator", "quoting", "strict")
-             if hasattr(dialect, k)}
+    attrs = {k: getattr(dialect, k) for k in _DIALECT_ATTRS if hasattr(dialect, k)}
     attrs.update(fmtparams)
-    cls = type(name, (Dialect,), attrs)
-    _dialects[name] = cls
+    _dialects[name] = type(name, (Dialect,), attrs)
 
 
 def unregister_dialect(name):
@@ -65,144 +75,28 @@ def list_dialects():
 
 
 def _resolve_dialect(dialect, fmtparams):
-    base = _dialects[dialect] if isinstance(dialect, str) else dialect
-    if isinstance(dialect, str) and dialect not in _dialects:
-        raise Error(f"unknown dialect {dialect!r}")
+    if isinstance(dialect, str):
+        if dialect not in _dialects:
+            raise Error(f"unknown dialect {dialect!r}")
+        base = _dialects[dialect]
+    else:
+        base = dialect
     inst = base() if isinstance(base, type) else base
     if not fmtparams:
         return inst
-    attrs = {k: getattr(inst, k) for k in ("delimiter", "quotechar", "escapechar",
-             "doublequote", "skipinitialspace", "lineterminator", "quoting", "strict")}
+    attrs = {k: getattr(inst, k) for k in _DIALECT_ATTRS}
     attrs.update(fmtparams)
     return type("_Dialect", (Dialect,), attrs)()
 
 
-class reader:
-    def __init__(self, iterable, dialect="excel", **fmtparams):
-        if isinstance(dialect, str) and dialect not in _dialects:
-            raise Error(f"unknown dialect {dialect!r}")
-        self.dialect = _resolve_dialect(dialect, fmtparams)
-        self._iter = iter(iterable)
-        self.line_num = 0
-
-    def __iter__(self):
-        return self
-
-    def __next__(self):
-        d = self.dialect
-        delim = d.delimiter
-        qchar = d.quotechar
-        esc = d.escapechar
-        quoting = d.quoting
-        row, field = [], []
-        in_quotes = False
-        at_field_start = True
-
-        while True:
-            try:
-                line = next(self._iter)
-            except StopIteration:
-                if in_quotes:
-                    if d.strict:
-                        raise Error("unexpected end of data")
-                    row.append("".join(field))
-                    return row
-                raise
-            self.line_num += 1
-            i, n = 0, len(line)
-            while i < n:
-                ch = line[i]
-                if in_quotes:
-                    if esc and ch == esc and i + 1 < n:
-                        field.append(line[i + 1])
-                        i += 2
-                        continue
-                    if qchar and ch == qchar:
-                        if d.doublequote and i + 1 < n and line[i + 1] == qchar:
-                            field.append(qchar)
-                            i += 2
-                            continue
-                        in_quotes = False
-                        i += 1
-                        continue
-                    field.append(ch)
-                    i += 1
-                else:
-                    if at_field_start and d.skipinitialspace and ch == " " and delim != " ":
-                        i += 1
-                        continue
-                    if at_field_start and quoting != QUOTE_NONE and qchar and ch == qchar:
-                        in_quotes = True
-                        at_field_start = False
-                        i += 1
-                        continue
-                    if esc and ch == esc and i + 1 < n:
-                        field.append(line[i + 1])
-                        at_field_start = False
-                        i += 2
-                        continue
-                    if ch == delim:
-                        val = "".join(field)
-                        row.append(float(val) if quoting == QUOTE_NONNUMERIC and val else val)
-                        field = []
-                        at_field_start = True
-                        i += 1
-                        continue
-                    if ch == "\r" or ch == "\n":
-                        break
-                    field.append(ch)
-                    at_field_start = False
-                    i += 1
-            if not in_quotes:
-                if row or field or not at_field_start:
-                    val = "".join(field)
-                    row.append(float(val) if quoting == QUOTE_NONNUMERIC and val else val)
-                return row
+def reader(iterable, dialect="excel", **fmtparams):
+    resolved = _resolve_dialect(dialect, fmtparams)
+    return _csv.new_reader(iterable, resolved)
 
 
-class writer:
-    def __init__(self, fileobj, dialect="excel", **fmtparams):
-        if isinstance(dialect, str) and dialect not in _dialects:
-            raise Error(f"unknown dialect {dialect!r}")
-        self.dialect = _resolve_dialect(dialect, fmtparams)
-        self._file = fileobj
-
-    def _format_field(self, item):
-        d = self.dialect
-        is_num = isinstance(item, (int, float)) and not isinstance(item, bool)
-        s = "" if item is None else str(item)
-        qchar = d.quotechar or '"'
-        specials = (d.delimiter, qchar, "\r", "\n")
-        need_quote = (
-            d.quoting == QUOTE_ALL
-            or (d.quoting == QUOTE_NONNUMERIC and not is_num)
-            or (d.quoting != QUOTE_NONE and any(c and c in s for c in specials))
-        )
-        if d.quoting == QUOTE_NONE:
-            if any(c in s for c in (d.delimiter, "\r", "\n")):
-                if not d.escapechar:
-                    raise Error("need to escape, but no escapechar set")
-                for target in (d.escapechar, d.delimiter, "\r", "\n"):
-                    s = s.replace(target, d.escapechar + target)
-            return s
-        if need_quote:
-            if qchar in s:
-                if d.doublequote:
-                    s = s.replace(qchar, qchar + qchar)
-                elif d.escapechar:
-                    s = s.replace(d.escapechar, d.escapechar * 2).replace(qchar, d.escapechar + qchar)
-                else:
-                    raise Error("need to escape, but no escapechar set")
-            return qchar + s + qchar
-        return s
-
-    def writerow(self, row):
-        line = self.dialect.delimiter.join(self._format_field(v) for v in row) + self.dialect.lineterminator
-        return self._file.write(line)
-
-    def writerows(self, rows):
-        for row in rows:
-            self.writerow(row)
+def writer(fileobj, dialect="excel", **fmtparams):
+    resolved = _resolve_dialect(dialect, fmtparams)
+    return _csv.new_writer(fileobj, resolved)
 
 
 class DictReader:

@@ -1,6 +1,10 @@
 //! Python composition and an owner/workspace-scoped library of named tools.
 pub mod library;
 mod math;
+mod native_csv;
+mod native_ext;
+mod native_hash;
+mod native_json;
 mod run;
 mod sandbox;
 #[cfg(windows)]
@@ -510,12 +514,14 @@ impl Tool<BaseCtx> for CodeTool {
                     parallel([(name, kwargs), ...]): items keep their order, each a value or a ToolError, \
                     and their approvals are asked together. open() and pathlib.Path read files up to \
                     {} MiB as read_file does and save them as write_file does when closed, with the same \
-                    access: a chat's project directory is read-only here. List files with tools.search_file. \
-                    Imports: base64, bisect, calendar, collections, copy, csv, datetime, difflib, fnmatch, \
-                    functools, hashlib, heapq, html, io, ipaddress, itertools, json, math, operator, pathlib, \
-                    re, statistics, string, textwrap, typing, unicodedata and urllib.parse; no network, \
-                    processes or os. Local time may be UTC, so pass time zones explicitly; dates become \
-                    ISO strings in results and tool arguments. Limits: {} s CPU, {} tool calls, {} KiB \
+                    access: a chat's project directory is read-only here; read_files(paths, binary=False) \
+                    reads multiple files in one concurrent batch. List files with tools.search_file. \
+                    Imports: base64, bisect, calendar, collections, copy, csv, datetime, decimal, difflib, \
+                    fnmatch, fractions, functools, gzip, hashlib, heapq, hmac, html, io, ipaddress, itertools, \
+                    json, math, operator, pathlib, random, re, statistics, string, textwrap, tomllib, typing, \
+                    unicodedata, urllib.parse, uuid, zlib and zoneinfo; no network, \
+                    processes or os. Local time may be UTC, so pass time zones explicitly (e.g. ZoneInfo); \
+                    dates become ISO strings in results and tool arguments. Limits: {} s CPU, {} tool calls, {} KiB \
                     result, {} KiB print output. Call a single tool directly, use shell to run programs \
                     or change project files, and keep original text when the answer depends on reading it.",
                     lim.max_bulk_read_bytes / (1024 * 1024),
@@ -528,9 +534,9 @@ impl Tool<BaseCtx> for CodeTool {
             REGISTER => concat!(
                 "Save or remove a Python tool for this owner and workspace. Save one annotated ",
                 "def with a docstring, name=null and expected_revision=null on creation. Supported ",
-                "parameter annotations: str, int, float, bool, Literal[...], list[T] and T | None. ",
-                "To update, pass its current revision. To remove, supply its exact script__ name and ",
-                "revision, source=null."
+                "parameter annotations: str, int, float, bool, Literal[...], list[T]/List[T] and ",
+                "T | None / Optional[T]. To update, pass its current revision. To remove, supply its ",
+                "exact script__ name and revision, source=null."
             )
             .into(),
             _ => concat!(
@@ -662,6 +668,7 @@ impl CodeTool {
                         }
                         let decl: Declaration =
                             serde_json::from_value(inspected.output["result"].clone())?;
+                        decl.validate()?;
                         if !self.mode.visible(ctx, REGISTER) {
                             return Err(Failure::new(
                                 "scope_denied",

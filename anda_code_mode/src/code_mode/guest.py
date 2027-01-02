@@ -2,9 +2,11 @@
 
 PYCF_ONLY_AST = 1024
 _DEFAULT_MAX_CALLS = 128
+_DEFAULT_OUTPUT_LIMIT = 32 * 1024
 _active_max_calls = _DEFAULT_MAX_CALLS
 _compiled_scripts = {}
 _unsaved_stack = []
+_open_outputs_stack = []
 
 
 # The host supplies only a private IPC function and bounded JSON/crypto helpers.
@@ -17,13 +19,13 @@ class ToolError(Exception):
         self.data = error.get("data")
 
 
-def _is_literal_target(node):
+def _is_typing_target(node, target_name):
     kind = type(node).__name__
-    if kind == "Name" and node.id == "Literal":
+    if kind == "Name" and node.id == target_name:
         return True
     return (
         kind == "Attribute"
-        and node.attr == "Literal"
+        and node.attr == target_name
         and type(node.value).__name__ == "Name"
         and node.value.id == "typing"
     )
@@ -57,24 +59,30 @@ def _literal_enum_schema(slice_node, lineno):
     return {"type": kind, "enum": values}
 
 
+def _make_nullable(schema):
+    if isinstance(schema["type"], str):
+        schema["type"] = [schema["type"], "null"]
+        if "enum" in schema and None not in schema["enum"]:
+            schema["enum"] = [*schema["enum"], None]
+        return schema
+    raise ValueError("nested Optional / None union is not supported")
+
+
 def type_schema(node):
     kind = type(node).__name__
     if kind == "Name" and node.id in ("str", "int", "float", "bool"):
         return {"type": {"str": "string", "int": "integer", "float": "number", "bool": "boolean"}[node.id]}
     if kind == "Subscript":
-        if getattr(node.value, "id", None) == "list":
+        if getattr(node.value, "id", None) == "list" or _is_typing_target(node.value, "List"):
             return {"type": "array", "items": type_schema(node.slice)}
-        if _is_literal_target(node.value):
+        if _is_typing_target(node.value, "Optional"):
+            return _make_nullable(type_schema(node.slice))
+        if _is_typing_target(node.value, "Literal"):
             return _literal_enum_schema(node.slice, getattr(node, "lineno", 1))
     if kind == "BinOp" and type(node.op).__name__ == "BitOr":
         for value, none in ((node.left, node.right), (node.right, node.left)):
             if type(none).__name__ == "Constant" and none.value is None:
-                schema = type_schema(value)
-                if isinstance(schema["type"], str):
-                    schema["type"] = [schema["type"], "null"]
-                    if "enum" in schema and None not in schema["enum"]:
-                        schema["enum"] = [*schema["enum"], None]
-                    return schema
+                return _make_nullable(type_schema(value))
     raise ValueError("unsupported annotation at line " + str(getattr(node, "lineno", 1)))
 
 
@@ -143,12 +151,17 @@ def return_type(node):
         return "None"
     if kind == "Name" and node.id == "dict":
         return "dict"
-    if kind == "Subscript" and getattr(node.value, "id", None) == "dict":
-        elts = getattr(node.slice, "elts", None)
-        if type(node.slice).__name__ == "Tuple" and len(elts) == 2 and type(elts[0]).__name__ == "Name" and elts[0].id == "str":
-            return "dict[str, " + return_type(elts[1]) + "]"
-    if kind == "Subscript" and getattr(node.value, "id", None) == "list":
-        return "list[" + return_type(node.slice) + "]"
+    if kind == "Subscript":
+        if getattr(node.value, "id", None) == "dict" or _is_typing_target(node.value, "Dict"):
+            elts = getattr(node.slice, "elts", None)
+            if type(node.slice).__name__ == "Tuple" and len(elts) == 2 and type(elts[0]).__name__ == "Name" and elts[0].id == "str":
+                return "dict[str, " + return_type(elts[1]) + "]"
+        if getattr(node.value, "id", None) == "list" or _is_typing_target(node.value, "List"):
+            return "list[" + return_type(node.slice) + "]"
+        if _is_typing_target(node.value, "Optional"):
+            inner = return_type(node.slice)
+            if inner != "None" and not inner.endswith(" | None"):
+                return inner + " | None"
     if kind == "BinOp" and type(node.op).__name__ == "BitOr":
         for value, none in ((node.left, node.right), (node.right, node.left)):
             if type(none).__name__ == "Constant" and none.value is None:
@@ -188,8 +201,7 @@ class Tools:
 
 
 def _call_batch(calls, batch, for_append=False, open_read=False):
-    msg = {"op": "calls", "batch": batch, "for_append": for_append,
-           "calls": [(name, plain(args)) for name, args in calls]}
+    msg = {"op": "calls", "batch": batch, "for_append": for_append, "calls": calls}
     if open_read:
         msg["open_read"] = True
     items = _exchange(msg)
@@ -229,12 +241,14 @@ _import = __import__
 _io = _import("_io")
 # Pure computation modules: native in the VM or frozen into the worker.
 _MODULES = (
-    "bisect", "calendar", "collections", "copy", "csv", "datetime", "difflib",
-    "fnmatch", "functools", "heapq", "html", "ipaddress", "itertools", "math",
-    "operator", "re", "statistics", "string", "textwrap", "typing", "unicodedata",
+    "bisect", "calendar", "collections", "copy", "csv", "datetime", "decimal",
+    "difflib", "fnmatch", "fractions", "functools", "gzip", "hashlib", "heapq",
+    "hmac", "html", "ipaddress", "itertools", "math", "operator", "random", "re",
+    "statistics", "string", "textwrap", "tomllib", "typing", "unicodedata",
+    "uuid", "zlib", "zoneinfo",
 )
 _ADVERTISED_IMPORTS = sorted([
-    *_MODULES, "base64", "hashlib", "io", "json", "pathlib", "urllib.parse"
+    *_MODULES, "base64", "io", "json", "pathlib", "urllib.parse"
 ])
 
 
@@ -305,18 +319,13 @@ class Base64Module:
 
     @staticmethod
     def b64decode(s, altchars=None, validate=False):
-        if isinstance(s, str):
-            text = s
-        else:
-            text = _as_bytes(s).decode("ascii")
+        text = s if isinstance(s, str) else _as_bytes(s).decode("ascii")
+        alt = None
         if altchars is not None:
             alt = _as_bytes(altchars, "altchars").decode("ascii")
             if len(alt) != 2:
                 raise ValueError("altchars must be length 2")
-            text = text.replace(alt[0], "+").replace(alt[1], "/")
-        if not validate:
-            text = "".join(ch for ch in text if ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
-        return _b64decode(text, False)
+        return _b64decode(text, False, bool(validate), alt)
 
     @staticmethod
     def standard_b64encode(s):
@@ -333,86 +342,15 @@ class Base64Module:
     @staticmethod
     def urlsafe_b64decode(s):
         text = s if isinstance(s, str) else _as_bytes(s).decode("ascii")
-        return _b64decode(text, True)
+        return _b64decode(text, True, False, None)
 
 
-_HASH_SPECS = {
-    "sha224": (28, 64),
-    "sha256": (32, 64),
-    "sha384": (48, 128),
-    "sha512": (64, 128),
-    "sha3_224": (28, 144),
-    "sha3_256": (32, 136),
-    "sha3_384": (48, 104),
-    "sha3_512": (64, 72),
-}
-
-
-class _Hash:
-    def __init__(self, name, data=b""):
-        key = name.lower().replace("-", "_")
-        if key not in _HASH_SPECS:
-            raise ValueError(f"unsupported hash type {name}")
-        self.name = key
-        self.digest_size, self.block_size = _HASH_SPECS[key]
-        self._buf = bytearray()
-        if data:
-            self.update(data)
-
-    def update(self, data):
-        self._buf.extend(_as_bytes(data))
-
-    def digest(self):
-        return _hash_digest(self.name, bytes(self._buf))
-
-    def hexdigest(self):
-        return self.digest().hex()
-
-    def copy(self):
-        clone = _Hash(self.name)
-        clone._buf.extend(self._buf)
-        return clone
-
-
-class HashlibModule:
-    algorithms_guaranteed = frozenset(_HASH_SPECS)
-    algorithms_available = algorithms_guaranteed
-
-    @staticmethod
-    def new(name, data=b""):
-        return _Hash(name, data)
-
-    @staticmethod
-    def sha224(data=b""):
-        return _Hash("sha224", data)
-
-    @staticmethod
-    def sha256(data=b""):
-        return _Hash("sha256", data)
-
-    @staticmethod
-    def sha384(data=b""):
-        return _Hash("sha384", data)
-
-    @staticmethod
-    def sha512(data=b""):
-        return _Hash("sha512", data)
-
-    @staticmethod
-    def sha3_224(data=b""):
-        return _Hash("sha3_224", data)
-
-    @staticmethod
-    def sha3_256(data=b""):
-        return _Hash("sha3_256", data)
-
-    @staticmethod
-    def sha3_384(data=b""):
-        return _Hash("sha3_384", data)
-
-    @staticmethod
-    def sha3_512(data=b""):
-        return _Hash("sha3_512", data)
+def _raise_file_tool_error(item):
+    if "not found:" in item.message.lower():
+        raise FileNotFoundError(item.message) from None
+    if item.code in ("scope_denied", "approval_denied", "approval_required", "external_user"):
+        raise PermissionError(item.message) from None
+    raise OSError(item.message) from None
 
 
 def _file_tool(name, args, for_append=False, open_read=False):
@@ -420,11 +358,23 @@ def _file_tool(name, args, for_append=False, open_read=False):
     item = _call_batch([(name, args)], False, for_append, open_read)[0]
     if not isinstance(item, ToolError):
         return item
-    if "not found:" in item.message:
-        raise FileNotFoundError(item.message) from None
-    if item.code in ("scope_denied", "approval_denied", "approval_required", "external_user"):
-        raise PermissionError(item.message) from None
-    raise OSError(item.message) from None
+    _raise_file_tool_error(item)
+
+
+def _decode_direct_page(path, page, exact, for_append=False):
+    if "raw_utf8" in page:
+        raw_text = page["raw_utf8"]
+        return raw_text.encode("utf-8") if exact else raw_text
+    if "raw_b64" in page:
+        enc = page.get("encoding", "base64")
+        if exact:
+            return _b64decode(page["raw_b64"], False)
+        if enc == "base64":
+            raise ValueError(f"{path} is not text; open it with mode 'rb'")
+        if for_append:
+            raise OSError(f"{path}: its exact content is unavailable here, because it is not UTF-8; use the shell tool")
+        return page["text"]
+    return None
 
 
 def _read_file(path, exact, for_append=False):
@@ -440,18 +390,9 @@ def _read_file(path, exact, for_append=False):
             if for_append and first is None:
                 return b"" if exact else ""
             raise
-        if "raw_utf8" in page:
-            raw_text = page["raw_utf8"]
-            return raw_text.encode("utf-8") if exact else raw_text
-        if "raw_b64" in page:
-            enc = page.get("encoding", "base64")
-            if exact:
-                return _b64decode(page["raw_b64"], False)
-            if enc == "base64":
-                raise ValueError(f"{path} is not text; open it with mode 'rb'")
-            if for_append:
-                raise OSError(f"{path}: its exact content is unavailable here, because it is not UTF-8; use the shell tool")
-            return page["text"]
+        direct = _decode_direct_page(path, page, exact, for_append)
+        if direct is not None:
+            return direct
 
         first = first or page
         text = page["content"]
@@ -490,6 +431,31 @@ def _read_file(path, exact, for_append=False):
         raise OSError(f"{path}: its exact content is unavailable here, because it is not UTF-8 "
                       "or mixes line endings; use the shell tool")
     return data if exact else text
+
+
+def read_files(paths, binary=False):
+    """Read multiple files concurrently in one IPC batch (up to the open() size limit)."""
+    path_list = [str(p) for p in paths]
+    if not path_list:
+        return {}
+    limit = _active_max_calls
+    if len(path_list) > limit:
+        raise ValueError(f"read_files() got {len(path_list)} paths, exceeding the {limit}-call limit")
+    calls = [("read_file", {"path": p, "start_line": 1, "limit": 0}) for p in path_list]
+    items = _call_batch(calls, True, False, True)
+    result = {}
+    for path, item in zip(path_list, items):
+        if isinstance(item, ToolError):
+            _raise_file_tool_error(item)
+        direct = _decode_direct_page(path, item, binary, False)
+        if direct is not None:
+            result[path] = direct if binary else direct.replace("\r\n", "\n").replace("\r", "\n")
+        else:
+            # Host did not implement single-frame `read_file_for_open`; fall back cleanly.
+            result[path] = _read_file(path, binary, False)
+            if not binary:
+                result[path] = result[path].replace("\r\n", "\n").replace("\r", "\n")
+    return result
 
 
 class _Output:
@@ -537,7 +503,7 @@ def open_file(file, mode="r", buffering=-1, encoding=None, errors=None, newline=
         data = _read_file(path, kind == "rb")
         if kind == "r" and newline is None:
             data = data.replace("\r\n", "\n").replace("\r", "\n")
-        return _io.BytesIO(data) if kind == "rb" else _io.StringIO(data)
+        return _io.BytesIO(data) if kind == "rb" else _io.StringIO(data, newline=newline)
     if kind not in ("w", "wb", "a", "ab"):
         raise ValueError(f"open() here supports the modes r, rb, w, wb, a and ab, not {mode!r}")
     binary = kind[-1] == "b"
@@ -550,6 +516,8 @@ def open_file(file, mode="r", buffering=-1, encoding=None, errors=None, newline=
     stream.name, stream._encoding = path, encoding or "utf8"
     stream._append = kind[0] == "a"
     stream.write(data)
+    if _open_outputs_stack:
+        _open_outputs_stack[-1].append(stream)
     return stream
 
 
@@ -569,11 +537,21 @@ class Path(str):
             path = part if _is_abs_part(part) or not path else path.rstrip("/") + "/" + part
         return super().__new__(cls, path)
 
+    def __fspath__(self):
+        return str(self)
+
     def __truediv__(self, other):
         return Path(self, other)
 
+    def joinpath(self, *other):
+        return Path(self, *other)
+
     def as_posix(self):
         return str(self)
+
+    def is_absolute(self):
+        s = str(self)
+        return s.startswith("/") or (len(s) >= 3 and s[1] == ":" and s[0].isalpha() and s[2] == "/")
 
     @property
     def parts(self):
@@ -601,18 +579,49 @@ class Path(str):
         return dot + suffix if stem and suffix else ""
 
     @property
+    def suffixes(self):
+        name = self.name
+        if name.endswith("."):
+            return []
+        name = name.lstrip(".")
+        return ["." + s for s in name.split(".")[1:]]
+
+    @property
     def stem(self):
         return self.name.removesuffix(self.suffix)
 
     @property
     def parent(self):
         s = self.rstrip("/")
+        if not s and self.startswith("/"):
+            return Path("/")
         if len(s) == 2 and s[1] == ":" and s[0].isalpha():
             return Path(s)
         head, slash, _ = s.rpartition("/")
         if head and len(head) == 2 and head[1] == ":" and head[0].isalpha():
             return Path(head + "/")
         return Path(head or slash or ".")
+
+    @property
+    def parents(self):
+        result = []
+        cur = self
+        while True:
+            nxt = cur.parent
+            if str(nxt) == str(cur):
+                break
+            result.append(nxt)
+            cur = nxt
+        return tuple(result)
+
+    def relative_to(self, *other):
+        base = Path(*other)
+        base_parts = base.parts
+        self_parts = self.parts
+        if len(self_parts) < len(base_parts) or self_parts[:len(base_parts)] != base_parts:
+            raise ValueError(f"{str(self)!r} is not in the subpath of {str(base)!r}")
+        rel = self_parts[len(base_parts):]
+        return Path(*rel) if rel else Path(".")
 
     def with_name(self, name):
         if not self.name:
@@ -666,7 +675,6 @@ class IoModule:
 
 _FACADES = {
     "base64": Base64Module(),
-    "hashlib": HashlibModule(),
     "io": IoModule(),
     "json": JsonModule(),
     "pathlib": PathModule(),
@@ -680,43 +688,28 @@ _TOOLS = Tools()
 
 
 def _warmup():
-    for mod in ("re", "datetime", "_strptime", "collections", "functools", "json", "typing"):
+    # Pre-import only lightweight high-frequency modules so cold startup and
+    # standby CPU overhead stay minimal (skip heavy `typing` / `_pydatetime`).
+    for mod in ("re", "collections", "functools", "json"):
         _import(mod, None, None, (), 0)
-
-
-def plain(value, lenient=False):
-    """Return parallel() errors, dates and iterables as JSON data; JSON keys are strings.
-
-    A script's result is lenient: its tools already ran, so a value JSON cannot
-    hold comes back as text instead of failing the script.
-    """
-    if value is None or isinstance(value, (str, bool, float)):
-        return value
-    if isinstance(value, int):
-        return str(value) if lenient and not -(1 << 63) <= value < 1 << 64 else value
-    if isinstance(value, ToolError):
-        return {"error": {"code": value.code, "message": value.message, "data": plain(value.data, lenient)}}
-    if isinstance(value, dict):
-        return {key if isinstance(key, str) else str(key): plain(item, lenient) for key, item in value.items()}
-    if type(value).__module__ in ("datetime", "_pydatetime") and hasattr(type(value), "isoformat"):
-        return value.isoformat()
-    if hasattr(type(value), "__iter__") and not isinstance(value, (bytes, bytearray)):
-        return [plain(item, lenient) for item in value]
-    if not lenient:
-        return value
-    return value.decode("utf-8", "backslashreplace") if isinstance(value, (bytes, bytearray)) else repr(value)
 
 
 def evaluate(request):
     global _active_max_calls
     prev_limit = _active_max_calls
     limits = request.get("limits")
-    if isinstance(limits, dict) and isinstance(limits.get("max_calls"), int):
-        _active_max_calls = limits["max_calls"]
+    output_limit = _DEFAULT_OUTPUT_LIMIT
+    if isinstance(limits, dict):
+        if isinstance(limits.get("max_calls"), int):
+            _active_max_calls = limits["max_calls"]
+        if isinstance(limits.get("max_output_bytes"), int):
+            output_limit = limits["max_output_bytes"]
     unsaved = []
+    open_outputs = []
     _unsaved_stack.append(unsaved)
+    _open_outputs_stack.append(open_outputs)
     try:
-        return _evaluate(request, unsaved)
+        return _evaluate(request, unsaved, open_outputs, output_limit)
     except ToolError as error:
         line, trace = None, error.__traceback__
         while trace is not None:
@@ -725,15 +718,17 @@ def evaluate(request):
             trace = trace.tb_next
         return {"tool_error": {"code": error.code, "message": error.message, "data": error.data, "line": line}}
     finally:
+        _open_outputs_stack.pop()
         _unsaved_stack.pop()
         _active_max_calls = prev_limit
 
 
-def _evaluate(request, unsaved):
+def _evaluate(request, unsaved, open_outputs, output_limit):
     if request["op"] == "inspect":
         return inspect_source(request["source"])
     scope = {"__builtins__": dict(_SAFE_BUILTINS), "__name__": "__main__",
-             "tools": _TOOLS, "parallel": parallel, "ToolError": ToolError}
+             "tools": _TOOLS, "parallel": parallel, "read_files": read_files,
+             "ToolError": ToolError}
     source = request["source"]
     if request["op"] == "invoke":
         name = request["name"]
@@ -767,8 +762,12 @@ def _evaluate(request, unsaved):
         exec(compile(wrapped, "<code_exec>", "exec"), scope)
         value = scope["_cell"]()
     del scope
-    # Generators run here, so their tools and files are done as well.
-    value = plain(value, True)
+    # Generators run inside `_encode_result`, so their tools and files execute
+    # before we flush any remaining unclosed output handles.
+    encoded = _encode_result(value, output_limit)
+    for handle in list(open_outputs):
+        if not handle.closed:
+            handle.close()
     if unsaved:
         raise unsaved[0]
-    return {"value": value}
+    return {"encoded": encoded}

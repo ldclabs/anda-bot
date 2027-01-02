@@ -1,6 +1,9 @@
 use super::{
     CodeMode, CodeModeHooks, CodeModeLimits, Failure, ToolEffects, route,
-    worker::{ARG, CPU_LIMIT_ENV, CPU_SECONDS, FRAME_LIMIT, SOURCE_LIMIT},
+    worker::{
+        ARG, CHECK_ONLY_ENV, CPU_LIMIT_ENV, CPU_SECONDS, FRAME_LIMIT, READY_SIGNAL_ENV,
+        SOURCE_LIMIT,
+    },
 };
 use crate::write_file_atomically;
 use anda_core::{
@@ -31,9 +34,40 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const STANDBY_CAPACITY: usize = 2;
+const STANDBY_CAPACITY: usize = 4;
 const MUTATING_LANES: usize = 4;
 const READ_ONLY_LANES: usize = 32;
+const HOST_ERROR_MESSAGE_LIMIT: usize = 4096;
+const HOST_PREVIEW_LIMIT: usize = 8 * 1024;
+const HOST_ERROR_DATA_LIMIT: usize = 512 * 1024;
+
+#[derive(Default)]
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_byte_len(value: &Value) -> Result<usize, Failure> {
+    let mut counter = CountingWriter::default();
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
+fn clamp_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        (text, false)
+    } else {
+        (&text[..text.floor_char_boundary(max_bytes)], true)
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Receipt {
@@ -196,7 +230,8 @@ impl Journal {
         calls: &[(String, Value)],
         effects: &ToolEffects,
         hooks: &dyn CodeModeHooks,
-    ) -> Result<Vec<(u32, bool)>, Failure> {
+        allow_pre_mark: bool,
+    ) -> Result<(Vec<(u32, bool)>, bool), Failure> {
         let mut state = self.record.lock().await;
         if state.record.calls.len() + calls.len() > self.max_calls {
             return Err(Failure::new(
@@ -209,9 +244,13 @@ impl Journal {
         }
         let mut ids = Vec::with_capacity(calls.len());
         let start_idx = state.record.calls.len();
+        let mut non_ro_count = 0usize;
         for (name, args) in calls {
             let id = state.record.calls.len() as u32 + 1;
             let read_only = effects(name, args) == ToolEffect::ReadOnly;
+            if !read_only {
+                non_ro_count += 1;
+            }
             let target = if read_only {
                 None
             } else {
@@ -226,15 +265,26 @@ impl Journal {
             });
             ids.push((id, read_only));
         }
-        let prepared: Vec<_> = state.record.calls[start_idx..]
-            .iter()
-            .filter(|call| !call.read_only)
-            .cloned()
-            .collect();
-        if !prepared.is_empty() {
-            self.append(&mut state, &prepared, false).await?;
+        // Group-commit `dispatching` in one write + `fdatasync` for small
+        // batches (up to MUTATING_LANES) where every call acquires an execution
+        // lane immediately, avoiding a redundant `"prepared"` write. An
+        // interactive approval card still transitions its receipt back to
+        // `"prepared"` and `CallSite::resume()` re-marks `"dispatching"`.
+        let pre_marked = allow_pre_mark && non_ro_count > 1 && non_ro_count <= MUTATING_LANES;
+        let mut to_write = Vec::with_capacity(non_ro_count);
+        for call in &mut state.record.calls[start_idx..] {
+            if call.read_only {
+                continue;
+            }
+            if pre_marked {
+                call.status = "dispatching".into();
+            }
+            to_write.push(call.clone());
         }
-        Ok(ids)
+        if !to_write.is_empty() {
+            self.append(&mut state, &to_write, pre_marked).await?;
+        }
+        Ok((ids, pre_marked))
     }
 
     async fn status(&self, id: u32, status: &str, sync: bool) -> Result<(), Failure> {
@@ -248,29 +298,6 @@ impl Journal {
         }
         let receipt = call.clone();
         self.append(&mut state, &[receipt], sync).await
-    }
-
-    /// Marks every non-read-only call in `ids` as `dispatching` with a single
-    /// `fdatasync` before a batch without interactive approvals begins.
-    async fn mark_batch_dispatching(&self, ids: &[(u32, bool)]) -> Result<(), Failure> {
-        if ids.iter().all(|(_, ro)| *ro) {
-            return Ok(());
-        }
-        let mut state = self.record.lock().await;
-        let mut receipts = Vec::new();
-        for &(id, read_only) in ids {
-            if read_only {
-                continue;
-            }
-            if let Some(call) = state.record.calls.get_mut(id.saturating_sub(1) as usize) {
-                call.status = "dispatching".into();
-                receipts.push(call.clone());
-            }
-        }
-        if !receipts.is_empty() {
-            self.append(&mut state, &receipts, true).await?;
-        }
-        Ok(())
     }
 
     async fn close(&self) {
@@ -289,6 +316,7 @@ struct Pipes {
     input: ChildStdin,
     output: ChildStdout,
     exit: oneshot::Receiver<ExitStatus>,
+    cpu_seconds: u64,
     aborted: Option<Failure>,
 }
 impl Pipes {
@@ -307,13 +335,13 @@ impl Pipes {
         };
         match sent.await {
             Ok(()) => Ok(()),
-            Err(err) => Err(self.exited(err, CPU_SECONDS).await),
+            Err(err) => Err(self.exited(err).await),
         }
     }
-    async fn read(&mut self, cpu_seconds: u64) -> Result<Value, Failure> {
+    async fn read(&mut self) -> Result<Value, Failure> {
         let mut header = [0; 5];
         if let Err(err) = self.output.read_exact(&mut header).await {
-            return Err(self.exited(err, cpu_seconds).await);
+            return Err(self.exited(err).await);
         }
         if header[0] != super::worker::VERSION {
             return Err(Failure::new(
@@ -327,17 +355,17 @@ impl Pipes {
         }
         let mut bytes = vec![0; len];
         if let Err(err) = self.output.read_exact(&mut bytes).await {
-            return Err(self.exited(err, cpu_seconds).await);
+            return Err(self.exited(err).await);
         }
         Ok(serde_json::from_slice(&bytes)?)
     }
-    async fn exited(&mut self, err: std::io::Error, cpu_seconds: u64) -> Failure {
+    async fn exited(&mut self, err: std::io::Error) -> Failure {
         let status = tokio::time::timeout(Duration::from_secs(2), &mut self.exit)
             .await
             .ok()
             .and_then(Result::ok);
         match status {
-            Some(status) => exit_failure(status, cpu_seconds),
+            Some(status) => exit_failure(status, self.cpu_seconds),
             None => Failure::new("worker_exited", format!("worker closed its pipe: {err}")),
         }
     }
@@ -451,10 +479,11 @@ impl CallSite {
         {
             return Err("script request identity or route changed".into());
         }
-        let already_had_permit = self.permit.lock().replace(permit).is_some();
-        if !self.pre_marked_dispatching || already_had_permit {
-            self.mark("dispatching").await?;
-        }
+        *self.permit.lock() = Some(permit);
+        // `resume()` is called after an interactive wait that transitioned the
+        // receipt back to `"prepared"`, so always record `"dispatching"` again
+        // even when the initial batch was pre-marked.
+        self.mark("dispatching").await?;
         Ok(())
     }
     async fn resume_initial(&self, ctx: &BaseCtx) -> Result<(), BoxError> {
@@ -495,13 +524,21 @@ impl CodeMode {
         let empty_dir = self.standby.empty_dir().to_path_buf();
         let cpu_seconds = self.limits.cpu_seconds;
         let check = async {
-            let mut pipes = spawn(worker_exe, empty_dir, cpu_seconds, permit, cancel).await?;
+            let (mut pipes, _) = spawn_raw(
+                worker_exe,
+                empty_dir,
+                cpu_seconds,
+                SpawnMode::CheckIsolation,
+                Some(permit),
+                cancel,
+            )
+            .await?;
             pipes
                 .send(&serde_json::to_vec(
                     &json!({"op":"check_isolation","file":sentinel.path()}),
                 )?)
                 .await?;
-            let result = pipes.read(cpu_seconds).await?;
+            let result = pipes.read().await?;
             if result["op"] == "failed" {
                 return Err(Failure::new(
                     "isolation_failed",
@@ -997,18 +1034,31 @@ impl RecoveryHold {
     }
 }
 
+struct ParkedWorker {
+    pipes: Pipes,
+    cancel: CancellationToken,
+    permit_tx: oneshot::Sender<OwnedSemaphorePermit>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpawnMode {
+    Normal,
+    Standby,
+    CheckIsolation,
+}
+
 pub(super) struct StandbyWorker {
     worker_exe: Option<PathBuf>,
     empty_dir: PathBuf,
     cpu_seconds: u64,
-    parked: parking_lot::Mutex<VecDeque<(Pipes, CancellationToken)>>,
+    parked: parking_lot::Mutex<VecDeque<ParkedWorker>>,
     spawning: AtomicUsize,
 }
 
 impl Drop for StandbyWorker {
     fn drop(&mut self) {
-        for (_, cancel) in self.parked.get_mut().drain(..) {
-            cancel.cancel();
+        for worker in self.parked.get_mut().drain(..) {
+            worker.cancel.cancel();
         }
     }
 }
@@ -1033,10 +1083,11 @@ impl StandbyWorker {
     }
 
     pub(super) fn replenish_in_background(self: &Arc<Self>) {
+        let target = STANDBY_CAPACITY.min(super::worker_slots());
         loop {
             let parked_len = self.parked.lock().len();
             let inflight = self.spawning.load(Ordering::Acquire);
-            if parked_len + inflight >= STANDBY_CAPACITY {
+            if parked_len + inflight >= target {
                 return;
             }
             if self
@@ -1053,19 +1104,33 @@ impl StandbyWorker {
                     pool.worker_exe.clone(),
                     pool.empty_dir.clone(),
                     pool.cpu_seconds,
+                    SpawnMode::Standby,
                     None,
                     cancel.clone(),
                 )
                 .await;
+                let ready = match spawned {
+                    Ok((mut pipes, Some(permit_tx))) => {
+                        match tokio::time::timeout(Duration::from_secs(15), pipes.read()).await {
+                            Ok(Ok(msg)) if msg["op"] == "ready" => Some((pipes, permit_tx)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
                 pool.spawning.fetch_sub(1, Ordering::AcqRel);
-                if let Ok(pipes) = spawned {
+                if let Some((pipes, permit_tx)) = ready {
                     let mut guard = pool.parked.lock();
-                    if guard.len() < STANDBY_CAPACITY {
-                        guard.push_back((pipes, cancel));
-                    } else {
-                        cancel.cancel();
+                    if guard.len() < target {
+                        guard.push_back(ParkedWorker {
+                            pipes,
+                            cancel,
+                            permit_tx,
+                        });
+                        return;
                     }
                 }
+                cancel.cancel();
             });
         }
     }
@@ -1075,53 +1140,55 @@ impl StandbyWorker {
         permit: OwnedSemaphorePermit,
         run_cancel: CancellationToken,
     ) -> Result<Pipes, Failure> {
+        let mut permit = Some(permit);
         loop {
             let taken = self.parked.lock().pop_front();
-            self.replenish_in_background();
-            let Some((mut pipes, worker_cancel)) = taken else {
+            let Some(mut worker) = taken else {
                 break;
             };
             if matches!(
-                pipes.exit.try_recv(),
+                worker.pipes.exit.try_recv(),
                 Err(oneshot::error::TryRecvError::Empty)
             ) {
+                if let Some(p) = permit.take()
+                    && let Err(returned) = worker.permit_tx.send(p)
+                {
+                    permit = Some(returned);
+                    worker.cancel.cancel();
+                    continue;
+                }
+                let worker_cancel = worker.cancel;
                 tokio::spawn(async move {
-                    let _permit = permit;
                     run_cancel.cancelled().await;
                     worker_cancel.cancel();
                 });
-                return Ok(pipes);
+                self.replenish_in_background();
+                return Ok(worker.pipes);
             }
-            worker_cancel.cancel();
+            worker.cancel.cancel();
         }
-        spawn(
+        self.replenish_in_background();
+        let (pipes, _) = spawn_raw(
             self.worker_exe.clone(),
             self.empty_dir.clone(),
             self.cpu_seconds,
+            SpawnMode::Normal,
             permit,
             run_cancel,
         )
-        .await
+        .await?;
+        Ok(pipes)
     }
-}
-
-async fn spawn(
-    worker_exe: Option<PathBuf>,
-    empty_dir: PathBuf,
-    cpu_seconds: u64,
-    permit: OwnedSemaphorePermit,
-    cancel: CancellationToken,
-) -> Result<Pipes, Failure> {
-    spawn_raw(worker_exe, empty_dir, cpu_seconds, Some(permit), cancel).await
 }
 
 async fn spawn_raw(
     worker_exe: Option<PathBuf>,
     empty_dir: PathBuf,
     cpu_seconds: u64,
+    mode: SpawnMode,
     permit: Option<OwnedSemaphorePermit>,
     cancel: CancellationToken,
-) -> Result<Pipes, Failure> {
+) -> Result<(Pipes, Option<oneshot::Sender<OwnedSemaphorePermit>>), Failure> {
     tokio::fs::create_dir_all(&empty_dir).await?;
     let executable = match worker_exe {
         Some(path) => path,
@@ -1141,6 +1208,15 @@ async fn spawn_raw(
     if cpu_seconds != CPU_SECONDS {
         cmd.env(CPU_LIMIT_ENV, cpu_seconds.to_string());
     }
+    match mode {
+        SpawnMode::Standby => {
+            cmd.env(READY_SIGNAL_ENV, "1");
+        }
+        SpawnMode::CheckIsolation => {
+            cmd.env(CHECK_ONLY_ENV, "1");
+        }
+        SpawnMode::Normal => {}
+    }
     #[cfg(windows)]
     let profile = {
         let profile = super::windows_profile::Profile::acquire_async()
@@ -1151,14 +1227,22 @@ async fn spawn_raw(
     };
     let mut child = cmd.spawn()?;
     let (exited, exit) = oneshot::channel();
+    let (permit_tx, permit_rx) = if permit.is_none() {
+        let (tx, rx) = oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let pipes = Pipes {
         input: child.stdin.take().unwrap(),
         output: child.stdout.take().unwrap(),
         exit,
+        cpu_seconds,
         aborted: None,
     };
     tokio::spawn(async move {
-        let _permit = permit;
+        let mut _permit = permit;
+        let mut permit_rx = permit_rx;
         #[cfg(windows)]
         let _profile = profile;
         tokio::select! {
@@ -1168,12 +1252,72 @@ async fn spawn_raw(
                 }
             }
             _ = cancel.cancelled() => {
+                // Claim any permit handed off right before cancellation so the
+                // slot stays reserved until the child has actually been reaped.
+                if _permit.is_none()
+                    && let Some(rx) = permit_rx.as_mut()
+                {
+                    _permit = rx.try_recv().ok();
+                }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
             }
         }
     });
-    Ok(pipes)
+    Ok((pipes, permit_tx))
+}
+
+fn bounded_worker_failure(reply: &mut Value, max_stdout_bytes: usize) -> Failure {
+    let mut data = serde_json::Map::new();
+    let mut stdout_clamped = false;
+    for (key, name) in [
+        ("line", "line"),
+        ("stdout", "stdout"),
+        ("stdout_truncated", "stdout_truncated"),
+        ("output_shape", "output_shape"),
+        ("preview", "preview"),
+        ("data", "details"),
+    ] {
+        match reply[key].take() {
+            Value::Null | Value::Bool(false) => {}
+            Value::String(text) if text.is_empty() => {}
+            Value::String(text) if key == "stdout" => {
+                let (clamped, did_clamp) = clamp_utf8(&text, max_stdout_bytes);
+                stdout_clamped |= did_clamp;
+                data.insert(name.into(), clamped.into());
+            }
+            Value::String(text) if key == "preview" => {
+                let (clamped, _) = clamp_utf8(&text, HOST_PREVIEW_LIMIT);
+                data.insert(name.into(), clamped.into());
+            }
+            value if key == "data" => match json_byte_len(&value) {
+                Ok(len) if len <= HOST_ERROR_DATA_LIMIT => {
+                    data.insert(name.into(), value);
+                }
+                Ok(len) => {
+                    data.insert(name.into(), json!({"truncated": true, "bytes": len}));
+                }
+                Err(_) => {}
+            },
+            value => {
+                data.insert(name.into(), value);
+            }
+        }
+    }
+    if stdout_clamped {
+        data.insert("stdout_truncated".into(), true.into());
+    }
+    let code = reply["code"]
+        .as_str()
+        .map(|s| clamp_utf8(s, 64).0)
+        .unwrap_or("script_error");
+    let raw_msg = reply["message"].as_str().unwrap_or("worker failed");
+    let (message, _) = clamp_utf8(raw_msg, HOST_ERROR_MESSAGE_LIMIT);
+    Failure {
+        code: code.into(),
+        message: message.into(),
+        data: data.into(),
+    }
 }
 
 impl WorkerRun {
@@ -1185,7 +1329,7 @@ impl WorkerRun {
         stack: Vec<String>,
     ) -> Result<Value, Failure> {
         let inspect = request["op"] == "inspect";
-        let reply = match self.exchange(ctx, dispatch, request, stack).await {
+        let mut reply = match self.exchange(ctx, dispatch, request, stack).await {
             Ok(reply) => reply,
             Err(err) => {
                 self.pipes.lock().await.aborted = Some(err.clone());
@@ -1193,32 +1337,14 @@ impl WorkerRun {
             }
         };
         if reply["op"] == "failed" {
-            let mut data = serde_json::Map::new();
-            for (key, name) in [
-                ("line", "line"),
-                ("stdout", "stdout"),
-                ("stdout_truncated", "stdout_truncated"),
-                ("output_shape", "output_shape"),
-                ("preview", "preview"),
-                ("data", "details"),
-            ] {
-                match &reply[key] {
-                    Value::Null | Value::Bool(false) => {}
-                    Value::String(text) if text.is_empty() => {}
-                    value => {
-                        data.insert(name.into(), value.clone());
-                    }
-                }
-            }
-            return Err(Failure {
-                code: reply["code"].as_str().unwrap_or("script_error").into(),
-                message: reply["message"].as_str().unwrap_or("worker failed").into(),
-                data: data.into(),
-            });
+            return Err(bounded_worker_failure(
+                &mut reply,
+                self.limits.max_stdout_bytes,
+            ));
         }
-        let value = &reply["value"];
         if !inspect {
-            let bytes = serde_json::to_vec(&value["value"])?.len();
+            let value = &reply["value"];
+            let bytes = json_byte_len(&value["value"])?;
             if bytes > self.limits.max_output_bytes
                 || value["stdout"]
                     .as_str()
@@ -1231,7 +1357,7 @@ impl WorkerRun {
                 });
             }
         }
-        Ok(value.clone())
+        Ok(reply["value"].take())
     }
 
     async fn exchange(
@@ -1248,12 +1374,7 @@ impl WorkerRun {
             .send(&serde_json::to_vec(&request)?)
             .await?;
         loop {
-            let message = self
-                .pipes
-                .lock()
-                .await
-                .read(self.limits.cpu_seconds)
-                .await?;
+            let message = self.pipes.lock().await.read().await?;
             match message["op"].as_str() {
                 Some("done" | "failed") => return Ok(message),
                 Some("calls") if !inspect => {
@@ -1282,12 +1403,12 @@ impl WorkerRun {
                             "every call needs a tool name and a named argument object",
                         ));
                     }
-                    let ids = match self
+                    let (ids, pre_marked) = match self
                         .journal
-                        .start_batch(&calls, &self.effects, self.hooks.as_ref())
+                        .start_batch(&calls, &self.effects, self.hooks.as_ref(), batch)
                         .await
                     {
-                        Ok(ids) => ids,
+                        Ok(res) => res,
                         Err(err) if err.code == "resource_limit" => {
                             let refused = vec![json!({"error":err}); calls.len()];
                             let reply = results_frame(&refused)?;
@@ -1296,15 +1417,6 @@ impl WorkerRun {
                         }
                         Err(err) => return Err(err),
                     };
-                    // Group-commit `dispatching` in one `fdatasync` for small
-                    // batches (up to MUTATING_LANES) where every call acquires
-                    // an execution lane immediately; an interactive approval
-                    // card still transitions its receipt back to `"prepared"`.
-                    let non_ro_count = ids.iter().filter(|(_, ro)| !*ro).count();
-                    let pre_marked = non_ro_count > 1 && non_ro_count <= MUTATING_LANES;
-                    if pre_marked {
-                        self.journal.mark_batch_dispatching(&ids).await?;
-                    }
                     for ((name, args), (id, read_only)) in calls.into_iter().zip(ids) {
                         let is_read_file = name.eq_ignore_ascii_case("read_file");
                         let site = CallSite {
@@ -1591,23 +1703,23 @@ mod tests {
         let hooks = DummyHooks;
         let call = |name: &str| (name.to_string(), json!({"id":1}));
         journal
-            .start_batch(&[call("read")], &effects, &hooks)
+            .start_batch(&[call("read")], &effects, &hooks, false)
             .await
             .unwrap();
         journal.status(1, "completed", false).await.unwrap();
         assert!(!path.exists());
 
-        let ids: Vec<u32> = journal
+        let (ids, pre_marked) = journal
             .start_batch(
                 &[call("send"), call("read"), call("save")],
                 &effects,
                 &hooks,
+                false,
             )
             .await
-            .unwrap()
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
+            .unwrap();
+        assert!(!pre_marked);
+        let ids: Vec<u32> = ids.into_iter().map(|(id, _)| id).collect();
         assert_eq!(ids, [2, 3, 4]);
         for (id, status) in [(2, "dispatching"), (2, "completed"), (4, "dispatching")] {
             journal
@@ -1628,5 +1740,71 @@ mod tests {
             states,
             [(2, "send", "completed"), (4, "save", "outcome_unknown")]
         );
+    }
+
+    #[tokio::test]
+    async fn pre_marked_batch_persists_dispatching_in_one_write_and_tracks_approval_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("99/run.json");
+        let journal = Arc::new(Journal {
+            path: Some(path.clone()),
+            max_calls: 128,
+            record: Mutex::new(RecordState {
+                record: Record {
+                    run_id: "run".into(),
+                    conversation_id: 99,
+                    caller: "owner".into(),
+                    route: Value::Null,
+                    outer_call_id: None,
+                    calls: Vec::new(),
+                    revision: None,
+                },
+                log: None,
+                dir_synced: false,
+                pending_lines: Vec::new(),
+            }),
+        });
+        let effects: ToolEffects = Arc::new(|_, _| ToolEffect::Mutating);
+        let hooks = DummyHooks;
+        let call = |name: &str| (name.to_string(), json!({"id":1}));
+        let (ids, pre_marked) = journal
+            .start_batch(&[call("send"), call("save")], &effects, &hooks, true)
+            .await
+            .unwrap();
+        assert!(pre_marked);
+        assert_eq!(ids, [(1, false), (2, false)]);
+        // Both calls started directly in `"dispatching"` without an extra `"prepared"` write.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(!text.contains("\"prepared\""), "{text}");
+
+        // Simulate interactive approval card reverting child 2 to `"prepared"` and then resuming.
+        journal.status(2, "prepared", false).await.unwrap();
+        journal.status(2, "dispatching", true).await.unwrap();
+        let mut record = Record::parse(&std::fs::read(&path).unwrap()).unwrap();
+        record.reconcile();
+        assert!(record.needs_reconciling());
+        assert_eq!(record.calls[1].status, "outcome_unknown");
+    }
+
+    #[test]
+    fn bounded_worker_failure_clamps_oversized_fields() {
+        let mut reply = json!({
+            "op": "failed",
+            "code": "script_error",
+            "message": "m".repeat(10_000),
+            "stdout": "s".repeat(10_000),
+            "preview": "p".repeat(20_000),
+            "data": {"blob": "d".repeat(600_000)},
+        });
+        let failure = bounded_worker_failure(&mut reply, 4096);
+        assert_eq!(failure.message.len(), HOST_ERROR_MESSAGE_LIMIT);
+        assert_eq!(failure.data["stdout"].as_str().unwrap().len(), 4096);
+        assert_eq!(failure.data["stdout_truncated"], true);
+        assert_eq!(
+            failure.data["preview"].as_str().unwrap().len(),
+            HOST_PREVIEW_LIMIT
+        );
+        assert_eq!(failure.data["details"]["truncated"], true);
     }
 }

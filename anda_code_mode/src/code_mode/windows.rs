@@ -10,7 +10,9 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0},
+    Foundation::{
+        HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
+    },
     Networking::WinSock::{
         AF_INET, IN_ADDR, IN_ADDR_0, INVALID_SOCKET, IPPROTO_TCP, SOCK_STREAM, SOCKADDR_IN,
         SOCKET_ERROR, WSACleanup, WSADATA, WSAStartup, bind, closesocket, socket,
@@ -174,7 +176,7 @@ pub(super) fn enter(cpu_seconds: u64) -> Result<(), BoxError> {
         ];
         let mut unique_handles = Vec::with_capacity(3);
         for h in handles {
-            if !h.is_null() && !unique_handles.contains(&h) {
+            if !h.is_null() && h != INVALID_HANDLE_VALUE && !unique_handles.contains(&h) {
                 checked(SetHandleInformation(
                     h,
                     HANDLE_FLAG_INHERIT,

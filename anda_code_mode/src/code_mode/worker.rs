@@ -1,18 +1,19 @@
 //! The worker has no engine, identity, filesystem mounts or daemon connection.
 //! Its only host capability is the framed stdin/stdout tool protocol.
-use super::sandbox;
+use super::{native_csv, native_ext, native_hash, native_json, sandbox};
 use anda_core::BoxError;
 use base64::{
     Engine,
-    engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE as BASE64_URL_SAFE},
-};
-use num_traits::{Signed, ToPrimitive};
-use rustpython_vm::{
-    AsObject, Interpreter, PyObject, PyObjectRef, PyResult, VirtualMachine,
-    builtins::{
-        PyBaseExceptionRef, PyBytesRef, PyDict, PyFloat, PyInt, PyList, PyStr, PyStrRef, PyTuple,
+    engine::general_purpose::{
+        STANDARD as BASE64_STANDARD, URL_SAFE as BASE64_URL_SAFE,
+        URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD,
     },
+};
+use rustpython_vm::{
+    AsObject, Interpreter, PyObjectRef, PyResult, VirtualMachine,
+    builtins::{PyBaseExceptionRef, PyBytes, PyBytesRef, PyDict, PyList, PyStr, PyStrRef, PyTuple},
     frozen::{FrozenCodeObject, FrozenLib},
+    function::OptionalArg,
     py_serde,
 };
 use serde::Deserialize;
@@ -36,6 +37,8 @@ const DATA_LIMIT: usize = 512 * 1024;
 pub const ARG: &str = "--internal-code-mode-worker";
 pub const ALLOCATOR_OPTION: &str = "MIMALLOC_DISALLOW_ARENA_ALLOC";
 pub(super) const CPU_LIMIT_ENV: &str = "ANDA_CODE_MODE_CPU_SECONDS";
+pub(super) const READY_SIGNAL_ENV: &str = "ANDA_CODE_MODE_READY_SIGNAL";
+pub(super) const CHECK_ONLY_ENV: &str = "ANDA_CODE_MODE_CHECK_ONLY";
 
 const FROZEN_PYLIB: &FrozenLib =
     FrozenLib::from_ref(include_bytes!(concat!(env!("OUT_DIR"), "/pylib.frozen")));
@@ -121,32 +124,6 @@ fn write_frame(value: &Value) -> Result<(), BoxError> {
     write_raw_frame(&bytes)
 }
 
-struct LimitedBuffer {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-impl Write for LimitedBuffer {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        if b.len() > self.limit.saturating_sub(self.bytes.len()) {
-            return Err(io::Error::other("JSON exceeds the byte limit"));
-        }
-        self.bytes.extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn encode(vm: &VirtualMachine, obj: &PyObjectRef, limit: usize) -> Result<Vec<u8>, BoxError> {
-    let mut writer = LimitedBuffer {
-        bytes: Vec::new(),
-        limit,
-    };
-    py_serde::serialize(vm, obj, &mut serde_json::Serializer::new(&mut writer))?;
-    Ok(writer.bytes)
-}
-
 fn py_error(vm: &VirtualMachine, message: impl ToString) -> PyBaseExceptionRef {
     vm.new_value_error(message.to_string())
 }
@@ -209,58 +186,8 @@ fn loads(text: PyStrRef, vm: &VirtualMachine) -> Option<(PyObjectRef,)> {
         .flatten()
 }
 
-/// Checks whether `obj` is purely composed of finite JSON values with `str`
-/// dict keys and 64-bit integers so `py_serde` matches Python's `json.dumps`.
-fn can_fast_dump(obj: &PyObject, vm: &VirtualMachine, depth: usize) -> bool {
-    if depth > 64 {
-        return false;
-    }
-    if vm.is_none(obj) || obj.fast_isinstance(vm.ctx.types.bool_type) {
-        return true;
-    }
-    if let Some(s) = obj.downcast_ref::<PyStr>() {
-        return s.to_str().is_some();
-    }
-    if let Some(f) = obj.downcast_ref::<PyFloat>() {
-        return f.to_f64().is_finite();
-    }
-    if let Some(i) = obj.downcast_ref::<PyInt>() {
-        let v = i.as_bigint();
-        return if v.is_positive() {
-            v.to_u64().is_some()
-        } else {
-            v.to_i64().is_some()
-        };
-    }
-    if let Some(list) = obj.downcast_ref::<PyList>() {
-        return list
-            .borrow_vec()
-            .iter()
-            .all(|item| can_fast_dump(item, vm, depth + 1));
-    }
-    if let Some(tuple) = obj.downcast_ref::<PyTuple>() {
-        return tuple
-            .as_slice()
-            .iter()
-            .all(|item| can_fast_dump(item, vm, depth + 1));
-    }
-    if let Some(dict) = obj.downcast_ref::<PyDict>() {
-        return dict.into_iter().all(|(k, v)| {
-            k.downcast_ref::<PyStr>()
-                .is_some_and(|s| s.to_str().is_some())
-                && can_fast_dump(&v, vm, depth + 1)
-        });
-    }
-    false
-}
-
 fn dumps(value: PyObjectRef, vm: &VirtualMachine) -> Option<String> {
-    if !can_fast_dump(&value, vm, 0) {
-        return None;
-    }
-    encode(vm, &value, FRAME_LIMIT)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
+    native_json::fast_dumps(vm, &value, FRAME_LIMIT)
 }
 
 fn print(text: PyStrRef) {
@@ -282,36 +209,88 @@ fn b64encode(data: PyBytesRef, urlsafe: bool) -> String {
 
 fn sha256(data: PyBytesRef) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(data.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let digest = Sha256::digest(data.as_bytes());
+    native_hash::hex_encode_bytes(&digest)
 }
 
-fn hash_digest(alg: PyStrRef, data: PyBytesRef, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-    use sha2::Digest;
-    let bytes = data.as_bytes();
-    match alg.to_str().unwrap_or_default() {
-        "sha224" => Ok(sha2::Sha224::digest(bytes).to_vec()),
-        "sha256" => Ok(sha2::Sha256::digest(bytes).to_vec()),
-        "sha384" => Ok(sha2::Sha384::digest(bytes).to_vec()),
-        "sha512" => Ok(sha2::Sha512::digest(bytes).to_vec()),
-        "sha3_224" => Ok(sha3::Sha3_224::digest(bytes).to_vec()),
-        "sha3_256" => Ok(sha3::Sha3_256::digest(bytes).to_vec()),
-        "sha3_384" => Ok(sha3::Sha3_384::digest(bytes).to_vec()),
-        "sha3_512" => Ok(sha3::Sha3_512::digest(bytes).to_vec()),
-        other => Err(vm.new_value_error(format!("unsupported hash type {other}"))),
-    }
+#[inline]
+fn is_b64_alnum_or_pad(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'='
 }
 
-fn b64decode(text: PyStrRef, urlsafe: bool, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+fn b64decode(
+    text: PyStrRef,
+    urlsafe: bool,
+    validate: OptionalArg<bool>,
+    altchars: OptionalArg<Option<PyStrRef>>,
+    vm: &VirtualMachine,
+) -> PyResult<Vec<u8>> {
+    let validate = validate.unwrap_or(false);
     let raw = text.as_bytes();
-    let decoded = if urlsafe {
-        BASE64_URL_SAFE
-            .decode(raw)
-            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(raw))
-    } else {
+    if let Some(alt_str) = altchars.into_option().flatten() {
+        let alt = alt_str.as_bytes();
+        if alt.len() != 2 || !alt[0].is_ascii() || !alt[1].is_ascii() {
+            return Err(vm.new_value_error("altchars must be a 2-byte ASCII string"));
+        }
+        let (a0, a1) = (alt[0], alt[1]);
+        let mut mapped = Vec::with_capacity(raw.len());
+        for &b in raw {
+            if b == a0 {
+                mapped.push(b'+');
+            } else if b == a1 {
+                mapped.push(b'/');
+            } else if is_b64_alnum_or_pad(b) {
+                mapped.push(b);
+            } else if validate {
+                return Err(py_error(vm, "Non-base64 digit found"));
+            }
+        }
+        return BASE64_STANDARD.decode(&mapped).map_err(|e| py_error(vm, e));
+    }
+
+    if urlsafe {
+        let decoded = if validate {
+            BASE64_URL_SAFE
+                .decode(raw)
+                .or_else(|_| BASE64_URL_SAFE_NO_PAD.decode(raw))
+        } else {
+            let needs_filter = raw
+                .iter()
+                .any(|&b| !(is_b64_alnum_or_pad(b) || b == b'-' || b == b'_'));
+            if !needs_filter {
+                BASE64_URL_SAFE
+                    .decode(raw)
+                    .or_else(|_| BASE64_URL_SAFE_NO_PAD.decode(raw))
+            } else {
+                let filtered: Vec<u8> = raw
+                    .iter()
+                    .copied()
+                    .filter(|&b| is_b64_alnum_or_pad(b) || b == b'-' || b == b'_')
+                    .collect();
+                BASE64_URL_SAFE
+                    .decode(&filtered)
+                    .or_else(|_| BASE64_URL_SAFE_NO_PAD.decode(&filtered))
+            }
+        };
+        return decoded.map_err(|e| py_error(vm, e));
+    }
+
+    let decoded = if validate {
         BASE64_STANDARD.decode(raw)
+    } else {
+        let needs_filter = raw
+            .iter()
+            .any(|&b| !(is_b64_alnum_or_pad(b) || b == b'+' || b == b'/'));
+        if !needs_filter {
+            BASE64_STANDARD.decode(raw)
+        } else {
+            let filtered: Vec<u8> = raw
+                .iter()
+                .copied()
+                .filter(|&b| is_b64_alnum_or_pad(b) || b == b'+' || b == b'/')
+                .collect();
+            BASE64_STANDARD.decode(&filtered)
+        }
     };
     decoded.map_err(|e| py_error(vm, e))
 }
@@ -328,7 +307,8 @@ fn exchange_with_eval(
         #[serde(borrow)]
         items: Option<&'a RawValue>,
     }
-    let bytes = encode(vm, &request, FRAME_LIMIT).map_err(|e| py_error(vm, e))?;
+    let bytes =
+        native_json::encode_ipc(vm, &request, false, FRAME_LIMIT).map_err(|e| e.into_py_err(vm))?;
     write_raw_frame(&bytes).map_err(|e| py_error(vm, e))?;
     loop {
         let frame = read_frame().map_err(|e| py_error(vm, e))?;
@@ -339,8 +319,8 @@ fn exchange_with_eval(
             }
             ("invoke" | "inspect", _) => {
                 let request = serde_json::from_slice(&frame).map_err(|e| py_error(vm, e))?;
-                let result = evaluate(vm, evaluate_fn, request, cpu_seconds);
-                write_frame(&result).map_err(|e| py_error(vm, e))?;
+                let frame_bytes = evaluate_to_frame(vm, evaluate_fn, request, cpu_seconds, false);
+                write_raw_frame(&frame_bytes).map_err(|e| py_error(vm, e))?;
             }
             _ => return Err(py_error(vm, "unexpected worker response")),
         }
@@ -355,7 +335,7 @@ struct CountedBuffer {
 }
 impl Write for CountedBuffer {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        let room = self.limit - self.bytes.len();
+        let room = self.limit.saturating_sub(self.bytes.len());
         self.bytes.extend_from_slice(&b[..b.len().min(room)]);
         self.total += b.len();
         Ok(b.len())
@@ -365,22 +345,23 @@ impl Write for CountedBuffer {
     }
 }
 
-/// The frame for a script's value. One over the limit fails with its size,
-/// shape and beginning: the script's calls ran, so it should not run again.
-fn finished(
-    vm: &VirtualMachine,
-    value: &PyObjectRef,
+/// Native single-pass encoder invoked from `guest.py` while open output handles
+/// are still tracked, so generators drain and raise any `ToolError` natively.
+/// Returns `(True, raw_json_bytes)` on success or `(False, failed_frame_json_bytes)`
+/// when the serialized result exceeds `output_limit`.
+fn encode_result(
+    value: PyObjectRef,
     output_limit: usize,
-) -> Result<Value, BoxError> {
+    vm: &VirtualMachine,
+) -> PyResult<(bool, Vec<u8>)> {
     let mut out = CountedBuffer {
-        bytes: Vec::new(),
+        bytes: Vec::with_capacity(output_limit.min(4096)),
         limit: output_limit,
         total: 0,
     };
-    py_serde::serialize(vm, value, &mut serde_json::Serializer::new(&mut out))?;
+    native_json::encode_ipc_into(vm, &value, true, &mut out).map_err(|e| e.into_py_err(vm))?;
     if out.total <= output_limit {
-        let value: Value = serde_json::from_slice(&out.bytes)?;
-        return Ok(json!({"op":"done","value":{"value":value}}));
+        return Ok((true, out.bytes));
     }
     let mut preview = String::from_utf8_lossy(&out.bytes).into_owned();
     let (kind, items) = if let Some(v) = value.downcast_ref::<PyList>() {
@@ -397,9 +378,18 @@ fn finished(
     };
     preview.truncate(preview.floor_char_boundary(PREVIEW_LIMIT));
     let kib = output_limit / 1024;
-    Ok(json!({"op":"failed","code":"resource_limit",
-        "message":format!("the result is {} bytes of JSON, over the {kib} KiB limit; preview holds its beginning. Calls that completed took effect, so do not repeat them", out.total),
-        "output_shape":{"type":kind,"items":items,"bytes":out.total},"preview":preview}))
+    let failed = json!({
+        "op": "failed",
+        "code": "resource_limit",
+        "message": format!(
+            "the result is {} bytes of JSON, over the {kib} KiB limit; preview holds its beginning. Calls that completed took effect, so do not repeat them",
+            out.total
+        ),
+        "output_shape": {"type": kind, "items": items, "bytes": out.total},
+        "preview": preview,
+    });
+    let bytes = serde_json::to_vec(&failed).map_err(|e| py_error(vm, e))?;
+    Ok((false, bytes))
 }
 
 fn interpreter(cpu_seconds: u64) -> io::Result<Interpreter> {
@@ -413,29 +403,64 @@ fn interpreter(cpu_seconds: u64) -> io::Result<Interpreter> {
     };
     let math = super::math::module_def(&builder.ctx);
     let ucd = unicodedata::module_def(&builder.ctx);
+    let hashlib = native_hash::module_def(&builder.ctx);
+    let csv = native_csv::module_def(&builder.ctx);
+    let stats = native_ext::stats_module_def(&builder.ctx);
+    let zlib = native_ext::zlib_module_def(&builder.ctx);
+    let gzip = native_ext::gzip_module_def(&builder.ctx);
+    let zoneinfo = native_ext::zoneinfo_module_def(&builder.ctx);
+    let random = native_ext::random_module_def(&builder.ctx);
+    let uuid = native_ext::uuid_module_def(&builder.ctx);
     Ok(builder
         .add_native_module(math)
         .add_native_module(ucd)
+        .add_native_module(hashlib)
+        .add_native_module(csv)
+        .add_native_module(stats)
+        .add_native_module(zlib)
+        .add_native_module(gzip)
+        .add_native_module(zoneinfo)
+        .add_native_module(random)
+        .add_native_module(uuid)
         .add_frozen_modules(FROZEN_PYLIB)
         .build())
 }
 
-fn evaluate(
+fn take_stdout() -> (String, bool) {
+    STDOUT.with_borrow_mut(|out| {
+        let truncated = std::mem::replace(&mut out.truncated, false);
+        (std::mem::take(&mut out.text), truncated)
+    })
+}
+
+fn failed_frame_bytes(code: &str, message: String, include_stdout: bool) -> Vec<u8> {
+    let mut frame = json!({"op":"failed","code":code,"message":message});
+    if include_stdout {
+        let (stdout, stdout_truncated) = take_stdout();
+        frame["stdout"] = stdout.into();
+        frame["stdout_truncated"] = stdout_truncated.into();
+    }
+    serde_json::to_vec(&frame).unwrap_or_default()
+}
+
+fn evaluate_to_frame(
     vm: &VirtualMachine,
     evaluate_fn: &PyObjectRef,
     request: Value,
     cpu_seconds: u64,
-) -> Value {
+    include_stdout: bool,
+) -> Vec<u8> {
     let inspecting = request["op"] == "inspect";
-    let output_limit = request["limits"]["max_output_bytes"]
-        .as_u64()
-        .map_or(OUTPUT_LIMIT, |n| n as usize);
+    let attach_stdout = include_stdout && !inspecting;
     let result = from_json(request, vm).and_then(|req_obj| evaluate_fn.call((req_obj,), vm));
-    let failed = |code: &str, message: String| json!({"op":"failed","code":code,"message":message});
     let obj = match result {
         Ok(obj) => obj,
         Err(e) if e.fast_isinstance(vm.ctx.exceptions.memory_error) => {
-            return failed("resource_limit", "worker memory budget exceeded".into());
+            return failed_frame_bytes(
+                "resource_limit",
+                "worker memory budget exceeded".into(),
+                attach_stdout,
+            );
         }
         Err(e) => {
             let mut trace = String::new();
@@ -446,14 +471,15 @@ fn evaluate(
                 trace = format!("{}\n...\n{}", &trace[..start], &trace[end..]);
             }
             return if inspecting {
-                failed("invalid_source", trace)
+                failed_frame_bytes("invalid_source", trace, false)
             } else if e.fast_isinstance(vm.ctx.exceptions.keyboard_interrupt) {
-                failed(
+                failed_frame_bytes(
                     "resource_limit",
                     format!("the script used up its {cpu_seconds} s of CPU time\n{trace}"),
+                    attach_stdout,
                 )
             } else {
-                failed("script_error", trace)
+                failed_frame_bytes("script_error", trace, attach_stdout)
             };
         }
     };
@@ -462,52 +488,98 @@ fn evaluate(
             .downcast_ref::<PyDict>()
             .and_then(|dict| dict.get_item(key, vm).ok())
     };
-    let decoded = |object: &PyObjectRef, limit| {
-        encode(vm, object, limit).and_then(|b| Ok(serde_json::from_slice::<Value>(&b)?))
-    };
     if inspecting {
-        return match decoded(&obj, DATA_LIMIT) {
-            Ok(value) => json!({"op":"done","value":value}),
-            Err(e) => failed("invalid_source", e.to_string()),
+        return match native_json::encode_ipc(vm, &obj, false, DATA_LIMIT)
+            .map_err(|e| e.into_py_err(vm))
+        {
+            Ok(raw) => native_json::build_inspect_done_frame_bytes(&raw)
+                .unwrap_or_else(|e| failed_frame_bytes("invalid_source", e.to_string(), false)),
+            Err(e) => {
+                let mut trace = String::new();
+                let _ = vm.write_exception(&mut trace, &e);
+                failed_frame_bytes("invalid_source", trace, false)
+            }
         };
     }
     if let Some(error) = field(&obj, "tool_error") {
+        let decoded = |object: &PyObjectRef, limit| -> Option<Value> {
+            native_json::encode_ipc(vm, object, true, limit)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+        };
         let part = |key, limit| {
             field(&error, key)
-                .and_then(|value| decoded(&value, limit).ok())
+                .and_then(|value| decoded(&value, limit))
                 .unwrap_or_default()
         };
         let text = |key, fallback: &str| match part(key, 64 * 1024) {
             Value::String(text) => text,
             _ => fallback.to_owned(),
         };
-        let mut frame = failed(&text("code", "tool_error"), text("message", "tool failed"));
-        frame["data"] = part("data", DATA_LIMIT);
-        frame["line"] = part("line", 64);
-        return frame;
+        let mut frame = json!({
+            "op": "failed",
+            "code": text("code", "tool_error"),
+            "message": text("message", "tool failed"),
+            "data": part("data", DATA_LIMIT),
+            "line": part("line", 64),
+        });
+        if attach_stdout {
+            let (stdout, stdout_truncated) = take_stdout();
+            frame["stdout"] = stdout.into();
+            frame["stdout_truncated"] = stdout_truncated.into();
+        }
+        return serde_json::to_vec(&frame).unwrap_or_default();
     }
-    field(&obj, "value")
-        .ok_or_else(|| "missing script value".into())
-        .and_then(|value| finished(vm, &value, output_limit))
-        .unwrap_or_else(|e| failed("script_error", e.to_string()))
+    if let Some(encoded) = field(&obj, "encoded")
+        && let Some(pair) = encoded.downcast_ref::<PyTuple>()
+        && pair.as_slice().len() == 2
+        && let Some(raw) = pair.as_slice()[1].downcast_ref::<PyBytes>()
+    {
+        let ok = pair.as_slice()[0].try_to_bool(vm).unwrap_or(false);
+        if ok {
+            let stdout_pair = attach_stdout.then(take_stdout);
+            let stdout_ref = stdout_pair
+                .as_ref()
+                .map(|(text, trunc)| (text.as_str(), *trunc));
+            return native_json::build_done_frame_bytes(raw.as_bytes(), stdout_ref)
+                .unwrap_or_else(|e| failed_frame_bytes("script_error", e.to_string(), false));
+        }
+        if !attach_stdout {
+            return raw.as_bytes().to_vec();
+        }
+        if let Ok(mut frame) = serde_json::from_slice::<Value>(raw.as_bytes()) {
+            let (stdout, stdout_truncated) = take_stdout();
+            frame["stdout"] = stdout.into();
+            frame["stdout_truncated"] = stdout_truncated.into();
+            return serde_json::to_vec(&frame).unwrap_or_default();
+        }
+        return raw.as_bytes().to_vec();
+    }
+    failed_frame_bytes("script_error", "missing script value".into(), attach_stdout)
 }
 
-fn with_stdout(mut frame: Value, inspecting: bool) -> Value {
-    if !inspecting {
-        let printed = STDOUT.with_borrow_mut(|out| {
-            let truncated = std::mem::replace(&mut out.truncated, false);
-            json!({"stdout": std::mem::take(&mut out.text), "stdout_truncated": truncated})
-        });
-        let target = if frame["op"] == "done" {
-            &mut frame["value"]
+fn check_isolation_reply(executable: &std::path::Path, request: &Value) -> Result<Value, BoxError> {
+    let path = request["file"]
+        .as_str()
+        .ok_or("missing isolation sentinel")?;
+    let file_denied = std::fs::File::open(path).is_err();
+    #[cfg(windows)]
+    let network_denied = sandbox::network_denied();
+    #[cfg(not(windows))]
+    let network_denied = std::net::TcpListener::bind(("127.0.0.1", 0)).is_err();
+    let process_denied = std::process::Command::new(executable)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_err();
+    Ok(json!({
+        "op": if file_denied && network_denied && process_denied {
+            "isolated"
         } else {
-            &mut frame
-        };
-        for (key, value) in printed.as_object().into_iter().flatten() {
-            target[key] = value.clone();
+            "isolation_failed"
         }
-    }
-    frame
+    }))
 }
 
 #[cfg(unix)]
@@ -518,14 +590,37 @@ mod cpu_limit {
         mem::MaybeUninit,
         sync::{
             OnceLock,
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
     };
 
     static INTERRUPT: OnceLock<signal::UserSignalSender> = OnceLock::new();
+    static INTERRUPTED: AtomicBool = AtomicBool::new(false);
     static CONFIGURED_CPU_SECONDS: AtomicU64 = AtomicU64::new(super::CPU_SECONDS);
 
+    #[cfg(target_os = "macos")]
+    fn save_errno() -> libc::c_int {
+        unsafe { *libc::__error() }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn restore_errno(saved: libc::c_int) {
+        unsafe {
+            *libc::__error() = saved;
+        }
+    }
+
     extern "C" fn interrupt(_signal: libc::c_int) {
+        if INTERRUPTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let saved_errno = save_errno();
+        // `install()` pre-sent one dummy entry so the mpsc channel's initial
+        // 31-slot block is already allocated; this single one-shot send writes
+        // into the pre-allocated slot without hitting the allocator, and
+        // `SA_RESETHAND` ensures the hard limit terminates the process if the
+        // script ignores `KeyboardInterrupt`.
         if let Some(sender) = INTERRUPT.get() {
             let _ = sender.send(Box::new(|vm: &VirtualMachine| {
                 Err(vm.new_exception_empty(vm.ctx.exceptions.keyboard_interrupt.to_owned()))
@@ -535,11 +630,13 @@ mod cpu_limit {
         {
             let secs = CONFIGURED_CPU_SECONDS.load(Ordering::Relaxed);
             let _ = super::sandbox::limit_cpu(secs + 1, secs + 2);
+            restore_errno(saved_errno);
         }
     }
 
     pub(super) fn install(cpu_seconds: u64) -> io::Result<signal::UserSignalReceiver> {
         CONFIGURED_CPU_SECONDS.store(cpu_seconds, Ordering::Relaxed);
+        INTERRUPTED.store(false, Ordering::Relaxed);
         let (sender, receiver) = signal::user_signal_channel();
         let _ = sender.send(Box::new(|_: &VirtualMachine| Ok(())));
         let _ = INTERRUPT.set(sender);
@@ -566,12 +663,20 @@ pub fn main() -> Result<(), BoxError> {
         return Err("Code Mode worker requires its bounded allocator launch configuration".into());
     }
     let cpu_seconds = configured_cpu_seconds();
+    let check_only = std::env::var_os(CHECK_ONLY_ENV).as_deref() == Some(std::ffi::OsStr::new("1"));
+    let ready_signal =
+        std::env::var_os(READY_SIGNAL_ENV).as_deref() == Some(std::ffi::OsStr::new("1"));
     let executable = std::env::current_exe()?;
     if let Err(err) = sandbox::enter(cpu_seconds) {
         let _ = write_frame(
             &json!({"op":"failed","code":"sandbox_unavailable","message":err.to_string()}),
         );
         return Err(err);
+    }
+    if check_only {
+        let request: Value = serde_json::from_slice(&read_frame()?)?;
+        let reply = check_isolation_reply(&executable, &request)?;
+        return write_frame(&reply);
     }
     // Pre-initialize the VM, decode pre-compiled `guest.py`, and pre-import
     // core stdlib modules into `sys.modules` right after entering the OS
@@ -594,11 +699,14 @@ pub fn main() -> Result<(), BoxError> {
                 };
                 for (name, function) in [
                     ("_exchange", vm.new_function("_exchange", exchange)),
+                    (
+                        "_encode_result",
+                        vm.new_function("_encode_result", encode_result),
+                    ),
                     ("_loads", vm.new_function("_loads", loads)),
                     ("_dumps", vm.new_function("_dumps", dumps)),
                     ("_print", vm.new_function("_print", print)),
                     ("_sha256", vm.new_function("_sha256", sha256)),
-                    ("_hash_digest", vm.new_function("_hash_digest", hash_digest)),
                     ("_b64encode", vm.new_function("_b64encode", b64encode)),
                     ("_b64decode", vm.new_function("_b64decode", b64decode)),
                 ] {
@@ -619,37 +727,25 @@ pub fn main() -> Result<(), BoxError> {
             })
         });
 
+        if ready_signal {
+            write_frame(&json!({"op":"ready"}))?;
+        }
+
         let request: Value = serde_json::from_slice(&read_frame()?)?;
         if request["op"] == "check_isolation" {
-            let path = request["file"]
-                .as_str()
-                .ok_or("missing isolation sentinel")?;
-            let file_denied = std::fs::File::open(path).is_err();
-            #[cfg(windows)]
-            let network_denied = sandbox::network_denied();
-            #[cfg(not(windows))]
-            let network_denied = std::net::TcpListener::bind(("127.0.0.1", 0)).is_err();
-            let process_denied = std::process::Command::new(executable)
-                .arg("--version")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_err();
-            return write_frame(
-                &json!({"op":if file_denied && network_denied && process_denied {"isolated"}else{"isolation_failed"}}),
-            );
+            let reply = check_isolation_reply(&executable, &request)?;
+            return write_frame(&reply);
         }
         if let Some(stdout_limit) = request["limits"]["max_stdout_bytes"].as_u64() {
             STDOUT.with_borrow_mut(|out| out.limit = stdout_limit as usize);
         }
-        let result = match prepared {
-            Ok(evaluate_fn) => vm.enter(|vm| {
-                let inspecting = request["op"] == "inspect";
-                with_stdout(evaluate(vm, &evaluate_fn, request, cpu_seconds), inspecting)
-            }),
-            Err(message) => json!({"op":"failed","code":"script_error","message":message}),
+        let frame_bytes = match prepared {
+            Ok(evaluate_fn) => {
+                vm.enter(|vm| evaluate_to_frame(vm, &evaluate_fn, request, cpu_seconds, true))
+            }
+            Err(message) => failed_frame_bytes("script_error", message, false),
         };
-        write_frame(&result)
+        write_raw_frame(&frame_bytes)
     };
     #[cfg(windows)]
     {

@@ -542,8 +542,9 @@ enum Locale {
 
 impl Locale {
     fn from_hint(language_hint: Option<&str>) -> Self {
-        match language_hint.unwrap_or("en") {
-            "zh-Hans" => Self::ZhHans,
+        let hint = language_hint.unwrap_or("en").trim().to_ascii_lowercase();
+        match hint.as_str() {
+            l if l.starts_with("zh") || l.starts_with("cn") => Self::ZhHans,
             l if l.starts_with("ru") => Self::Ru,
             l if l.starts_with("ar") => Self::Ar,
             l if l.starts_with("fr") => Self::Fr,
@@ -563,6 +564,7 @@ enum StaticAskReason {
     EmptyCommand,
     SensitivePath,
     BackgroundCommand,
+    EnvKeys,
     ComplexShellSyntax,
     ExternalPath,
     UnknownCommand,
@@ -584,6 +586,7 @@ impl StaticAskReason {
             Self::EmptyCommand => "empty command",
             Self::SensitivePath => "sensitive path or secret-like argument",
             Self::BackgroundCommand => "background command",
+            Self::EnvKeys => "command receives configured environment variables",
             Self::ComplexShellSyntax => "complex shell syntax",
             Self::ExternalPath => "path outside the active workspace",
             Self::UnknownCommand => "unknown command",
@@ -601,6 +604,7 @@ impl StaticAskReason {
             Self::EmptyCommand,
             Self::SensitivePath,
             Self::BackgroundCommand,
+            Self::EnvKeys,
             Self::ComplexShellSyntax,
             Self::ExternalPath,
             Self::UnknownCommand,
@@ -648,6 +652,14 @@ impl StaticAskReason {
                 "سيعمل هذا الأمر في الخلفية ويتطلب تأكيدك.",
                 "Cette commande s'exécutera en arrière-plan et nécessite votre confirmation.",
                 "Este comando se ejecutará en segundo plano y requiere tu confirmación.",
+            ],
+            Self::EnvKeys => [
+                "This command receives configured environment variables (such as API keys or tokens) and needs your confirmation.",
+                "该命令会传入已配置的环境变量（如 API 密钥或令牌），需要你确认。",
+                "Этой команде передаются настроенные переменные окружения (например, ключи API или токены), требуется подтверждение.",
+                "يتلقى هذا الأمر متغيرات بيئة مهيأة (مثل مفاتيح API أو الرموز) ويتطلب تأكيدك.",
+                "Cette commande reçoit des variables d'environnement configurées (telles que des clés API ou des jetons) et nécessite votre confirmation.",
+                "Este comando recibe variables de entorno configuradas (como claves API o tokens) y requiere tu confirmación.",
             ],
             Self::ComplexShellSyntax => [
                 "This command uses complex shell syntax, so you need to confirm what will run.",
@@ -882,40 +894,162 @@ fn static_shell_ask_reason(
         return Some(StaticAskReason::EmptyCommand);
     }
     let parsed = ParsedCommand::parse(command);
-    if references_sensitive_path_parsed(command, &parsed) {
+    if references_sensitive_path_parsed(command, &parsed)
+        || args.cwd.as_deref().is_some_and(references_sensitive_path)
+    {
         return Some(StaticAskReason::SensitivePath);
     }
 
     if args.background {
         return Some(StaticAskReason::BackgroundCommand);
     }
-    if has_risky_shell_syntax(command) {
-        return Some(StaticAskReason::ComplexShellSyntax);
+    if !args.env_keys.is_empty() {
+        return Some(StaticAskReason::EnvKeys);
     }
-    if parsed.expands_variable
-        || references_external_path_parsed(&parsed, workspace)
-        || args
-            .cwd
-            .as_deref()
-            .is_some_and(|cwd| cwd_is_external(cwd, workspace))
+    if args
+        .cwd
+        .as_deref()
+        .is_some_and(|cwd| cwd_is_external(cwd, workspace))
     {
         return Some(StaticAskReason::ExternalPath);
     }
+    if has_risky_shell_syntax(command) || parsed.has_unquoted_subshell {
+        return if simple_read_only_pipeline(command, workspace) {
+            None
+        } else {
+            Some(StaticAskReason::ComplexShellSyntax)
+        };
+    }
+    static_single_command_ask_reason(command, &parsed, workspace)
+}
 
-    let Some(program) = parsed.effective_program() else {
+fn static_single_command_ask_reason(
+    command: &str,
+    parsed: &ParsedCommand,
+    workspace: &str,
+) -> Option<StaticAskReason> {
+    if parsed.expands_variable || references_external_path_parsed(parsed, workspace) {
+        return Some(StaticAskReason::ExternalPath);
+    }
+
+    let Some((program, effective_tokens)) = parsed.effective_invocation() else {
         return Some(StaticAskReason::UnknownCommand);
     };
     if is_network_or_write_program(&program) {
         return Some(StaticAskReason::NetworkWriteOrSystem);
     }
     if program == "git" {
-        return git_ask_reason(&parsed.effective_tokens);
+        return git_ask_reason(&effective_tokens);
     }
-    if is_read_only_program(&program, command, &parsed.effective_tokens) {
+    if is_read_only_program(&program, command, &effective_tokens) {
         return None;
     }
 
     Some(StaticAskReason::UnclassifiedCommand)
+}
+
+/// Allows simple pipelines (`|`) and `&&` chains (or quoted `|` regexes like
+/// `rg 'a|b' src`) when there are no redirections, command substitutions,
+/// subshells, background `&`, or `;`, and every stage is statically read-only
+/// and workspace-local.
+fn simple_read_only_pipeline(command: &str, workspace: &str) -> bool {
+    if [">", "<", "`", "$(", "^", "\n", "\r", ";"]
+        .iter()
+        .any(|tok| command.contains(tok))
+    {
+        return false;
+    }
+    let Some(segments) = split_simple_pipeline_segments(command) else {
+        return false;
+    };
+    segments.into_iter().all(|seg| {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            return false;
+        }
+        let parsed = ParsedCommand::parse(seg);
+        !references_sensitive_path_parsed(seg, &parsed)
+            && static_single_command_ask_reason(seg, &parsed, workspace).is_none()
+    })
+}
+
+fn split_simple_pipeline_segments(command: &str) -> Option<Vec<&str>> {
+    let mut segments = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut start = 0;
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        match quote {
+            Some('\'') => {
+                if b == b'\'' {
+                    quote = None;
+                }
+                i += 1;
+            }
+            Some('"') => {
+                if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    quote = None;
+                }
+                i += 1;
+            }
+            Some(_) => unreachable!(),
+            None => match b {
+                b'\\' => {
+                    escaped = true;
+                    i += 1;
+                }
+                b'\'' | b'"' => {
+                    quote = Some(b as char);
+                    i += 1;
+                }
+                b'(' | b')' => return None,
+                b'|' => {
+                    if bytes.get(i + 1) == Some(&b'|') {
+                        return None;
+                    }
+                    let seg = command[start..i].trim();
+                    if seg.is_empty() {
+                        return None;
+                    }
+                    segments.push(seg);
+                    i += 1;
+                    start = i;
+                }
+                b'&' => {
+                    if bytes.get(i + 1) != Some(&b'&') || bytes.get(i + 2) == Some(&b'&') {
+                        return None;
+                    }
+                    let seg = command[start..i].trim();
+                    if seg.is_empty() {
+                        return None;
+                    }
+                    segments.push(seg);
+                    i += 2;
+                    start = i;
+                }
+                _ => i += 1,
+            },
+        }
+    }
+    if quote.is_some() || escaped {
+        return None;
+    }
+    let tail = command[start..].trim();
+    if tail.is_empty() {
+        return None;
+    }
+    segments.push(tail);
+    Some(segments)
 }
 
 /// Single-pass tokenization of a shell command, preserving raw tokens (for
@@ -926,6 +1060,7 @@ struct ParsedCommand {
     tokens: Vec<String>,
     effective_tokens: Vec<String>,
     expands_variable: bool,
+    has_unquoted_subshell: bool,
 }
 
 impl ParsedCommand {
@@ -938,6 +1073,7 @@ impl ParsedCommand {
         let mut quote: Option<char> = None;
         let mut expands_var_unwrapped = false;
         let mut expands_var_any = false;
+        let mut has_unquoted_subshell = false;
 
         let mut chars = command.chars().peekable();
         while let Some(ch) = chars.next() {
@@ -969,6 +1105,9 @@ impl ParsedCommand {
                         raw_cur.push(escaped);
                         unix_cur.push(escaped);
                     } else {
+                        if matches!(ch, '(' | ')') {
+                            has_unquoted_subshell = true;
+                        }
                         if ch == '$' && check_dollar(chars.peek()) {
                             expands_var_unwrapped = true;
                             expands_var_any = true;
@@ -1001,6 +1140,9 @@ impl ParsedCommand {
                             unix_cur.push(escaped);
                         }
                     } else {
+                        if matches!(ch, '(' | ')') {
+                            has_unquoted_subshell = true;
+                        }
                         if ch == '$' && check_dollar(chars.peek()) {
                             expands_var_unwrapped = true;
                             expands_var_any = true;
@@ -1035,11 +1177,16 @@ impl ParsedCommand {
             } else {
                 expands_var_unwrapped
             },
+            has_unquoted_subshell,
         }
     }
 
     fn effective_program(&self) -> Option<String> {
-        effective_program_from_tokens(&self.effective_tokens)
+        self.effective_invocation().map(|(program, _)| program)
+    }
+
+    fn effective_invocation(&self) -> Option<(String, Vec<String>)> {
+        effective_invocation_from_tokens(&self.effective_tokens, 0)
     }
 }
 
@@ -1055,38 +1202,47 @@ fn is_windows_backslash_token(token: &str) -> bool {
     has_drive || is_unc || is_win_env || is_win_ps_env
 }
 
-fn shell_program(command: &str) -> Option<String> {
-    ParsedCommand::parse(command).effective_program()
-}
-
-fn effective_program_from_tokens(tokens: &[String]) -> Option<String> {
+fn effective_invocation_from_tokens(tokens: &[String], depth: u8) -> Option<(String, Vec<String>)> {
     let first = normalize_program_token(tokens.first()?);
+    if depth >= 4 {
+        return Some((first, tokens.to_vec()));
+    }
+    let unwrap_rest = |rest: &[String]| {
+        if rest.len() == 1 || rest[0].chars().any(char::is_whitespace) {
+            let mut inner = ParsedCommand::parse(&rest[0]).effective_tokens;
+            inner.extend_from_slice(&rest[1..]);
+            effective_invocation_from_tokens(&inner, depth + 1)
+        } else {
+            effective_invocation_from_tokens(rest, depth + 1)
+        }
+    };
     match first.as_str() {
         "cmd" => {
             let command_index = tokens.iter().position(|token| {
                 let token = token.to_ascii_lowercase();
                 token == "/c" || token == "/k"
             })?;
-            tokens.get(command_index + 1).and_then(|token| {
-                shell_program(token).or_else(|| Some(normalize_program_token(token)))
-            })
+            let rest = tokens.get(command_index + 1..)?;
+            if rest.is_empty() {
+                return None;
+            }
+            unwrap_rest(rest)
         }
-        "powershell" | "pwsh" => powershell_command_token(tokens)
-            .and_then(|token| shell_program(token).or_else(|| Some(normalize_program_token(token))))
-            .or(Some(first)),
-        _ => Some(first),
+        "powershell" | "pwsh" => {
+            let Some(command_index) = tokens.iter().position(|token| {
+                let token = token.to_ascii_lowercase();
+                token == "-command" || token == "-c"
+            }) else {
+                return Some((first, tokens.to_vec()));
+            };
+            let rest = tokens.get(command_index + 1..).unwrap_or_default();
+            if rest.is_empty() {
+                return Some((first, tokens.to_vec()));
+            }
+            unwrap_rest(rest).or_else(|| Some((first, tokens.to_vec())))
+        }
+        _ => Some((first, tokens.to_vec())),
     }
-}
-
-fn powershell_command_token(tokens: &[String]) -> Option<&str> {
-    tokens
-        .iter()
-        .position(|token| {
-            let token = token.to_ascii_lowercase();
-            token == "-command" || token == "-c"
-        })
-        .and_then(|index| tokens.get(index + 1))
-        .map(String::as_str)
 }
 
 fn normalize_program_token(token: &str) -> String {
@@ -1178,12 +1334,16 @@ fn references_sensitive_path_parsed(command: &str, parsed: &ParsedCommand) -> bo
 fn references_external_path_parsed(parsed: &ParsedCommand, workspace: &str) -> bool {
     let workspace = workspace.trim();
     // Only these read `/b` as a switch; elsewhere `/etc` is a directory.
-    let windows_switches = parsed.effective_program().is_some_and(|program| {
-        matches!(
-            program.as_str(),
-            "cmd" | "dir" | "findstr" | "where" | "type" | "tasklist" | "systeminfo"
-        )
-    });
+    let windows_switches = parsed
+        .tokens
+        .first()
+        .is_some_and(|t| normalize_program_token(t) == "cmd")
+        || parsed.effective_program().is_some_and(|program| {
+            matches!(
+                program.as_str(),
+                "cmd" | "dir" | "findstr" | "where" | "type" | "tasklist" | "systeminfo"
+            )
+        });
     for token_set in [&parsed.tokens, &parsed.effective_tokens] {
         for token in token_set {
             let token = trim_shell_token(token);
@@ -1546,20 +1706,35 @@ fn rg_has_side_effect_args(tokens: &[String]) -> bool {
 
 fn awk_invocation_is_read_only(command: &str, tokens: &[String]) -> bool {
     // Options that load code from files or edit in place make the program
-    // uninspectable here; those must go through approval.
-    if tokens.iter().skip(1).any(|token| {
-        token.starts_with("-f")
-            || token.starts_with("--file")
-            || token.starts_with("-i")
-            || token.starts_with("--include")
-            || token.starts_with("-l")
-            || token.starts_with("--load")
-            || token.starts_with("-E")
-            || token.starts_with("--exec")
-    }) {
-        return false;
+    // uninspectable here; those must go through approval. Check short option
+    // clusters too (stopping before `-F`/`-v` whose remainder is a value).
+    for token in tokens.iter().skip(1) {
+        if token == "--" {
+            break;
+        }
+        if token.starts_with("--") {
+            if token.starts_with("--file")
+                || token.starts_with("--include")
+                || token.starts_with("--load")
+                || token.starts_with("--exec")
+            {
+                return false;
+            }
+        } else if let Some(short) = token.strip_prefix('-')
+            && !short.is_empty()
+        {
+            for ch in short.chars() {
+                if matches!(ch, 'F' | 'v' | 'W') {
+                    break;
+                }
+                if matches!(ch, 'f' | 'i' | 'l' | 'E') {
+                    return false;
+                }
+            }
+        }
     }
-    // `system()` escapes to a shell; `@load`/`@include` pull in external code.
+    // `system()` escapes to a shell; `@load`/`@include` pull in external code;
+    // `ENVIRON` can dump configured secret environment variables.
     let compact: String = tokens
         .iter()
         .skip(1)
@@ -1568,7 +1743,10 @@ fn awk_invocation_is_read_only(command: &str, tokens: &[String]) -> bool {
         .filter(|ch| !ch.is_whitespace())
         .collect::<String>()
         .to_ascii_lowercase();
-    !(compact.contains("system(") || compact.contains("@load") || compact.contains("@include"))
+    !(compact.contains("system(")
+        || compact.contains("@load")
+        || compact.contains("@include")
+        || compact.contains("environ"))
 }
 
 fn sed_invocation_is_read_only(tokens: &[String]) -> bool {
@@ -1576,6 +1754,7 @@ fn sed_invocation_is_read_only(tokens: &[String]) -> bool {
     let mut saw_script_operand = false;
     let mut expect_expression = false;
     let mut expect_option_value = false;
+    let mut end_of_options = false;
     for token in tokens.iter().skip(1) {
         if expect_expression {
             scripts.push(token.clone());
@@ -1586,33 +1765,80 @@ fn sed_invocation_is_read_only(tokens: &[String]) -> bool {
             expect_option_value = false;
             continue;
         }
-        if let Some(expr) = token.strip_prefix("--expression=") {
-            scripts.push(expr.to_string());
-            continue;
-        }
-        if token == "-e" || token == "--expression" {
-            expect_expression = true;
-            continue;
-        }
-        // In-place editing and script-from-file cannot be verified read-only.
-        if token.starts_with("-i")
-            || token.starts_with("--in-place")
-            || token.starts_with("-f")
-            || token.starts_with("--file")
-        {
-            return false;
-        }
-        if token.starts_with('-') && token.len() > 1 {
-            if token == "-l" {
-                expect_option_value = true;
+        if !end_of_options {
+            if token == "--" {
+                end_of_options = true;
+                continue;
             }
-            continue;
+            if let Some(expr) = token.strip_prefix("--expression=") {
+                scripts.push(expr.to_string());
+                continue;
+            }
+            if token == "--expression" {
+                expect_expression = true;
+                continue;
+            }
+            if token.starts_with("--") {
+                if matches!(
+                    token.as_str(),
+                    "--quiet"
+                        | "--silent"
+                        | "--regexp-extended"
+                        | "--posix"
+                        | "--unbuffered"
+                        | "--null-data"
+                        | "--separate"
+                        | "--sandbox"
+                ) {
+                    continue;
+                }
+                if token == "--line-length" {
+                    expect_option_value = true;
+                    continue;
+                }
+                if token.starts_with("--line-length=") {
+                    continue;
+                }
+                return false;
+            }
+            if let Some(short) = token.strip_prefix('-')
+                && !short.is_empty()
+            {
+                for (idx, ch) in short.char_indices() {
+                    let rest = &short[idx + ch.len_utf8()..];
+                    match ch {
+                        'i' | 'f' => return false,
+                        'e' => {
+                            if rest.is_empty() {
+                                expect_expression = true;
+                            } else {
+                                scripts.push(rest.to_string());
+                            }
+                            break;
+                        }
+                        'l' => {
+                            if rest.is_empty() {
+                                expect_option_value = true;
+                            } else if !rest.chars().all(|c| c.is_ascii_digit()) {
+                                return false;
+                            }
+                            break;
+                        }
+                        'n' | 'r' | 'E' | 'u' | 'z' | 's' => {}
+                        _ => return false,
+                    }
+                }
+                continue;
+            }
         }
         if !saw_script_operand && scripts.is_empty() {
             scripts.push(token.clone());
             saw_script_operand = true;
         }
         // Remaining operands are input files, which are only read.
+    }
+    if expect_expression || expect_option_value {
+        return false;
     }
     !scripts.is_empty() && scripts.iter().all(|script| sed_script_is_safe(script))
 }
@@ -1890,7 +2116,7 @@ mod tests {
                 name: "lite-recorder",
             })),
         );
-        let args = command("pwd && rg approval anda_bot/src");
+        let args = command("pwd && cargo check");
 
         let approval = decide(
             &ShellApprovalLedger::default(),
@@ -1926,7 +2152,7 @@ mod tests {
             request_lines(request),
             [
                 r#"{"type":"context","workspace":"/tmp/workspace","language":"zh-CN"}"#,
-                r#"{"type":"command","seq":1,"command":"pwd && rg approval anda_bot/src"}"#,
+                r#"{"type":"command","seq":1,"command":"pwd && cargo check"}"#,
             ]
         );
     }
@@ -2392,7 +2618,7 @@ mod tests {
             })),
         );
         let ledger = ShellApprovalLedger::default();
-        let args = command("pwd && rg approval anda_bot/src");
+        let args = command("pwd && cargo check");
 
         assert_eq!(
             decide(&ledger, &models, &args, "/tmp/workspace", None).await,
@@ -2424,13 +2650,17 @@ mod tests {
                 "{cwd}"
             );
         }
-        for cwd in ["..", "src/../../other", "/etc", "~/secrets"] {
+        for cwd in ["..", "src/../../other", "/etc", "~/Documents"] {
             assert_eq!(
                 shell_approval_decision(&read(cwd), ApprovalMode::OnRisk, "/tmp/workspace"),
                 ApprovalDecision::Ask("path outside the active workspace".to_string()),
                 "{cwd}"
             );
         }
+        assert_eq!(
+            shell_approval_decision(&read("~/secrets"), ApprovalMode::OnRisk, "/tmp/workspace"),
+            ApprovalDecision::Ask("sensitive path or secret-like argument".to_string())
+        );
     }
 
     #[test]
@@ -2846,5 +3076,139 @@ mod tests {
         let (first_lines, second_lines) =
             (request_lines(&recorded[0]), request_lines(&recorded[1]));
         assert!(second_lines.starts_with(&first_lines));
+    }
+
+    #[tokio::test]
+    async fn shell_policy_blocks_wrapped_side_effects_clustered_flags_sensitive_cwd_and_env_keys() {
+        let requests = Requests::default();
+        let models = scripted_models(&requests, &[]);
+
+        // S1: wrapped Windows shells must inspect the inner command tokens.
+        for bypass in [
+            r#"powershell -NoProfile -Command "find . -delete""#,
+            r#"powershell -Command "find . -exec rm {} +""#,
+            r#"cmd /C "find . -delete""#,
+            r#"cmd /C "fd -x rm""#,
+            r#"cmd /C "rg --pre bash pattern""#,
+            r#"powershell -Command "awk -f evil.awk data.txt""#,
+            r#"cmd /C "git push origin main""#,
+        ] {
+            assert!(
+                matches!(
+                    shell_approval_decision(&command(bypass), ApprovalMode::OnRisk, r"C:\work"),
+                    ApprovalDecision::Ask(_)
+                ),
+                "wrapped bypass must ask: {bypass}"
+            );
+        }
+        assert_eq!(
+            shell_approval_decision(
+                &command(r#"cmd /C "git status""#),
+                ApprovalMode::OnRisk,
+                r"C:\work"
+            ),
+            ApprovalDecision::Allow
+        );
+
+        // S2: clustered short flags for sed / awk must not slip past read-only checks.
+        for bypass in [
+            "sed -ni 's/a/b/' file.txt",
+            "sed -Ei.bak 's/a/b/' file.txt",
+            "sed -e'w out.txt' '1p' file.txt",
+            "sed -e'e id' '1p' file.txt",
+            "sed -nfevil.sed '1p' file.txt",
+            "sed --unknown-flag '1p' file.txt",
+            "awk -bf prog.awk data.txt",
+            "awk -bi inplace '{print}' data.txt",
+            "awk -bl ext '{print}' data.txt",
+            "awk 'BEGIN{for(k in ENVIRON) print k, ENVIRON[k]}'",
+        ] {
+            assert!(
+                matches!(
+                    shell_approval_decision(&command(bypass), ApprovalMode::OnRisk, "/work"),
+                    ApprovalDecision::Ask(_)
+                ),
+                "clustered/side-effect bypass must ask: {bypass}"
+            );
+        }
+        // Safe clustered flags and -Ffield separator remain allowed.
+        for safe in [
+            "sed -nE '1,5p' file.txt",
+            "sed -ne '1p' file.txt",
+            "awk -Ffield '{print $1}' data.txt",
+            "awk -vfile=1 '{print file}' data.txt",
+        ] {
+            assert_eq!(
+                shell_approval_decision(&command(safe), ApprovalMode::OnRisk, "/work"),
+                ApprovalDecision::Allow,
+                "safe command should allow: {safe}"
+            );
+        }
+
+        // S3: sensitive cwd is a hard block (never sent to the model), even inside workspace.
+        for cwd in [".ssh", ".anda", "secrets", "~/.ssh", "/Users/alice/.aws"] {
+            let args = CommandArgs {
+                command: "cat config.yaml".to_string(),
+                cwd: Some(cwd.to_string()),
+                ..Default::default()
+            };
+            let ledger = ShellApprovalLedger::default();
+            let approval = decide(&ledger, &models, &args, "/work", Some("zh-CN")).await;
+            assert_eq!(
+                approval.decision,
+                ApprovalDecision::Ask("该命令可能涉及敏感路径、密钥或凭据等敏感信息。".to_string()),
+                "sensitive cwd {cwd} must hard-block and localize zh-CN"
+            );
+            assert_eq!(approval.ledger_seq, None);
+        }
+        assert!(requests.lock().unwrap().is_empty());
+
+        // S3: passing env_keys must not statically auto-allow even for read-only commands.
+        let with_env = CommandArgs {
+            command: "cat README.md".to_string(),
+            env_keys: vec!["OPENAI_API_KEY".to_string()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            shell_approval_decision(&with_env, ApprovalMode::OnRisk, "/work"),
+            ApprovalDecision::Ask(_)
+        ));
+    }
+
+    #[test]
+    fn shell_policy_allows_simple_read_only_pipelines_and_rejects_risky_ones() {
+        for safe in [
+            "rg approval anda_bot/src | head -n 20",
+            "git status && git diff --stat",
+            "rg 'foo|bar' src",
+            "cat README.md | wc -l",
+            "git log -n 10 --oneline | grep fix | head -n 5",
+        ] {
+            assert_eq!(
+                shell_approval_decision(&command(safe), ApprovalMode::OnRisk, "/work"),
+                ApprovalDecision::Allow,
+                "read-only pipeline should allow: {safe}"
+            );
+        }
+        for risky in [
+            "rg foo src | xargs rm",
+            "rg foo src > out.txt",
+            "cat README.md | sed -i 's/a/b/' README.md",
+            "pwd && cargo test",
+            "cat README.md | head &",
+            "cat README.md || ls",
+            "(cat README.md)",
+            "cat .env | head",
+            "cat /etc/passwd | head",
+            "awk '{print > \"out\"}' README.md",
+        ] {
+            assert!(
+                matches!(
+                    shell_approval_decision(&command(risky), ApprovalMode::OnRisk, "/work"),
+                    ApprovalDecision::Ask(_)
+                ),
+                "risky pipeline must ask: {risky}"
+            );
+        }
     }
 }

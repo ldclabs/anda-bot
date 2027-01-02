@@ -752,3 +752,298 @@ return {
         );
     }
 }
+
+#[test]
+fn code_mode_worker_fixes_csv_statistics_base64_cycles_and_unclosed_files() {
+    let result = execute(json!({"op":"exec","source":r#"
+import base64, csv, statistics
+from io import StringIO
+
+# C4: QUOTE_NONNUMERIC preserves quoted strings and parses unquoted numbers;
+# QUOTE_NONE escapes escapechar itself.
+rows = list(csv.reader(['"hello",42,"123",3.5\n'], quoting=csv.QUOTE_NONNUMERIC))
+out = StringIO()
+csv.writer(out, quoting=csv.QUOTE_NONE, escapechar="\\", lineterminator="\n").writerow([r"a\b", "c,d"])
+escaped_csv = out.getvalue()
+
+# C3: explicit mu/xbar must not be ignored by sample-mean compensation.
+pvar_mu = round(statistics.pvariance([1, 2, 3], mu=100), 4)
+var_xbar = round(statistics.variance([1, 2, 3], xbar=100), 4)
+pvar_sample = round(statistics.pvariance([1, 2, 3]), 4)
+
+# C5: base64 swapped altchars and validate=True rejection before replacement.
+enc = base64.b64encode(b"\xfb\xff\xfe", altchars=b"/+")
+dec = base64.b64decode(enc, altchars=b"/+", validate=True)
+rejected_alt = False
+try:
+    base64.b64decode(b"++//", altchars=b"-_", validate=True)
+except ValueError:
+    rejected_alt = True
+
+# C5: cyclic containers encode cleanly in lenient mode instead of RecursionError.
+cyc_list = [1]
+cyc_list.append(cyc_list)
+cyc_dict = {"k": 2}
+cyc_dict["self"] = cyc_dict
+
+return {
+    "csv_rows": rows,
+    "escaped_csv": escaped_csv,
+    "pvar_mu": pvar_mu,
+    "var_xbar": var_xbar,
+    "pvar_sample": pvar_sample,
+    "b64_ok": dec == b"\xfb\xff\xfe",
+    "rejected_alt": rejected_alt,
+    "cyc_list": cyc_list,
+    "cyc_dict": cyc_dict,
+}
+"#}));
+    assert_eq!(result["op"], "done", "{result}");
+    let val = &result["value"]["value"];
+    assert_eq!(val["csv_rows"], json!([["hello", 42.0, "123", 3.5]]));
+    assert_eq!(val["escaped_csv"], "a\\\\b,c\\,d\n");
+    assert_eq!(val["pvar_mu"], json!(9604.6667));
+    assert_eq!(val["var_xbar"], json!(14407.0));
+    assert_eq!(val["pvar_sample"], json!(0.6667));
+    assert_eq!(val["b64_ok"], json!(true));
+    assert_eq!(val["rejected_alt"], json!(true));
+    assert_eq!(val["cyc_list"], json!([1, "[...]"]));
+    assert_eq!(val["cyc_dict"], json!({"k": 2, "self": "{...}"}));
+
+    // C5: unclosed file trapped in a reference cycle still flushes on exit.
+    let (res, calls) = converse(
+        r#"
+f = open('cyclic.txt', 'w')
+f.write('flushed')
+ring = [f]
+ring.append(ring)
+return 'ok'
+"#,
+        |name, _| match name {
+            "write_file" => json!({"value":{"size":7,"created":true}}),
+            other => panic!("unexpected {other}"),
+        },
+    );
+    assert_eq!(res["value"]["value"], json!("ok"), "{res}");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0][1]["path"], "cyclic.txt");
+    assert_eq!(calls[0][1]["content"], "flushed");
+}
+
+#[test]
+fn code_mode_worker_supports_new_pure_stdlib_optional_annotations_and_path_helpers() {
+    // E1: Optional[T] and List[T] in code_register declarations.
+    let src = "def summarize(tags: List[str], limit: Optional[int] = None, mode: typing.Optional[typing.Literal['fast', 'full']] = 'fast') -> Optional[List[str]]:\n    \"\"\"Summarize tags.\"\"\"\n    return tags[:limit]";
+    let decl = execute(json!({"op": "inspect", "source": src}));
+    assert_eq!(decl["op"], "done", "{decl}");
+    assert_eq!(
+        decl["value"]["parameters"]["properties"]["tags"],
+        json!({"type": "array", "items": {"type": "string"}})
+    );
+    assert_eq!(
+        decl["value"]["parameters"]["properties"]["limit"]["type"],
+        json!(["integer", "null"])
+    );
+    assert_eq!(
+        decl["value"]["parameters"]["properties"]["mode"]["enum"],
+        json!(["fast", "full", null])
+    );
+
+    // E2 & E3: decimal, fractions, hmac, tomllib, zlib, gzip, zoneinfo, random, uuid, Path.
+    let result = execute(json!({"op": "exec", "source": r#"
+import decimal, fractions, gzip, hmac, random, tomllib, uuid, zlib
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
+
+dec_sum = str(decimal.Decimal("0.1") + decimal.Decimal("0.2"))
+frac_sum = str(fractions.Fraction(1, 3) + fractions.Fraction(1, 6))
+mac = hmac.new(b"secret", b"message", "sha256").hexdigest()
+cfg = tomllib.loads("[server]\nport = 8080\ntags = ['a', 'b']\n")
+
+payload = b"hello panda " * 200
+z_ok = zlib.decompress(zlib.compress(payload)) == payload
+z_raw_ok = zlib.decompress(zlib.compress(payload, wbits=-15), wbits=-15) == payload
+g_ok = gzip.decompress(gzip.compress(payload)) == payload
+crc_chain = zlib.crc32(b"world", zlib.crc32(b"hello ")) == zlib.crc32(b"hello world")
+
+ny = ZoneInfo("America/New_York")
+sh = ZoneInfo("Asia/Shanghai")
+summer = datetime(2026, 7, 1, 12, 0, tzinfo=ny).isoformat()
+winter = datetime(2026, 1, 15, 12, 0, tzinfo=ny).isoformat()
+converted = datetime(2026, 7, 1, 12, 0, tzinfo=ny).astimezone(sh).isoformat()
+missing_tz = False
+try:
+    ZoneInfo("No/Such_Zone")
+except ZoneInfoNotFoundError:
+    missing_tz = True
+has_utc = "UTC" in available_timezones()
+
+r1 = random.Random(42)
+r2 = random.Random(42)
+seq = [1, 2, 3, 4, 5]
+r1.shuffle(seq)
+rng_det = r1.randint(1, 1000) == (lambda: (r2.shuffle([1, 2, 3, 4, 5]), r2.randint(1, 1000))[1])()
+u4 = uuid.uuid4()
+u5 = str(uuid.uuid5(uuid.NAMESPACE_DNS, "example.com"))
+
+p = Path("/a/b/archive.tar.gz")
+path_ext = [
+    p.suffixes,
+    [str(x) for x in p.parents],
+    p.is_absolute(),
+    str(p.relative_to("/a")),
+    str(Path("x").joinpath("y", "z")),
+    p.__fspath__(),
+]
+
+return {
+    "dec": dec_sum,
+    "frac": frac_sum,
+    "hmac": mac,
+    "toml": cfg,
+    "z_ok": z_ok and z_raw_ok and g_ok and crc_chain,
+    "summer": summer,
+    "winter": winter,
+    "converted": converted,
+    "missing_tz": missing_tz,
+    "has_utc": has_utc,
+    "rng_det": rng_det,
+    "u4_ver": u4.version,
+    "u5": u5,
+    "path_ext": path_ext,
+}
+"#}));
+    assert_eq!(result["op"], "done", "{result}");
+    let val = &result["value"]["value"];
+    assert_eq!(val["dec"], json!("0.3"));
+    assert_eq!(val["frac"], json!("1/2"));
+    assert_eq!(
+        val["hmac"],
+        json!("8b5f48702995c1598c573db1e21866a9b825d4a794d169d7060a03605796360b")
+    );
+    assert_eq!(
+        val["toml"],
+        json!({"server": {"port": 8080, "tags": ["a", "b"]}})
+    );
+    assert_eq!(val["z_ok"], json!(true));
+    assert_eq!(val["summer"], json!("2026-07-01T12:00:00-04:00"));
+    assert_eq!(val["winter"], json!("2026-01-15T12:00:00-05:00"));
+    assert_eq!(val["converted"], json!("2026-07-02T00:00:00+08:00"));
+    assert_eq!(val["missing_tz"], json!(true));
+    assert_eq!(val["has_utc"], json!(true));
+    assert_eq!(val["rng_det"], json!(true));
+    assert_eq!(val["u4_ver"], json!(4));
+    assert_eq!(val["u5"], json!("cfbff0d1-9375-5685-968c-48ce8b15ae17"));
+    assert_eq!(
+        val["path_ext"],
+        json!([
+            [".tar", ".gz"],
+            ["/a/b", "/a", "/"],
+            true,
+            "b/archive.tar.gz",
+            "x/y/z",
+            "/a/b/archive.tar.gz"
+        ])
+    );
+}
+
+#[test]
+fn code_mode_worker_native_hot_paths_handle_large_payloads_fast() {
+    let started = Instant::now();
+    let result = execute(json!({"op": "exec", "source": r#"
+import base64, csv, hashlib, json, statistics
+from io import StringIO
+
+# 1 MiB base64 roundtrip with embedded newlines (previously hit 5s CPU limit).
+raw = bytes([i % 251 for i in range(512 * 1024)])
+b64 = base64.b64encode(raw).decode("ascii")
+wrapped = "\n".join(b64[i:i+76] for i in range(0, len(b64), 76))
+assert base64.b64decode(wrapped) == raw
+
+# 10,000-row CSV write + parse roundtrip via native `_csv`.
+buf = StringIO()
+w = csv.writer(buf, lineterminator="\n")
+w.writerows([[i, f"item_{i}", i * 1.5] for i in range(10_000)])
+parsed = list(csv.reader(StringIO(buf.getvalue())))
+assert len(parsed) == 10_000 and parsed[-1] == ["9999", "item_9999", "14998.5"]
+
+# 20,000-point statistics via native `_stats`.
+xs = [float(i) for i in range(20_000)]
+ys = [2.0 * x + 1.0 for x in xs]
+reg = statistics.linear_regression(xs, ys)
+qs = statistics.quantiles(xs, n=4)
+sd = statistics.stdev(xs)
+
+# Streaming 2 MiB sha256 + large json.dumps / loads.
+h = hashlib.sha256()
+chunk = b"a" * 65536
+for _ in range(32):
+    h.update(chunk)
+digest = h.hexdigest()
+
+big = {"nums": list(range(5000)), "ok": True}
+s = json.dumps(big)
+assert json.loads(s)["nums"][-1] == 4999
+
+return [round(reg.slope, 4), round(reg.intercept, 4), round(qs[1], 1), round(sd, 2), len(digest)]
+"#}));
+    let elapsed = started.elapsed();
+    assert_eq!(result["op"], "done", "{result}");
+    assert_eq!(
+        result["value"]["value"],
+        json!([2.0, 1.0, 9999.5, 5773.65, 64])
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "native hot-path test took unexpectedly long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn code_mode_worker_check_only_and_ready_signal_modes_work() {
+    let sentinel = tempfile::NamedTempFile::new().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_anda"));
+    cmd.arg("--internal-code-mode-worker")
+        .env_clear()
+        .env("MIMALLOC_DISALLOW_ARENA_ALLOC", "1")
+        .env("ANDA_CODE_MODE_CHECK_ONLY", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    #[cfg(windows)]
+    let _profile = {
+        let profile = windows_profile::Profile::create().unwrap();
+        profile.configure(&mut cmd);
+        profile
+    };
+    let mut child = cmd.spawn().unwrap();
+    send(
+        &mut child,
+        json!({"op": "check_isolation", "file": sentinel.path()}),
+    );
+    assert_eq!(read(&mut child), json!({"op": "isolated"}));
+    assert!(child.wait().unwrap().success());
+
+    let mut ready_cmd = Command::new(env!("CARGO_BIN_EXE_anda"));
+    ready_cmd
+        .arg("--internal-code-mode-worker")
+        .env_clear()
+        .env("MIMALLOC_DISALLOW_ARENA_ALLOC", "1")
+        .env("ANDA_CODE_MODE_READY_SIGNAL", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    #[cfg(windows)]
+    let _profile2 = {
+        let profile = windows_profile::Profile::create().unwrap();
+        profile.configure(&mut ready_cmd);
+        profile
+    };
+    let mut ready_child = ready_cmd.spawn().unwrap();
+    assert_eq!(read(&mut ready_child), json!({"op": "ready"}));
+    send(&mut ready_child, json!({"op": "exec", "source": "1 + 2"}));
+    let res = read(&mut ready_child);
+    assert_eq!(res["value"]["value"], json!(3));
+    assert!(ready_child.wait().unwrap().success());
+}
