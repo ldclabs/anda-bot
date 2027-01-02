@@ -21,7 +21,7 @@ def doctor_report(guest_mode: bool) -> dict:
             "protocolVersion": 1,
             "platform": "linux",
             "arch": os.uname().machine,
-            "helperVersion": "0.18.2",
+            "helperVersion": "0.19.0",
             "axTree": False,
             "backgroundAxWrite": False,
             "localOcr": False,

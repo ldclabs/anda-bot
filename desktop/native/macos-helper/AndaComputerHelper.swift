@@ -344,7 +344,7 @@ final class HelperEngine: @unchecked Sendable {
                 "protocolVersion": 1,
                 "platform": "macos",
                 "arch": arch,
-                "helperVersion": "0.18.2",
+                "helperVersion": "0.19.0",
                 "axTree": true,
                 "backgroundAxWrite": true,
                 "localOcr": true,

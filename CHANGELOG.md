@@ -4,6 +4,36 @@ All notable changes to Anda Bot.
 
 ## [Unreleased]
 
+## [0.19.0] — 2027-01-02
+
+### Added
+
+- **Built-in offline TTS (`anda_tts`) enabled by default**: bundled bilingual Mandarin + English neural speech synthesis (`anda_tts` 0.1.1 with `suqing`, `linxi`, and `luchuan` FiLM voices) now serves as the default `tts` provider out of the box, with live LLM turn prewarming, 24 kHz mono WAV synthesis, backpressure-aware 24 kHz PCM16 frame streaming with instant cancellation, and voice/speed/volume/Markdown-filter controls in Settings.
+- **Built-in offline STT (`anda_tinyasr`) as default transcription provider**: added the zero-dependency pure-Rust `anda_tinyasr` workspace crate (INT4 Zipformer/Zapformer, Silero VAD, 78-language `tinylid`, and `tinypar` paragraphing) along with pure-Rust WAV/sinc 16 kHz decoding (plus optional `ffmpeg` decoding for Opus/MP3/M4A/FLAC/WebM) and a versioned singleflight model manager into `~/.anda/models/tinyasr` with air-gapped archive support and LRU caching. `transcription.default_provider` now defaults to `tinyasr` (keeping `enabled: false` until turned on), sharing one runtime across `transcribe_audio` and streaming `voice/asr_*` live captions with Aho-Corasick hotword biasing, stateful streaming caches, progressive language switching, and AVX2/AVX-512/NEON SIMD kernels.
+- **Mid-paragraph `$skill` references, prompt chips, hovercards, and quote pills**: `$skill-name` mentions now work mid-paragraph (outside code blocks, inline code, math, and identifiers), can appear multiple times, and combine with `/goal`, `/steer`, `/new`, and `/skill` across the Rust engine, TUI, Anda Desktop, and Chrome extension. Desktop and the Chrome side panel add synchronized composer highlighting, inline prompt/skill chips with top-layer `popover="hint"` hovercards that jump straight into Skills, collapsible user quote pills, and inline composer quote chips with Backspace removal; the TUI highlights commands, `$skill-name` mentions, and quote lines.
+- **Expanded Python Code Mode stdlib and typed registration**: exposed zero-I/O pure-compute stdlib modules (`base64`, `csv`, `decimal`, `difflib`, `fnmatch`, `fractions`, `gzip`, `hashlib`, `hmac`, `io`, `ipaddress`, `random`, `statistics`, `tomllib`, `unicodedata`, `urllib.parse`, `uuid`, `zlib`, and `zoneinfo` via bundled `jiff` tzdb), concurrent `read_files(paths, binary=False)`, extended `pathlib.Path` helpers, and `Literal[...]` / `Optional[T]` / `List[T]` parameter annotations in `code_register`.
+- **Governed memory query filters and erasure inspection**: added optional `state`/`kind` filters on `RecordQuery`, `state`/`direction` filters on `EntityQuery`, `entity_type` filtering on `EntitySearchQuery`, and `Host::erasure_plan` / `MemoryService::erasure_plan` in `anda_brain_product`.
+
+### Changed
+
+- Bumped `anda_bot`, `anda_brain_product`, `anda_chatgpt`, `anda_code_mode`, `anda_mib`, Anda Desktop, the browser extension, and the Computer Use native helpers to `0.19.0`.
+- Extracted `anda_chatgpt`, `anda_code_mode`, and `anda_brain_product` into dedicated Cargo workspace crates alongside `anda_tinyasr` and simplified core runtime, Office skill schemas, and Desktop Dynamic Island (rewritten in declarative Svelte 5 with extracted 6-locale JSON dictionaries).
+- Accelerated Python Code Mode warm execution (~35.5 ms → ~0.71 ms) via build-time frozen `guest.py`/stdlib bytecode, a 4-slot pre-warmed standby worker pool, native Rust `native_json`/`_csv`/`base64`/streaming `hashlib`/`_stats` fast paths, separated read-only (32) vs mutating (4) `parallel()` lanes, and single-frame direct `open()` / `pathlib.Path` reads up to 4 MiB; hardened `shell_policy` against quote concatenation, POSIX backslash escapes, `cmd /C` / `powershell -Command` wrapping, clustered `sed`/`awk` flags, `awk` `|`/`>` pipes and `ENVIRON` access, git config/exec flags, unquoted subshells, sensitive `args.cwd` paths, and `args.env_keys` auto-allow while statically allowing simple read-only `|`/`&&` pipelines.
+- Accelerated and hardened `anda_brain_product` memory hot paths: batched candidate entity claim lookups into one KIP request, pre-parsed static KIP ASTs, added bounded terminal-formation caching and bounded concurrency, switched gate/grant locks to `RwLock`, dropped deleted conversations during `ActivityStore` reconciliation, pruned settled receipts before `MAX_AFTER`, verified `input_digest` on `remember` idempotency keys, added a 30s default HTTP timeout, and serialized per-caller attention cursor reads.
+- Hardened TinyASR `.tzf`/ONNX/`tinylid` header validation and non-finite PCM sanitization, improved unspaced-script (CJK/Thai/Khmer) live tail trimming and short voiced command rescue, and fed real inter-sentence pause durations to `TinyPar`.
+- Updated Rust dependencies (`anda_brain` 0.16.1, `anda_engine` 0.23.1, `anda_db` 0.15.1, `anda_cognitive_nexus` 0.18.1, `anda_kip` 0.17.1, `anda_tts` 0.1.1, `jiff` 1.2.0, `jsonschema` 0.68.0) and frontend/docsite packages (Electron 45.8.3, Svelte 5.64.0, SvelteKit 3.7.1, Vite 8.4.6, `svelte-check` 4.8.2, `wrangler` 4.177.0), while keeping `website` on `@sveltejs/adapter-cloudflare` 8.x for Cloudflare Pages and keeping Svelte projects on TypeScript `~6.0.3` alongside `@typescript/native` `~7.0.2`.
+
+### Removed
+
+- Retired the legacy `anda_launcher` binary, pre-v0.10.5 workspace/token/skill migration shims, and the CLI local hardware voice stack (`anda voice`, `cpal`, `wasmi`, `ten_vad`).
+
+### Fixed
+
+- Re-aligned Code Mode's `pymath` with RustPython's `malachite-bigint` 0.12.0 in `Cargo.lock`, removing duplicate `malachite-{base,bigint,nz}` 0.14.0 entries after dependency updates.
+- Fixed regressions from the runtime simplification and crate split: Windows `install.ps1` process stopping, pre-v0.17.1 WeChat token migration out of the channel workspace, owner `recall_memory` scoping in external-opened group chats, non-blocking `ask_user_choice`, extended-precision `math.sumprod`, and Dynamic Island elapsed timer, approval language refresh, caption end-scrolling, and keyboard Stop access.
+- Fixed `shell_policy` gating for quoted `awk` pipes/redirects (`|` and `>`) and preserved visible entities in `anda_brain_product` when state/direction filters match zero claims.
+- Kept Enter in the prompt command panel sending normally past disabled status rows (so mid-paragraph `$HOME` or `$100` at the caret does not block submit) and refreshed shared prompt skill lists when reopening the panel after an initial load failure.
+
 ## [0.18.2] — 2027-01-01
 
 ### Added
