@@ -40,6 +40,7 @@ anda_db = { workspace = true }
 anda_db_utils = { workspace = true }
 anda_kip = { workspace = true }
 anda_object_store = { workspace = true }
+anda_tinyasr = { workspace = true }
 anda_tts = { workspace = true }
 anydoc = { workspace = true }
 axum = { workspace = true }
@@ -50,6 +51,7 @@ jiff-cron = { workspace = true }
 cbor2 = { workspace = true }
 cose2 = { workspace = true, features = ["crypto-aws-lc-rs"] }
 ed25519-dalek = { workspace = true }
+flate2 = { workspace = true }
 keyring = { workspace = true }
 futures = { workspace = true }
 hkdf = { workspace = true }

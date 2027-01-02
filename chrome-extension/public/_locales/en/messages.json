@@ -1568,6 +1568,18 @@
   "configFieldLanguage": {
     "message": "Language"
   },
+  "configFieldCandidateLanguages": {
+    "message": "Candidate languages"
+  },
+  "configFieldLiveCaptions": {
+    "message": "Live streaming captions"
+  },
+  "configFieldParagraphing": {
+    "message": "Paragraph formatting"
+  },
+  "configFieldAutoDownload": {
+    "message": "Auto-download models"
+  },
   "configFieldHotwords": {
     "message": "Hotwords"
   },

@@ -90,9 +90,10 @@ GLM_API_KEY
 
 ## 语音服务
 
-语音输出（`tts.enabled`）默认启用内置的纯 Rust 离线中英双语神经语音引擎 `anda_tts`，无需 API 密钥或外部命令行工具（内置 `suqing`、`linxi`、`luchuan` 音色；可选通过 `tts.anda_tts` 调整 `voice`、`speed`、`volume`、`pitch_semitones`、`filter_markdown` 及自定义 `.film.gguf` 音色适配器或用户发音词典 TSV）。语音输入需要启用 `transcription.enabled` 并配置 `default_provider` 对应的 provider 区块。参见[配置示例](https://github.com/ldclabs/anda-bot/blob/main/anda_bot/assets/config.yaml)。
+语音输出（`tts.enabled`）默认启用内置的纯 Rust 离线中英双语神经语音引擎 `anda_tts`，无需 API 密钥或外部命令行工具（内置 `suqing`、`linxi`、`luchuan` 音色；可选通过 `tts.anda_tts` 调整 `voice`、`speed`、`volume`、`pitch_semitones`、`filter_markdown` 及自定义 `.film.gguf` 音色适配器或用户发音词典 TSV）。语音输入的默认服务商为内置纯 Rust 离线多语种语音识别引擎 `tinyasr`（覆盖 75 种语言，`Apache-2.0` 授权，模型主要基于 YODAS v3 CC BY 3.0 语料训练并集成 MIT Silero VAD）：只需开启 `transcription.enabled: true` 即可零密钥使用，也可切换为其他 `default_provider`。参见[配置示例](https://github.com/ldclabs/anda-bot/blob/main/anda_bot/assets/config.yaml)。
 
-- `transcription.initial_prompt` 向 Groq 和 OpenAI Whisper 提供词汇提示；StepFun 使用独立的 `transcription.stepfun.prompt`。
+- `transcription.tinyasr` 在首次使用时按需下载 INT4 量化语言包（单包约 30–38 MiB）及辅助模型（`silero_vad`、`tinylid`、`tinypar`）至 `~/.anda/models/tinyasr`（自动遵循 `https_proxy`，支持通过 `tinyasr.base_url` 配置镜像源，或设 `auto_download: false` 从 `tinyasr.model_dir` 离线加载预置模型）。`language: auto` 默认结合当前界面/系统语言与中英双语通过 `tinylid` 自动识别语种，也可指定单一语种如 `zh-Hans`、`zh-Hant`、`en`、`ja`、`yue`、`ko`。WAV/PCM 音频由纯 Rust 原生解码重采样；本机 `PATH` 安装 `ffmpeg` 后还可直接转写 Ogg Opus、MP3、M4A、FLAC 与 WebM 语音附件。
+- `transcription.initial_prompt` 向 TinyASR 上下文热词偏置（`tinyasr.hotwords` 用于强化指定短语）以及 Groq 和 OpenAI Whisper 提供词汇提示；StepFun 使用独立的 `transcription.stepfun.prompt`。
 - Google STT 通过同步接口接受 WAV/FLAC。Chrome 扩展会把不支持的录音格式转换为 WAV。包含 Base64/JSON 的完整请求不得超过 10 MB，音频不得超过 60 秒。Anda 会拒绝超大请求，以及能从 WAV/FLAC 文件头确定的超时长音频；无法确定时长的文件仍受 Google 限制。更长的音频应使用其他 provider 或缩短录音。
 - `local_whisper.max_audio_bytes` 独立控制自托管接口的上传大小，不受云端默认上限约束。
 - `tts.max_text_length` 按字符计数，默认 4096；同时遵守 provider 自身限制。Google TTS 每次最多 5000 个 UTF-8 字节，StepFun 每次最多 1000 个字符。语音对话已将回复分成较短的片段。
@@ -108,16 +109,22 @@ GLM_API_KEY
 
 ### 实时字幕与边生成边朗读
 
-桌面端与 Chrome 扩展（连续对话和手动录音）可选用 [StepFun 流式识别](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) 或 OpenAI Realtime Transcription（`wss://api.openai.com/v1/realtime?intent=transcription`）。修改 `~/.anda/config.yaml` 后执行 `anda restart`。开启后，说话时就会流式发送 16 kHz 单声道 PCM（OpenAI Realtime 自动重采样为 24 kHz），并实时推送字幕修订结果。停顿或停止录音后，只有最终转写结果会提交给智能体。如果流式识别失败，Anda 会把本段录音交给同一服务重试。省略 `stream_url` 可保持整段转写。
+桌面端与 Chrome 扩展（连续对话和手动录音）在 `default_provider` 为 `tinyasr` 时默认内置本地实时流式字幕（`tinyasr.live: true`）；如需云端流式识别，也可配置 [StepFun 流式识别](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) 或 OpenAI Realtime Transcription（`wss://api.openai.com/v1/realtime?intent=transcription`）。修改 `~/.anda/config.yaml` 后执行 `anda restart`。开启后，说话时就会流式发送 16 kHz 单声道 PCM（OpenAI Realtime 自动重采样为 24 kHz），并实时推送字幕修订结果。停顿或停止录音后，只有最终转写结果会提交给智能体。如果流式识别失败，Anda 会把本段录音交给同一服务重试。省略 `stream_url`（或设 `tinyasr.live: false`）可保持整段转写。
 
 ```yaml
 transcription:
   enabled: true
-  default_provider: stepfun # 或 openai
-  stepfun:
-    api_key: "YOUR_STEPFUN_API_KEY"
-    language: zh
-    stream_url: wss://api.stepfun.com/v1/realtime/asr/stream
+  default_provider: tinyasr # 本地离线流式 + 二遍重解码识别（无需 API 密钥）
+  # tinyasr:
+  #   language: auto
+  #   candidate_languages: ["zh-Hans", "en"]
+  #   hotwords: ["Anda", "KIP"]
+  # 或使用云端流式识别：
+  # default_provider: stepfun # 或 openai
+  # stepfun:
+  #   api_key: "YOUR_STEPFUN_API_KEY"
+  #   language: zh
+  #   stream_url: wss://api.stepfun.com/v1/realtime/asr/stream
   # openai:
   #   api_key: "YOUR_OPENAI_API_KEY"
   #   model: whisper-1

@@ -30,7 +30,7 @@ const baseDraft = {
   },
   transcription: {
     enabled: false,
-    default_provider: 'groq',
+    default_provider: 'tinyasr',
     initial_prompt: null
   },
   channels: { telegram: [], wechat: [], discord: [], lark: [] }
@@ -56,6 +56,42 @@ it('offers built-in anda_tts as the first TTS provider with voice defaults', () 
   })
   expect(parseConfigDraft(yaml)).toMatchObject({
     tts: { default_provider: 'anda_tts', anda_tts: { voice: 'luchuan', speed: 1.0 } }
+  })
+})
+
+it('offers built-in tinyasr as the first transcription provider with local defaults', () => {
+  expect(transcriptionFields.find((field) => field.key === 'default_provider')?.options?.[0]).toBe(
+    'tinyasr'
+  )
+  expect(transcriptionProviderSchemas.tinyasr.map((field) => field.key)).toEqual([
+    'language',
+    'candidate_languages',
+    'hotwords',
+    'live',
+    'paragraphing',
+    'auto_download',
+    'base_url'
+  ])
+  const local = createTranscriptionProvider('tinyasr')
+  expect(local).toEqual({
+    language: 'auto',
+    candidate_languages: [],
+    hotwords: [],
+    live: true,
+    paragraphing: true,
+    auto_download: true,
+    base_url: 'https://huggingface.co/TelegramMessenger/TinyASR/resolve/main'
+  })
+  local.language = 'zh-Hans'
+  local.hotwords = ['Anda', 'KIP']
+  const yaml = renderConfigYaml({
+    transcription: { enabled: true, default_provider: 'tinyasr', tinyasr: local }
+  })
+  expect(parseConfigDraft(yaml)).toMatchObject({
+    transcription: {
+      default_provider: 'tinyasr',
+      tinyasr: { language: 'zh-Hans', hotwords: ['Anda', 'KIP'], live: true }
+    }
   })
 })
 

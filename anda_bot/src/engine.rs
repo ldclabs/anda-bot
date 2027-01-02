@@ -653,9 +653,12 @@ impl Engines {
             )
         });
         let tts_manager = TtsManager::new(&cfg.tts, outer_http_client.clone())?.map(Arc::new);
-        let transcription_manager =
-            TranscriptionManager::new(&cfg.transcription, outer_http_client.clone())?
-                .map(|manager| Arc::new(manager.with_resource_store(resource_store.clone())));
+        let transcription_manager = TranscriptionManager::new_with_home(
+            &cfg.transcription,
+            outer_http_client.clone(),
+            Some(&cfg.home_dir),
+        )?
+        .map(|manager| Arc::new(manager.with_resource_store(resource_store.clone())));
 
         let (shell_tool, shell_session_tool) = build_shell_tools(
             &cfg.home_dir,

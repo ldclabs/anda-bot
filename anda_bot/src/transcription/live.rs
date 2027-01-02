@@ -1,5 +1,6 @@
-//! Streaming live ASR over WebSocket (StepFun Realtime ASR and OpenAI Realtime
-//! Transcription) with short-TTL standby socket pre-warming. The local detector
+//! Streaming live ASR (local on-device TinyASR, StepFun Realtime ASR, and OpenAI
+//! Realtime Transcription) with short-TTL standby socket pre-warming for cloud
+//! backends and background model pre-loading for TinyASR. The local detector
 //! owns turn boundaries (`turn_detection: null`). Only a completed transcript
 //! after our commit is a prompt.
 use anda_core::BoxError;
@@ -43,7 +44,13 @@ enum LiveAsrProtocol {
 }
 
 #[derive(Clone)]
-pub(crate) struct LiveAsr {
+pub(crate) enum LiveAsr {
+    Remote(RemoteLiveAsr),
+    TinyAsr(Arc<super::tinyasr::TinyAsrRuntime>),
+}
+
+#[derive(Clone)]
+pub(crate) struct RemoteLiveAsr {
     protocol: LiveAsrProtocol,
     url: Url,
     key: String,
@@ -61,6 +68,45 @@ pub(crate) struct Utterance {
 }
 
 impl LiveAsr {
+    pub fn from_tinyasr(runtime: Arc<super::tinyasr::TinyAsrRuntime>) -> Option<Self> {
+        runtime.live_enabled().then_some(Self::TinyAsr(runtime))
+    }
+
+    pub fn from_config(cfg: &config::StepFunSttConfig) -> Result<Option<Self>, BoxError> {
+        RemoteLiveAsr::from_config(cfg).map(|opt| opt.map(Self::Remote))
+    }
+
+    pub fn from_openai_config(
+        cfg: &config::OpenAiSttConfig,
+        initial_prompt: Option<&str>,
+    ) -> Result<Option<Self>, BoxError> {
+        RemoteLiveAsr::from_openai_config(cfg, initial_prompt).map(|opt| opt.map(Self::Remote))
+    }
+
+    pub fn warm(&self) {
+        match self {
+            Self::Remote(remote) => remote.warm(),
+            Self::TinyAsr(runtime) => runtime.warm(),
+        }
+    }
+
+    pub fn start(&self, permit: Option<Permit>) -> Utterance {
+        match self {
+            Self::Remote(remote) => remote.start(permit),
+            Self::TinyAsr(runtime) => runtime.start_utterance(permit),
+        }
+    }
+
+    #[cfg(test)]
+    fn session_update_payload(&self) -> Value {
+        match self {
+            Self::Remote(remote) => remote.session_update_payload(),
+            Self::TinyAsr(_) => Value::Null,
+        }
+    }
+}
+
+impl RemoteLiveAsr {
     pub fn from_config(cfg: &config::StepFunSttConfig) -> Result<Option<Self>, BoxError> {
         let Some(endpoint) = config::normalize_optional(&cfg.stream_url) else {
             return Ok(None);
@@ -357,6 +403,19 @@ impl Upsample24k {
 }
 
 impl Utterance {
+    pub(super) fn from_channels(
+        audio: mpsc::Sender<Vec<u8>>,
+        partial: watch::Receiver<String>,
+        result: AbortOnDropHandle<Result<String, BoxError>>,
+    ) -> Self {
+        Self {
+            audio,
+            partial,
+            result,
+            bytes: 0,
+        }
+    }
+
     pub fn finished(&self) -> bool {
         self.result.is_finished()
     }

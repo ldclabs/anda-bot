@@ -90,9 +90,10 @@ GLM_API_KEY
 
 ## Speech providers
 
-Speech output (`tts.enabled`) is enabled by default using `anda_tts`, a built-in pure-Rust offline bilingual (Mandarin + English) neural TTS engine that requires no API key or external binary (`suqing`, `linxi`, and `luchuan` voices; optional `tts.anda_tts` settings tune `voice`, `speed`, `volume`, `pitch_semitones`, `filter_markdown`, and custom `.film.gguf` voice adapters or user TSV dictionaries). Enable `transcription.enabled` for speech input and configure the selected `default_provider` section. See the [configuration example](https://github.com/ldclabs/anda-bot/blob/main/anda_bot/assets/config.yaml).
+Speech output (`tts.enabled`) is enabled by default using `anda_tts`, a built-in pure-Rust offline bilingual (Mandarin + English) neural TTS engine that requires no API key or external binary (`suqing`, `linxi`, and `luchuan` voices; optional `tts.anda_tts` settings tune `voice`, `speed`, `volume`, `pitch_semitones`, `filter_markdown`, and custom `.film.gguf` voice adapters or user TSV dictionaries). Speech input defaults to `tinyasr`, a built-in pure-Rust offline multilingual ASR engine covering 75 languages (`Apache-2.0`; models trained primarily on YODAS v3 CC BY 3.0 with MIT Silero VAD): turn on `transcription.enabled: true` to use it right away without an API key, or configure another `default_provider` section. See the [configuration example](https://github.com/ldclabs/anda-bot/blob/main/anda_bot/assets/config.yaml).
 
-- `transcription.initial_prompt` supplies vocabulary hints to Groq and OpenAI Whisper. StepFun uses its own `transcription.stepfun.prompt`.
+- `transcription.tinyasr` downloads quantized INT4 language packs (~30–38 MiB each) and helper models (`silero_vad`, `tinylid`, `tinypar`) on first use into `~/.anda/models/tinyasr` (honoring `https_proxy` and `tinyasr.base_url` mirrors, or `auto_download: false` with pre-staged files in `tinyasr.model_dir`). `language: auto` prioritizes your active UI/system language plus Chinese and English via `tinylid`, or set a single code such as `zh-Hans`, `zh-Hant`, `en`, `ja`, `yue`, or `ko`. WAV/PCM audio is decoded and resampled natively in Rust; installing `ffmpeg` on `PATH` additionally unlocks Ogg Opus, MP3, M4A, FLAC, and WebM attachments.
+- `transcription.initial_prompt` supplies vocabulary hints to TinyASR context biasing (`tinyasr.hotwords` boosts explicit phrases) as well as Groq and OpenAI Whisper. StepFun uses its own `transcription.stepfun.prompt`.
 - Google STT accepts WAV/FLAC through its synchronous API. The Chrome extension converts unsupported recording formats to WAV. Requests must fit within 10 MB including Base64/JSON, and audio must be at most 60 seconds. Anda rejects oversized requests and known WAV/FLAC header durations above this limit; files without a known duration are still subject to Google's limit. Longer audio requires another provider or a shorter recording.
 - `local_whisper.max_audio_bytes` controls the self-hosted endpoint's upload limit independently of the cloud limit.
 - `tts.max_text_length` is a character limit (default 4096); provider limits also apply. Google TTS permits up to 5000 UTF-8 bytes and StepFun permits up to 1000 characters per call. Voice conversations already split replies into shorter segments.
@@ -108,16 +109,22 @@ In Desktop or the Chrome extension, choose **Start hands-free conversation** in 
 
 ### Live captions and spoken replies
 
-In hands-free and manual recording on Desktop and Chrome, you can opt into [StepFun streaming ASR](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) or OpenAI Realtime Transcription (`wss://api.openai.com/v1/realtime?intent=transcription`). Set these fields in `~/.anda/config.yaml` and run `anda restart`. Anda streams 16 kHz mono PCM while you speak (automatically upsampled to 24 kHz for OpenAI Realtime) and pushes interim captions as they arrive. Only the final transcript is submitted after you pause or stop. If the stream fails, Anda retries the recording with the same provider. Omit `stream_url` for file input only.
+In hands-free and manual recording on Desktop and Chrome, live streaming captions work locally out of the box when `default_provider` is `tinyasr` (`tinyasr.live: true` by default). For cloud streaming ASR, you can opt into [StepFun streaming ASR](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) or OpenAI Realtime Transcription (`wss://api.openai.com/v1/realtime?intent=transcription`). Set these fields in `~/.anda/config.yaml` and run `anda restart`. Anda streams 16 kHz mono PCM while you speak (automatically upsampled to 24 kHz for OpenAI Realtime) and pushes interim captions as they arrive. Only the final transcript is submitted after you pause or stop. If the stream fails, Anda retries the recording with the same provider. Omit `stream_url` (or set `tinyasr.live: false`) for file input only.
 
 ```yaml
 transcription:
   enabled: true
-  default_provider: stepfun # or openai
-  stepfun:
-    api_key: "YOUR_STEPFUN_API_KEY"
-    language: zh
-    stream_url: wss://api.stepfun.com/v1/realtime/asr/stream
+  default_provider: tinyasr # local offline streaming + second-pass ASR (no API key)
+  # tinyasr:
+  #   language: auto
+  #   candidate_languages: ["zh-Hans", "en"]
+  #   hotwords: ["Anda", "KIP"]
+  # Or cloud streaming ASR:
+  # default_provider: stepfun # or openai
+  # stepfun:
+  #   api_key: "YOUR_STEPFUN_API_KEY"
+  #   language: zh
+  #   stream_url: wss://api.stepfun.com/v1/realtime/asr/stream
   # openai:
   #   api_key: "YOUR_OPENAI_API_KEY"
   #   model: whisper-1

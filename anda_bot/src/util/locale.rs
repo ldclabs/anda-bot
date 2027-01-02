@@ -15,6 +15,26 @@ pub fn ui_locale(home: &Path) -> &'static str {
         .unwrap_or("en")
 }
 
+/// Normalized locale tags in decreasing order of user preference: the
+/// persisted Anda Desktop UI language first (when present), followed by OS
+/// display/locale preferences and POSIX locale environment variables.
+pub fn preferred_locale_tags(home: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(ui) = persisted_ui_language(home) {
+        let norm = normalize_tag(&ui);
+        if !norm.is_empty() {
+            out.push(norm);
+        }
+    }
+    for raw in system_locale_tags() {
+        let norm = normalize_tag(&raw);
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
 /// The UI language Anda Desktop persists at `launcher/ui.json` (the path the
 /// retired tray launcher used, kept so existing settings still apply). Read
 /// per call: the desktop may rewrite the file while the daemon runs.

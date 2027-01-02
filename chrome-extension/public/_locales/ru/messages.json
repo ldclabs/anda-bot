@@ -1568,6 +1568,18 @@
   "configFieldLanguage": {
     "message": "Язык"
   },
+  "configFieldCandidateLanguages": {
+    "message": "Языки-кандидаты"
+  },
+  "configFieldLiveCaptions": {
+    "message": "Потоковые субтитры"
+  },
+  "configFieldParagraphing": {
+    "message": "Разбивка на абзацы"
+  },
+  "configFieldAutoDownload": {
+    "message": "Автозагрузка моделей"
+  },
   "configFieldHotwords": {
     "message": "Ключевые слова"
   },

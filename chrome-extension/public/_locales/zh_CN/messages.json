@@ -1568,6 +1568,18 @@
   "configFieldLanguage": {
     "message": "语言"
   },
+  "configFieldCandidateLanguages": {
+    "message": "候选语言"
+  },
+  "configFieldLiveCaptions": {
+    "message": "实时流式字幕"
+  },
+  "configFieldParagraphing": {
+    "message": "自动分段"
+  },
+  "configFieldAutoDownload": {
+    "message": "自动下载模型"
+  },
   "configFieldHotwords": {
     "message": "热词"
   },

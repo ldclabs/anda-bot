@@ -133,6 +133,7 @@ dependencies = [
  "anda_kip",
  "anda_mib",
  "anda_object_store",
+ "anda_tinyasr",
  "anda_tts",
  "anydoc",
  "async-trait",
@@ -143,6 +144,7 @@ dependencies = [
  "cose2",
  "crossterm",
  "ed25519-dalek",
+ "flate2",
  "futures",
  "hkdf",
  "http",
@@ -618,6 +620,10 @@ dependencies = [
  "serde_bytes",
  "sha3",
 ]
+
+[[package]]
+name = "anda_tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "anda_tts"

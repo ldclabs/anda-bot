@@ -1568,6 +1568,18 @@
   "configFieldLanguage": {
     "message": "Idioma"
   },
+  "configFieldCandidateLanguages": {
+    "message": "Idiomas candidatos"
+  },
+  "configFieldLiveCaptions": {
+    "message": "Subtítulos en tiempo real"
+  },
+  "configFieldParagraphing": {
+    "message": "Formato de párrafos"
+  },
+  "configFieldAutoDownload": {
+    "message": "Descarga automática de modelos"
+  },
   "configFieldHotwords": {
     "message": "Palabras clave"
   },

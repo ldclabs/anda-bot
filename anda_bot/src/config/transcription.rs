@@ -1,4 +1,9 @@
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Default Hugging Face repository root hosting TinyASR runtime `.tzf.gz` packs and `models.json`.
+pub const DEFAULT_TINYASR_BASE_URL: &str =
+    "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main";
 
 /// Voice transcription configuration with multi-provider support.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6,12 +11,14 @@ use serde::{Deserialize, Serialize};
 pub struct TranscriptionConfig {
     /// Enable speech-to-text for voice input and audio attachments.
     pub enabled: bool,
-    /// Default STT provider: "groq", "openai", "google", "deepseek", "stepfun", "local_whisper".
+    /// Default STT provider: `"tinyasr"`, `"groq"`, `"openai"`, `"google"`, `"deepseek"`, `"stepfun"`, `"local_whisper"`.
     pub default_provider: String,
     /// Optional initial prompt to bias transcription toward expected vocabulary
-    /// (proper nouns, technical terms, etc.). Sent as the `prompt` field in the
-    /// Groq/OpenAI Whisper API request.
+    /// (proper nouns, technical terms, etc.). Used by TinyASR context biasing
+    /// as well as Groq/OpenAI Whisper requests.
     pub initial_prompt: Option<String>,
+    /// Built-in pure-Rust offline multilingual ASR provider configuration.
+    pub tinyasr: Option<TinyAsrSttConfig>,
     /// Groq Whisper STT provider configuration.
     pub groq: Option<GroqSttConfig>,
     /// OpenAI Whisper STT provider configuration.
@@ -30,14 +37,67 @@ impl Default for TranscriptionConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            default_provider: "groq".into(),
+            default_provider: "tinyasr".into(),
             initial_prompt: None,
+            tinyasr: None,
             groq: None,
             openai: None,
             google: None,
             deepseek: None,
             stepfun: None,
             local_whisper: None,
+        }
+    }
+}
+
+/// Built-in pure-Rust offline multilingual ASR powered by TinyASR (`[transcription.tinyasr]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TinyAsrSttConfig {
+    /// Target language code (e.g. `"zh-Hans"`, `"zh-Hant"`, `"en"`, `"ja"`, `"yue"`, `"ko"`)
+    /// or `"auto"` to detect spoken language with `tinylid` (default: `"auto"`).
+    pub language: String,
+    /// Candidate language codes evaluated when `language` is `"auto"`.
+    /// When empty, prioritizes the active system/UI language (if supported)
+    /// followed by `["zh-Hans", "en"]`.
+    pub candidate_languages: Vec<String>,
+    /// Optional hotword phrases or technical terms boosted during beam search.
+    pub hotwords: Vec<String>,
+    /// Enable local streaming live captions (`voice/asr_*`) when TinyASR is the default provider.
+    pub live: bool,
+    /// Beam width for full-context decoding (`1` = greedy fastest, `4` = default high accuracy).
+    pub beam_size: usize,
+    /// Worker threads per loaded speech model (`0` = auto-select fast CPU cores, capped at 4).
+    pub threads: usize,
+    /// Enable `tinypar` automatic paragraph formatting on long transcripts (>300 chars).
+    pub paragraphing: bool,
+    /// Maximum `.tzf` speech model packs kept in RAM simultaneously (default: `2`).
+    pub max_loaded_models: usize,
+    /// Maximum audio file size in bytes accepted for batch transcription (default: 25 MiB).
+    pub max_audio_bytes: usize,
+    /// Automatically download missing `.tzf.gz` / VAD / LID files from `base_url` on demand.
+    pub auto_download: bool,
+    /// Model repository base URL (overrideable for mirrors such as `hf-mirror.com` or intranet storage).
+    pub base_url: String,
+    /// Optional custom directory for unpacked TinyASR models (defaults to `~/.anda/models/tinyasr`).
+    pub model_dir: Option<PathBuf>,
+}
+
+impl Default for TinyAsrSttConfig {
+    fn default() -> Self {
+        Self {
+            language: "auto".into(),
+            candidate_languages: Vec::new(),
+            hotwords: Vec::new(),
+            live: true,
+            beam_size: anda_tinyasr::DEFAULT_BEAM,
+            threads: 0,
+            paragraphing: true,
+            max_loaded_models: 2,
+            max_audio_bytes: default_local_whisper_max_audio_bytes(),
+            auto_download: true,
+            base_url: DEFAULT_TINYASR_BASE_URL.into(),
+            model_dir: None,
         }
     }
 }
@@ -226,12 +286,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn default_transcription_config_uses_groq() {
+    fn default_transcription_config_uses_tinyasr_while_disabled() {
         let config = TranscriptionConfig::default();
 
         assert!(!config.enabled);
-        assert_eq!(config.default_provider, "groq");
+        assert_eq!(config.default_provider, "tinyasr");
         assert_eq!(config.initial_prompt, None);
+        assert!(config.tinyasr.is_none());
         assert!(config.groq.is_none());
         assert!(config.openai.is_none());
         assert!(config.google.is_none());
@@ -249,8 +310,22 @@ mod tests {
         .unwrap();
 
         assert!(config.enabled);
-        assert_eq!(config.default_provider, "groq");
+        assert_eq!(config.default_provider, "tinyasr");
         assert_eq!(config.initial_prompt.as_deref(), Some("project names"));
+
+        let tiny: TinyAsrSttConfig = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(tiny.language, "auto");
+        assert!(tiny.candidate_languages.is_empty());
+        assert!(tiny.hotwords.is_empty());
+        assert!(tiny.live);
+        assert_eq!(tiny.beam_size, 4);
+        assert_eq!(tiny.threads, 0);
+        assert!(tiny.paragraphing);
+        assert_eq!(tiny.max_loaded_models, 2);
+        assert_eq!(tiny.max_audio_bytes, 25 * 1024 * 1024);
+        assert!(tiny.auto_download);
+        assert_eq!(tiny.base_url, DEFAULT_TINYASR_BASE_URL);
+        assert!(tiny.model_dir.is_none());
     }
 
     #[test]

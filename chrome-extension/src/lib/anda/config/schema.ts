@@ -187,7 +187,7 @@ export const ttsProviderSchemas: Record<string, FieldSchema[]> = {
 export const transcriptionFields: FieldSchema[] = [
   f('enabled', msg(() => getMessage('configFieldEnabled'), 'Enabled'), 'boolean'),
   f('default_provider', msg(() => getMessage('configFieldDefaultProvider'), 'Default provider'), 'select', {
-    options: ['groq', 'openai', 'google', 'deepseek', 'stepfun', 'local_whisper']
+    options: ['tinyasr', 'groq', 'openai', 'google', 'deepseek', 'stepfun', 'local_whisper']
   }),
   f('initial_prompt', msg(() => getMessage('configFieldWhisperInitialPrompt'), 'Whisper initial prompt'), 'text', {
     nullable: true
@@ -201,6 +201,26 @@ const liveAsrUrlField = (placeholder: string) =>
   })
 
 export const transcriptionProviderSchemas: Record<string, FieldSchema[]> = {
+  tinyasr: [
+    f('language', msg(() => getMessage('configFieldLanguage'), 'Language'), 'text', {
+      placeholder: 'auto',
+      defaultValue: 'auto'
+    }),
+    f('candidate_languages', msg(() => getMessage('configFieldCandidateLanguages'), 'Candidate languages'), 'string-list'),
+    f('hotwords', msg(() => getMessage('configFieldHotwords'), 'Hotwords'), 'string-list'),
+    f('live', msg(() => getMessage('configFieldLiveCaptions'), 'Live streaming captions'), 'boolean', {
+      defaultValue: true
+    }),
+    f('paragraphing', msg(() => getMessage('configFieldParagraphing'), 'Paragraph formatting'), 'boolean', {
+      defaultValue: true
+    }),
+    f('auto_download', msg(() => getMessage('configFieldAutoDownload'), 'Auto-download models'), 'boolean', {
+      defaultValue: true
+    }),
+    f('base_url', msg(() => getMessage('configFieldURL'), 'URL'), 'text', {
+      placeholder: 'https://huggingface.co/TelegramMessenger/TinyASR/resolve/main'
+    })
+  ],
   deepseek: deepseekSpeechFields(deepseekAsr.api_url),
   groq: [apiKeyField(), apiUrlField(), modelField(), langField(true)],
   openai: [
@@ -426,6 +446,15 @@ const TTS_DEFAULTS: Record<string, JsonObject> = {
 }
 
 const ASR_DEFAULTS: Record<string, JsonObject> = {
+  tinyasr: {
+    language: 'auto',
+    candidate_languages: [],
+    hotwords: [],
+    live: true,
+    paragraphing: true,
+    auto_download: true,
+    base_url: 'https://huggingface.co/TelegramMessenger/TinyASR/resolve/main'
+  },
   deepseek: deepseekAsr,
   groq: {
     api_key: '',

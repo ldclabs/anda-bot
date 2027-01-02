@@ -149,7 +149,7 @@ The memory brain stores more than text snippets. It can form entities, relations
 | `cargo run -p anda_bot -- user create alice`        | You want to create a trusted channel/user key.        |
 | `cargo run -p anda_bot -- voice --record-secs 8`    | You want microphone input and optional spoken output. |
 
-Voice mode requires `transcription.enabled: true`. Playback uses `tts` (enabled by default with built-in offline `anda_tts`); add `--no-playback` to keep voice input but print text output only.
+Voice mode requires `transcription.enabled: true` (defaults to built-in offline `tinyasr`). Playback uses `tts` (enabled by default with built-in offline `anda_tts`); add `--no-playback` to keep voice input but print text output only.
 
 ## Connect Chat Channels
 

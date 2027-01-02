@@ -1568,6 +1568,18 @@
   "configFieldLanguage": {
     "message": "اللغة"
   },
+  "configFieldCandidateLanguages": {
+    "message": "اللغات المرشحة"
+  },
+  "configFieldLiveCaptions": {
+    "message": "الترجمة الفورية المباشرة"
+  },
+  "configFieldParagraphing": {
+    "message": "تنسيق الفقرات"
+  },
+  "configFieldAutoDownload": {
+    "message": "التنزيل التلقائي للنماذج"
+  },
   "configFieldHotwords": {
     "message": "الكلمات المفتاحية"
   },

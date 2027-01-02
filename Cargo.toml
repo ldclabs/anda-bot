@@ -6,6 +6,7 @@ members = [
   "anda_chatgpt",
   "anda_code_mode",
   "anda_mib",
+  "anda_tinyasr",
 ]
 default-members = ["anda_bot"]
 
@@ -42,6 +43,7 @@ anda_brain = { version = "0.16", features = ["autonomous"] }
 anda_kip = "0.17"
 anda_cognitive_nexus = "0.18"
 anda_tts = { version = "0.1", default-features = false, features = ["bundled"] }
+anda_tinyasr = { path = "anda_tinyasr" }
 anda_brain_product = { path = "anda_brain_product" }
 anda_chatgpt = { path = "anda_chatgpt" }
 anda_code_mode = { path = "anda_code_mode" }
@@ -57,6 +59,7 @@ keyring = "=4.2.0"
 # Keep named cron zones available in standalone installations without system tzdata.
 jiff = { version = "1.1", features = ["tzdb-bundle-always"] }
 jiff-cron = "0.3"
+flate2 = "1"
 futures = "0.3"
 hkdf = "0.13"
 http = "1.5"
@@ -183,6 +186,9 @@ debug = 0
 [profile.dev.package.anda_tts_acoustic]
 opt-level = 2
 debug = 0
+[profile.dev.package.anda_tinyasr]
+opt-level = 2
+debug = 0
 
 # CI starts from disposable runners, where incremental state and debug symbols
 # cost more to build and cache than they save. Reset the dependency override so
@@ -228,6 +234,8 @@ opt-level = 3
 [profile.release.package.anda_tts_acoustic]
 opt-level = 3
 [profile.release.package.anda_tts_zh]
+opt-level = 3
+[profile.release.package.anda_tinyasr]
 opt-level = 3
 
 # Keep the existing profile name available for packaging scripts.

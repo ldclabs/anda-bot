@@ -6,22 +6,26 @@ use reqwest::multipart::Part;
 use serde::{Deserialize, Serialize, Serializer};
 #[cfg(test)]
 use serde_json::json;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 
 use crate::config::{self, TranscriptionConfig};
 use crate::engine::ResourceStore;
 use crate::util::http_client::check_http_response;
 
+mod audio_decode;
 mod deepseek;
 mod google;
 mod live;
 pub(crate) use live::{LiveAsr, Utterance};
+mod model_manager;
 mod stepfun;
+mod tinyasr;
 mod whisper;
 
 use deepseek::DeepSeekSttProvider;
 use google::GoogleSttProvider;
 use stepfun::StepFunProvider;
+use tinyasr::{TinyAsrProvider, TinyAsrRuntime};
 use whisper::WhisperApiProvider;
 
 /// Maximum upload size accepted by most Whisper-compatible APIs (25 MB).
@@ -297,9 +301,18 @@ impl TranscriptionManager {
     ///
     /// An invalid default provider fails with its own error; other invalid
     /// providers are skipped with a warning.
+    #[cfg(test)]
     pub fn new(
         config: &TranscriptionConfig,
         http: reqwest::Client,
+    ) -> Result<Option<Self>, BoxError> {
+        Self::new_with_home(config, http, None)
+    }
+
+    pub fn new_with_home(
+        config: &TranscriptionConfig,
+        http: reqwest::Client,
+        home_dir: Option<&Path>,
     ) -> Result<Option<Self>, BoxError> {
         if !config.enabled {
             return Ok(None);
@@ -308,6 +321,17 @@ impl TranscriptionManager {
         let default_provider = config.default_provider.clone();
         let prompt = config.initial_prompt.as_deref();
         let mut providers = HashMap::new();
+        let default_tinyasr = config::TinyAsrSttConfig::default();
+        let tinyasr_cfg = config.tinyasr.as_ref().unwrap_or(&default_tinyasr);
+        let tinyasr_runtime =
+            TinyAsrRuntime::new(tinyasr_cfg, prompt, home_dir, http.clone()).map(Arc::new);
+        let live_tinyasr = tinyasr_runtime.as_ref().ok().cloned();
+        register(
+            &mut providers,
+            &default_provider,
+            "tinyasr",
+            tinyasr_runtime.map(TinyAsrProvider::new),
+        )?;
         if let Some(cfg) = &config.groq {
             let provider = WhisperApiProvider::groq(cfg, prompt, http.clone());
             register(&mut providers, &default_provider, "groq", provider)?;
@@ -334,6 +358,7 @@ impl TranscriptionManager {
         }
 
         let live = match default_provider.as_str() {
+            "tinyasr" => live_tinyasr.and_then(LiveAsr::from_tinyasr),
             "stepfun" => config
                 .stepfun
                 .as_ref()
@@ -723,7 +748,7 @@ mod tests {
         let manager = new_manager(&config);
         assert_eq!(
             manager.available_providers(),
-            vec!["google", "groq", "local_whisper", "stepfun"]
+            vec!["google", "groq", "local_whisper", "stepfun", "tinyasr"]
         );
         assert_eq!(
             manager.supported_audio_formats(),
@@ -731,6 +756,19 @@ mod tests {
                 .iter()
                 .map(|format| format.to_string())
                 .collect::<Vec<_>>()
+        );
+
+        // Enabling transcription with default settings activates built-in TinyASR + LiveAsr.
+        let default_enabled = new_manager(&TranscriptionConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        assert_eq!(default_enabled.available_providers(), vec!["tinyasr"]);
+        assert!(default_enabled.live.is_some());
+        assert!(
+            default_enabled
+                .supported_audio_formats()
+                .contains(&"wav".to_string())
         );
     }
 
@@ -752,7 +790,21 @@ mod tests {
         config.default_provider = "google".to_string();
         assert_eq!(
             manager_error(&config),
-            "Default transcription provider 'google' is not configured (available: groq)"
+            "Default transcription provider 'google' is not configured (available: groq, tinyasr)"
+        );
+
+        let bad_tinyasr = TranscriptionConfig {
+            enabled: true,
+            default_provider: "tinyasr".to_string(),
+            tinyasr: Some(crate::config::TinyAsrSttConfig {
+                language: "klingon".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(
+            manager_error(&bad_tinyasr)
+                .contains("Default transcription provider 'tinyasr' is invalid:"),
         );
     }
 
@@ -773,7 +825,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "Transcription provider 'missing' not configured (available: groq)"
+            "Transcription provider 'missing' not configured (available: groq, tinyasr)"
         );
     }
 

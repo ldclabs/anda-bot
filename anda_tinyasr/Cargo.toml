@@ -1,0 +1,19 @@
+[package]
+name = "anda_tinyasr"
+version = "0.1.0"
+publish = false
+description = "Vendored pure-Rust TinyASR speech recognition and language identification engine (Apache-2.0, without bundled model binaries)."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]

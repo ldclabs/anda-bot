@@ -276,7 +276,22 @@ tts:
 
 transcription:
   enabled: false
-  default_provider: groq
+  default_provider: tinyasr
+  # Built-in pure-Rust offline multilingual ASR (75 languages, live captions, no API key required).
+  # Models (~30-38 MiB per language pack) download on first use into ~/.anda/models/tinyasr.
+  # tinyasr:
+  #   language: auto  # "auto" (uses tinylid), or an explicit code such as "zh-Hans", "zh-Hant", "en", "ja", "yue", "ko"
+  #   candidate_languages: []  # Empty prioritizes system/UI language followed by ["zh-Hans", "en"]
+  #   hotwords: []
+  #   live: true
+  #   beam_size: 4
+  #   threads: 0
+  #   paragraphing: true
+  #   max_loaded_models: 2
+  #   max_audio_bytes: 26214400
+  #   auto_download: true
+  #   base_url: https://huggingface.co/TelegramMessenger/TinyASR/resolve/main
+  #   model_dir:
   # groq:
   #   api_key: ""
   #   api_url: https://api.groq.com/openai/v1/audio/transcriptions
@@ -288,7 +303,7 @@ transcription:
   #   # stream_url: wss://api.openai.com/v1/realtime?intent=transcription
   #   # stream_model: gpt-live-transcribe
   #   # language: en
-  # Optional vocabulary prompt for Groq/OpenAI Whisper.
+  # Optional vocabulary prompt for TinyASR context biasing and Groq/OpenAI Whisper.
   initial_prompt:
   # google:
   #   api_key: ""
