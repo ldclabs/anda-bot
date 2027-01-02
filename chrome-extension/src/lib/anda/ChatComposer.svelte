@@ -444,8 +444,8 @@
     buildPromptCommandSuggestions(
       promptCommandContext,
       availablePromptSkills,
-      externalPromptSkills !== undefined ? false : promptSkillsLoading,
-      externalPromptSkills !== undefined ? '' : promptSkillsError
+      promptSkillsLoading,
+      availablePromptSkills.length ? '' : promptSkillsError
     )
   )
   const promptCommandPanelOpen = $derived(
@@ -590,11 +590,14 @@
   $effect(() => {
     // Skills surface in both `/` and `$` completion as well as inline
     // highlighting, so load them once when the panel opens or a `$` skill
-    // reference appears in the draft (cached for promptSkillsCacheMs).
+    // reference appears in the draft (cached for promptSkillsCacheMs). An
+    // externally managed list still refreshes through `onLoadSkills` when the
+    // panel opens, so a failed first load (daemon not ready yet) recovers.
     const needsSkills =
-      externalPromptSkills === undefined &&
       Boolean(onLoadSkills) &&
-      (promptCommandPanelOpen || text.includes('$') || /^\s*\/skill\b/i.test(text))
+      (promptCommandPanelOpen ||
+        (externalPromptSkills === undefined &&
+          (text.includes('$') || /^\s*\/skill\b/i.test(text))))
     if (needsSkills) {
       untrack(() => void ensurePromptSkillsLoaded())
     }
@@ -843,8 +846,14 @@
       return true
     }
     if ((event.key === 'Enter' && !event.shiftKey) || event.key === 'Tab') {
+      const suggestion = promptCommandSuggestions[activePromptCommandIndex]
+      // A status row (loading, empty, error) has nothing to apply: let Enter
+      // send the draft, so a mid-paragraph `$HOME` or `$100` never blocks it.
+      if (event.key === 'Enter' && (!suggestion || suggestion.disabled)) {
+        return false
+      }
       event.preventDefault()
-      void applyPromptCommandSuggestion(promptCommandSuggestions[activePromptCommandIndex])
+      void applyPromptCommandSuggestion(suggestion)
       return true
     }
     if (event.key === 'Escape') {
