@@ -214,7 +214,7 @@
 		"install": {
 			"badge": "Get started",
 			"title": "Start with something you want to do.",
-			"body": "Install the local runtime, connect a model provider, and open your preferred interface. The current installers include the CLI and launcher where supported.",
+			"body": "Install the local runtime, connect a model provider, and open your preferred interface. The current installers include the CLI and curated skills.",
 			"detected": "Detected {os}",
 			"osLabel": "Install path by operating system",
 			"copy": "Copy",
@@ -466,7 +466,7 @@
 		"install": {
 			"badge": "快速开始",
 			"title": "从你想做的事开始。",
-			"body": "安装本地运行环境，连接模型服务，打开顺手的使用入口。当前安装程序提供命令行工具，并在支持的平台提供启动器。",
+			"body": "安装本地运行环境，连接模型服务，打开顺手的使用入口。当前安装程序包含命令行工具和精选技能。",
 			"detected": "检测到 {os}",
 			"osLabel": "各操作系统的安装路径",
 			"copy": "复制",
@@ -718,7 +718,7 @@
 		"install": {
 			"badge": "Comenzar",
 			"title": "Empieza con algo que quieras hacer.",
-			"body": "Instala Anda, conecta un proveedor de modelos y abre tu interfaz preferida. Los instaladores actuales incluyen la CLI y el lanzador en las plataformas compatibles.",
+			"body": "Instala Anda, conecta un proveedor de modelos y abre tu interfaz preferida. Los instaladores actuales incluyen la CLI y habilidades seleccionadas.",
 			"detected": "Detectado: {os}",
 			"osLabel": "Ruta de instalación por sistema operativo",
 			"copy": "Copiar",
@@ -970,7 +970,7 @@
 		"install": {
 			"badge": "Démarrer",
 			"title": "Commencez par ce que vous voulez faire.",
-			"body": "Installez Anda, connectez un fournisseur de modèles et ouvrez votre interface préférée. Les installateurs actuels incluent la CLI et le lanceur sur les plateformes compatibles.",
+			"body": "Installez Anda, connectez un fournisseur de modèles et ouvrez votre interface préférée. Les installateurs actuels incluent la CLI et des compétences sélectionnées.",
 			"detected": "Détecté : {os}",
 			"osLabel": "Chemin d’installation selon le système d’exploitation",
 			"copy": "Copier",
@@ -1222,7 +1222,7 @@
 		"install": {
 			"badge": "Начало работы",
 			"title": "Начните с того, что хотите сделать.",
-			"body": "Установите Anda, подключите провайдера моделей и откройте удобный интерфейс. Текущие установщики включают CLI и программу запуска на поддерживаемых платформах.",
+			"body": "Установите Anda, подключите провайдера моделей и откройте удобный интерфейс. Текущие установщики включают CLI и навыки.",
 			"detected": "Обнаружена ОС: {os}",
 			"osLabel": "Варианты установки в зависимости от операционной системы",
 			"copy": "Копировать",
@@ -1474,7 +1474,7 @@
 		"install": {
 			"badge": "ابدأ العمل",
 			"title": "ابدأ بما تريد إنجازه.",
-			"body": "ثبّت Anda واربط مزود نماذج وافتح واجهتك المفضلة. تتضمن برامج التثبيت الحالية سطر الأوامر والمشغّل على المنصات المدعومة.",
+			"body": "ثبّت Anda واربط مزود نماذج وافتح واجهتك المفضلة. تتضمن برامج التثبيت الحالية سطر الأوامر والمهارات المختارة.",
 			"detected": "تم اكتشاف نظام التشغيل: {os}",
 			"osLabel": "مسار التثبيت حسب نظام التشغيل المكتشف",
 			"copy": "نسخ",

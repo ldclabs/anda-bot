@@ -58,7 +58,6 @@ fn invalid_arguments_fail_before_initializing_a_home_or_daemon() {
             "--prompt-file",
             "prompt.txt",
         ],
-        vec!["voice", "--record-secs", "0"],
         vec!["channel", "init", "wechat", "--all"],
         vec!["update", "--check", "--check-if-due"],
         vec!["update", "--skills", "--check"],

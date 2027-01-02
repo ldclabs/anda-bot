@@ -221,7 +221,8 @@ function Install-Skills($ArchivePath, $HomeDir, $TempRoot) {
 }
 
 function Stop-ExistingAndaInstall($Directory, $HomeDir) {
-    Stop-Process -Name $LauncherBinaryName -Force -ErrorAction SilentlyContinue
+    # The tray launcher of older installs is retired, but may still be running.
+    Stop-Process -Name "anda_launcher" -Force -ErrorAction SilentlyContinue
 
     $candidatePaths = New-Object 'System.Collections.Generic.List[string]'
     $candidatePaths.Add((Join-Path $Directory $InstallName))
@@ -406,10 +407,6 @@ try {
 
     Write-Success "$InstallName installed successfully! ($installedVersion)"
 
-    # Anda Desktop now provides the tray. `anda install` removes the retired
-    # tray launcher (login entry, shortcuts, binary) from earlier installs and
-    # keeps the daemon starting at login if the launcher did.
-    Invoke-Anda $installPath $AndaHome @("install", "--dir", $InstallDir) | Out-Null
     Update-LegacyUninstaller $InstallDir
 
     if (-not $NoAutostart) {

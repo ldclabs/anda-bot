@@ -23,7 +23,7 @@ anda memory evaluate report ./memory-run
 
 计划限制协议操作数、时间、输出 token 和局部 Recall 结果包/规划上下文。这些不是总金额硬上限，也不能限制每次服务商内部重试。`accounting_complete=false`，未知费用为 null，不确定性为 `not_estimated`。内置模板只是小型合成对照，不构成泛化提升或业务学习校准证据。本实现仅运行机制夹具，没有运行付费试验。
 
-业务部署另有[可审阅的工作流合同](../anda_bot/assets/memory/workflow-template.json)。准备度区分已编译、服务已安装、身份匹配、校准已审阅和自动化已明确批准。隔离学习流程 ready 不等于获准操作业务系统；原生注册/权限、部署批准与回退证据需独立保存。
+业务部署另有[可审阅的工作流合同](../anda_brain_product/assets/memory/workflow-template.json)。准备度区分已编译、服务已安装、身份匹配、校准已审阅和自动化已明确批准。隔离学习流程 ready 不等于获准操作业务系统；原生注册/权限、部署批准与回退证据需独立保存。
 
 使用 `env -u LIBRARY_PATH cargo build -p anda_bot --features mib --bin anda` 编译。
 通过 `anda mib --model-config /absolute/path/model.json --api-key-env MIB_MODEL_API_KEY --listen 127.0.0.1:8043 --memory-mode persistent` 启动。

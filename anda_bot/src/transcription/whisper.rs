@@ -216,20 +216,31 @@ mod tests {
         let p = WhisperApiProvider::local_whisper(&loc, http()).unwrap();
         assert_eq!(p.api_url, "http://localhost:8000");
         assert_eq!(p.api_key.as_deref(), Some("secret"));
+        loc.bearer_token = Some("  ".into());
+        let p = WhisperApiProvider::local_whisper(&loc, http()).unwrap();
+        assert_eq!(p.api_key, None);
+    }
+
+    async fn failure(provider: &WhisperApiProvider, audio: &[u8], file_name: &str) -> String {
+        provider
+            .transcribe(audio.to_vec(), file_name)
+            .await
+            .unwrap_err()
+            .to_string()
     }
 
     #[tokio::test]
     async fn transcribe_cloud_and_local_endpoints() {
+        // The mock echoes the multipart body back as the transcript, for
+        // requests that carry a configured key.
         let app = Router::new().route(
             "/transcribe",
             routing::post(
                 |headers: http::HeaderMap, body: axum::body::Bytes| async move {
-                    if headers.get("x-require-auth").is_some()
-                        && headers
-                            .get(http::header::AUTHORIZATION)
-                            .and_then(|v| v.to_str().ok())
-                            != Some("Bearer secret")
-                    {
+                    let key = headers
+                        .get(http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok());
+                    if !matches!(key, Some("Bearer gsk-test" | "Bearer secret")) {
                         return (
                             http::StatusCode::UNAUTHORIZED,
                             axum::Json(serde_json::json!({"error": "unauthorized"})),
@@ -253,9 +264,22 @@ mod tests {
             .transcribe("你好".as_bytes().to_vec(), "voice.oga")
             .await
             .unwrap();
-        assert!(body.contains("filename=\"voice.ogg\"") && body.contains("whisper-large-v3"));
+        for part in [
+            "filename=\"voice.ogg\"",
+            "Content-Type: audio/ogg\r\n\r\n你好\r\n",
+            "name=\"model\"\r\n\r\nwhisper-large-v3\r\n",
+            "name=\"language\"\r\n\r\nzh\r\n",
+        ] {
+            assert!(body.contains(part), "{part}: {body}");
+        }
 
         let mut loc = local_config(&url);
+        let local = WhisperApiProvider::local_whisper(&loc, new_reqwest_client()).unwrap();
+        let message = failure(&local, b"data", "voice.ogg").await;
+        assert!(
+            message.contains("Transcription API error (401"),
+            "{message}"
+        );
         loc.bearer_token = Some("secret".into());
         let local = WhisperApiProvider::local_whisper(&loc, new_reqwest_client()).unwrap();
         let local_body = local
@@ -267,22 +291,55 @@ mod tests {
 
     #[tokio::test]
     async fn transcribe_surfaces_errors_and_validates_audio() {
-        let provider = groq("http://127.0.0.1:9/transcribe".into());
+        // Port 9 is never contacted: validation fails first.
+        let closed = "http://127.0.0.1:9/transcribe";
+        let provider = groq(closed.into());
         assert!(
-            provider
-                .transcribe(b"data".to_vec(), "voice.xyz")
+            failure(&provider, b"data", "voice.xyz")
                 .await
-                .unwrap_err()
-                .to_string()
                 .contains("Unsupported audio format")
         );
         assert!(
-            provider
-                .transcribe(Vec::new(), "voice.wav")
+            failure(&provider, b"", "voice.wav")
                 .await
-                .unwrap_err()
-                .to_string()
                 .contains("must not be empty")
         );
+        let mut loc = local_config(closed);
+        loc.max_audio_bytes = 4;
+        let local = WhisperApiProvider::local_whisper(&loc, new_reqwest_client()).unwrap();
+        assert!(
+            failure(&local, b"12345", "voice.mp3")
+                .await
+                .contains("Audio file too large")
+        );
+
+        let app = Router::new().route(
+            "/transcribe",
+            routing::post(|| async {
+                (http::StatusCode::INTERNAL_SERVER_ERROR, "model overloaded")
+            }),
+        );
+        let message = failure(&groq(spawn_mock(app).await), b"data", "voice.mp3").await;
+        assert!(
+            message.contains("Transcription API error (500")
+                && message.contains("model overloaded"),
+            "{message}"
+        );
+
+        let app = Router::new().route(
+            "/transcribe",
+            routing::post(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
+        );
+        let message = failure(&groq(spawn_mock(app).await), b"data", "voice.wav").await;
+        assert!(message.contains("missing field `text`"), "{message}");
+
+        // A connection error names its cause, but not the URL's credentials.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let url = format!("http://{addr}/transcribe?api_key=do-not-expose");
+        let message = failure(&groq(url), b"audio", "voice.wav").await;
+        assert!(message.to_lowercase().contains("connect"), "{message}");
+        assert!(!message.contains("do-not-expose"), "{message}");
     }
 }

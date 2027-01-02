@@ -161,7 +161,7 @@ Rust:
 ```bash
 cargo fmt
 RUST_MIN_STACK=16777216 cargo test -p anda_bot -- --nocapture
-cargo clippy --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features
 RUST_MIN_STACK=16777216 make test
 make lint
 ```

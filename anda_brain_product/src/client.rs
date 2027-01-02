@@ -720,13 +720,18 @@ impl Tool<BaseCtx> for Client {
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         use anda_core::StateFeatures;
-        if ctx.meta().get_extra_as::<bool>("external_user") == Some(true) {
-            return Err("Memory recall is unavailable to external IM users".into());
-        }
-        if let Some(gate) = &self.recall_gate {
-            gate(&ctx)?;
-        } else if let Some(gate) = ctx.get_state::<RecallAccessGate>() {
-            (gate.0)(&ctx)?;
+        let gate = self
+            .recall_gate
+            .clone()
+            .or_else(|| ctx.get_state::<RecallAccessGate>().map(|gate| gate.0));
+        match gate {
+            // The host knows whose turn is running. `ctx.meta()` is the request
+            // that opened the session, which may be another person's.
+            Some(gate) => gate(&ctx)?,
+            None if ctx.meta().get_extra_as::<bool>("external_user") == Some(true) => {
+                return Err("Memory recall is unavailable to external IM users".into());
+            }
+            None => {}
         }
         if let Some(budget) = &request.budget {
             budget.validate()?;

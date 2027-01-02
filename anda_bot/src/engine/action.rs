@@ -1178,7 +1178,8 @@ impl Tool<BaseCtx> for AskUserChoiceTool {
         Self::NAME,
         "Ask the user to choose one option from a small set of suggested next actions. Use this when user intent is ambiguous or confirmation should be collected with buttons instead of free-form text. A choice can include an input field when the selected option needs the user to type details. Set `default_choice_id` to the option you recommend whenever a reasonable default exists: if the user does not answer within a few minutes, or cannot be asked, it is selected for them, the result carries `auto_selected: true`, and you continue the task with it. If the result carries `answered_in_chat: true`, the user replied in chat instead: stop this step and follow their message.",
         user_choice_tool_parameters(),
-        anda_core::ToolEffect::Mutating
+        // Asking changes nothing, and must not hold back the turn's other calls.
+        anda_core::ToolEffect::ReadOnly
     );
 
     async fn call(

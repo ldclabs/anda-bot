@@ -1,4 +1,35 @@
 //! Compact `math` module for Code Mode scripts (backed by `pymath`).
+//!
+//! Adapted from RustPython 0.6.0 (`rustpython-stdlib/src/math.rs`) so the
+//! worker gains `math` without the rest of `rustpython-stdlib`. Keep it in
+//! step with `rustpython-vm` when upgrading. Changes: shared helpers replace
+//! repeated argument handling, and fast paths without an effect on results are
+//! gone.
+//!
+//! MIT License
+//!
+//! Copyright (c) 2025 RustPython Team
+//!
+//! Permission is hereby granted, free of charge, to any person obtaining a
+//! copy of this software and associated documentation files (the
+//! "Software"), to deal in the Software without restriction, including
+//! without limitation the rights to use, copy, modify, merge, publish,
+//! distribute, sublicense, and/or sell copies of the Software, and to permit
+//! persons to whom the Software is furnished to do so, subject to the
+//! following conditions:
+//!
+//! The above copyright notice and this permission notice shall be included
+//! in all copies or substantial portions of the Software.
+//!
+//! THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+//! OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//! MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+//! NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+//! DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+//! OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+//! USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+// The inner module's name is the Python module's name.
 #![allow(clippy::module_inception)]
 
 pub(crate) use math::module_def;
@@ -506,17 +537,52 @@ mod math {
     ) -> PyResult<PyObjectRef> {
         let (mut p_iter, mut q_iter) = (p.iter(vm)?, q.iter(vm)?);
         let mut acc: PyObjectRef = vm.ctx.new_int(0).into();
+        // Consecutive float pairs are summed together in extended precision:
+        // adding them one by one would round after every step.
+        let (mut p_floats, mut q_floats) = (Vec::new(), Vec::new());
         loop {
-            match (p_iter.next(), q_iter.next()) {
-                (Some(a), Some(b)) => {
-                    let (a, b) = (a?, b?);
-                    let prod = vm._mul(&a, &b)?;
-                    acc = vm._add(&acc, &prod)?;
-                }
-                (None, None) => return Ok(acc),
+            let pair = match (p_iter.next(), q_iter.next()) {
+                (Some(a), Some(b)) => Some((a?, b?)),
+                (None, None) => None,
                 _ => return Err(vm.new_value_error("Inputs are not the same length")),
+            };
+            if let Some((a, b)) = &pair
+                && let Some((a, b)) = float_pair(a, b, vm)
+            {
+                p_floats.push(a);
+                q_floats.push(b);
+                continue;
             }
+            if !p_floats.is_empty() {
+                let sum = pymath::math::sumprod(&p_floats, &q_floats)
+                    .map_err(|err| pymath_exception(err, vm))?;
+                let sum: PyObjectRef = vm.ctx.new_float(sum).into();
+                acc = vm._add(&acc, &sum)?;
+                p_floats.clear();
+                q_floats.clear();
+            }
+            let Some((a, b)) = pair else {
+                return Ok(acc);
+            };
+            let prod = vm._mul(&a, &b)?;
+            acc = vm._add(&acc, &prod)?;
         }
+    }
+
+    /// The values of a float/float or float/int pair. Subclasses are left out,
+    /// for they may define their own arithmetic.
+    fn float_pair(a: &PyObject, b: &PyObject, vm: &VirtualMachine) -> Option<(f64, f64)> {
+        let int_type = vm.ctx.types.int_type;
+        if a.class().is(int_type) && b.class().is(int_type) {
+            return None;
+        }
+        let value = |x: &PyObject| match x.downcast_ref_if_exact::<PyFloat>(vm) {
+            Some(float) => Some(float.to_f64()),
+            None => x
+                .downcast_ref_if_exact::<PyInt>(vm)
+                .and_then(|int| try_bigint_to_f64(int.as_bigint(), vm).ok()),
+        };
+        Some((value(a)?, value(b)?))
     }
 
     #[pyfunction]

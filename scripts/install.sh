@@ -355,13 +355,6 @@ register_autostart() {
     fi
 }
 
-# Anda Desktop now provides the tray. `anda install` removes the retired
-# menu bar launcher (login entry, app bundle, sidecar) from earlier installs
-# and keeps the daemon starting at login if the launcher did.
-retire_launcher() {
-    "${INSTALL_DIR}/${INSTALL_NAME}" --home "$ANDA_HOME_DIR" install --dir "$INSTALL_DIR" >/dev/null 2>&1 || true
-}
-
 restart_daemon() {
     if [ "${ANDA_NO_START:-0}" = "1" ]; then
         return 0
@@ -472,7 +465,6 @@ else
 fi
 
 success "✓ ${INSTALL_NAME} installed successfully! (${INSTALLED_VERSION})"
-retire_launcher
 register_autostart
 restart_daemon
 echo ""

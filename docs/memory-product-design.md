@@ -54,11 +54,11 @@ Brain 保留为引擎名称；MIB 保留为高级协议名称。Formation、Reca
 主要实现依据：
 
 - [会话提交](../anda_bot/src/engine/agent/runner.rs)：普通会话后台提交，提交失败退避。
-- [持久日志](../anda_bot/src/brain/journal.rs)：接受状态、具体 Brain 会话与不确定提交窗口。
-- [Brain 客户端](../anda_bot/src/brain/client.rs)：普通记忆状态、召回、Formation、待办独立 API。
-- [身份边界](../anda_bot/src/brain/host.rs)：运行时按认证调用者映射，不复用 Bot 全局身份。
+- [持久日志](../anda_brain_product/src/journal.rs)：接受状态、具体 Brain 会话与不确定提交窗口。
+- [Brain 客户端](../anda_brain_product/src/client.rs)：普通记忆状态、召回、Formation、待办独立 API。
+- [身份边界](../anda_brain_product/src/host.rs)：运行时按认证调用者映射，不复用 Bot 全局身份。
 - [浏览器入口](https://github.com/ldclabs/anda-bot/blob/cf2001b196586c7ac5e64170133aae4641a44155/chrome-extension/src/BrainApp.svelte)与[待办](../chrome-extension/src/lib/anda/brain/Inbox.svelte)：现有图谱和持久回复机制。
-- [MIB 宿主](../anda_bot/src/mib.rs)：隔离实验、协议接口、部分成本计量，不包含完整评测产品。
+- [MIB 宿主](../anda_mib/src/lib.rs)：隔离实验、协议接口、部分成本计量，不包含完整评测产品。
 
 ## 3. 围绕三个真实任务设计
 

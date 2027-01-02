@@ -10,7 +10,7 @@ on:
       [
         "desktop/**",
         "chrome-extension/**",
-        "anda_bot/**",
+        "anda_*/**",
         "skills/**",
         "scripts/macos-signing.cjs",
         "scripts/release-config.cjs",
@@ -23,7 +23,7 @@ on:
       [
         "desktop/**",
         "chrome-extension/**",
-        "anda_bot/**",
+        "anda_*/**",
         "skills/**",
         "scripts/macos-signing.cjs",
         "scripts/release-config.cjs",

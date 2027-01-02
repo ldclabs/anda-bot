@@ -20,7 +20,7 @@ description: قم بتثبيت إصدار Anda Bot الرسمي، أو قم بت
 
 إصدارات macOS الجديدة لسطر الأوامر والتطبيق تدعم Apple Silicon فقط. يمكن لمستخدمي Mac بمعالج Intel البناء من المصدر.
 
-يحتفظ Anda Desktop بتثبيت `anda` الموجود، أو يثبّت `anda` المضمّن والمهارات المختارة في المكان الذي تستخدمه سكربتات التثبيت (`~/.local/bin` على macOS و`%LOCALAPPDATA%\Programs\AndaBot` على Windows). وبذلك يشترك التطبيق والطرفية وإضافة Chrome في runtime واحد وdaemon واحد. يتيح دليل ربط النموذج تشغيل Anda عند تسجيل الدخول. يحل رمز Anda Desktop في شريط النظام محل مشغّل شريط القوائم القديم Anda Bot، ويزيله التطبيق.
+يحتفظ Anda Desktop بتثبيت `anda` الموجود، أو يثبّت `anda` المضمّن والمهارات المختارة في المكان الذي تستخدمه سكربتات التثبيت (`~/.local/bin` على macOS و`%LOCALAPPDATA%\Programs\AndaBot` على Windows). وبذلك يشترك التطبيق والطرفية وإضافة Chrome في runtime واحد وdaemon واحد. يتيح دليل ربط النموذج تشغيل Anda عند تسجيل الدخول.
 
 إذا لم يُضبط نموذج، يفتح **ربط نموذج** تلقائيًا. سجّل الدخول باستخدام ChatGPT وأكّد النموذج، أو اختر نموذجًا جاهزًا من ملف `config.yaml` المضمّن وأدخل مفتاح API. ينتظر الدليل تحميل النموذج. يحتفظ **الإعداد لاحقًا** بالمسودة وتذكير الربط؛ أعد فتحه من **الإعدادات ← عام ← ربط نموذج**. تُستخدم الإعدادات الحالية كما هي.
 
@@ -46,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/ldclabs/anda-bot/main/scripts/insta
 irm https://raw.githubusercontent.com/ldclabs/anda-bot/main/scripts/install.ps1 | iex
 ```
 
-تثبّت سكربتات التثبيت `anda` والمهارات المختارة، وتضيفه إلى `PATH`، وتسجّل تشغيل daemon عند تسجيل الدخول عبر `anda autostart install` ثم تعيد تشغيله؛ كما تزيل إعادة تشغيلها المشغّل القديم. على Windows، يشغّل إدخال تسجيل الدخول `anda start` وتظهر نافذة طرفية لفترة وجيزة. بالنسبة إلى PowerShell، أضف `-NoAutostart` أو `-NoStart` لإلغاء ذلك؛ وبالنسبة لمثبت shell، اضبط `ANDA_NO_AUTOSTART=1` أو `ANDA_NO_START=1`.
+تثبّت سكربتات التثبيت `anda` والمهارات المختارة، وتضيفه إلى `PATH`، وتسجّل تشغيل daemon عند تسجيل الدخول عبر `anda autostart install` ثم تعيد تشغيله. على Windows، يشغّل إدخال تسجيل الدخول `anda start` وتظهر نافذة طرفية لفترة وجيزة. بالنسبة إلى PowerShell، أضف `-NoAutostart` أو `-NoStart` لإلغاء ذلك؛ وبالنسبة لمثبت shell، اضبط `ANDA_NO_AUTOSTART=1` أو `ANDA_NO_START=1`.
 
 بعد التثبيت، افتح طرفية جديدة وقم بتشغيل:
 

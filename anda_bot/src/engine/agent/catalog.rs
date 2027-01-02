@@ -157,7 +157,7 @@ mod tests {
             ManageMcpServerTool, ResourceStore, SkillLibrary, agent::memory_policy::MemoryMode,
         },
     };
-    use anda_core::{AgentContext, RequestMeta};
+    use anda_core::{AgentContext, RequestMeta, Tool};
     use anda_engine::{
         context::RequestToolCatalog,
         extension::{
@@ -314,6 +314,41 @@ mod tests {
             &mixed_session_ctx,
             brain::Client::NAME
         ));
+
+        // `recall_memory` answers that owner turn, though an external user's
+        // request opened the session. A standalone external request is refused
+        // with and without the host's gate.
+        let url = crate::test_support::spawn_http_mock(axum::Router::new().route(
+            "/recall",
+            axum::routing::post(|| async {
+                axum::Json(serde_json::json!({
+                    "result": anda_core::AgentOutput {
+                        content: "memory found".into(),
+                        ..Default::default()
+                    }
+                }))
+            }),
+        ))
+        .await;
+        let ungated = brain::Client::new(url.clone(), None);
+        let recall = brain::Client::new(url, None).with_recall_gate(brain::bot_recall_gate);
+        let input = || brain::RecallInput {
+            query: "release date".into(),
+            context: None,
+            budget: None,
+        };
+        let answer = recall
+            .call(mixed_session_ctx, input(), Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(answer.output, "memory found");
+        for client in [&recall, &ungated] {
+            let error = client
+                .call(standalone_ext.clone(), input(), Vec::new())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("external IM users"), "{error}");
+        }
     }
 
     #[tokio::test]

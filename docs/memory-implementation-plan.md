@@ -25,15 +25,15 @@ R0 可以独立发布，但完整日常产品的完成门槛是 R2。R3–R5 不
 | 实现位置                                                                                               | 当前事实                                                                                          | 设计约束                                                 |
 | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
 | [runner.rs](../anda_bot/src/engine/agent/runner.rs) `submit_pending_formation`                         | 用历史窗口提交，过滤 action message，裁剪内容；失败退避 60 秒                                     | 原始窗口不是“提交了每条原文”的证明；展示需要保留具体映射 |
-| [journal.rs](../anda_bot/src/brain/journal.rs)                                                         | `FormationSubmission` 没有 caller、路由和原消息映射；`RecallDelivery` 有 caller 和可选工具调用 ID | 不能直接将整个 journal 给前端；补来源元数据与授权投影    |
-| [journal.rs](../anda_bot/src/brain/journal.rs)                                                         | 创建前占位；有 Brain ID 则查状态；无 ID 的不确定窗口不盲重发                                      | 产品不能加一个无条件“重试保存”按钮                       |
+| [journal.rs](../anda_brain_product/src/journal.rs)                                                     | `FormationSubmission` 没有 caller、路由和原消息映射；`RecallDelivery` 有 caller 和可选工具调用 ID | 不能直接将整个 journal 给前端；补来源元数据与授权投影    |
+| [journal.rs](../anda_brain_product/src/journal.rs)                                                     | 创建前占位；有 Brain ID 则查状态；无 ID 的不确定窗口不盲重发                                      | 产品不能加一个无条件“重试保存”按钮                       |
 | [instructions.rs](../anda_bot/src/engine/agent/instructions.rs)                                        | 系统上下文读取 primer、user_info、Notes；user_info 是 get-or-init 路径                            | 禁止记忆读取/写入必须早于系统指令构建，不止拦截 Recall   |
 | [meta.rs](../anda_bot/src/engine/agent/meta.rs)、[startup.rs](../anda_bot/src/engine/agent/startup.rs) | 会话 extra 保存 metadata，恢复时移除临时请求字段                                                  | 持久策略必须保留；恢复不能重置为默认模式                 |
 | [conversation.rs](../anda_bot/src/engine/conversation.rs)                                              | 会话读取检查 `conversation.user == caller`                                                        | 可复用会话授权；这不等于共享 Brain 图谱已有逐条 ACL      |
 | [engine.rs](../anda_bot/src/engine.rs)                                                                 | 有 HTTP 身份校验、owner 身份、配置写锁与备份；一般认证辅助函数不检查 owner                        | 新管理端点需要显式 owner 检查，不直接沿用“认证过即可”    |
 | [browser_ws.rs](../anda_bot/src/engine/browser_ws.rs)                                                  | 验证 WS 调用者，Brain 调用保留原 bearer                                                           | 新 HTTP/WS 入口必须共享业务服务，不能借用 daemon token   |
 | [Inbox.svelte](../chrome-extension/src/lib/anda/brain/Inbox.svelte)                                    | 发送前保存事件键和正文，再尝试投递                                                                | 保留持久重试语义，补状态与错误展示，不重写为易丢失的请求 |
-| [mib.rs](../anda_bot/src/mib.rs)                                                                       | 两个协议、隔离进程内实验、累计成本；无完整计量、无 native learning 组                             | runner、评分、预算是新增产品层，不修改能力布尔值冒充接线 |
+| [lib.rs](../anda_mib/src/lib.rs)                                                                       | 两个协议、隔离进程内实验、累计成本；无完整计量、无 native learning 组                             | runner、评分、预算是新增产品层，不修改能力布尔值冒充接线 |
 
 ### 依赖门槛
 
@@ -71,11 +71,11 @@ flowchart LR
 
 | 文件（拟新增）                               | 职责                                                  |
 | -------------------------------------------- | ----------------------------------------------------- |
-| `anda_bot/src/brain/product.rs`              | DTO、能力与证据状态的纯映射；不调用模型               |
-| `anda_bot/src/brain/service.rs`              | `MemoryService`，组合现有 Client/Host、会话查询、索引 |
-| `anda_bot/src/brain/activity.rs`             | journal 元数据、活动投影、恢复与只读状态协调          |
-| `anda_bot/src/brain/catalog.rs`              | 经 G1 验证的原生记录到用户视图的转换                  |
-| `anda_bot/src/brain/mutation.rs`             | 更正/删除预览、条件提交、结果对账                     |
+| `anda_brain_product/src/product.rs`          | DTO、能力与证据状态的纯映射；不调用模型               |
+| `anda_brain_product/src/service.rs`          | `MemoryService`，组合现有 Client/Host、会话查询、索引 |
+| `anda_brain_product/src/activity.rs`         | journal 元数据、活动投影、恢复与只读状态协调          |
+| `anda_brain_product/src/catalog.rs`          | 经 G1 验证的原生记录到用户视图的转换                  |
+| `anda_brain_product/src/mutation.rs`         | 更正/删除预览、条件提交、结果对账                     |
 | `anda_bot/src/engine/memory_api.rs`          | HTTP/WS 共用授权与请求分发，不注册为通用模型写工具    |
 | `anda_bot/src/engine/agent/memory_policy.rs` | 会话策略的建立、继承和实际执行检查                    |
 | `anda_bot/src/cli/memory.rs`                 | 人类可读输出与稳定 JSON；不复制业务规则               |

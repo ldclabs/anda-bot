@@ -20,7 +20,7 @@ Most people should start with Anda Desktop: the chat window, workbench and tray.
 
 New macOS CLI and desktop releases are available for Apple Silicon only. Intel Mac users can build from source.
 
-Anda Desktop keeps an existing `anda` install, or installs its bundled `anda` and curated skills where the install scripts put them (`~/.local/bin` on macOS, `%LOCALAPPDATA%\Programs\AndaBot` on Windows). The desktop, your terminal and the Chrome extension then share one runtime and one daemon. The model connection guide includes a launch-at-login option. The desktop tray replaces the retired Anda Bot menu bar launcher, which the desktop removes.
+Anda Desktop keeps an existing `anda` install, or installs its bundled `anda` and curated skills where the install scripts put them (`~/.local/bin` on macOS, `%LOCALAPPDATA%\Programs\AndaBot` on Windows). The desktop, your terminal and the Chrome extension then share one runtime and one daemon. The model connection guide includes a launch-at-login option.
 
 If no model is configured, **Connect a model** opens automatically. Sign in with ChatGPT and confirm a model, or choose a preset from the bundled `config.yaml` and enter its API key. The guide waits for the selected model to load. **Set up later** keeps your draft and a connection reminder; reopen the guide from **Settings → General → Connect a model**. Existing configurations are reused.
 
@@ -48,7 +48,7 @@ Windows with PowerShell:
 irm https://raw.githubusercontent.com/ldclabs/anda-bot/main/scripts/install.ps1 | iex
 ```
 
-The install scripts install `anda` and the curated skills, add it to `PATH`, register the daemon to start at login with `anda autostart install` and restart it; rerunning them also removes the retired launcher. On Windows the login entry runs `anda start` and briefly shows a console window. For PowerShell, add `-NoAutostart` or `-NoStart` to opt out; for the shell installer, set `ANDA_NO_AUTOSTART=1` or `ANDA_NO_START=1`.
+The install scripts install `anda` and the curated skills, add it to `PATH`, register the daemon to start at login with `anda autostart install` and restart it. On Windows the login entry runs `anda start` and briefly shows a console window. For PowerShell, add `-NoAutostart` or `-NoStart` to opt out; for the shell installer, set `ANDA_NO_AUTOSTART=1` or `ANDA_NO_START=1`.
 
 After installation, open a new terminal and run:
 

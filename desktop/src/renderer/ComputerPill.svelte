@@ -11,7 +11,7 @@
     actionTitle,
     isShellApproval
   } from '$lib/anda/chat/action-view'
-  import type { ChatAction } from '$lib/anda/client/types'
+  import type { ChatAction, ChatActionDetail } from '$lib/anda/client/types'
   import type { PendingActionSnapshot } from '../shared/app-protocol'
   import {
     MAX_LEASE_WINDOWS,
@@ -249,6 +249,13 @@
     }
   }
 
+  // `getMessage()` is not reactive, and a detail keeps its identity when the
+  // language changes: `msgTick` is what renders its texts again.
+  function detailTexts(detail: ChatActionDetail): { label: string; text: string } {
+    void msgTick
+    return { label: actionDetailLabel(detail), text: actionDetailText(detail) }
+  }
+
   async function answerAction(
     action: PendingActionSnapshot,
     payload: { approve?: boolean; remember?: boolean; choiceId?: string }
@@ -428,7 +435,9 @@
     syncDocumentRoot(next)
 
     void tick().then(() => {
-      if (showsVoiceBody && transcriptEl && voiceCaption !== lastCaption) {
+      if (!showsVoiceBody) {
+        lastCaption = ''
+      } else if (transcriptEl && voiceCaption !== lastCaption) {
         lastCaption = voiceCaption
         transcriptEl.scrollTop = transcriptEl.scrollHeight
       }
@@ -609,7 +618,7 @@
   }
 
   $effect(() => {
-    if (!showsDrawer || sessions.length === 0) return
+    if (!(showsDrawer || showsVoiceBody) || sessions.length === 0) return
     nowMs = Date.now()
     const id = window.setInterval(() => {
       nowMs = Date.now()
@@ -676,6 +685,8 @@
       aria-label="{item.title} — {copy.openSession}"
       onclick={openChat}
       onkeydown={(e) => {
+        // Keys pressed on the Stop button inside the card are not the card's.
+        if (e.target !== e.currentTarget) return
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault()
           openChat()
@@ -737,10 +748,10 @@
         {#if summary}<p class="action-summary">{summary}</p>{/if}
         {#if action.command}<pre class="action-cmd">{action.command}</pre>{/if}
         {#each cv.details ?? [] as detail}
-          {@const text = actionDetailText(detail)}
+          {@const { label, text } = detailTexts(detail)}
           {#if text && text !== action.command}
             <div class="action-detail">
-              <span class="action-detail-label">{actionDetailLabel(detail)}</span>
+              <span class="action-detail-label">{label}</span>
               {#if actionDetailIsBlock(detail)}
                 <pre class="action-cmd">{text}</pre>
               {:else}

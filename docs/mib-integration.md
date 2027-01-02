@@ -23,7 +23,7 @@ Output contains `plan.json`, `manifest.json`, `events.jsonl`, `cases/*.json`, `r
 
 The plan bounds protocol operations, time, output tokens and local Recall packet/planner context. These are not a hard total currency cap or a bound on every provider retry. `accounting_complete=false`, unknown cost is null, and uncertainty is `not_estimated`. The shipped template is a small synthetic comparison, not a claim of general improvement or calibrated business learning. The repository tests use mechanism fixtures; no paid trial was run for this implementation.
 
-Business deployment uses a different [reviewable workflow contract](../anda_bot/assets/memory/workflow-template.json). Runtime readiness distinguishes compiled code, installed services, matching identities, reviewed calibration and explicit automation approval. A ready isolated learning flow is not permission to deploy an action against a business system. Keep the native registration/grants, deployment approval and rollback evidence separate.
+Business deployment uses a different [reviewable workflow contract](../anda_brain_product/assets/memory/workflow-template.json). Runtime readiness distinguishes compiled code, installed services, matching identities, reviewed calibration and explicit automation approval. A ready isolated learning flow is not permission to deploy an action against a business system. Keep the native registration/grants, deployment approval and rollback evidence separate.
 
 Build with `env -u LIBRARY_PATH cargo build -p anda_bot --features mib --bin anda`.
 Run `anda mib --model-config /absolute/path/model.json --api-key-env MIB_MODEL_API_KEY --listen 127.0.0.1:8043 --memory-mode persistent`.

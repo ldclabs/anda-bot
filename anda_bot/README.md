@@ -147,9 +147,8 @@ The memory brain stores more than text snippets. It can form entities, relations
 | `cargo run -p anda_bot -- restart`                  | You changed config or want a fresh daemon on Unix.    |
 | `cargo run -p anda_bot -- agent run --prompt "..."` | You want a single prompt without opening the UI.      |
 | `cargo run -p anda_bot -- user create alice`        | You want to create a trusted channel/user key.        |
-| `cargo run -p anda_bot -- voice --record-secs 8`    | You want microphone input and optional spoken output. |
 
-Voice mode requires `transcription.enabled: true` (defaults to built-in offline `tinyasr`). Playback uses `tts` (enabled by default with built-in offline `anda_tts`); add `--no-playback` to keep voice input but print text output only.
+Talk to Anda from Anda Desktop or the Chrome extension. Voice input needs `transcription.enabled: true` (built-in offline `tinyasr` by default). Spoken replies use `tts`, which is enabled by default with the built-in offline `anda_tts`.
 
 ## Connect Chat Channels
 
@@ -261,7 +260,7 @@ What lives there:
 
 - **The UI stays in setup mode:** fill every field it lists in `~/.anda/config.yaml`, save, then press Enter.
 - **The daemon is unreachable:** run `cargo run -p anda_bot -- restart` on Unix, or start `cargo run -p anda_bot -- daemon` in a separate terminal.
-- **Voice mode fails:** enable and configure `transcription`; also enable `tts` unless you pass `--no-playback`.
+- **Voice fails:** check that `transcription` is enabled and its provider is configured; spoken replies also need `tts`.
 - **A channel ignores messages:** check `allowed_users`, `mention_only`, and the channel credentials.
 - **A command touches the wrong files:** check `~/.anda/workspace`; that is my default working area.
 

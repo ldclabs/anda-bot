@@ -1,7 +1,6 @@
 //! Values under the current user's `...\CurrentVersion\Run` key.
 //!
-//! `anda autostart` registers the daemon here, and `anda install` removes the
-//! retired tray launcher's old entry (`cli/launcher_retirement.rs`).
+//! `anda autostart` registers the daemon here.
 
 use std::{ffi::OsStr, io, mem::size_of, os::windows::ffi::OsStrExt, ptr};
 

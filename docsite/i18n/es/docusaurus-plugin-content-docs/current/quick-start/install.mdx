@@ -20,7 +20,7 @@ La mayoría de los usuarios debería empezar con Anda Desktop: la ventana de cha
 
 Las nuevas versiones de línea de comandos y de escritorio para macOS solo admiten Apple Silicon. En Mac con Intel puede compilar desde el código fuente.
 
-Anda Desktop conserva una instalación existente de `anda` o instala el `anda` incluido y las habilidades seleccionadas donde lo hacen los scripts de instalación (`~/.local/bin` en macOS, `%LOCALAPPDATA%\Programs\AndaBot` en Windows). Así, el escritorio, la terminal y la extensión de Chrome comparten un mismo runtime y un mismo daemon. La guía de conexión del modelo permite iniciar Anda al iniciar sesión. La bandeja de Anda Desktop sustituye al lanzador retirado de la barra de menús de Anda Bot, que el escritorio elimina.
+Anda Desktop conserva una instalación existente de `anda` o instala el `anda` incluido y las habilidades seleccionadas donde lo hacen los scripts de instalación (`~/.local/bin` en macOS, `%LOCALAPPDATA%\Programs\AndaBot` en Windows). Así, el escritorio, la terminal y la extensión de Chrome comparten un mismo runtime y un mismo daemon. La guía de conexión del modelo permite iniciar Anda al iniciar sesión.
 
 Si no hay un modelo configurado, **Conectar un modelo** se abre automáticamente. Inicie sesión con ChatGPT y confirme un modelo, o elija uno predefinido del archivo `config.yaml` incluido e introduzca su clave API. La guía espera a que se cargue el modelo. **Configurar más tarde** conserva el borrador y un recordatorio; vuelva a abrir la guía desde **Ajustes → General → Conectar un modelo**. Se reutilizan las configuraciones existentes.
 
@@ -46,7 +46,7 @@ Windows con PowerShell:
 irm https://raw.githubusercontent.com/ldclabs/anda-bot/main/scripts/install.ps1 | iex
 ```
 
-Los scripts de instalación instalan `anda` y las habilidades seleccionadas, lo añaden al `PATH`, registran el inicio del daemon al iniciar sesión con `anda autostart install` y lo reinician; al volver a ejecutarlos también eliminan el lanzador retirado. En Windows, la entrada de inicio ejecuta `anda start` y muestra brevemente una ventana de consola. Para PowerShell, añada `-NoAutostart` o `-NoStart` para omitir este comportamiento; para el instalador de shell, defina `ANDA_NO_AUTOSTART=1` o `ANDA_NO_START=1`.
+Los scripts de instalación instalan `anda` y las habilidades seleccionadas, lo añaden al `PATH`, registran el inicio del daemon al iniciar sesión con `anda autostart install` y lo reinician. En Windows, la entrada de inicio ejecuta `anda start` y muestra brevemente una ventana de consola. Para PowerShell, añada `-NoAutostart` o `-NoStart` para omitir este comportamiento; para el instalador de shell, defina `ANDA_NO_AUTOSTART=1` o `ANDA_NO_START=1`.
 
 Después de la instalación, abra una nueva terminal y ejecute:
 
