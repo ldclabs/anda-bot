@@ -93,9 +93,31 @@ function extractTextFromNode(node: Node, parts: string[]): void {
     if (
       el.classList.contains('md-code-copy') ||
       el.classList.contains('md-file-icon') ||
+      el.classList.contains('md-prompt-chip-icon') ||
+      el.classList.contains('md-quote-icon') ||
       el.classList.contains('chat-message-meta')
     ) {
       return
+    }
+    if (el.classList.contains('md-quote-body') && el.hasAttribute('hidden')) {
+      return
+    }
+    if (el.classList.contains('md-prompt-chip')) {
+      const kind = el.getAttribute('data-prompt-kind')
+      const name = el.getAttribute('data-prompt-name')
+      if (kind === 'skill' && name) {
+        parts.push(`$${name}`)
+        return
+      }
+    }
+    if (el.classList.contains('md-quote-chip')) {
+      const full = el.getAttribute('data-quote-text')
+      if (full) {
+        if (parts.length > 0 && !parts.at(-1)?.endsWith('\n')) parts.push('\n')
+        parts.push(full)
+        parts.push('\n')
+        return
+      }
     }
     if (el.tagName === 'BR') {
       parts.push('\n')

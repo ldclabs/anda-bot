@@ -1,4 +1,4 @@
-use std::{borrow::Cow, cell::Ref};
+use std::{borrow::Cow, cell::Ref, collections::HashSet};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -9,7 +9,7 @@ use ratatui::{
 };
 
 use super::{
-    App,
+    App, markdown,
     text::{display_width, truncate_visual},
     theme,
 };
@@ -75,25 +75,32 @@ pub(super) fn input_placeholder(app: &App) -> &'static str {
     }
 }
 
+fn prompt_styled_line(body: Vec<Span<'static>>, first: bool) -> Line<'static> {
+    let mut spans = Vec::with_capacity(body.len() + 1);
+    spans.push(Span::styled(
+        if first {
+            INPUT_PROMPT_PREFIX
+        } else {
+            INPUT_CONTINUATION_PREFIX
+        },
+        theme::accent_style(),
+    ));
+    spans.extend(body);
+    Line::from(spans)
+}
+
 fn prompt_line(text: String, first: bool, placeholder: bool) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(
-            if first {
-                INPUT_PROMPT_PREFIX
-            } else {
-                INPUT_CONTINUATION_PREFIX
-            },
-            theme::accent_style(),
-        ),
-        Span::styled(
+    prompt_styled_line(
+        vec![Span::styled(
             text,
             if placeholder {
                 theme::dim_style()
             } else {
                 theme::body_style()
             },
-        ),
-    ])
+        )],
+        first,
+    )
 }
 
 pub(super) struct InputViewport {
@@ -175,7 +182,7 @@ pub(super) fn build_input_viewport(
         .enumerate()
         .skip(scroll_top)
         .take(height as usize)
-        .map(|(index, text)| prompt_line(text.clone(), index == 0, false))
+        .map(|(index, spans)| prompt_styled_line(spans.clone(), index == 0))
         .collect();
 
     InputViewport {
@@ -466,14 +473,63 @@ struct InputCursorPoint {
 
 pub(super) struct InputLayout {
     width: u16,
-    lines: Vec<String>,
+    lines: Vec<Vec<Span<'static>>>,
     points: Vec<InputCursorPoint>,
 }
 
+fn push_input_span(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && last.style == style
+    {
+        last.content.to_mut().push_str(text);
+        return;
+    }
+    spans.push(Span::styled(text.to_string(), style));
+}
+
+fn input_quote_line_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let trimmed = content.trim_start_matches(' ');
+        if trimmed.len() + 3 >= content.len() && (trimmed == ">" || trimmed.starts_with("> ")) {
+            ranges.push((offset, offset + content.len()));
+        }
+        offset += line.len();
+    }
+    ranges
+}
+
+fn style_for_input_byte(
+    byte_index: usize,
+    ranges: &[(usize, usize, Style)],
+    quote_ranges: &[(usize, usize)],
+) -> Style {
+    if let Some(&(_, _, style)) = ranges
+        .iter()
+        .find(|&&(start, end, _)| start <= byte_index && byte_index < end)
+    {
+        return style;
+    }
+    if quote_ranges
+        .iter()
+        .any(|&(start, end)| start <= byte_index && byte_index < end)
+    {
+        return theme::prompt_quote_style();
+    }
+    theme::body_style()
+}
+
 impl InputLayout {
-    pub(super) fn new(text: &str, width: u16) -> Self {
+    pub(super) fn new(text: &str, width: u16, known_skills: Option<&HashSet<String>>) -> Self {
         let width = width.max(1);
-        let mut lines = vec![String::new()];
+        let ranges = markdown::prompt_token_ranges(text, known_skills);
+        let quote_ranges = input_quote_line_ranges(text);
+        let mut lines = vec![Vec::<Span<'static>>::new()];
         let mut points = vec![InputCursorPoint {
             cursor: 0,
             row: 0,
@@ -481,22 +537,23 @@ impl InputLayout {
         }];
         let mut position = InputPosition::default();
         let mut cursor = 0;
-        for grapheme in text.graphemes(true) {
+        for (byte_index, grapheme) in text.grapheme_indices(true) {
+            let style = style_for_input_byte(byte_index, &ranges, &quote_ranges);
             if grapheme == "\t" {
                 for _ in 0..4 - position.col % 4 {
                     let (row, _, _) = position.advance(" ", width as usize);
                     while lines.len() <= row {
-                        lines.push(String::new());
+                        lines.push(Vec::new());
                     }
-                    lines[row].push(' ');
+                    push_input_span(&mut lines[row], " ", style);
                 }
             } else {
                 let (row, _, _) = position.advance(grapheme, width as usize);
                 while lines.len() <= row {
-                    lines.push(String::new());
+                    lines.push(Vec::new());
                 }
                 if !grapheme.chars().any(char::is_control) {
-                    lines[row].push_str(grapheme);
+                    push_input_span(&mut lines[row], grapheme, style);
                 }
             }
             cursor += grapheme.chars().count();
@@ -504,7 +561,7 @@ impl InputLayout {
             points.push(InputCursorPoint { cursor, row, col });
         }
         while lines.len() <= position.cursor().1 {
-            lines.push(String::new());
+            lines.push(Vec::new());
         }
         Self {
             width,
@@ -560,21 +617,27 @@ impl InputLayout {
 #[derive(Default)]
 pub(super) struct InputLayouts {
     text: String,
+    skills_revision: u64,
     layouts: Vec<InputLayout>,
 }
 
 pub(super) fn cached_input_layout(app: &App, width: u16) -> Ref<'_, InputLayout> {
     {
         let mut cache = app.input_layouts.borrow_mut();
-        if cache.text != app.input_buf {
+        if cache.text != app.input_buf || cache.skills_revision != app.prompt_skills_revision {
             cache.text.clone_from(&app.input_buf);
+            cache.skills_revision = app.prompt_skills_revision;
             cache.layouts.clear();
         }
         if !cache.layouts.iter().any(|layout| layout.width == width) {
             if cache.layouts.len() == 2 {
                 cache.layouts.remove(0);
             }
-            cache.layouts.push(InputLayout::new(&app.input_buf, width));
+            cache.layouts.push(InputLayout::new(
+                &app.input_buf,
+                width,
+                app.prompt_skills.as_ref(),
+            ));
         }
     }
     Ref::map(app.input_layouts.borrow(), |cache| {

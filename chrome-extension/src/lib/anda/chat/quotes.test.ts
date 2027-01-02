@@ -143,4 +143,50 @@ describe('conversation quotes', () => {
 
     expect(extractFragmentText(fragment)).toBe('validator_rpc.rs 满足 $E = mc^2$\nlet x = 1;')
   })
+
+  it('extracts $skill syntax and full quote text from rendered prompt chips', () => {
+    type FakeNode = {
+      nodeType: number
+      nodeValue?: string
+      tagName?: string
+      classList?: { contains: (name: string) => boolean }
+      childNodes?: FakeNode[]
+      hasAttribute?: (name: string) => boolean
+      getAttribute?: (name: string) => string | null
+    }
+    const text = (value: string): FakeNode => ({ nodeType: 3, nodeValue: value })
+    const el = (
+      tag: string,
+      classes: string[],
+      children: FakeNode[],
+      attrs: Record<string, string> = {}
+    ): FakeNode => ({
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      classList: { contains: (name) => classes.includes(name) },
+      childNodes: children,
+      hasAttribute: (name) => Object.prototype.hasOwnProperty.call(attrs, name),
+      getAttribute: (name) => attrs[name] ?? null
+    })
+    const fragment = {
+      nodeType: 11,
+      childNodes: [
+        el('blockquote', ['md-quote-chip'], [], { 'data-quote-text': '第一行\n第二行' }),
+        el('p', [], [
+          el(
+            'button',
+            ['md-prompt-chip', 'md-prompt-chip-skill'],
+            [
+              el('span', ['md-prompt-chip-icon'], [text('icon')]),
+              el('span', ['md-prompt-chip-label'], [text('review-agent')])
+            ],
+            { 'data-prompt-kind': 'skill', 'data-prompt-name': 'review-agent' }
+          ),
+          text(' 请审查')
+        ])
+      ]
+    } as unknown as DocumentFragment
+
+    expect(extractFragmentText(fragment)).toBe('第一行\n第二行\n$review-agent 请审查')
+  })
 })

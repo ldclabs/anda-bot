@@ -1,4 +1,5 @@
 export const skillsRevisionStorageKey = 'skillsRevision'
+const promptSkillsCacheMs = 60_000
 
 import { apiResult, apiResultList, type DaemonApi } from './daemon'
 import type {
@@ -20,6 +21,9 @@ import type {
  */
 export class SkillsApi extends EventTarget {
   #daemon: DaemonApi
+  #promptSkillsCache: PromptSkill[] = []
+  #promptSkillsLoadedAt = 0
+  #promptSkillsPending: Promise<PromptSkill[]> | null = null
 
   constructor(
     daemon: DaemonApi,
@@ -29,14 +33,47 @@ export class SkillsApi extends EventTarget {
     this.#daemon = daemon
   }
 
-  /** Skills offered as `/name` completions in the composer, sorted by name. */
+  /** Last fetched prompt skills (empty before first successful load). */
+  get cachedPrompts(): PromptSkill[] {
+    return this.#promptSkillsCache
+  }
+
+  /** Skills offered as `/name` and `$name` completions in the composer, sorted by name. */
   async listPrompts(): Promise<PromptSkill[]> {
     if (!this.#daemon.authorized) {
       return []
     }
-    return normalizePromptSkills(
+    const skills = normalizePromptSkills(
       await apiResultList<PromptSkill>(this.#daemon, 'anda_bot_api', { type: 'ListSkills' })
     )
+    this.#promptSkillsCache = skills
+    this.#promptSkillsLoadedAt = Date.now()
+    this.dispatchEvent(new Event('prompts-updated'))
+    return skills
+  }
+
+  /** Returns cached prompt skills when fresh, deduplicating concurrent fetches. */
+  async ensurePromptsLoaded(force = false): Promise<PromptSkill[]> {
+    if (!this.#daemon.authorized) {
+      return []
+    }
+    if (
+      !force &&
+      this.#promptSkillsLoadedAt > 0 &&
+      Date.now() - this.#promptSkillsLoadedAt < promptSkillsCacheMs
+    ) {
+      return this.#promptSkillsCache
+    }
+    if (this.#promptSkillsPending) {
+      return this.#promptSkillsPending
+    }
+    const pending = this.listPrompts().finally(() => {
+      if (this.#promptSkillsPending === pending) {
+        this.#promptSkillsPending = null
+      }
+    })
+    this.#promptSkillsPending = pending
+    return pending
   }
 
   /** The directories skills are loaded from, with their diagnostics. */
@@ -118,6 +155,7 @@ export class SkillsApi extends EventTarget {
   }
 
   notifyChanged(): void {
+    this.#promptSkillsLoadedAt = 0
     this.dispatchEvent(new Event('skills-changed'))
   }
 
@@ -132,8 +170,12 @@ export function normalizePromptSkills(skills: PromptSkill[] | undefined): Prompt
   return (skills || [])
     .filter((skill) => typeof skill?.name === 'string' && Boolean(skill.name.trim()))
     .map((skill) => ({
+      ...(typeof skill.id === 'string' && skill.id.trim() ? { id: skill.id.trim() } : {}),
       name: skill.name.trim(),
-      description: skill.description?.trim() || undefined
+      description: skill.description?.trim() || undefined,
+      ...(skill.execution === 'inline' || skill.execution === 'subagent'
+        ? { execution: skill.execution }
+        : {})
     }))
     .sort((left, right) => left.name.localeCompare(right.name))
 }

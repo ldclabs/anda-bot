@@ -131,7 +131,7 @@ Start `anda` from a project directory, or choose a folder for a new chat in Desk
 | `/goal <objective>`                        | Continue working toward a goal, with a supervisor checking progress.         |
 | `/steer <instruction>`                     | Redirect work already in progress.                                           |
 | `/side <question>` or `/btw <question>`    | Run a separate side request.                                                 |
-| `/skill <name> <task>` or `$<name> <task>` | Invoke a runtime skill.                                                      |
+| `/skill <name> <task>` or `$<name>`        | Invoke a runtime skill (`$<name>` also works mid-paragraph and can be repeated). |
 | `/stop`                                    | Stop current work and its background tasks; keep the conversation available. |
 | `/cancel`                                  | Stop work and close the active conversation session.                         |
 

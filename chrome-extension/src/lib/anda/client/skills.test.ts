@@ -35,14 +35,34 @@ describe('normalizePromptSkills', () => {
 
 describe('SkillsApi reads', () => {
   it('normalizes prompt skills from anda_bot_api', async () => {
-    const { daemon, toolCall } = createDaemon([{ name: ' b ' }, { name: 'a' }])
+    const { daemon, toolCall } = createDaemon([
+      { id: 'personal:b', name: ' b ', execution: 'subagent' },
+      { name: 'a' }
+    ])
     const api = new SkillsApi(daemon)
 
     expect(await api.listPrompts()).toEqual([
       { name: 'a', description: undefined },
-      { name: 'b', description: undefined }
+      { id: 'personal:b', name: 'b', description: undefined, execution: 'subagent' }
     ])
+    expect(api.cachedPrompts).toHaveLength(2)
     expect(toolCall).toHaveBeenCalledWith('anda_bot_api', { type: 'ListSkills' })
+  })
+
+  it('caches and deduplicates ensurePromptsLoaded until invalidated', async () => {
+    const { daemon, toolCall } = createDaemon([{ id: 'bundled:pdf', name: 'pdf', description: 'PDF' }])
+    const api = new SkillsApi(daemon)
+
+    const [first, second] = await Promise.all([api.ensurePromptsLoaded(), api.ensurePromptsLoaded()])
+    expect(first).toEqual(second)
+    expect(toolCall).toHaveBeenCalledTimes(1)
+
+    await api.ensurePromptsLoaded()
+    expect(toolCall).toHaveBeenCalledTimes(1)
+
+    api.notifyChanged()
+    await api.ensurePromptsLoaded()
+    expect(toolCall).toHaveBeenCalledTimes(2)
   })
 
   it('asks skills_api for the managed library', async () => {

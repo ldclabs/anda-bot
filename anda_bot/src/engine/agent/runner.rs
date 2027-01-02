@@ -30,7 +30,7 @@ use crate::engine::{
     conversation::{ContextUsage, SourceState},
     goal::{self},
     is_action_message_value, multimodal, plan,
-    prompt::{PromptCommand, skill_command_directive},
+    prompt::{PromptCommand, extract_prompt_skills, skill_commands_directives},
     system::{
         compaction_continue_prompt, is_marked_prompt, mark_special_user_messages,
         system_extra_user_context, system_runtime_prompt, system_user_message,
@@ -1133,6 +1133,29 @@ impl SessionRunner {
         }
     }
 
+    async fn attach_prompt_skills(
+        &mut self,
+        primary_skill: Option<&str>,
+        prompt: &str,
+        content: &mut Vec<ContentPart>,
+    ) {
+        if super::catalog::is_external_user(&self.ctx.base) {
+            return;
+        }
+        let skills =
+            extract_prompt_skills(primary_skill, prompt, &self.assistant.inner.skill_library);
+        let (callables, directive) =
+            skill_commands_directives(&self.assistant.inner.skill_library, &skills);
+        if !callables.is_empty() {
+            // Load skill callables as a new session does.
+            self.runner
+                .add_tools(self.ctx.definitions(Some(&callables)).await);
+        }
+        if let Some(directive) = directive {
+            content.push(system_runtime_prompt("prompt command", directive).into());
+        }
+    }
+
     // returns true if the conversation should continue to be active after processing the inputs, or false if it should be terminated
     async fn run(
         &mut self,
@@ -1359,14 +1382,17 @@ impl SessionRunner {
                     );
                 }
                 PromptCommand::Plain { prompt } => {
+                    self.attach_prompt_skills(None, &prompt, &mut content).await;
                     prepend_prompt_content(&mut content, prompt);
                     follow_up_batch.append(&mut content);
                 }
                 PromptCommand::Steer { prompt } => {
+                    self.attach_prompt_skills(None, &prompt, &mut content).await;
                     prepend_prompt_content(&mut content, prompt);
                     steer_batch.append(&mut content);
                 }
                 PromptCommand::Goal { prompt } => {
+                    self.attach_prompt_skills(None, &prompt, &mut content).await;
                     prepend_prompt_content(&mut content, prompt.clone());
                     follow_up_batch.append(&mut content);
                     if !super::catalog::is_external_user(&self.ctx.base)
@@ -1383,17 +1409,8 @@ impl SessionRunner {
                     }
                 }
                 PromptCommand::Skill { skill, prompt } => {
-                    if !super::catalog::is_external_user(&self.ctx.base)
-                        && let Some((callable, directive)) =
-                            skill_command_directive(&self.assistant.inner.skill_library, &skill)
-                    {
-                        // Load the skill's callable as a new session does.
-                        if let Some(callable) = callable {
-                            self.runner
-                                .add_tools(self.ctx.definitions(Some(&[callable])).await);
-                        }
-                        content.push(system_runtime_prompt("prompt command", directive).into());
-                    }
+                    self.attach_prompt_skills(Some(&skill), &prompt, &mut content)
+                        .await;
                     prepend_prompt_content(&mut content, prompt);
                     follow_up_batch.append(&mut content);
                 }

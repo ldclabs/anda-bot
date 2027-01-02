@@ -32,7 +32,7 @@
   import { andaClient } from '$lib/anda/client/side-panel.svelte'
   import { provideAndaClient } from '$lib/anda/client/context'
   provideAndaClient(andaClient)
-  import { type ChatAttachment, type MessageGroup } from '$lib/anda/client/types'
+  import { type ChatAttachment, type MessageGroup, type PromptSkill } from '$lib/anda/client/types'
   import {
     isPageElementAttachmentRequest,
     pageElementAttachmentRequestStorageKey,
@@ -90,6 +90,7 @@
   const messageQueue = new MessageQueueStore()
   let lastPromptDraftRequestId = ''
   let skillsRevision = $state(0)
+  let promptSkills = $state<PromptSkill[]>([])
 
   const status = $derived(andaClient.status)
   const syncing = $derived(andaClient.activeChannel?.syncing || false)
@@ -238,8 +239,13 @@
     chrome.storage.onChanged.addListener(handleStorageChange)
     const handleSkillsChanged = () => {
       skillsRevision += 1
+      void refreshPromptSkills(true)
+    }
+    const handlePromptsUpdated = () => {
+      promptSkills = andaClient.skills.cachedPrompts
     }
     andaClient.skills.addEventListener('skills-changed', handleSkillsChanged)
+    andaClient.skills.addEventListener('prompts-updated', handlePromptsUpdated)
 
     andaClient
       .init()
@@ -274,8 +280,32 @@
     return () => {
       chrome.storage.onChanged.removeListener(handleStorageChange)
       andaClient.skills.removeEventListener('skills-changed', handleSkillsChanged)
+      andaClient.skills.removeEventListener('prompts-updated', handlePromptsUpdated)
       andaClient.destroy()
     }
+  })
+
+  async function refreshPromptSkills(force = false) {
+    if (!andaClient.settings.token.trim()) {
+      promptSkills = []
+      return
+    }
+    try {
+      promptSkills = await andaClient.skills.ensurePromptsLoaded(force)
+    } catch {
+      // Keep the last known list when the daemon is momentarily unreachable.
+    }
+  }
+
+  $effect(() => {
+    const token = andaClient.settings.token.trim()
+    const baseUrl = andaClient.settings.baseUrl.trim()
+    void baseUrl
+    if (!token) {
+      promptSkills = []
+      return
+    }
+    untrack(() => void refreshPromptSkills())
   })
 
   $effect(() => {
@@ -314,6 +344,14 @@
 
   function openDashboardPage() {
     const url = new URL('dashboard.html#brain', window.location.href).toString()
+    chrome.tabs.create({ url, active: true }).catch(() => {
+      window.open(url, '_blank', 'noopener,noreferrer')
+    })
+  }
+
+  function openSkillInDashboard(skill: PromptSkill) {
+    const target = encodeURIComponent(skill.id || skill.name)
+    const url = new URL(`dashboard.html#skills/${target}`, window.location.href).toString()
     chrome.tabs.create({ url, active: true }).catch(() => {
       window.open(url, '_blank', 'noopener,noreferrer')
     })
@@ -724,6 +762,8 @@
                   dockedActionId={pendingActions[0]?.id}
                   memoryActivity={memoryActivity.messages[row.message.id]}
                   quickPromptActive={andaClient.quickPrompts.has(row.message.text)}
+                  {promptSkills}
+                  onOpenSkill={openSkillInDashboard}
                   onToggleQuickPrompt={toggleQuickPrompt}
                   onQuote={andaClient.settings.token
                     ? (text) => queueQuote(text, 'quote')
@@ -803,6 +843,8 @@
                     message={row.message}
                     dockedActionId={pendingActions[0]?.id}
                     quickPromptActive={andaClient.quickPrompts.has(row.message.text)}
+                    {promptSkills}
+                    onOpenSkill={openSkillInDashboard}
                     onToggleQuickPrompt={toggleQuickPrompt}
                     onQuote={andaClient.settings.token
                       ? (text) => queueQuote(text, 'quote')
@@ -874,6 +916,7 @@
         onBrowserAudioStop={() => andaClient.voice.stopAudioCapture()}
         onBrowserAudioCancel={() => andaClient.voice.cancelAudioCapture()}
         onLoadSkills={() => andaClient.skills.listPrompts()}
+        {promptSkills}
         mcpResources={andaClient.settings.token ? andaClient.mcp : undefined}
         {skillsRevision}
         quickPrompts={andaClient.quickPrompts.items}

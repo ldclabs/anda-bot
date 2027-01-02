@@ -70,7 +70,9 @@
     firstEnabledPromptCommandIndex,
     promptSkillsCacheMs,
     readPromptCommandContext,
-    type PromptCommandSuggestion
+    scanPromptTokens,
+    type PromptCommandSuggestion,
+    type PromptTokenKind
   } from '$lib/anda/composer/prompt-commands'
   import PromptCommandPanel from '$lib/anda/composer/PromptCommandPanel.svelte'
   import Modal from '$lib/anda/Modal.svelte'
@@ -148,6 +150,7 @@
     onBrowserAudioStop,
     onBrowserAudioCancel,
     onLoadSkills,
+    promptSkills: externalPromptSkills,
     quickPrompts = [],
     onUseQuickPrompt,
     onRemoveQuickPrompt,
@@ -208,6 +211,8 @@
     onBrowserAudioStop?: () => Promise<PageAudioResult>
     onBrowserAudioCancel?: () => Promise<void>
     onLoadSkills?: () => Promise<PromptSkill[]>
+    /** Optional externally managed skill catalog shared with the transcript. */
+    promptSkills?: PromptSkill[]
     quickPrompts?: QuickPrompt[]
     onUseQuickPrompt?: (prompt: QuickPrompt) => Promise<void> | void
     onRemoveQuickPrompt?: (prompt: QuickPrompt) => Promise<void> | void
@@ -272,6 +277,7 @@
     })
   })
   let textareaElement: HTMLTextAreaElement | null = $state(null)
+  let backdropElement: HTMLDivElement | null = $state(null)
   let fileInputElement: HTMLInputElement | null = $state(null)
   let textareaFocused = $state(false)
   let caretIndex = $state(0)
@@ -408,13 +414,38 @@
     return recorder.stage === 'processing' || sending ? getMessage('working') : getMessage('ready')
   })
   const voiceOrbStyle = $derived(`--voice-level: ${recorder.level.toFixed(3)}`)
+  const availablePromptSkills = $derived(
+    externalPromptSkills !== undefined ? externalPromptSkills : promptSkills
+  )
+  const knownSkillNames = $derived(new Set(availablePromptSkills.map((skill) => skill.name)))
+  const composerHighlightSegments = $derived.by<
+    Array<{ text: string; kind: PromptTokenKind | null }>
+  >(() => {
+    if (!text) return []
+    const tokens = scanPromptTokens(text, knownSkillNames)
+    if (!tokens.length) return []
+    const segments: Array<{ text: string; kind: PromptTokenKind | null }> = []
+    let cursor = 0
+    for (const token of tokens) {
+      if (token.start > cursor) {
+        segments.push({ text: text.slice(cursor, token.start), kind: null })
+      }
+      segments.push({ text: text.slice(token.start, token.end), kind: token.kind })
+      cursor = token.end
+    }
+    if (cursor < text.length) {
+      segments.push({ text: text.slice(cursor), kind: null })
+    }
+    return segments
+  })
+  const hasPromptHighlights = $derived(composerHighlightSegments.length > 0)
   const promptCommandContext = $derived(readPromptCommandContext(text, caretIndex))
   const promptCommandSuggestions = $derived(
     buildPromptCommandSuggestions(
       promptCommandContext,
-      promptSkills,
-      promptSkillsLoading,
-      promptSkillsError
+      availablePromptSkills,
+      externalPromptSkills !== undefined ? false : promptSkillsLoading,
+      externalPromptSkills !== undefined ? '' : promptSkillsError
     )
   )
   const promptCommandPanelOpen = $derived(
@@ -550,18 +581,37 @@
     skillsRevision
     untrack(() => {
       promptSkillsLoadedAt = 0
-      if (promptCommandPanelOpen) {
+      if (promptCommandPanelOpen || (onLoadSkills && externalPromptSkills === undefined && /[$]/.test(text))) {
         void ensurePromptSkillsLoaded()
       }
     })
   })
 
   $effect(() => {
-    // Skills surface in both `/` and `$` completion, so load them whenever
-    // the panel opens (cached for promptSkillsCacheMs).
-    if (promptCommandPanelOpen) {
+    // Skills surface in both `/` and `$` completion as well as inline
+    // highlighting, so load them once when the panel opens or a `$` skill
+    // reference appears in the draft (cached for promptSkillsCacheMs).
+    const needsSkills =
+      externalPromptSkills === undefined &&
+      Boolean(onLoadSkills) &&
+      (promptCommandPanelOpen || text.includes('$') || /^\s*\/skill\b/i.test(text))
+    if (needsSkills) {
       untrack(() => void ensurePromptSkillsLoaded())
     }
+  })
+
+  $effect(() => {
+    if (!hasPromptHighlights || !backdropElement || !textareaElement) {
+      return
+    }
+    void text
+    syncBackdropMetrics()
+    if (typeof ResizeObserver === 'undefined') {
+      return
+    }
+    const observer = new ResizeObserver(syncBackdropMetrics)
+    observer.observe(textareaElement)
+    return () => observer.disconnect()
   })
 
   $effect(() => {
@@ -679,8 +729,12 @@
 
     const prefix = text.slice(0, promptCommandContext.replaceStart)
     const suffix = text.slice(promptCommandContext.replaceEnd)
-    text = `${prefix}${suggestion.insertText}${suffix}`
-    const nextCaret = prefix.length + suggestion.insertText.length
+    const trimmedTrailingSpace = suggestion.insertText.endsWith(' ') && /^[ \t]/.test(suffix)
+    const insertText = trimmedTrailingSpace
+      ? suggestion.insertText.slice(0, -1)
+      : suggestion.insertText
+    text = `${prefix}${insertText}${suffix}`
+    const nextCaret = prefix.length + insertText.length + (trimmedTrailingSpace ? 1 : 0)
     promptCommandDismissedKey = ''
     await tick()
     textareaElement?.focus()
@@ -808,10 +862,21 @@
     caretIndex = textareaElement.selectionStart ?? text.length
   }
 
+  function syncBackdropMetrics() {
+    if (!backdropElement || !textareaElement) {
+      return
+    }
+    backdropElement.scrollTop = textareaElement.scrollTop
+    backdropElement.scrollLeft = textareaElement.scrollLeft
+    const clientWidth = textareaElement.clientWidth
+    backdropElement.style.width = clientWidth > 0 ? `${clientWidth}px` : ''
+  }
+
   function handleTextareaInput() {
     promptCommandDismissedKey = ''
     updateTextareaCaret()
     resizeTextarea()
+    syncBackdropMetrics()
   }
 
   function handleTextareaFocus() {
@@ -973,12 +1038,15 @@
     }
     if (
       event.key === 'Backspace' &&
-      !text &&
       quotes.length > 0 &&
       !event.isComposing &&
       !event.metaKey &&
       !event.ctrlKey &&
-      !event.altKey
+      !event.altKey &&
+      (!text ||
+        (textareaElement &&
+          textareaElement.selectionStart === 0 &&
+          textareaElement.selectionEnd === 0))
     ) {
       event.preventDefault()
       quotes = quotes.slice(0, -1)
@@ -1324,7 +1392,6 @@
           {/if}
         </div>
       {/if}
-      <QuoteList {quotes} onRemove={removeQuote} />
       <div class="prompt-input-wrap">
         {#if promptCommandPanelOpen}
           <PromptCommandPanel
@@ -1334,24 +1401,41 @@
             onApply={applyPromptCommandSuggestion}
           />
         {/if}
-        <textarea
-          bind:this={textareaElement}
-          bind:value={text}
-          rows={1}
-          placeholder={effectivePlaceholder}
-          spellcheck="true"
-          {disabled}
-          aria-haspopup="listbox"
-          class={textareaClass(
-            'composer-textarea h-auto max-h-38 min-h-8 resize-none overflow-y-auto rounded-none border-0 bg-transparent px-1.5 py-1 leading-5.5 shadow-none focus-visible:ring-0 disabled:opacity-60 dark:bg-transparent'
-          )}
-          onkeydown={handleKeydown}
-          oninput={handleTextareaInput}
-          onfocus={handleTextareaFocus}
-          onblur={handleTextareaBlur}
-          onclick={updateTextareaCaret}
-          onkeyup={updateTextareaCaret}
-          onselect={updateTextareaCaret}></textarea>
+        <div class="composer-input-flow" class:has-quotes={quotes.length > 0}>
+          <QuoteList {quotes} onRemove={removeQuote} />
+          <div class="composer-editor-stack">
+            {#if hasPromptHighlights}
+              <div
+                bind:this={backdropElement}
+                dir="auto"
+                aria-hidden="true"
+                class="composer-highlight-backdrop px-1.5 py-1 text-base leading-5.5 md:text-sm"
+              >{#each composerHighlightSegments as segment, index (index)}{#if segment.kind}<mark class="composer-prompt-mark composer-prompt-mark-{segment.kind}">{segment.text}</mark>{:else}{segment.text}{/if}{/each}{#if text.endsWith('\n')}{'\u200B'}{/if}</div>
+            {/if}
+            <textarea
+              bind:this={textareaElement}
+              bind:value={text}
+              dir="auto"
+              rows={1}
+              placeholder={quotes.length > 0 ? '' : effectivePlaceholder}
+              spellcheck="true"
+              {disabled}
+              aria-haspopup="listbox"
+              class={textareaClass(
+                `composer-textarea h-auto max-h-38 min-h-8 resize-none overflow-y-auto rounded-none border-0 bg-transparent px-1.5 py-1 leading-5.5 shadow-none focus-visible:ring-0 disabled:opacity-60 dark:bg-transparent ${
+                  hasPromptHighlights ? 'composer-textarea-highlighted' : ''
+                }`
+              )}
+              onkeydown={handleKeydown}
+              oninput={handleTextareaInput}
+              onscroll={syncBackdropMetrics}
+              onfocus={handleTextareaFocus}
+              onblur={handleTextareaBlur}
+              onclick={updateTextareaCaret}
+              onkeyup={updateTextareaCaret}
+              onselect={updateTextareaCaret}></textarea>
+          </div>
+        </div>
         {#if showQueueHint}
           <span class="composer-queue-hint" aria-hidden="true">
             <span>{getMessage('queueMessage')}</span>
@@ -1971,6 +2055,81 @@
     min-width: 0;
   }
 
+  .composer-input-flow {
+    display: block;
+    min-width: 0;
+  }
+
+  .composer-input-flow.has-quotes {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 0.2rem 0.25rem;
+  }
+
+  .composer-editor-stack {
+    position: relative;
+    min-width: 0;
+  }
+
+  .composer-input-flow.has-quotes > .composer-editor-stack {
+    flex: 1 1 7.5rem;
+    min-width: min(7.5rem, 100%);
+  }
+
+  .composer-highlight-backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    box-sizing: border-box;
+    overflow: hidden;
+    pointer-events: none;
+    user-select: none;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+    overflow-wrap: break-word;
+    font-family: inherit;
+    letter-spacing: inherit;
+    tab-size: inherit;
+    color: var(--message-text, #171717);
+    scrollbar-width: none;
+  }
+
+  /* Keep exact glyph advance width so textarea caret and selection stay
+     pixel-aligned; box-shadow supplies the visual pill halo. */
+  .composer-prompt-mark {
+    padding: 0;
+    margin: 0;
+    border-radius: 0.25rem;
+    font: inherit;
+    letter-spacing: inherit;
+    background: var(--prompt-mark-bg);
+    color: var(--prompt-mark-fg);
+    box-shadow: 0 0 0 1.5px var(--prompt-mark-bg);
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+
+  .composer-prompt-mark-skill {
+    --prompt-mark-bg: rgba(37, 99, 235, 0.12);
+    --prompt-mark-fg: #1d5fa7;
+  }
+
+  .composer-prompt-mark-command {
+    --prompt-mark-bg: rgba(16, 185, 129, 0.13);
+    --prompt-mark-fg: #047857;
+  }
+
+  :global(.dark) .composer-prompt-mark-skill {
+    --prompt-mark-bg: rgba(96, 165, 250, 0.2);
+    --prompt-mark-fg: #93c5fd;
+  }
+
+  :global(.dark) .composer-prompt-mark-command {
+    --prompt-mark-bg: rgba(52, 211, 153, 0.18);
+    --prompt-mark-fg: #6ee7b7;
+  }
+
   .composer-queue-hint {
     position: absolute;
     inset-block: 0;
@@ -2114,8 +2273,22 @@
   }
 
   :global(.composer-textarea) {
+    position: relative;
+    z-index: 1;
     color: var(--message-text, #171717);
     caret-color: var(--chat-accent, #10b981);
+  }
+
+  :global(.composer-textarea.composer-textarea-highlighted) {
+    color: transparent;
+    -webkit-text-fill-color: transparent;
+    caret-color: var(--chat-accent, #10b981);
+  }
+
+  :global(.composer-textarea.composer-textarea-highlighted::selection) {
+    background: color-mix(in srgb, #3b82f6 28%, transparent);
+    color: transparent;
+    -webkit-text-fill-color: transparent;
   }
 
   :global(.composer-textarea::placeholder) {

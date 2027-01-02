@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashSet};
 
 use anda_core::{ContentPart, Message};
 use ratatui::{
@@ -20,17 +20,28 @@ pub(super) const SECONDARY_PART_MAX_LINES: usize = 3;
 pub(super) const NOTICE_ROLE: &str = "notice";
 const INDENT: &str = "        ";
 
-pub(super) fn chat_message_lines_for_messages(
+pub(super) fn chat_message_lines_for_messages_with_skills(
     messages: &[Message],
     width: usize,
+    known_skills: Option<&HashSet<String>>,
 ) -> Vec<Line<'static>> {
     messages
         .iter()
-        .flat_map(|msg| chat_message_lines_for_message(msg, width))
+        .flat_map(|msg| chat_message_lines_for_message_with_skills(msg, width, known_skills))
         .collect()
 }
 
+#[cfg(test)]
 pub(super) fn chat_message_lines_for_message(msg: &Message, width: usize) -> Vec<Line<'static>> {
+    chat_message_lines_for_message_with_skills(msg, width, None)
+}
+
+pub(super) fn chat_message_lines_for_message_with_skills(
+    msg: &Message,
+    width: usize,
+    known_skills: Option<&HashSet<String>>,
+) -> Vec<Line<'static>> {
+    let is_user = msg.role == "user";
     let (marker, marker_style, body_style) = match msg.role.as_str() {
         "user" => ("❯ ", theme::accent_style(), theme::body_style()),
         "assistant" => ("🐼 ❯ ", theme::success_style(), theme::body_style()),
@@ -59,6 +70,9 @@ pub(super) fn chat_message_lines_for_message(msg: &Message, width: usize) -> Vec
             out.lines.push(Line::from(""));
         }
         match part {
+            ContentPart::Text { text } if is_user => {
+                out.push_user_markdown(text, body_style, known_skills)
+            }
             ContentPart::Text { text } => out.push_markdown(text, body_style),
             part => {
                 let (text, max_lines) = secondary_part_text(part);
@@ -131,6 +145,19 @@ impl MessageLines {
 
     fn push_markdown(&mut self, text: &str, body_style: Style) {
         for line in markdown::render(text) {
+            for body in wrap_styled_body_line(line, body_style, self.width) {
+                self.push(body);
+            }
+        }
+    }
+
+    fn push_user_markdown(
+        &mut self,
+        text: &str,
+        body_style: Style,
+        known_skills: Option<&HashSet<String>>,
+    ) {
+        for line in markdown::render_user(text, known_skills) {
             for body in wrap_styled_body_line(line, body_style, self.width) {
                 self.push(body);
             }

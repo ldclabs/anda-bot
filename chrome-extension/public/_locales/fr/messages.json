@@ -173,6 +173,9 @@
   "promptSkillDescription": {
     "message": "Sous-agent de compétences"
   },
+  "promptSkillOpen": {
+    "message": "Ouvrir la compétence"
+  },
   "promptCommandNewDescription": {
     "message": "Démarrer une nouvelle conversation avec un premier message facultatif."
   },

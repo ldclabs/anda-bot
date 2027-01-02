@@ -71,7 +71,9 @@
     }
   ]
 
-  let activeWorkspace = $state<WorkspaceId>(workspaceFromHash())
+  const initialRoute = routeFromHash()
+  let activeWorkspace = $state<WorkspaceId>(initialRoute.workspace)
+  let requestedSkill = $state<string | null>(initialRoute.skill)
   let navCollapsed = $state(loadNavCollapsed())
   let initialized = $state(false)
   let settingsOpen = $state(false)
@@ -97,7 +99,9 @@
 
   onMount(() => {
     const syncHash = () => {
-      activeWorkspace = workspaceFromHash()
+      const next = routeFromHash()
+      activeWorkspace = next.workspace
+      requestedSkill = next.skill
     }
     window.addEventListener('hashchange', syncHash)
     andaClient
@@ -114,8 +118,19 @@
     }
   })
 
-  function workspaceFromHash(): WorkspaceId {
+  function routeFromHash(): { workspace: WorkspaceId; skill: string | null } {
     const hash = window.location.hash.replace(/^#\/?/, '')
+    if (hash.startsWith('skills/')) {
+      const raw = hash.slice('skills/'.length).trim()
+      if (raw) {
+        try {
+          return { workspace: 'skills', skill: decodeURIComponent(raw) }
+        } catch {
+          return { workspace: 'skills', skill: raw }
+        }
+      }
+      return { workspace: 'skills', skill: null }
+    }
     if (
       hash === 'bookmarks' ||
       hash === 'skills' ||
@@ -123,13 +138,16 @@
       hash === 'config' ||
       hash === 'brain'
     ) {
-      return hash
+      return { workspace: hash, skill: null }
     }
-    return 'brain'
+    return { workspace: 'brain', skill: null }
   }
 
   function selectWorkspace(workspace: WorkspaceId) {
-    if (workspace !== activeWorkspace) window.location.hash = workspace
+    requestedSkill = null
+    if (workspace !== activeWorkspace || window.location.hash !== `#${workspace}`) {
+      window.location.hash = workspace
+    }
   }
 
   function openSettings() {
@@ -341,7 +359,15 @@
               {/await}
             </div>
           {/if}
-          {#if activeWorkspace !== 'config'}
+          {#if activeWorkspace === 'skills'}
+            {#await workspaceLoaders.skills()}
+              <p class="p-4 text-sm text-muted-foreground">{getMessage('loading')}</p>
+            {:then module}
+              <module.default initialSkill={requestedSkill} />
+            {:catch error}
+              <p role="alert" class="p-4 text-sm text-destructive">{String(error)}</p>
+            {/await}
+          {:else if activeWorkspace !== 'config'}
             {#await workspaceLoaders[activeWorkspace]()}
               <p class="p-4 text-sm text-muted-foreground">{getMessage('loading')}</p>
             {:then module}

@@ -99,9 +99,9 @@ pub(crate) use mcp::{
     McpConnectTool, McpResourcesTool, McpServerTool,
 };
 pub use multimodal::MediaUnderstandingAgent;
-pub(crate) use prompt::PromptCommand;
+pub(crate) use prompt::{PromptCommand, PromptTokenKind, scan_prompt_tokens};
 pub use resources::ResourceStore;
-pub use skill_library::SkillLibrary;
+pub use skill_library::{PromptSkill, SkillLibrary};
 pub(crate) use system::{
     external_user_prompt_with_space, system_runtime_prompt, system_runtime_prompt_from,
 };

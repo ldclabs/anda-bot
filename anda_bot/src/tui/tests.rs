@@ -36,13 +36,17 @@ use super::{
     theme,
     transcript::{
         NOTICE_ROLE, SECONDARY_PART_MAX_LINES, chat_message_lines_for_message,
-        chat_message_lines_for_messages,
+        chat_message_lines_for_messages_with_skills,
     },
     widgets::PackedLines,
 };
 
 fn chat_message_lines(app: &App, width: usize) -> Vec<Line<'static>> {
-    chat_message_lines_for_messages(&app.chat.messages, width)
+    chat_message_lines_for_messages_with_skills(
+        &app.chat.messages,
+        width,
+        app.prompt_skills.as_ref(),
+    )
 }
 
 fn build_prompt_lines(app: &App, placeholder: &str, width: usize) -> Vec<Line<'static>> {
@@ -56,7 +60,7 @@ fn move_cursor_vertically(
     direction: InputCursorDirection,
     preferred_col: Option<u16>,
 ) -> (usize, u16) {
-    InputLayout::new(text, width).move_cursor(cursor, direction, preferred_col)
+    InputLayout::new(text, width, None).move_cursor(cursor, direction, preferred_col)
 }
 
 fn test_client() -> gateway::Client {
@@ -1868,4 +1872,82 @@ async fn reconnect_starts_in_background_and_quit_remains_available() {
     assert!(!app.pending_scrollback_purge);
     app.handle_key(ctrl(KeyCode::Char('c')), 40);
     assert!(app.should_quit);
+}
+
+#[test]
+fn tui_input_and_transcript_highlight_prompt_commands_and_inline_skills() {
+    let mut app = ready_app();
+    app.set_prompt_skills(["review-agent".to_string(), "git-assistant".to_string()]);
+    app.insert_input_text("/goal 请用 $review-agent 审查，忽略 $HOME，再用 $git-assistant 提交");
+
+    let input_lines = build_prompt_lines(&app, "", 100);
+    let spans: Vec<_> = input_lines
+        .iter()
+        .flat_map(|line| line.spans.iter())
+        .collect();
+    let goal_span = spans
+        .iter()
+        .find(|span| span.content.as_ref() == "/goal")
+        .expect("highlighted /goal span");
+    assert_eq!(goal_span.style, theme::prompt_command_style());
+
+    let review_span = spans
+        .iter()
+        .find(|span| span.content.as_ref() == "$review-agent")
+        .expect("highlighted $review-agent span");
+    assert_eq!(review_span.style, theme::prompt_skill_style());
+
+    let git_span = spans
+        .iter()
+        .find(|span| span.content.as_ref() == "$git-assistant")
+        .expect("highlighted $git-assistant span");
+    assert_eq!(git_span.style, theme::prompt_skill_style());
+
+    assert!(
+        !spans
+            .iter()
+            .any(|span| span.content.contains("$HOME") && span.style == theme::prompt_skill_style())
+    );
+
+    app.chat.messages.push(anda_core::Message {
+        role: "user".into(),
+        content: vec![
+            "/goal 用 $review-agent 检查，不要动 `$git-assistant` 和 $HOME"
+                .to_string()
+                .into(),
+        ],
+        ..Default::default()
+    });
+    app.chat.messages.push(anda_core::Message {
+        role: "assistant".into(),
+        content: vec!["$review-agent is an assistant mention".to_string().into()],
+        ..Default::default()
+    });
+
+    let msg_lines = chat_message_lines(&app, 100);
+    let user_line = &msg_lines[0];
+    assert!(user_line.spans.iter().any(|span| {
+        span.content.as_ref() == "/goal" && span.style == theme::prompt_command_style()
+    }));
+    assert!(user_line.spans.iter().any(|span| {
+        span.content.as_ref() == "$review-agent" && span.style == theme::prompt_skill_style()
+    }));
+    assert!(!user_line.spans.iter().any(|span| {
+        span.content.contains("$git-assistant") && span.style == theme::prompt_skill_style()
+    }));
+    assert!(!user_line.spans.iter().any(|span| {
+        span.content.contains("$HOME") && span.style == theme::prompt_skill_style()
+    }));
+
+    // Assistant messages must not receive user prompt-command highlighting.
+    let assistant_line = msg_lines
+        .iter()
+        .find(|line| line_text(line).contains("assistant mention"))
+        .expect("assistant line");
+    assert!(
+        !assistant_line
+            .spans
+            .iter()
+            .any(|span| span.style == theme::prompt_skill_style())
+    );
 }

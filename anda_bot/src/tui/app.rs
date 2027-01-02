@@ -1,4 +1,4 @@
-use std::{cell::RefCell, path::PathBuf};
+use std::{cell::RefCell, collections::HashSet, path::PathBuf};
 
 use anda_core::BoxError;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -84,6 +84,8 @@ pub(super) struct App {
     actions_key: (u64, usize),
     action_states: Vec<TuiActionState>,
     active_action: Option<TuiAction>,
+    pub(super) prompt_skills: Option<HashSet<String>>,
+    pub(super) prompt_skills_revision: u64,
 }
 
 impl App {
@@ -125,7 +127,14 @@ impl App {
             actions_key: (0, 0),
             action_states: Vec::new(),
             active_action: None,
+            prompt_skills: None,
+            prompt_skills_revision: 0,
         }
+    }
+
+    pub(super) fn set_prompt_skills(&mut self, skills: impl IntoIterator<Item = String>) {
+        self.prompt_skills = Some(skills.into_iter().collect());
+        self.prompt_skills_revision = self.prompt_skills_revision.wrapping_add(1);
     }
 
     pub(super) fn runtime_daemon(&self) -> Daemon {
@@ -543,6 +552,8 @@ impl App {
         self.daemon_running = connected.daemon_running;
         self.notice = connected.notice;
         self.pending_update_check = connected.pending_update_check;
+        self.prompt_skills = connected.prompt_skills;
+        self.prompt_skills_revision = self.prompt_skills_revision.wrapping_add(1);
     }
 
     pub(super) fn start_chatgpt_login(&mut self) {
@@ -767,6 +778,9 @@ impl App {
 
         if self.chat_enabled() {
             self.start_auto_update_check();
+            if let Ok(skills) = self.client.list_prompt_skills().await {
+                self.set_prompt_skills(skills.into_iter().map(|skill| skill.name));
+            }
             if let Err(err) = self.chat.restore_source_conversation().await {
                 log::warn!("Failed to restore source conversation: {err}");
                 if self.notice.is_empty() {

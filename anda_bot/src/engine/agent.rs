@@ -71,7 +71,7 @@ use super::{
     idle::{IDLE_CHECK_INTERVAL, IDLE_HOOK_THRESHOLD_MS, IdleHook, IdleTracker},
     multimodal,
     plan::{self, UpdatePlanTool},
-    prompt::{PromptCommand, skill_command_directive},
+    prompt::{PromptCommand, extract_prompt_skills, skill_commands_directives},
     resources::ResourceStore,
     side,
     skill_library::{SkillLibrary, SkillUsageHook},
@@ -1541,6 +1541,7 @@ impl Agent<AgentCtx> for AndaBot {
             current_conversation = None;
         }
         let external_user = catalog::is_external_user(&ctx.base);
+        let mut primary_skill: Option<String> = None;
         let prompt = match command {
             PromptCommand::Plain { prompt } | PromptCommand::Steer { prompt } => prompt,
             PromptCommand::Goal { prompt } => {
@@ -1559,13 +1560,7 @@ impl Agent<AgentCtx> for AndaBot {
                 return Err("/cancel requires an active conversation".into());
             }
             PromptCommand::Skill { skill, prompt } => {
-                if !external_user
-                    && let Some((callable, directive)) =
-                        skill_command_directive(&self.inner.skill_library, &skill)
-                {
-                    session_tools.extend(callable);
-                    content.push(system_runtime_prompt("prompt command", directive).into());
-                }
+                primary_skill = Some(skill);
                 prompt
             }
             PromptCommand::Invalid { reason } => return Err(reason.into()),
@@ -1615,6 +1610,17 @@ impl Agent<AgentCtx> for AndaBot {
                 prompt
             }
         };
+
+        if !external_user {
+            let skills =
+                extract_prompt_skills(primary_skill.as_deref(), &prompt, &self.inner.skill_library);
+            let (callables, directive) =
+                skill_commands_directives(&self.inner.skill_library, &skills);
+            session_tools.extend(callables);
+            if let Some(directive) = directive {
+                content.push(system_runtime_prompt("prompt command", directive).into());
+            }
+        }
 
         let should_continue = !force_standalone_conversation
             && current_conversation

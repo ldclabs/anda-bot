@@ -40,7 +40,7 @@ anda models reload
 | `/goal message` | 让一个目标进入长程循环，直到检查结果认为目标完成或需要继续。 |
 | `/loop message` | 重复运行 prompt 或 slash 命令；需要间隔时用自然语言写在请求里，省略时让模型自定节奏。 |
 | `/side message` 或 `/btw message` | 开一个旁路子任务，适合临时研究、检查或不想打断主会话的请求。 |
-| `/skill skill-name message` | 指定某个运行时 Skill 处理请求。 |
+| `/skill skill-name message` 或 `$skill-name` | 指定一个或多个运行时 Skill 处理请求（`$skill-name` 也支持写在段落中间，或与 `/goal`、`/steer`、`/new` 组合使用）。 |
 | `/steer message` | 中断接下来的工具调用，并用新指令纠偏当前回复。 |
 | `/stop message` | 打断当前任务，取消其后台任务和待审批动作，并清除活动目标。会话回到 idle 状态等待下一条消息；可附带原因。 |
 | `/cancel message` | 取消当前活动会话；可附带原因。 |

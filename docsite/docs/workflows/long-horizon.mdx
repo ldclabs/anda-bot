@@ -66,6 +66,12 @@ Personal runtime skills live in `~/.anda/skills`; bundled release skills load fr
 /skill git-assistant Draft a Conventional Commit message from the current diff.
 ```
 
+You can also mention one or more active skills inline with `$skill-name` anywhere in a paragraph (outside code blocks), including together with `/goal`, `/steer`, or `/new`:
+
+```text
+Review the latest diff with $review-agent, then draft a commit message with $git-assistant.
+```
+
 Most skills run **inline**: Anda reads the whole `SKILL.md` and follows it in the
 current conversation, so it can still see your chat history, ask you questions,
 and use the files you attached. A skill whose frontmatter declares

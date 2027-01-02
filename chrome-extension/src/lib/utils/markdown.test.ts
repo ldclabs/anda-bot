@@ -144,4 +144,47 @@ describe('renderMarkdown', () => {
     expect(nonFiles).toContain('<code>.share</code>')
     expect(nonFiles).toContain('<code>signer_vault::masters</code>')
   })
+
+  it('renders user prompt command chips, inline $skill chips, and collapsible quote pills', () => {
+    const knownSkills = new Set(['review-agent', 'git-assistant'])
+    const html = renderMarkdown(
+      '/goal 请先用 $review-agent 审查，再用$git-assistant提交，忽略 `$git-assistant` 和 $HOME。',
+      { promptTokens: { knownSkills } }
+    )
+
+    expect(html).toContain('class="md-prompt-chip md-prompt-chip-command" data-prompt-kind="command" data-prompt-name="goal"')
+    expect(html).toContain('class="md-prompt-chip md-prompt-chip-skill" data-prompt-kind="skill" data-prompt-name="review-agent"')
+    expect(html).toContain('class="md-prompt-chip md-prompt-chip-skill" data-prompt-kind="skill" data-prompt-name="git-assistant"')
+    expect(html).toContain('<code>$git-assistant</code>')
+    expect(html).toContain('$HOME')
+    expect(html).not.toContain('data-prompt-name="HOME"')
+
+    // Adjacent $skill mentions must not be captured as KaTeX inline math.
+    const adjacent = renderMarkdown('Run $review-agent,$git-assistant', {
+      promptTokens: { knownSkills }
+    })
+    expect(adjacent).not.toContain('katex')
+    expect(adjacent.match(/md-prompt-chip-skill/g)).toHaveLength(2)
+
+    // Leading /skill renders both the command chip and the known skill chip.
+    const skillCmd = renderMarkdown('/skill review-agent review main', {
+      promptTokens: { knownSkills }
+    })
+    expect(skillCmd).toContain('data-prompt-kind="command" data-prompt-name="skill"')
+    expect(skillCmd).toContain('data-prompt-kind="skill" data-prompt-name="review-agent"')
+
+    // User blockquotes render as compact collapsible quote pills while assistant
+    // blockquotes keep standard blockquote markup.
+    const userQuoted = renderMarkdown('> 第一行引用\n> 第二行引用\n\n请按此处理', {
+      promptTokens: { knownSkills }
+    })
+    expect(userQuoted).toContain('<blockquote class="md-quote-chip"')
+    expect(userQuoted).toContain('class="md-quote-trigger" data-prompt-kind="quote"')
+    expect(userQuoted).toContain('<span class="md-quote-preview">第一行引用 第二行引用</span>')
+    expect(userQuoted).toContain('<div class="md-quote-body" hidden>')
+
+    const assistantQuoted = renderMarkdown('> 普通引用\n\n$review-agent')
+    expect(assistantQuoted).not.toContain('md-quote-chip')
+    expect(assistantQuoted).not.toContain('md-prompt-chip')
+  })
 })

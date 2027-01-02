@@ -151,8 +151,10 @@ export interface DaemonModelState {
 }
 
 export interface PromptSkill {
+  id?: string
   name: string
   description?: string
+  execution?: SkillExecution
 }
 
 export type SkillSourceKind = 'personal' | 'bundled' | 'shared'

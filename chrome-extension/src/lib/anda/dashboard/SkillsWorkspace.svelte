@@ -38,7 +38,9 @@
     WandSparkles,
     X
   } from '@lucide/svelte'
-  import { onMount } from 'svelte'
+  import { onMount, untrack } from 'svelte'
+
+  let { initialSkill = null }: { initialSkill?: string | null } = $props()
 
   type SourceFilter = 'all' | SkillSourceKind
   type SkillStatus = 'active' | 'disabled' | 'shadowed' | 'error' | 'inactive'
@@ -189,10 +191,19 @@
       .finally(() => {
         void run('load', async () => {
           await loadList()
-          await showSkill(pickSelection(selectedId))
+          await showSkill(pickSelection(resolveSkillId(initialSkill) || selectedId))
           return ''
         })
       })
+  })
+
+  $effect(() => {
+    const target = initialSkill
+    if (!target || skills.length === 0) return
+    const matched = resolveSkillId(target)
+    if (matched && matched !== selectedId) {
+      untrack(() => void showSkill(matched))
+    }
   })
 
   /** Runs one library operation, reporting its outcome in the banner. */
@@ -220,6 +231,16 @@
     ])
     sources = nextSources
     skills = sortSkills(listed)
+  }
+
+  function resolveSkillId(target: string | null): string {
+    if (!target) return ''
+    return (
+      skills.find((skill) => skill.id === target)?.id ||
+      skills.find((skill) => skill.active && skill.name === target)?.id ||
+      skills.find((skill) => skill.name === target)?.id ||
+      ''
+    )
   }
 
   /** `preferredId` while it is listed, otherwise the first active skill. */

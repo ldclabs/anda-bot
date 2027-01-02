@@ -84,7 +84,13 @@
     type PanelWindowEvent
   } from '../shared/panels'
   import { shortcutLabel, type MenuAction } from '../shared/shortcuts'
-  import type { ChatAttachment, ChatMessage, Conversation, RpcOutput } from '$lib/anda/client/types'
+  import type {
+    ChatAttachment,
+    ChatMessage,
+    Conversation,
+    PromptSkill,
+    RpcOutput
+  } from '$lib/anda/client/types'
   import { label, type Label } from './labels'
   import { chatWorkspace, folderName, groupChats, isUnread, type ChatState } from './chat-list'
   import {
@@ -261,6 +267,9 @@
   const CHAT_AREA = '1 / 2 / 2 / 3'
   let scrollArea = $state<HTMLElement | null>(null)
   let quoteRequest = $state<(ComposerQuoteRequest & { source: string }) | null>(null)
+  let promptSkills = $state<PromptSkill[]>([])
+  let skillsRevision = $state(0)
+  let requestedSkill = $state<string | null>(null)
   const messageQueue = new MessageQueueStore()
   let activePrompt = $state('')
   let now = $state(Date.now())
@@ -297,6 +306,38 @@
     void client.activeSource
     quoteRequest = null
   })
+  $effect(() => {
+    if (!client.authorized) {
+      promptSkills = []
+      return
+    }
+    const refresh = (force = false) => {
+      void client.skills
+        .ensurePromptsLoaded(force)
+        .then((skills) => {
+          promptSkills = skills
+        })
+        .catch(() => {})
+    }
+    const onChanged = () => {
+      skillsRevision += 1
+      refresh(true)
+    }
+    const onUpdated = () => {
+      promptSkills = client.skills.cachedPrompts
+    }
+    client.skills.addEventListener('skills-changed', onChanged)
+    client.skills.addEventListener('prompts-updated', onUpdated)
+    refresh()
+    return () => {
+      client.skills.removeEventListener('skills-changed', onChanged)
+      client.skills.removeEventListener('prompts-updated', onUpdated)
+    }
+  })
+  function openSkill(skill: PromptSkill) {
+    requestedSkill = skill.id || skill.name
+    client.view = 'skills'
+  }
   function channelHasPendingActions(ch: Channel | undefined): boolean {
     return Boolean(
       ch?.messageGroups.some((group) =>
@@ -1577,9 +1618,11 @@
                 {#if row.kind === 'message'}
                   <ChatMessageItem message={row.message} dockedActionId={pendingActions[0]?.id}
                     quickPromptActive={client.quickPrompts.has(row.message.text)}
+                    {promptSkills}
                     onToggleQuickPrompt={(text) => client.quickPrompts.toggle(text)}
                     onQuote={composerDisabled ? undefined : (text) => queueQuote(text, 'quote')}
-                    onOpenFile={openFile} />
+                    onOpenFile={openFile}
+                    onOpenSkill={openSkill} />
                 {:else}
                   <ChatActivity {row} />
                 {/if}
@@ -1669,6 +1712,8 @@
               onMemoryModeChange={channel ? (mode) => channel?.setMemoryMode(mode) : undefined}
               submitKeyMode={client.preferences.submitKeyMode}
               onLoadSkills={client.authorized ? () => client.skills.listPrompts() : undefined}
+              {promptSkills}
+              {skillsRevision}
               mcpResources={client.authorized ? client.mcp : undefined}
               quickPrompts={client.quickPrompts.items}
               onRemoveQuickPrompt={(prompt) => client.quickPrompts.remove(prompt.text)}
@@ -1771,7 +1816,7 @@
         </div>
       </footer>
     {:else if client.view === 'memory'}<div class="management-page"><MemoryWorkspace /></div>
-    {:else if client.view === 'skills'}<div class="management-page"><SkillsWorkspace /></div>
+    {:else if client.view === 'skills'}<div class="management-page"><SkillsWorkspace initialSkill={requestedSkill} /></div>
     {:else if client.view === 'mcp'}<div class="management-page">
         <McpWorkspace
           installLink={client.mcpInstall}

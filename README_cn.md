@@ -131,7 +131,7 @@ anda models reload
 | `/goal <objective>`                        | 围绕目标持续工作，由监督智能体检查进度。         |
 | `/steer <instruction>`                     | 调整正在进行的工作。                             |
 | `/side <question>` 或 `/btw <question>`    | 发起独立的临时侧线请求。                         |
-| `/skill <name> <task>` 或 `$<name> <task>` | 调用运行时技能。                                 |
+| `/skill <name> <task>` 或 `$<name>`        | 调用运行时技能（`$<name>` 也支持写在段落中间或多次引用）。 |
 | `/stop`                                    | 停止当前工作及其后台任务，保留对话以便继续输入。 |
 | `/cancel`                                  | 停止工作并关闭当前对话会话。                     |
 

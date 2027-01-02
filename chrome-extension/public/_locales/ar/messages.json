@@ -173,6 +173,9 @@
   "promptSkillDescription": {
     "message": "وكيل المهارات الفرعي"
   },
+  "promptSkillOpen": {
+    "message": "فتح المهارة"
+  },
   "promptCommandNewDescription": {
     "message": "ابدأ محادثة جديدة مع مطالبة أولى اختيارية."
   },

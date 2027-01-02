@@ -173,6 +173,9 @@
   "promptSkillDescription": {
     "message": "Субагент навыков"
   },
+  "promptSkillOpen": {
+    "message": "Открыть навык"
+  },
   "promptCommandNewDescription": {
     "message": "Начать новый разговор с необязательным первым запросом."
   },

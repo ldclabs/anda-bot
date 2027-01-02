@@ -261,9 +261,13 @@ pub struct SkillValidationResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PromptSkill {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<SkillExecution>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -468,9 +472,11 @@ impl SkillLibrary {
             .iter()
             .filter(|record| record.managed.active)
             .map(|record| PromptSkill {
+                id: Some(record.managed.id.clone()),
                 name: record.managed.name.clone(),
                 description: (!record.managed.description.is_empty())
                     .then(|| record.managed.description.clone()),
+                execution: Some(record.managed.execution),
             })
             .collect()
     }

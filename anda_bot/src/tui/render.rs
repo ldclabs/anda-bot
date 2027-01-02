@@ -19,7 +19,7 @@ use super::{
     layout::{centered_area, layout_heights, static_panel_height, status_footer_panel},
     status::{panel_header_line, status_footer_lines},
     theme,
-    transcript::chat_message_lines_for_messages,
+    transcript::chat_message_lines_for_messages_with_skills,
     widgets::{Banner, PackedLines},
 };
 
@@ -175,9 +175,10 @@ pub(super) fn flush_static_scrollback(
         return Ok(());
     }
 
-    let lines = chat_message_lines_for_messages(
+    let lines = chat_message_lines_for_messages_with_skills(
         &app.chat.messages[app.flushed_message_count..],
         area.width as usize,
+        app.prompt_skills.as_ref(),
     );
     insert_lines_before(terminal, lines)?;
     app.flushed_message_count = app.chat.messages.len();

@@ -5,7 +5,14 @@
   import { getClientPlatform } from '$lib/anda/client/platform'
   import { useAndaClient } from '$lib/anda/client/context'
   const andaClient = useAndaClient()
-  import type { ChatAttachment, ChatMessage } from '$lib/anda/client/types'
+  import type { ChatAttachment, ChatMessage, PromptSkill } from '$lib/anda/client/types'
+  import { getPromptCommandInfo } from '$lib/anda/composer/prompt-commands'
+  import {
+    bindPromptChipHoverCard,
+    hidePromptHoverCard,
+    type PromptHoverCardContent,
+    type PromptHoverCardKind
+  } from '$lib/anda/chat/prompt-hovercard'
   import {
     actionChoiceText,
     actionDetailIsBlock,
@@ -70,17 +77,21 @@
     dockedActionId,
     memoryActivity,
     quickPromptActive = false,
+    promptSkills = [],
     onToggleQuickPrompt,
     onQuote,
-    onOpenFile
+    onOpenFile,
+    onOpenSkill
   }: {
     message: ChatMessage
     dockedActionId?: string
     memoryActivity?: Activity
     quickPromptActive?: boolean
+    promptSkills?: PromptSkill[]
     onToggleQuickPrompt?: (text: string) => Promise<void> | void
     onQuote?: (text: string) => void
     onOpenFile?: (target: FileTarget) => void
+    onOpenSkill?: (skill: PromptSkill) => void
   } = $props()
 
   // A message that just arrived enters (once, see chat/entrance.ts); the class
@@ -142,7 +153,15 @@
   const externalUserContextLabel = $derived(
     [message.externalUser?.channel, message.externalUser?.space].filter(Boolean).join(' / ')
   )
-  const html = $derived(renderMarkdown(mainText))
+  const promptSkillMap = $derived(
+    new Map(promptSkills.map((skill) => [skill.name, skill] as const))
+  )
+  const knownSkillNames = $derived(new Set(promptSkillMap.keys()))
+  const html = $derived(
+    isUser
+      ? renderMarkdown(mainText, { promptTokens: { knownSkills: knownSkillNames } })
+      : renderMarkdown(mainText)
+  )
   $effect(() => {
     void html
     const element = contentElement
@@ -153,6 +172,48 @@
         ;(child as HTMLElement).style.setProperty('--i', String(index))
       }
     }
+  })
+
+  function resolvePromptChipHoverCard(
+    kind: PromptHoverCardKind,
+    name: string,
+    trigger: HTMLElement
+  ): PromptHoverCardContent | null {
+    if (kind === 'quote') {
+      if (trigger.getAttribute('aria-expanded') === 'true') {
+        return null
+      }
+      return {
+        kind: 'quote',
+        description: name,
+        preserveWhitespace: true
+      }
+    }
+    if (kind === 'skill') {
+      const skill = promptSkillMap.get(name)
+      if (!skill) return null
+      return {
+        kind: 'skill',
+        title: skill.name,
+        description: skill.description || getMessage('promptSkillDescription'),
+        openLabel: onOpenSkill ? getMessage('promptSkillOpen') : undefined,
+        onOpen: onOpenSkill ? () => onOpenSkill(skill) : undefined
+      }
+    }
+    const info = getPromptCommandInfo(name)
+    if (!info) return null
+    return {
+      kind: 'command',
+      title: info.label,
+      description: info.description,
+      detail: info.detail
+    }
+  }
+
+  $effect(() => {
+    const element = contentElement
+    if (!isUser || !element) return
+    return bindPromptChipHoverCard(element, resolvePromptChipHoverCard)
   })
   const messageActionButtonClass = buttonClass(
     'ghost',
@@ -222,6 +283,41 @@
   function handleContentClick(event: MouseEvent) {
     if (copyCodeFromClick(event)) return
     if (window.getSelection()?.toString().trim()) return
+    const quoteTrigger = (event.target as Element | null)?.closest?.<HTMLButtonElement>(
+      '.md-quote-trigger'
+    )
+    if (quoteTrigger) {
+      const quoteBlock = quoteTrigger.closest<HTMLElement>('.md-quote-chip')
+      const quoteBody = quoteBlock?.querySelector<HTMLElement>('.md-quote-body')
+      if (quoteBlock && quoteBody) {
+        event.preventDefault()
+        event.stopPropagation()
+        const nextExpanded = quoteTrigger.getAttribute('aria-expanded') !== 'true'
+        quoteTrigger.setAttribute('aria-expanded', String(nextExpanded))
+        if (nextExpanded) {
+          quoteBlock.dataset.expanded = 'true'
+        } else {
+          delete quoteBlock.dataset.expanded
+        }
+        quoteBody.hidden = !nextExpanded
+        hidePromptHoverCard()
+      }
+      return
+    }
+    const promptChip = (event.target as Element | null)?.closest?.<HTMLElement>('.md-prompt-chip')
+    if (promptChip) {
+      if (promptChip.dataset.promptKind === 'skill' && onOpenSkill) {
+        const skillName = promptChip.dataset.promptName || ''
+        const skill = promptSkillMap.get(skillName)
+        if (skill) {
+          event.preventDefault()
+          event.stopPropagation()
+          hidePromptHoverCard()
+          onOpenSkill(skill)
+        }
+      }
+      return
+    }
     const fileElement = (event.target as Element | null)?.closest?.<HTMLElement>('.md-file-link')
     const path = fileElement?.dataset.filePath
     if (!path) return

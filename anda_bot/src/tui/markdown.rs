@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use ::markdown::{
     ParseOptions,
     mdast::{AlignKind, Node},
@@ -8,10 +10,14 @@ use ratatui::{
     text::{Line, Span},
 };
 
+use crate::engine::{PromptTokenKind, scan_prompt_tokens};
+
 use super::{
     text::{display_width, normalize_newlines},
     theme,
 };
+
+const TUI_EXTRA_COMMANDS: &[&str] = &["memory", "brain", "reload", "batch"];
 
 #[derive(Clone, Copy)]
 struct StyleRange {
@@ -104,7 +110,46 @@ impl LineBuilder {
     }
 }
 
+pub(super) fn prompt_token_ranges(
+    text: &str,
+    known_skills: Option<&HashSet<String>>,
+) -> Vec<(usize, usize, Style)> {
+    scan_prompt_tokens(text, TUI_EXTRA_COMMANDS)
+        .into_iter()
+        .filter_map(|token| match token.kind {
+            PromptTokenKind::Command => {
+                Some((token.start, token.end, theme::prompt_command_style()))
+            }
+            PromptTokenKind::Skill => {
+                let matched = match known_skills {
+                    Some(skills) => skills.contains(&token.name),
+                    // Before the daemon's active skill list loads, only highlight
+                    // skill-shaped names containing a lowercase letter so `$HOME`
+                    // or `$100` never flash as skills.
+                    None => token.name.bytes().any(|b| b.is_ascii_lowercase()),
+                };
+                matched.then_some((token.start, token.end, theme::prompt_skill_style()))
+            }
+        })
+        .collect()
+}
+
 pub(super) fn render(text: &str) -> Vec<Line<'static>> {
+    render_inner(text, false, None)
+}
+
+pub(super) fn render_user(
+    text: &str,
+    known_skills: Option<&HashSet<String>>,
+) -> Vec<Line<'static>> {
+    render_inner(text, true, known_skills)
+}
+
+fn render_inner(
+    text: &str,
+    highlight_prompts: bool,
+    known_skills: Option<&HashSet<String>>,
+) -> Vec<Line<'static>> {
     let text = normalize_newlines(text);
     let tree = match ::markdown::to_mdast(&text, &ParseOptions::gfm()) {
         Ok(tree) => tree,
@@ -116,7 +161,30 @@ pub(super) fn render(text: &str) -> Vec<Line<'static>> {
 
     let mut ranges = Vec::new();
     let mut tables = Vec::new();
-    collect_node_metadata(&tree, &text, &mut ranges, &mut tables);
+    let mut protected = Vec::new();
+    collect_node_metadata(
+        &tree,
+        &text,
+        highlight_prompts,
+        &mut ranges,
+        &mut tables,
+        &mut protected,
+    );
+    if highlight_prompts {
+        for (start, end, style) in prompt_token_ranges(&text, known_skills) {
+            let overlaps_protected = protected
+                .iter()
+                .any(|&(p_start, p_end)| start < p_end && end > p_start);
+            if !overlaps_protected {
+                ranges.push(StyleRange {
+                    start,
+                    end,
+                    priority: 50,
+                    style,
+                });
+            }
+        }
+    }
     ranges.sort_by_key(|range| (range.priority, range.start, range.end));
     tables.sort_by_key(|table| table.start);
 
@@ -139,8 +207,10 @@ pub(super) fn render(text: &str) -> Vec<Line<'static>> {
 fn collect_node_metadata(
     node: &Node,
     text: &str,
+    highlight_prompts: bool,
     ranges: &mut Vec<StyleRange>,
     tables: &mut Vec<TableReplacement>,
+    protected: &mut Vec<(usize, usize)>,
 ) {
     if let Node::Table(table) = node {
         if let Some(position) = node.position()
@@ -155,9 +225,31 @@ fn collect_node_metadata(
         return;
     }
 
+    let is_protected = matches!(
+        node,
+        Node::Code(_)
+            | Node::Math(_)
+            | Node::InlineCode(_)
+            | Node::InlineMath(_)
+            | Node::Link(_)
+            | Node::LinkReference(_)
+            | Node::Image(_)
+            | Node::ImageReference(_)
+    );
+    if is_protected && let Some(position) = node.position() {
+        protected.push((position.start.offset, position.end.offset));
+    }
+
     let styled = match node {
         Node::Heading(h) => Some((heading_style(h.depth), 10)),
-        Node::Blockquote(_) => Some((blockquote_style(), 10)),
+        Node::Blockquote(_) => Some((
+            if highlight_prompts {
+                theme::prompt_quote_style()
+            } else {
+                blockquote_style()
+            },
+            10,
+        )),
         Node::List(_) => Some((list_style(), 10)),
         Node::Code(_)
         | Node::Math(_)
@@ -183,7 +275,7 @@ fn collect_node_metadata(
     }
     if let Some(children) = node.children() {
         for child in children {
-            collect_node_metadata(child, text, ranges, tables);
+            collect_node_metadata(child, text, highlight_prompts, ranges, tables, protected);
         }
     }
 }
@@ -766,5 +858,30 @@ mod tests {
                 vec!["a".to_string(), "b".to_string()],
             ]
         );
+    }
+
+    #[test]
+    fn render_user_highlights_commands_and_skills_outside_code() {
+        let skills = HashSet::from(["review-agent".to_string()]);
+        let lines = render_user(
+            "/goal 用 $review-agent 审查，代码 `$review-agent` 与 $HOME 不高亮",
+            Some(&skills),
+        );
+        let spans = &lines[0].spans;
+        assert!(spans.iter().any(|span| {
+            span.content.as_ref() == "/goal" && span.style == theme::prompt_command_style()
+        }));
+        assert!(spans.iter().any(|span| {
+            span.content.as_ref() == "$review-agent" && span.style == theme::prompt_skill_style()
+        }));
+        assert!(spans.iter().any(|span| {
+            span.content.as_ref() == "`$review-agent`" && span.style == inline_code_style()
+        }));
+        assert!(!spans.iter().any(|span| {
+            span.content.contains("$HOME") && span.style == theme::prompt_skill_style()
+        }));
+
+        let quoted = render_user("> 引用内容\n\n继续处理", Some(&skills));
+        assert_eq!(quoted[0].spans[0].style, theme::prompt_quote_style());
     }
 }

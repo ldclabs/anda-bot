@@ -40,7 +40,7 @@ After changing daemon settings that still require a restart, type:
 | `/goal message` | Put a goal into the long-horizon loop until the checker decides it is complete or needs more work. |
 | `/loop message` | Run a prompt or slash command repeatedly. Describe an interval in natural language if desired, or omit it to let the model self-pace. |
 | `/side message` or `/btw message` | Start a side task for research, inspection, or work that should not interrupt the main conversation. |
-| `/skill skill-name message` | Ask a specific runtime skill to handle the request. |
+| `/skill skill-name message` or `$skill-name` | Ask one or more runtime skills to handle the request (`$skill-name` also works mid-paragraph and alongside `/goal`, `/steer`, or `/new`). |
 | `/steer message` | Interrupt the next tool call and steer the current response with new instructions. |
 | `/stop message` | Interrupt the current task, cancel its background work and pending approvals, and clear the active goal. Keep the conversation idle for the next message; an optional message gives the reason. |
 | `/cancel message` | Cancel the active conversation session; the message can include a reason. |

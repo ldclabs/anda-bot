@@ -173,6 +173,9 @@
   "promptSkillDescription": {
     "message": "技能子智能体"
   },
+  "promptSkillOpen": {
+    "message": "查看技能"
+  },
   "promptCommandNewDescription": {
     "message": "开始一段新对话，可选填首条提示。"
   },

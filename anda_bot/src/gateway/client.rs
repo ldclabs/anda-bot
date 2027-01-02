@@ -15,8 +15,8 @@ use crate::{
     auto_update::AutoUpdateState,
     daemon::{BackgroundDaemon, Daemon, LaunchState},
     engine::{
-        AndaBotStatus, ConversationsTool, ConversationsToolArgs, DaemonModelsResponse,
-        PromptCommand,
+        AndaBot, AndaBotStatus, AndaBotToolArgs, ConversationsTool, ConversationsToolArgs,
+        DaemonModelsResponse, PromptCommand, PromptSkill,
     },
     identity::LocalIdentitySecrets,
     util::{http_client::build_http_client, request_meta::keys},
@@ -401,6 +401,16 @@ impl Client {
     {
         let input = ToolInput::new(ConversationsTool::NAME.to_string(), args);
         let output: ToolOutput<ToolResponse> = self.rpc("tool_call", &input, timeout).await?;
+        tool_result(output.output)
+    }
+
+    pub async fn list_prompt_skills(&self) -> Result<Vec<PromptSkill>, BoxError> {
+        let input = ToolInput::new(
+            AndaBot::TOOL_NAME.to_string(),
+            AndaBotToolArgs::ListSkills {},
+        );
+        let output: ToolOutput<ToolResponse> =
+            self.rpc("tool_call", &input, Some(STATUS_TIMEOUT)).await?;
         tool_result(output.output)
     }
 

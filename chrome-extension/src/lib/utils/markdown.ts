@@ -1,6 +1,7 @@
 import katex from 'katex'
 import MarkdownIt, { type MarkdownIt as MarkdownParser } from 'markdown-it'
 import { PeleError, render as renderDiagram } from 'pele'
+import { KNOWN_PROMPT_COMMANDS } from '$lib/anda/composer/prompt-commands'
 import {
   fileIconMarkup,
   inlineCodeFileInfo,
@@ -10,6 +11,35 @@ import {
 // Languages load with the renderer: a message rendered before a lazy chunk
 // arrived would keep its unhighlighted code until its text changed.
 import Prism from './prismjs'
+
+export interface RenderMarkdownOptions {
+  promptTokens?: {
+    knownSkills?: ReadonlySet<string>
+  }
+}
+
+interface PromptChipMeta {
+  kind: 'command' | 'skill'
+  name: string
+  label: string
+}
+
+const PROMPT_SKILL_ICON_SVG =
+  '<svg class="md-prompt-chip-svg" viewBox="0 0 16 16" width="13" height="13" focusable="false">' +
+  '<rect x="1.5" y="2.5" width="13" height="11" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.35"/>' +
+  '<path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" d="M6.4 5.7 4.2 8l2.2 2.3M9.6 5.7 11.8 8l-2.2 2.3"/>' +
+  '</svg>'
+
+const PROMPT_COMMAND_ICON_SVG =
+  '<svg class="md-prompt-chip-svg" viewBox="0 0 16 16" width="13" height="13" focusable="false">' +
+  '<rect x="1.5" y="2.5" width="13" height="11" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.35"/>' +
+  '<path fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" d="M9.6 5.2 6.4 10.8"/>' +
+  '</svg>'
+
+const PROMPT_QUOTE_ICON_SVG =
+  '<svg class="md-quote-svg" viewBox="0 0 16 16" width="13" height="13" focusable="false">' +
+  '<path fill="currentColor" d="M6.8 3.2c-2.6 1-4.1 3-4.1 5.7 0 2 1.2 3.4 2.9 3.4 1.5 0 2.6-1.1 2.6-2.6 0-1.4-1-2.4-2.3-2.4-.3 0-.6.1-.8.2.2-1.4 1.1-2.5 2.4-3.1l-.7-1.2Zm6.4 0c-2.6 1-4.1 3-4.1 5.7 0 2 1.2 3.4 2.9 3.4 1.5 0 2.6-1.1 2.6-2.6 0-1.4-1-2.4-2.3-2.4-.3 0-.6.1-.8.2.2-1.4 1.1-2.5 2.4-3.1l-.7-1.2Z"/>' +
+  '</svg>'
 
 // 创建 MarkdownIt 实例
 // typographer 保持关闭：它会把 "(c)" 改成 ©、"+-" 改成 ±，破坏模型输出的 (a)(b)(c) 列表
@@ -609,9 +639,247 @@ function mermaidPlugin(md: MarkdownParser) {
   }
 }
 
+// 渲染用户提示词中的指令与段中 $skill-name 胶囊
+function promptCommandsPlugin(md: MarkdownParser) {
+  const isValidDollarPrefix = (src: string, index: number): boolean =>
+    index === 0 || !/[A-Za-z0-9_\\$/]/.test(src[index - 1] || '')
+
+  const scanSkillEnd = (src: string, start: number): number => {
+    const first = src[start]
+    if (!first || !/[A-Za-z0-9]/.test(first)) return -1
+    let end = start + 1
+    while (end < src.length && /[A-Za-z0-9_-]/.test(src[end]!)) {
+      end += 1
+    }
+    const after = src[end]
+    if (after === '$') return -1
+    if (after === '.' && src[end + 1] && /[A-Za-z0-9]/.test(src[end + 1]!)) return -1
+    return end
+  }
+
+  // 在 math_inline 之前识别已知 $skill-name，避免多个 $skill 被 KaTeX 吞成行内公式
+  md.inline.ruler.before('math_inline', 'prompt_skill_inline', function (state, silent) {
+    const promptTokens = state.env?.promptTokens as
+      | RenderMarkdownOptions['promptTokens']
+      | undefined
+    const knownSkills = promptTokens?.knownSkills
+    if (!knownSkills || knownSkills.size === 0) return false
+
+    const start = state.pos
+    const src = state.src
+    if (src[start] !== '$' || !isValidDollarPrefix(src, start)) return false
+
+    const end = scanSkillEnd(src, start + 1)
+    if (end === -1) return false
+
+    const name = src.slice(start + 1, end)
+    if (!knownSkills.has(name)) return false
+
+    if (!silent) {
+      const token = state.push('prompt_chip', '', 0)
+      token.meta = {
+        promptChip: {
+          kind: 'skill',
+          name,
+          label: name
+        } satisfies PromptChipMeta
+      }
+    }
+    state.pos = end
+    return true
+  })
+
+  // 仅处理用户消息开头第一个段落的首个 /command（以及 /skill <name>）
+  md.core.ruler.after('inline', 'prompt_leading_command', function (state) {
+    const promptTokens = state.env?.promptTokens as
+      | RenderMarkdownOptions['promptTokens']
+      | undefined
+    if (!promptTokens) return
+    const knownSkills = promptTokens.knownSkills
+
+    const firstBlock = state.tokens[0]
+    const firstInline = state.tokens[1]
+    if (
+      !firstBlock ||
+      firstBlock.type !== 'paragraph_open' ||
+      !firstInline ||
+      firstInline.type !== 'inline' ||
+      !firstInline.children?.length
+    ) {
+      return
+    }
+
+    const firstChild = firstInline.children[0]
+    if (!firstChild || firstChild.type !== 'text') return
+
+    const match = /^([ \t]*)(\/([A-Za-z0-9_-]+))([\s\S]*)$/.exec(firstChild.content)
+    if (!match) return
+    const leadingWs = match[1] || ''
+    const rawCmd = match[2]!
+    const cmdLower = match[3]!.toLowerCase()
+    const remainder = match[4] || ''
+
+    // 命令后面必须紧接空白或结尾（避免把 /tmp/foo 或 /a/b 误认成命令）
+    if (remainder && !/^\s/.test(remainder)) return
+    if (!KNOWN_PROMPT_COMMANDS.has(cmdLower)) return
+
+    const replacement: typeof firstInline.children = []
+    if (leadingWs) {
+      const wsToken = new state.Token('text', '', 0)
+      wsToken.content = leadingWs
+      replacement.push(wsToken)
+    }
+
+    const cmdToken = new state.Token('prompt_chip', '', 0)
+    cmdToken.meta = {
+      promptChip: {
+        kind: 'command',
+        name: cmdLower,
+        label: rawCmd.toLowerCase()
+      } satisfies PromptChipMeta
+    }
+    replacement.push(cmdToken)
+
+    let rest = remainder
+    if (cmdLower === 'skill' && knownSkills && knownSkills.size > 0) {
+      const skillMatch = /^([ \t]+)([A-Za-z0-9][A-Za-z0-9_-]*)([\s\S]*)$/.exec(rest)
+      if (skillMatch) {
+        const spaces = skillMatch[1]!
+        const skillName = skillMatch[2]!
+        const afterSkill = skillMatch[3] || ''
+        const validBoundary =
+          !afterSkill ||
+          (afterSkill[0] !== '$' &&
+            !(afterSkill[0] === '.' && Boolean(afterSkill[1] && /[A-Za-z0-9]/.test(afterSkill[1]))))
+        if (validBoundary && knownSkills.has(skillName)) {
+          const spaceToken = new state.Token('text', '', 0)
+          spaceToken.content = spaces
+          replacement.push(spaceToken)
+
+          const skillToken = new state.Token('prompt_chip', '', 0)
+          skillToken.meta = {
+            promptChip: {
+              kind: 'skill',
+              name: skillName,
+              label: skillName
+            } satisfies PromptChipMeta
+          }
+          replacement.push(skillToken)
+          rest = afterSkill
+        }
+      }
+    }
+
+    if (rest) {
+      const restToken = new state.Token('text', '', 0)
+      restToken.content = rest
+      replacement.push(restToken)
+    }
+
+    firstInline.children.splice(0, 1, ...replacement)
+  })
+
+  // 将用户消息中的顶层引用块渲染为紧凑可展开的蓝色引用胶囊
+  const extractQuoteText = (tokens: ReturnType<MarkdownParser['parse']>, openIdx: number, closeIdx: number): string => {
+    const blocks: string[] = []
+    for (let i = openIdx + 1; i < closeIdx; i += 1) {
+      const tok = tokens[i]!
+      if (tok.type === 'inline') {
+        if (tok.children?.length) {
+          let line = ''
+          for (const child of tok.children) {
+            if (child.type === 'text' || child.type === 'code_inline' || child.type === 'math_inline') {
+              line += child.content
+            } else if (child.type === 'softbreak' || child.type === 'hardbreak') {
+              line += '\n'
+            } else if (child.type === 'prompt_chip') {
+              const meta = child.meta?.promptChip as PromptChipMeta | undefined
+              if (meta) line += meta.kind === 'skill' ? `$${meta.name}` : meta.label
+            }
+          }
+          if (line.trim()) blocks.push(line.trim())
+        } else if (tok.content.trim()) {
+          blocks.push(tok.content.trim())
+        }
+      } else if (tok.type === 'fence' || tok.type === 'code_block' || tok.type === 'math_block') {
+        const trimmed = tok.content.trim()
+        if (trimmed) blocks.push(trimmed)
+      }
+    }
+    return blocks.join('\n\n').trim()
+  }
+
+  md.core.ruler.after('prompt_leading_command', 'prompt_user_quotes', function (state) {
+    if (!state.env?.promptTokens) return
+    const tokens = state.tokens
+    let depth = 0
+    let topOpenIdx = -1
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i]!
+      if (token.type === 'blockquote_open') {
+        if (depth === 0) topOpenIdx = i
+        depth += 1
+      } else if (token.type === 'blockquote_close') {
+        depth = Math.max(0, depth - 1)
+        if (depth === 0 && topOpenIdx !== -1) {
+          const fullText = extractQuoteText(tokens, topOpenIdx, i)
+          const preview = fullText.replace(/\s+/g, ' ').trim()
+          if (preview) {
+            const openToken = tokens[topOpenIdx]!
+            openToken.meta = { ...openToken.meta, userQuote: { preview, fullText } }
+            token.meta = { ...token.meta, userQuoteClose: true }
+          }
+          topOpenIdx = -1
+        }
+      }
+    }
+  })
+
+  const defaultBlockquoteOpen =
+    md.renderer.rules['blockquote_open'] ||
+    function (tokens, idx, options, env, renderer) {
+      return renderer.renderToken(tokens, idx, options)
+    }
+  const defaultBlockquoteClose =
+    md.renderer.rules['blockquote_close'] ||
+    function (tokens, idx, options, env, renderer) {
+      return renderer.renderToken(tokens, idx, options)
+    }
+
+  md.renderer.rules['blockquote_open'] = function (tokens, idx, options, env, renderer) {
+    const quote = tokens[idx]?.meta?.userQuote as
+      | { preview: string; fullText: string }
+      | undefined
+    if (!quote) {
+      return defaultBlockquoteOpen(tokens, idx, options, env, renderer)
+    }
+    const escapedFull = md.utils.escapeHtml(quote.fullText)
+    const escapedPreview = md.utils.escapeHtml(quote.preview)
+    return `<blockquote class="md-quote-chip" data-quote-text="${escapedFull}"><button type="button" class="md-quote-trigger" data-prompt-kind="quote" data-quote-text="${escapedFull}" aria-expanded="false"><span class="md-quote-icon" aria-hidden="true">${PROMPT_QUOTE_ICON_SVG}</span><span class="md-quote-preview">${escapedPreview}</span></button><div class="md-quote-body" hidden>`
+  }
+
+  md.renderer.rules['blockquote_close'] = function (tokens, idx, options, env, renderer) {
+    if (tokens[idx]?.meta?.userQuoteClose) {
+      return '</div></blockquote>\n'
+    }
+    return defaultBlockquoteClose(tokens, idx, options, env, renderer)
+  }
+
+  md.renderer.rules['prompt_chip'] = function (tokens, idx) {
+    const meta = tokens[idx]?.meta?.promptChip as PromptChipMeta | undefined
+    if (!meta) return ''
+    const kind = meta.kind
+    const icon = kind === 'skill' ? PROMPT_SKILL_ICON_SVG : PROMPT_COMMAND_ICON_SVG
+    const escapedName = md.utils.escapeHtml(meta.name)
+    const escapedLabel = md.utils.escapeHtml(meta.label)
+    return `<button type="button" class="md-prompt-chip md-prompt-chip-${kind}" data-prompt-kind="${kind}" data-prompt-name="${escapedName}"><span class="md-prompt-chip-icon" aria-hidden="true">${icon}</span><span class="md-prompt-chip-label">${escapedLabel}</span></button>`
+  }
+}
+
 // 应用插件
 md.use(strongCjkQuotePlugin)
 md.use(katexPlugin)
+md.use(promptCommandsPlugin)
 md.use(prismPlugin)
 md.use(mermaidPlugin)
 md.use(fileLinksPlugin)
@@ -623,11 +891,14 @@ const markdownCache = new Map<string, string>()
 /**
  * 渲染 Markdown 文本为 HTML
  * @param markdown - Markdown 文本
+ * @param options - 可选渲染配置（如用户消息中的提示词指令胶囊）
  * @returns 渲染后的 HTML 字符串
  */
-export function renderMarkdown(markdown: string): string {
+export function renderMarkdown(markdown: string, options?: RenderMarkdownOptions): string {
   if (!markdown || typeof markdown !== 'string') return ''
+  const hasPromptTokens = Boolean(options?.promptTokens)
   const cacheable =
+    !hasPromptTokens &&
     markdown.length <= MARKDOWN_CACHE_MAX_CHARS &&
     // Both backtick and tilde fences can contain width-dependent diagrams.
     !/mermaid/i.test(markdown) &&
@@ -641,7 +912,8 @@ export function renderMarkdown(markdown: string): string {
     }
   }
   try {
-    const html = md.render(markdown.replace(/\r\n?/g, '\n'))
+    const env = hasPromptTokens ? { promptTokens: options?.promptTokens } : {}
+    const html = md.render(markdown.replace(/\r\n?/g, '\n'), env)
     if (cacheable) {
       if (markdownCache.size >= MARKDOWN_CACHE_SIZE) {
         const oldest = markdownCache.keys().next().value

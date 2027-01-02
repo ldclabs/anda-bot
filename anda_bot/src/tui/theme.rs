@@ -12,6 +12,8 @@ pub const ERROR_RED: Color = Color::Rgb(255, 132, 132);
 pub const ACCENT_TEAL: Color = Color::Rgb(130, 232, 214);
 pub const FOOTER_BG: Color = Color::Rgb(10, 28, 24);
 pub const FOOTER_BORDER: Color = Color::Rgb(74, 150, 140);
+pub const PROMPT_SKILL_BLUE: Color = Color::Rgb(138, 212, 255);
+pub const PROMPT_SKILL_BG: Color = Color::Rgb(18, 36, 52);
 
 pub fn body_style() -> Style {
     Style::default().fg(PANDA_WHITE)
@@ -53,6 +55,24 @@ pub fn footer_text_style() -> Style {
     Style::default().fg(BAMBOO_LIGHT).bg(FOOTER_BG)
 }
 
+pub fn prompt_command_style() -> Style {
+    Style::default()
+        .fg(ACCENT_TEAL)
+        .bg(FOOTER_BG)
+        .add_modifier(Modifier::BOLD)
+}
+
+pub fn prompt_skill_style() -> Style {
+    Style::default()
+        .fg(PROMPT_SKILL_BLUE)
+        .bg(PROMPT_SKILL_BG)
+        .add_modifier(Modifier::BOLD)
+}
+
+pub fn prompt_quote_style() -> Style {
+    Style::default().fg(PROMPT_SKILL_BLUE).bg(PROMPT_SKILL_BG)
+}
+
 pub fn banner_line_style(index: usize) -> Style {
     match index {
         0 => Style::default().fg(LEAF_MINT).add_modifier(Modifier::BOLD),
@@ -78,6 +98,12 @@ mod tests {
         assert_eq!(success_style().fg, Some(BAMBOO_GREEN));
         assert_eq!(warn_style().fg, Some(WARN_AMBER));
         assert_eq!(danger_style().fg, Some(ERROR_RED));
+        assert_eq!(prompt_command_style().fg, Some(ACCENT_TEAL));
+        assert_eq!(prompt_command_style().bg, Some(FOOTER_BG));
+        assert_eq!(prompt_skill_style().fg, Some(PROMPT_SKILL_BLUE));
+        assert_eq!(prompt_skill_style().bg, Some(PROMPT_SKILL_BG));
+        assert_eq!(prompt_quote_style().fg, Some(PROMPT_SKILL_BLUE));
+        assert_eq!(prompt_quote_style().bg, Some(PROMPT_SKILL_BG));
     }
 
     #[test]

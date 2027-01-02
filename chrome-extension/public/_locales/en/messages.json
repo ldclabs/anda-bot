@@ -173,6 +173,9 @@
   "promptSkillDescription": {
     "message": "Skill subagent"
   },
+  "promptSkillOpen": {
+    "message": "Open skill"
+  },
   "promptCommandNewDescription": {
     "message": "Start a fresh conversation with an optional first prompt."
   },

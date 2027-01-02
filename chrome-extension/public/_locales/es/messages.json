@@ -173,6 +173,9 @@
   "promptSkillDescription": {
     "message": "Subagente de habilidades"
   },
+  "promptSkillOpen": {
+    "message": "Abrir habilidad"
+  },
   "promptCommandNewDescription": {
     "message": "Inicia una conversación nueva con un primer mensaje opcional."
   },
