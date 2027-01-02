@@ -1733,8 +1733,9 @@ fn awk_invocation_is_read_only(command: &str, tokens: &[String]) -> bool {
             }
         }
     }
-    // `system()` escapes to a shell; `@load`/`@include` pull in external code;
-    // `ENVIRON` can dump configured secret environment variables.
+    // `system()` and command pipes (`print | "cmd"`, `"cmd" | getline`) escape
+    // to a shell; `print > "file"` writes; `@load`/`@include` pull in external
+    // code; `ENVIRON` can dump configured secret environment variables.
     let compact: String = tokens
         .iter()
         .skip(1)
@@ -1744,6 +1745,8 @@ fn awk_invocation_is_read_only(command: &str, tokens: &[String]) -> bool {
         .collect::<String>()
         .to_ascii_lowercase();
     !(compact.contains("system(")
+        || compact.contains('|')
+        || compact.contains('>')
         || compact.contains("@load")
         || compact.contains("@include")
         || compact.contains("environ"))
@@ -3201,6 +3204,9 @@ mod tests {
             "cat .env | head",
             "cat /etc/passwd | head",
             "awk '{print > \"out\"}' README.md",
+            "awk '{print | \"sh\"}' README.md",
+            "awk 'BEGIN{\"id\" | getline x; print x}'",
+            "cat README.md | awk '{print | \"sh\"}'",
         ] {
             assert!(
                 matches!(

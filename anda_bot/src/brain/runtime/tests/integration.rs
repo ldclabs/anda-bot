@@ -2040,6 +2040,28 @@ async fn memory_entity_pages_show_owner_visible_claims_with_their_beliefs() {
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].direction, "outgoing");
     assert!(page.complete);
+    // A filter that matches none of a visible entity's claims opens it empty.
+    let filtered = |id: &str, direction: &str| {
+        service.entity(
+            fixture.owner,
+            EntityQuery {
+                id: Some(id.to_string()),
+                direction: Some(direction.into()),
+                ..Default::default()
+            },
+        )
+    };
+    let (page, next) = filtered(&project, "incoming").await.unwrap();
+    assert_eq!(page.entity.id, project);
+    assert!(page.items.is_empty());
+    assert!(next.is_none());
+    assert_eq!(
+        filtered(&handle("long"), "outgoing")
+            .await
+            .unwrap_err()
+            .to_string(),
+        "entity_not_found"
+    );
     // Only hidden claims name these: neither entity is disclosed.
     for id in [handle("long"), handle("other")] {
         assert_eq!(

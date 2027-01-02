@@ -232,12 +232,33 @@ pub async fn page(
     .await?;
     // Nothing the owner may see names this entity: say so without its name.
     // The caller and the Brain's own actors are known, so they open empty.
+    // A filter that matches nothing must not hide an entity the owner can see.
     if query.cursor.is_none()
         && scan.claims.is_empty()
         && !entity.about_owner
         && entity.actor.is_none()
     {
-        return Err("entity_not_found".into());
+        let filtered = filter.state.is_some() || filter.outgoing.is_some();
+        let visible = filtered
+            && !self::scan(
+                &space,
+                &mut resolver,
+                &viewer,
+                EntityCursor {
+                    entity: entity.id.clone(),
+                    kip: None,
+                    skip: 0,
+                },
+                1,
+                SCAN_BUDGET,
+                &ClaimFilter::default(),
+            )
+            .await?
+            .claims
+            .is_empty();
+        if !visible {
+            return Err("entity_not_found".into());
+        }
     }
     let propositions: Vec<String> = scan
         .claims
