@@ -16,35 +16,38 @@ use tokio_util::sync::CancellationToken;
 use super::{ChatGptService, ProviderError};
 const NAMESPACE: &str = "anda";
 
-/// The enabled ChatGPT plan providers in `providers` as engine models, keyed
+#[derive(Clone, Debug, Default)]
+pub struct ChatGptModelSpec {
+    pub profile: String,
+    pub slug: String,
+    pub selection_id: String,
+    pub effort: Option<anda_engine::model::ModelEffort>,
+    pub context_window: usize,
+    pub labels: Vec<String>,
+    pub disabled: bool,
+}
+
+/// The enabled ChatGPT plan providers in `specs` as engine models, keyed
 /// by selection id.
-///
-/// Older selections persisted a zero window and therefore used the engine's
-/// 100k fallback compaction threshold, even for models with much larger
-/// windows. Those take the window from their account's catalog, fetched at
-/// most once per account however many models it has; an explicit configured
-/// budget wins.
 pub async fn completion_models(
     service: &Arc<ChatGptService>,
-    providers: &[crate::config::ModelProvider],
+    specs: &[ChatGptModelSpec],
 ) -> Vec<(String, Model)> {
     let mut catalogs: BTreeMap<&str, Vec<super::CatalogModel>> = BTreeMap::new();
     let mut models = Vec::new();
-    for provider in providers {
-        let crate::config::ModelAuth::Chatgpt { profile } = &provider.auth else {
-            continue;
-        };
-        if provider.disabled {
+    for spec in specs {
+        if spec.disabled {
             continue;
         }
-        let mut model = completion_model(service.clone(), profile.clone(), provider);
+        let mut model = completion_model(service.clone(), spec);
         if model.context_window == 0 {
-            let catalog = match catalogs.entry(profile) {
+            let catalog = match catalogs.entry(spec.profile.as_str()) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    entry.insert(service.models(profile).await.unwrap_or_else(|error| {
+                    entry.insert(service.models(&spec.profile).await.unwrap_or_else(|error| {
                         log::warn!(
-                            "Could not load the ChatGPT model catalog for {profile}: {error}"
+                            "Could not load the ChatGPT model catalog for {}: {error}",
+                            spec.profile
                         );
                         Vec::new()
                     }))
@@ -52,29 +55,25 @@ pub async fn completion_models(
             };
             model.context_window = catalog
                 .iter()
-                .find(|m| m.slug == provider.model)
+                .find(|m| m.slug == spec.slug)
                 .and_then(|m| m.context_window)
                 .unwrap_or_default();
         }
-        models.push((provider.selection_id(), model));
+        models.push((spec.selection_id.clone(), model));
     }
     models
 }
 
-pub fn completion_model(
-    service: Arc<ChatGptService>,
-    profile: String,
-    config: &crate::config::ModelProvider,
-) -> Model {
+pub fn completion_model(service: Arc<ChatGptService>, spec: &ChatGptModelSpec) -> Model {
     let mut model = Model::new(Arc::new(ChatGPTCompleter {
         service,
-        profile,
-        slug: config.model.clone(),
-        id: config.selection_id(),
-        effort: config.effort,
+        profile: spec.profile.clone(),
+        slug: spec.slug.clone(),
+        id: spec.selection_id.clone(),
+        effort: spec.effort,
     }))
-    .with_labels(config.labels.clone());
-    model.context_window = config.context_window;
+    .with_labels(spec.labels.clone());
+    model.context_window = spec.context_window;
     // Plan requests cannot enforce max_output_tokens on the server.
     model
 }
@@ -425,7 +424,12 @@ fn prompt_cache_key(body: &wire::CompletionRequest) -> Option<String> {
     hasher.update(body.instructions.as_deref().unwrap_or_default());
     hasher.update([0]);
     hasher.update(first);
-    Some(crate::util::hex_lower(&hasher.finalize()[..16]))
+    Some(
+        hasher.finalize()[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
 }
 
 async fn read_stream(

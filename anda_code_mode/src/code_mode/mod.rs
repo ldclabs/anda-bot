@@ -1,20 +1,12 @@
 //! Python composition and an owner/workspace-scoped library of named tools.
-mod library;
+pub mod library;
 mod math;
 mod run;
 mod sandbox;
-#[cfg(test)]
-mod tests;
 #[cfg(windows)]
-mod windows_profile;
-pub(crate) mod worker;
+pub mod windows_profile;
+pub mod worker;
 
-use super::{
-    action::live_request_meta,
-    agent::catalog::{is_model_tool_visible, shell_session_deferred},
-    shell_runtime::{CliWorkspaceGrants, call_workspace},
-};
-use crate::util::request_meta::{keys, request_meta_extra_as};
 use anda_core::{
     BoxError, BoxFut, FunctionDefinition, Principal, RequestMeta, Resource, StateFeatures, Tool,
     ToolEffect, ToolGroupInfo, ToolInput, ToolOutput, ToolProvider,
@@ -27,16 +19,45 @@ use anda_engine::engine::EngineRef;
 use library::{Declaration, Library};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::{Mutex, Semaphore};
 
-pub(crate) const EXEC: &str = "code_exec";
-pub(crate) const REGISTER: &str = "code_register";
-pub(crate) const LIST: &str = "code_list";
-pub(crate) use run::{CallSite, FinishedRuns, RecoveryHold};
+pub const EXEC: &str = "code_exec";
+pub const REGISTER: &str = "code_register";
+pub const LIST: &str = "code_list";
+pub use run::{CallSite, FinishedRuns, RecoveryHold};
+
+/// Host policy and workspace callbacks supplied by the embedding application.
+pub trait CodeModeHooks: Send + Sync + 'static {
+    fn live_request_meta(&self, ctx: &BaseCtx) -> RequestMeta;
+    fn is_external_user(&self, ctx: &BaseCtx) -> bool;
+    fn may_persist_receipts(&self, ctx: &BaseCtx) -> bool;
+    fn is_tool_visible(&self, ctx: &BaseCtx, name: &str) -> bool;
+    fn is_tool_deferred(&self, ctx: &BaseCtx, name: &str) -> bool;
+    fn proxied_tool_name(&self, name: &str, args: &Value) -> Option<String>;
+    fn resolve_workspace<'a>(
+        &'a self,
+        ctx: &'a BaseCtx,
+        meta: &'a RequestMeta,
+        default_workspace: &'a Path,
+    ) -> BoxFut<'a, Result<PathBuf, BoxError>>;
+    fn approve_script_change<'a>(
+        &'a self,
+        ctx: &'a BaseCtx,
+        name: &'a str,
+        action: &'a str,
+        revision: Option<&'a str>,
+        source: Option<&'a str>,
+    ) -> BoxFut<'a, Result<(), BoxError>>;
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct Failure {
+pub struct Failure {
     pub code: String,
     pub message: String,
     #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -73,10 +94,10 @@ impl From<serde_json::Error> for Failure {
 }
 
 /// What a call to the named tool declares it does to state.
-pub(crate) type ToolEffects = Arc<dyn Fn(&str, &Value) -> ToolEffect + Send + Sync>;
+pub type ToolEffects = Arc<dyn Fn(&str, &Value) -> ToolEffect + Send + Sync>;
 
 /// Effects as the engine's registered tools and providers declare them.
-pub(crate) fn engine_effects(engine: Arc<EngineRef>, owner: Principal) -> ToolEffects {
+pub fn engine_effects(engine: Arc<EngineRef>, owner: Principal) -> ToolEffects {
     Arc::new(move |name, args| {
         let ctx = engine.get().and_then(|engine| {
             let agent = engine.default_agent();
@@ -89,14 +110,15 @@ pub(crate) fn engine_effects(engine: Arc<EngineRef>, owner: Principal) -> ToolEf
 }
 
 #[derive(Clone)]
-pub(crate) struct CodeMode {
+pub struct CodeMode {
     home: PathBuf,
-    grants: CliWorkspaceGrants,
+    hooks: Arc<dyn CodeModeHooks>,
     workspace: PathBuf,
     owner: Principal,
     digest_key: [u8; 48],
     libraries: Arc<Mutex<HashMap<String, Arc<Library>>>>,
-    slots: Arc<Semaphore>,
+    pub slots: Arc<Semaphore>,
+    slot_wait: Duration,
     standby: Arc<run::StandbyWorker>,
     effects: ToolEffects,
 }
@@ -107,54 +129,69 @@ struct Binding {
     library: Arc<Library>,
 }
 
-fn route(meta: &RequestMeta) -> Value {
+pub fn route(meta: &RequestMeta) -> Value {
     json!([
-        request_meta_extra_as::<String>(meta, keys::SOURCE),
-        request_meta_extra_as::<String>(meta, keys::REPLY_TARGET),
-        request_meta_extra_as::<String>(meta, keys::THREAD),
-        request_meta_extra_as::<String>(meta, keys::WORKSPACE),
-        request_meta_extra_as::<bool>(meta, keys::EXTERNAL_USER).unwrap_or(false)
+        meta.get_extra_as::<String>("source"),
+        meta.get_extra_as::<String>("reply_target"),
+        meta.get_extra_as::<String>("thread"),
+        meta.get_extra_as::<String>("workspace"),
+        meta.get_extra_as::<bool>("external_user").unwrap_or(false)
     ])
 }
 
 /// Workers for all conversations together. One that waits for an approval
 /// keeps its worker but takes little memory and no CPU.
-fn worker_slots() -> usize {
+pub fn worker_slots() -> usize {
     std::thread::available_parallelism().map_or(4, |cores| cores.get().clamp(4, 8))
 }
 
 impl CodeMode {
-    pub(crate) fn new(
+    pub fn new(
         home: PathBuf,
         workspace: PathBuf,
         owner: Principal,
-        grants: CliWorkspaceGrants,
+        hooks: Arc<dyn CodeModeHooks>,
         digest_key: [u8; 48],
     ) -> Self {
         Self {
             home: home.join("code_mode"),
             workspace,
             owner,
-            grants,
+            hooks,
             digest_key,
             libraries: Default::default(),
             slots: Arc::new(Semaphore::new(worker_slots())),
-            standby: Arc::new(run::StandbyWorker::default()),
+            slot_wait: Duration::from_secs(30),
+            standby: Arc::new(run::StandbyWorker::new(None)),
             effects: Arc::new(|_, _| ToolEffect::Undeclared),
         }
     }
 
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     /// Tells read-only calls apart: they leave no receipts behind.
-    pub(crate) fn with_effects(mut self, effects: ToolEffects) -> Self {
+    pub fn with_effects(mut self, effects: ToolEffects) -> Self {
         self.effects = effects;
         self
     }
 
-    pub(crate) async fn attach(&self, ctx: &AgentCtx, meta: &RequestMeta) {
+    pub fn with_worker_executable(mut self, exe: PathBuf) -> Self {
+        self.standby = Arc::new(run::StandbyWorker::new(Some(exe)));
+        self
+    }
+
+    pub fn with_slot_wait(mut self, wait: Duration) -> Self {
+        self.slot_wait = wait;
+        self
+    }
+
+    pub async fn attach(&self, ctx: &AgentCtx, meta: &RequestMeta) {
         ctx.base
             .set_state(RequestToolCatalog(Arc::new(self.clone())));
         let binding = if *ctx.caller() == self.owner
-            && !request_meta_extra_as::<bool>(meta, keys::EXTERNAL_USER).unwrap_or(false)
+            && !meta.get_extra_as::<bool>("external_user").unwrap_or(false)
         {
             match self.open_library(&ctx.base, meta).await {
                 Ok(library) => Some(Binding {
@@ -177,22 +214,14 @@ impl CodeMode {
         ctx: &BaseCtx,
         meta: &RequestMeta,
     ) -> Result<Arc<Library>, BoxError> {
-        let base = ctx.with_caller(*ctx.caller());
-        let request_meta = super::SessionRequestMeta::new(meta.clone());
-        request_meta.set_cron_workspace(ctx.get_state::<crate::cron::CronWorkspaceGrant>());
-        base.set_state(request_meta);
-        let workspace = match call_workspace(Some(&self.grants), &base).await? {
-            Some(path) => path,
-            None => {
-                let workspace = request_meta_extra_as::<PathBuf>(meta, keys::WORKSPACE)
-                    .filter(|p| !p.as_os_str().is_empty());
-                tokio::fs::canonicalize(workspace.as_ref().unwrap_or(&self.workspace)).await?
-            }
-        };
+        let workspace = self
+            .hooks
+            .resolve_workspace(ctx, meta, &self.workspace)
+            .await?;
         let path = workspace
             .to_str()
             .ok_or("Code Mode requires a Unicode workspace path")?;
-        let key = super::app_protocol::hash(&serde_json::to_vec(&(self.owner.to_text(), path))?);
+        let key = crate::hash(&serde_json::to_vec(&(self.owner.to_text(), path))?);
         let mut libraries = self.libraries.lock().await;
         let library = if let Some(library) = libraries.get(&key) {
             library.clone()
@@ -208,11 +237,11 @@ impl CodeMode {
         Ok(library)
     }
 
-    fn library(&self, ctx: &BaseCtx) -> Result<Arc<Library>, Failure> {
+    pub fn library(&self, ctx: &BaseCtx) -> Result<Arc<Library>, Failure> {
         let binding = ctx.get_state::<Option<Binding>>().flatten().filter(|b| {
             *ctx.caller() == self.owner
-                && !super::is_external_user(ctx)
-                && b.route == route(&live_request_meta(ctx))
+                && !self.hooks.is_external_user(ctx)
+                && b.route == route(&self.hooks.live_request_meta(ctx))
         });
         binding.map(|b| b.library).ok_or_else(|| {
             Failure::new(
@@ -224,7 +253,7 @@ impl CodeMode {
 
     fn permitted(&self, ctx: &BaseCtx, name: &str) -> bool {
         // RequestCatalog callbacks already receive lowercase names.
-        if !is_model_tool_visible(ctx, name) {
+        if !self.hooks.is_tool_visible(ctx, name) {
             return false;
         }
         if name == LIST || name == REGISTER {
@@ -236,14 +265,14 @@ impl CodeMode {
         true
     }
 
-    pub(crate) fn tool(&self, name: &'static str) -> CodeTool {
+    pub fn tool(&self, name: &'static str) -> CodeTool {
         CodeTool {
             mode: self.clone(),
             name,
         }
     }
 
-    pub(crate) fn initial_interfaces(
+    pub fn initial_interfaces(
         &self,
         ctx: &BaseCtx,
         mut request: anda_core::CompletionRequest,
@@ -277,7 +306,7 @@ impl RequestCatalog for CodeMode {
         })
     }
     fn visible(&self, ctx: &BaseCtx, name: &str) -> bool {
-        !shell_session_deferred(ctx, name) && self.permitted(ctx, name)
+        !self.hooks.is_tool_deferred(ctx, name) && self.permitted(ctx, name)
     }
     fn executable(&self, ctx: &BaseCtx, name: &str) -> bool {
         !ctx.get_state::<RecoveryHold>()
@@ -393,11 +422,11 @@ fn script_callable(name: &str) -> bool {
     )
 }
 
-pub(crate) struct CodeTool {
+pub struct CodeTool {
     mode: CodeMode,
     name: &'static str,
 }
-fn schema(props: Value) -> Value {
+pub fn schema(props: Value) -> Value {
     let required: Vec<_> = props.as_object().unwrap().keys().cloned().collect();
     json!({"type":"object","properties":props,"required":required,"additionalProperties":false})
 }
@@ -494,7 +523,9 @@ impl CodeTool {
         revision: Option<&str>,
         source: Option<&str>,
     ) -> Result<(), Failure> {
-        super::action::approve_script_change(ctx, name, action, revision, source)
+        self.mode
+            .hooks
+            .approve_script_change(ctx, name, action, revision, source)
             .await
             .map_err(|err| {
                 let message = err.to_string();

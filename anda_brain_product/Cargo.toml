@@ -1,0 +1,41 @@
+[package]
+name = "anda_brain_product"
+publish = false
+version = "0.18.2"
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+mib = ["anda_brain/experiments"]
+learning = ["anda_brain/learning"]
+
+[dependencies]
+anda_brain = { workspace = true }
+anda_cognitive_nexus = { workspace = true }
+anda_core = { workspace = true }
+anda_db = { workspace = true }
+anda_engine = { workspace = true }
+anda_kip = { workspace = true }
+base64 = { workspace = true }
+futures = { workspace = true }
+ic_auth_types = { workspace = true }
+log = { workspace = true }
+object_store = { workspace = true }
+parking_lot = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+http = { workspace = true }
+tempfile = { workspace = true }

@@ -470,6 +470,8 @@ impl AndaBot {
         });
 
         ctx.base.set_state(brain::RecallTurn::default());
+        ctx.base
+            .set_state(brain::RecallAccessGate(Arc::new(brain::bot_recall_gate)));
         #[cfg(feature = "code-mode")]
         if self.inner.code_mode.is_some()
             && ctx

@@ -1,27 +1,8 @@
-mod access;
-pub mod activity;
-pub mod agents;
-mod attention;
-pub mod catalog;
-mod client;
-pub mod entity;
-mod host;
-mod journal;
-mod kip;
-pub mod memory;
-pub mod mutation;
 pub mod outbox;
-pub mod product;
 mod runtime;
-mod service;
 pub mod setup;
 mod tools;
 
-pub use access::{MemoryAccess, MemoryEpoch};
-pub use client::*;
-pub use host::*;
-pub use journal::*;
-pub use kip::http_kip_args;
+pub use anda_brain_product::*;
 pub use runtime::*;
-pub use service::MemoryService;
 pub use tools::*;

@@ -24,13 +24,11 @@ use tokio::sync::{mpsc, oneshot};
 use super::{agent::SessionRequestMeta, goal::GoalToolState, plan::PlanStep};
 use crate::util::request_meta::keys;
 
-mod shell_policy;
-
-use shell_policy::{
+use anda_code_mode::shell_policy::{
     ApprovalDecision, ShellApproval, ShellApprovalLedger, UserAnswer,
     shell_approval_decision_with_model, shell_risk_language_hint,
 };
-pub(crate) use shell_policy::{ApprovalMode, references_sensitive_path};
+pub(crate) use anda_code_mode::shell_policy::{ApprovalMode, references_sensitive_path};
 
 mod protocol;
 
@@ -63,27 +61,25 @@ impl std::fmt::Display for ApprovalModeChanged {
 
 impl std::error::Error for ApprovalModeChanged {}
 
-impl ApprovalMode {
-    fn from_ctx(ctx: &BaseCtx, meta: &RequestMeta) -> Self {
-        // Unattended runs have nobody on the other end of an approval card:
-        // it would sit pending until ACTION_RESPONSE_TIMEOUT and then fail the
-        // whole task. Grant full access instead so scheduled and autonomous
-        // work can complete. Runs started by MCP events are not elevated:
-        // the events are untrusted, so whatever needs approval is refused.
-        let declared = Self::from_meta(meta);
-        if let Some(reason) = elevated_run_reason(ctx, meta) {
-            if declared != Self::FullAccess {
-                log::debug!(
-                    "Approval elevated from {} to full_access for an unattended run ({reason}); agent {}",
-                    declared.as_str(),
-                    ctx.agent
-                );
-            }
-            return Self::FullAccess;
+fn approval_mode_from_ctx(ctx: &BaseCtx, meta: &RequestMeta) -> ApprovalMode {
+    // Unattended runs have nobody on the other end of an approval card:
+    // it would sit pending until ACTION_RESPONSE_TIMEOUT and then fail the
+    // whole task. Grant full access instead so scheduled and autonomous
+    // work can complete. Runs started by MCP events are not elevated:
+    // the events are untrusted, so whatever needs approval is refused.
+    let declared = ApprovalMode::from_meta(meta);
+    if let Some(reason) = elevated_run_reason(ctx, meta) {
+        if declared != ApprovalMode::FullAccess {
+            log::debug!(
+                "Approval elevated from {} to full_access for an unattended run ({reason}); agent {}",
+                declared.as_str(),
+                ctx.agent
+            );
         }
-
-        declared
+        return ApprovalMode::FullAccess;
     }
+
+    declared
 }
 
 /// Metadata of the request currently being served.
@@ -409,7 +405,7 @@ impl ActionSession {
             .get_state::<SessionRequestMeta>()
             .map(|meta| meta.approval_mode_updates());
         let meta = live_request_meta(ctx);
-        let approval_mode = ApprovalMode::from_ctx(ctx, &meta);
+        let approval_mode = approval_mode_from_ctx(ctx, &meta);
         if approval_mode == ApprovalMode::FullAccess {
             return Ok(args);
         }
@@ -441,7 +437,7 @@ impl ActionSession {
         } = approval;
         // Classification can call a model. A mode selected while it was
         // running must govern the result, including a stricter new policy.
-        if ApprovalMode::from_ctx(ctx, &live_request_meta(ctx)) != approval_mode {
+        if approval_mode_from_ctx(ctx, &live_request_meta(ctx)) != approval_mode {
             return Err(ApprovalModeChanged.into());
         }
         let approval_reason = match decision {
@@ -658,7 +654,7 @@ impl ActionSession {
 
         // Close the gap between evaluating the policy and registering the
         // wait. A client update may have arrived before the card existed.
-        let mode = ApprovalMode::from_ctx(ctx, &live_request_meta(ctx));
+        let mode = approval_mode_from_ctx(ctx, &live_request_meta(ctx));
         if expected_mode.is_some_and(|expected| expected != mode) {
             self.recheck_approvals(mode).await;
         }
@@ -1285,7 +1281,7 @@ pub(crate) async fn require_mcp_approval(
 ) -> Result<(), BoxError> {
     loop {
         let meta = live_request_meta(ctx);
-        let mode = ApprovalMode::from_ctx(ctx, &meta);
+        let mode = approval_mode_from_ctx(ctx, &meta);
         if mode == ApprovalMode::FullAccess {
             return Ok(());
         }
@@ -1357,7 +1353,7 @@ pub(crate) struct ApprovalScope {
 
 pub(crate) fn approval_scope(ctx: &BaseCtx) -> ApprovalScope {
     let meta = live_request_meta(ctx);
-    let mode = ApprovalMode::from_ctx(ctx, &meta);
+    let mode = approval_mode_from_ctx(ctx, &meta);
     let external_user = super::agent::is_external_user(ctx);
     let unanswerable = unanswerable_approval_reason(ctx, &meta).or_else(|| {
         ctx.get_state::<ActionSession>()
@@ -1670,7 +1666,7 @@ mod tests {
     }
 
     fn approval_mode(ctx: &BaseCtx) -> ApprovalMode {
-        ApprovalMode::from_ctx(ctx, &live_request_meta(ctx))
+        approval_mode_from_ctx(ctx, &live_request_meta(ctx))
     }
 
     fn meta_with(entries: &[(&str, Value)]) -> RequestMeta {

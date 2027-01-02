@@ -1,7 +1,5 @@
-use super::{AttentionQuery, AttentionResponse, Host};
-use anda_core::{
-    BoxError, Json, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo, ToolOutput,
-};
+use super::{AttentionQuery, AttentionResponse, Host, memory_tool_group};
+use anda_core::{BoxError, Json, Resource, StateFeatures, Tool, ToolEffect, ToolOutput};
 use anda_engine::context::BaseCtx;
 use serde::Deserialize;
 use serde_json::json;
@@ -79,15 +77,14 @@ impl ResponseInput {
     }
 }
 
-pub(super) fn memory_tool_group() -> ToolGroupInfo {
-    ToolGroupInfo {
-        id: "memory".to_string(),
-        title: "Memory & Brain Runtime".to_string(),
-        description: "Recall long-term memory and interact with the durable Brain inbox, runtime status, and feedback.".to_string(),
-        instructions: Some(
-            "Use `recall_memory` for past knowledge missing from the current conversation. Use `brain_attention`, `brain_respond`, `brain_runtime_status`, and `brain_feedback` for durable owner inbox items and runtime diagnostics; external users cannot access the Brain runtime.".to_string(),
-        ),
+pub fn bot_recall_gate(ctx: &BaseCtx) -> Result<(), BoxError> {
+    if crate::engine::is_external_user(ctx) {
+        return Err("Memory recall is unavailable to external IM users".into());
     }
+    if !crate::engine::MemoryPolicy::current(ctx).may_read() {
+        return Err("Memory recall is disabled for this conversation".into());
+    }
+    Ok(())
 }
 
 impl Tool<BaseCtx> for RuntimeTool {

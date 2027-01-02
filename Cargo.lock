@@ -121,6 +121,9 @@ name = "anda_bot"
 version = "0.18.2"
 dependencies = [
  "anda_brain",
+ "anda_brain_product",
+ "anda_chatgpt",
+ "anda_code_mode",
  "anda_cognitive_nexus",
  "anda_core",
  "anda_db",
@@ -153,22 +156,17 @@ dependencies = [
  "keyring",
  "libc",
  "log",
- "malachite-bigint",
  "markdown",
  "mimalloc",
- "num-traits",
  "object_store",
  "parking_lot 0.13.0",
  "prost",
- "pymath",
  "rand 0.10.5",
  "ratatui",
  "reqwest",
  "rmcp",
  "rust-i18n",
  "rustls",
- "rustpython-host_env",
- "rustpython-vm",
  "semver",
  "serde",
  "serde-saphyr 3.2.0",
@@ -231,6 +229,85 @@ dependencies = [
  "tokio-util",
  "tower",
  "tower-http",
+]
+
+[[package]]
+name = "anda_brain_product"
+version = "0.18.2"
+dependencies = [
+ "anda_brain",
+ "anda_cognitive_nexus",
+ "anda_core",
+ "anda_db",
+ "anda_engine",
+ "anda_kip",
+ "axum",
+ "base64 0.23.1",
+ "futures",
+ "http",
+ "ic_auth_types",
+ "log",
+ "object_store",
+ "parking_lot 0.13.0",
+ "rand 0.10.5",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "anda_chatgpt"
+version = "0.18.2"
+dependencies = [
+ "anda_core",
+ "anda_engine",
+ "axum",
+ "base64 0.23.1",
+ "cose2",
+ "futures",
+ "hkdf",
+ "log",
+ "rand 0.10.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "zeroize",
+]
+
+[[package]]
+name = "anda_code_mode"
+version = "0.18.2"
+dependencies = [
+ "anda_core",
+ "anda_engine",
+ "base64 0.23.1",
+ "futures",
+ "ic_auth_types",
+ "libc",
+ "log",
+ "malachite-bigint",
+ "num-traits",
+ "parking_lot 0.13.0",
+ "pymath",
+ "rustpython-host_env",
+ "rustpython-vm",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sha3",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

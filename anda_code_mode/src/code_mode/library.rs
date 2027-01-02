@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 const CAPACITY: usize = 64;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(super) struct Declaration {
+pub struct Declaration {
     pub name: String,
     pub description: String,
     pub signature: String,
@@ -73,7 +73,7 @@ fn parameter_type(schema: &Value) -> bool {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(super) struct Script {
+pub struct Script {
     format: u8,
     updated_at: u64,
     pub revision: String,
@@ -145,7 +145,7 @@ fn matches_type(schema: &Value, value: &Value) -> bool {
     }
 }
 
-pub(super) struct Library {
+pub struct Library {
     root: PathBuf,
     scripts: RwLock<BTreeMap<String, Arc<Script>>>,
     writer: Mutex<()>,
@@ -227,7 +227,7 @@ impl Library {
                 "reading source requires an exact published name and a null cursor",
             ));
         }
-        let state = crate::engine::app_protocol::hash(&serde_json::to_vec(&(
+        let state = crate::hash(&serde_json::to_vec(&(
             &self.root,
             &query,
             scripts
@@ -333,9 +333,10 @@ impl Library {
             declaration: decl,
         });
         tokio::fs::create_dir_all(&self.root).await?;
-        crate::engine::write_daemon_config_atomically(
+        crate::write_file_atomically(
             &self.root.join(format!("{name}.json")),
             &serde_json::to_vec(script.as_ref())?,
+            true,
         )
         .await
         .map_err(Failure::io)?;
@@ -390,9 +391,86 @@ fn conflict(s: Option<&Script>) -> Failure {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ListArgs {
+pub struct ListArgs {
     pub query: Option<String>,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
     pub include_source: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn code_mode_registry_quota_cas_corruption_and_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Arc::new(Library::open(dir.path().into()).await.unwrap());
+        let decl = |n: usize| Declaration {
+            name: format!("script__f{n:02}"),
+            description: "Fixture".into(),
+            signature: "() -> int".into(),
+            defaults: Default::default(),
+            parameters: super::super::schema(json!({})),
+        };
+        for i in 0..63 {
+            library
+                .save(format!("source {i}"), decl(i), None)
+                .await
+                .unwrap();
+        }
+        let page = |cursor| {
+            library.list(ListArgs {
+                query: None,
+                cursor,
+                limit: Some(2),
+                include_source: false,
+            })
+        };
+        let cursor = page(None).unwrap()["next_cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (a, b) = tokio::join!(
+            library.save("a".into(), decl(63), None),
+            library.save("b".into(), decl(64), None)
+        );
+        assert_eq!([&a, &b].into_iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(a.err().or_else(|| b.err()).unwrap().code, "quota_exceeded");
+        assert_eq!(page(Some(cursor)).unwrap_err().code, "stale_cursor");
+        let first = library.get("script__f00").unwrap();
+        assert_eq!(
+            library
+                .save("new".into(), decl(0), None)
+                .await
+                .unwrap_err()
+                .code,
+            "revision_conflict"
+        );
+        library
+            .remove("script__f00", &first.revision)
+            .await
+            .unwrap();
+        assert_eq!(
+            library
+                .remove("script__f00", &first.revision)
+                .await
+                .unwrap()["result"]["status"],
+            "absent"
+        );
+        library.save("new".into(), decl(0), None).await.unwrap();
+        assert_eq!(
+            library
+                .remove("script__f00", &first.revision)
+                .await
+                .unwrap_err()
+                .code,
+            "revision_conflict"
+        );
+        let broken = dir.path().join("script__broken.json");
+        tokio::fs::write(&broken, b"broken").await.unwrap();
+        let reopened = Library::open(dir.path().into()).await.unwrap();
+        assert_eq!(reopened.definitions(None).len(), 64);
+        assert_eq!(tokio::fs::read(broken).await.unwrap(), b"broken");
+    }
 }

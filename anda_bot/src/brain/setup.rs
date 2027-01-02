@@ -1,6 +1,7 @@
 //! Minimal owner inbox configuration, installed only after an explicit restart.
-use super::Journal;
-use anda_core::{BoxError, Principal};
+use super::{InboxSetupProvider, Journal};
+pub use anda_brain_product::SetupPreview;
+use anda_core::{BoxError, BoxFut, Principal};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -11,21 +12,6 @@ use tokio::io::AsyncWriteExt;
 
 const RUNTIME_FILE: &str = "brain-inbox.runtime.yaml";
 const JOURNAL_KEY: &str = "inbox-setup/v1";
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct SetupPreview {
-    pub schema_version: u32,
-    pub preview_digest: String,
-    pub state: String,
-    pub expires_at: u64,
-    pub runtime_file: String,
-    pub config_file: String,
-    pub restart_required: bool,
-    #[serde(default)]
-    pub changes: Vec<serde_json::Value>,
-    #[serde(default)]
-    pub managed_runtime: String,
-}
 
 #[derive(Clone, Deserialize, Serialize)]
 struct SetupRecord {
@@ -215,6 +201,24 @@ impl InboxSetup {
         } else {
             Ok(())
         }
+    }
+}
+
+impl InboxSetupProvider for InboxSetup {
+    fn prepare<'a>(&'a self, caller: Principal) -> BoxFut<'a, Result<SetupPreview, BoxError>> {
+        Box::pin(self.prepare(caller))
+    }
+
+    fn commit<'a>(
+        &'a self,
+        caller: Principal,
+        digest: &'a str,
+    ) -> BoxFut<'a, Result<SetupPreview, BoxError>> {
+        Box::pin(self.commit(caller, digest))
+    }
+
+    fn run<'a>(&'a self, cancel: tokio_util::sync::CancellationToken) -> BoxFut<'a, ()> {
+        Box::pin(self.run(cancel))
     }
 }
 

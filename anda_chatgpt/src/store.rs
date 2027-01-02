@@ -82,7 +82,7 @@ impl CredentialStore {
     pub fn open(home: &Path, secret: &[u8; 32]) -> Result<Self, BoxError> {
         let dir = home.join("chatgpt");
         std::fs::create_dir_all(&dir)?;
-        crate::util::fs::restrict_secret_dir_permissions(&dir)?;
+        restrict_permissions(&dir, 0o700)?;
         let lock = File::options()
             .read(true)
             .write(true)
@@ -133,16 +133,26 @@ impl CredentialStore {
     }
 }
 
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), BoxError> {
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), BoxError> {
     let parent = path.parent().ok_or("missing parent directory")?;
     std::fs::create_dir_all(parent)?;
     let mut temp = tempfile::Builder::new()
         .prefix(".anda-")
         .tempfile_in(parent)?;
-    crate::util::fs::restrict_secret_file_permissions(temp.path())?;
+    restrict_permissions(temp.path(), 0o600)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
     temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn restrict_permissions(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    let _ = (path, mode);
     Ok(())
 }
 

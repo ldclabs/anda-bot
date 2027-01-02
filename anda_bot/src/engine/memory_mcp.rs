@@ -627,7 +627,7 @@ mod tests {
         let service = MemoryService::new(client.clone()).with_agents(AgentAccess::new(
             grants,
             client,
-            conversations,
+            conversations.conversations.clone(),
             owner,
         ));
         let agents = service.agents().unwrap().clone();

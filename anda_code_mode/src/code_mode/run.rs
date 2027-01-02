@@ -1,14 +1,8 @@
 use super::{
-    CodeMode, Failure, ToolEffects, route,
+    CodeMode, CodeModeHooks, Failure, ToolEffects, route,
     worker::{ARG, CPU_SECONDS, FRAME_LIMIT, OUTPUT_LIMIT, SOURCE_LIMIT, STDOUT_LIMIT},
 };
-use crate::{
-    engine::{action::live_request_meta, agent::memory_policy::MemoryPolicy},
-    util::{
-        fs::write_file_atomically,
-        request_meta::{keys, request_meta_extra_as},
-    },
-};
+use crate::write_file_atomically;
 use anda_core::{
     BoxError, ContentPart, Message, Principal, RequestMeta, Resource, StateFeatures, ToolEffect,
     ToolOutput, Usage,
@@ -128,13 +122,6 @@ fn interrupted_note(summaries: &[Value]) -> String {
     )
 }
 
-/// A root run waits this long for a worker. A nested run fails at once,
-/// because its own ancestors may hold every worker.
-#[cfg(not(test))]
-const SLOT_WAIT: Duration = Duration::from_secs(30);
-#[cfg(test)]
-const SLOT_WAIT: Duration = Duration::from_millis(300);
-
 struct Journal {
     path: Option<PathBuf>,
     record: Mutex<RecordState>,
@@ -217,14 +204,14 @@ impl Journal {
             canonical.sort_all_objects();
             let mut bytes = self.digest_key.to_vec();
             serde_json::to_writer(&mut bytes, &(name, canonical))?;
-            let argument_digest = crate::engine::app_protocol::hash(&bytes);
+            let argument_digest = crate::hash(&bytes);
             let target = if name.eq_ignore_ascii_case("send_im_message") {
                 let mut bytes = self.digest_key.to_vec();
                 serde_json::to_writer(
                     &mut bytes,
                     &(&args["channel"], &args["recipient"], &args["thread"]),
                 )?;
-                Some(crate::engine::app_protocol::hash(&bytes)[..16].to_owned())
+                Some(crate::hash(&bytes)[..16].to_owned())
             } else {
                 None
             };
@@ -403,6 +390,7 @@ struct WorkerRun {
     agent: String,
     owner: Principal,
     route: Value,
+    hooks: Arc<dyn CodeModeHooks>,
     lanes: Arc<tokio::sync::Semaphore>,
     pipes: Arc<Mutex<Pipes>>,
     journal: Arc<Journal>,
@@ -410,36 +398,38 @@ struct WorkerRun {
     accounting: Arc<Mutex<Accounting>>,
 }
 #[derive(Clone)]
-pub(crate) struct CallSite {
+pub struct CallSite {
     run: WorkerRun,
     /// Read the existing contents from the same roots as write_file.
-    pub(crate) read_for_append: bool,
-    pub(crate) batch_id: Option<String>,
-    pub(crate) child_id: u32,
+    pub read_for_append: bool,
+    pub batch_id: Option<String>,
+    pub child_id: u32,
     siblings: Arc<Mutex<()>>,
     permit: Arc<parking_lot::Mutex<Option<OwnedSemaphorePermit>>>,
     stack: Vec<String>,
 }
 impl CallSite {
-    pub(crate) fn is_direct(&self, ctx: &BaseCtx) -> bool {
+    pub fn is_direct(&self, ctx: &BaseCtx) -> bool {
         self.run.agent == ctx.agent
     }
 
-    pub(crate) fn root_id(&self) -> &str {
+    pub fn root_id(&self) -> &str {
         &self.run.id
     }
-    pub(crate) fn release(&self) {
+    pub fn release(&self) {
         self.permit.lock().take();
     }
-    pub(crate) async fn resume(&self, ctx: &BaseCtx) -> Result<(), BoxError> {
+    pub async fn resume(&self, ctx: &BaseCtx) -> Result<(), BoxError> {
         let permit = self.run.lanes.clone().acquire_owned().await?;
-        if self.run.owner != *ctx.caller() || self.run.route != route(&live_request_meta(ctx)) {
+        if self.run.owner != *ctx.caller()
+            || self.run.route != route(&self.run.hooks.live_request_meta(ctx))
+        {
             return Err("script request identity or route changed".into());
         }
         *self.permit.lock() = Some(permit);
         self.mark("dispatching").await
     }
-    pub(crate) async fn mark(&self, status: &str) -> Result<(), BoxError> {
+    pub async fn mark(&self, status: &str) -> Result<(), BoxError> {
         self.run
             .journal
             .status(self.child_id, status)
@@ -450,13 +440,14 @@ impl CallSite {
 
 impl CodeMode {
     /// Check the actual worker image and OS policy before advertising tools.
-    pub(crate) async fn verify_platform(&self) -> Result<(), BoxError> {
+    pub async fn verify_platform(&self) -> Result<(), BoxError> {
         let sentinel = tempfile::NamedTempFile::new()?;
         let cancel = CancellationToken::new();
         let _guard = cancel.clone().drop_guard();
         let permit = self.slots.clone().acquire_owned().await?;
+        let worker_exe = self.standby.worker_exe.clone();
         let check = async {
-            let mut pipes = spawn(permit, cancel).await?;
+            let mut pipes = spawn(worker_exe, permit, cancel).await?;
             pipes
                 .send(&serde_json::to_vec(
                     &json!({"op":"check_isolation","file":sentinel.path()}),
@@ -530,7 +521,7 @@ impl CodeMode {
             return Ok(ToolOutput::new(json!({"result":result})));
         }
         let slot = if site.is_none() {
-            tokio::time::timeout(SLOT_WAIT, self.slots.clone().acquire_owned())
+            tokio::time::timeout(self.slot_wait, self.slots.clone().acquire_owned())
                 .await
                 .ok()
                 .and_then(Result::ok)
@@ -545,17 +536,16 @@ impl CodeMode {
         let run_ctx = ctx.cancellable_child();
         let cancel = run_ctx.cancellation_token();
         let _guard = cancel.clone().drop_guard();
-        let meta = live_request_meta(ctx);
-        let conv = request_meta_extra_as::<u64>(&meta, keys::CONVERSATION).unwrap_or_default();
+        let meta = self.hooks.live_request_meta(ctx);
+        let conv = meta.get_extra_as::<u64>("conversation").unwrap_or_default();
         let id = ic_auth_types::Xid::new().to_string();
-        let path =
-            (request["op"] != "inspect" && conv > 0 && MemoryPolicy::current(ctx).may_write())
-                .then(|| {
-                    self.home
-                        .join("runs")
-                        .join(conv.to_string())
-                        .join(format!("{id}.json"))
-                });
+        let path = (request["op"] != "inspect" && conv > 0 && self.hooks.may_persist_receipts(ctx))
+            .then(|| {
+                self.home
+                    .join("runs")
+                    .join(conv.to_string())
+                    .join(format!("{id}.json"))
+            });
         let journal = site
             .as_ref()
             .map(|s| s.run.journal.clone())
@@ -589,6 +579,7 @@ impl CodeMode {
             agent: ctx.agent.clone(),
             owner: *ctx.caller(),
             route: route(&meta),
+            hooks: self.hooks.clone(),
             lanes,
             pipes: Arc::new(Mutex::new(pipes)),
             journal,
@@ -649,7 +640,7 @@ impl CodeMode {
         Ok(output)
     }
 
-    pub(crate) async fn prepare_recovery(
+    pub async fn prepare_recovery(
         &self,
         ctx: &BaseCtx,
         meta: &RequestMeta,
@@ -678,14 +669,14 @@ impl CodeMode {
         }
     }
 
-    pub(super) async fn recovery(
+    pub async fn recovery(
         &self,
         ctx: &BaseCtx,
         meta: &RequestMeta,
         conv: u64,
         history: &[Message],
     ) -> Result<Option<String>, BoxError> {
-        if !MemoryPolicy::current(ctx).may_write() {
+        if !self.hooks.may_persist_receipts(ctx) {
             let is_script = |name: &str| name == super::EXEC || name.starts_with("script__");
             let mut pending = std::collections::BTreeSet::new();
             for part in history.iter().flat_map(|m| &m.content) {
@@ -696,8 +687,10 @@ impl CodeMode {
                         args,
                         ..
                     } if is_script(name)
-                        || crate::util::proxied_tool_call(name, args)
-                            .is_some_and(|call| is_script(&call.name.to_ascii_lowercase())) =>
+                        || self
+                            .hooks
+                            .proxied_tool_name(name, args)
+                            .is_some_and(|n| is_script(&n.to_ascii_lowercase())) =>
                     {
                         pending.insert((name, call_id));
                     }
@@ -761,7 +754,7 @@ impl CodeMode {
 /// Runs the conversation writer retires once their result is durable. Only
 /// the agent that owns the conversation writes results to its history.
 #[derive(Clone)]
-pub(crate) struct FinishedRuns {
+pub struct FinishedRuns {
     agent: Arc<str>,
     runs: Arc<parking_lot::Mutex<Vec<FinishedRun>>>,
 }
@@ -778,7 +771,7 @@ enum RunCompletion {
     UserReply,
 }
 impl FinishedRuns {
-    pub(crate) fn new(agent: &str) -> Self {
+    pub fn new(agent: &str) -> Self {
         Self {
             agent: agent.into(),
             runs: Default::default(),
@@ -787,12 +780,10 @@ impl FinishedRuns {
     fn track(&self, path: PathBuf, completion: RunCompletion) {
         self.runs.lock().push(FinishedRun { path, completion });
     }
-    #[cfg(test)]
-    pub(crate) fn running(&self, path: PathBuf) {
+    pub fn running(&self, path: PathBuf) {
         self.track(path, RunCompletion::Running);
     }
-    #[cfg(test)]
-    pub(super) fn tracked_len(&self) -> usize {
+    pub fn tracked_len(&self) -> usize {
         self.runs.lock().len()
     }
     fn returned(&self, path: &Path, call_id: Option<String>) {
@@ -810,7 +801,7 @@ impl FinishedRuns {
     /// not recorded yet. It answers their calls without the children's
     /// outcomes, so this returns a note on the runs that leave the user
     /// something to check.
-    pub(crate) async fn report_interrupted(&self, history: &[Message]) -> Option<String> {
+    pub async fn report_interrupted(&self, history: &[Message]) -> Option<String> {
         let recorded = |id: &str, path: &Path| {
             history.iter().flat_map(|m| &m.content).any(|p| {
                 matches!(p, ContentPart::ToolOutput { call_id: Some(call), output, .. }
@@ -847,7 +838,7 @@ impl FinishedRuns {
         }
         (!summaries.is_empty()).then(|| interrupted_note(&summaries))
     }
-    pub(crate) async fn acknowledge(&self, messages: &[Value], user_replied: bool) {
+    pub async fn acknowledge(&self, messages: &[Value], user_replied: bool) {
         let paths: Vec<_> = self
             .runs
             .lock()
@@ -893,7 +884,7 @@ const HOLD_WAITING_FOR_REPLY: u8 = 1;
 const HOLD_RELEASED: u8 = 2;
 
 #[derive(Clone)]
-pub(crate) struct RecoveryHold(Arc<RecoveryReport>);
+pub struct RecoveryHold(Arc<RecoveryReport>);
 
 struct RecoveryReport {
     note: String,
@@ -901,20 +892,20 @@ struct RecoveryReport {
 }
 
 impl RecoveryHold {
-    pub(crate) fn new(note: String) -> Self {
+    pub fn new(note: String) -> Self {
         Self(Arc::new(RecoveryReport {
             note,
             status: std::sync::atomic::AtomicU8::new(HOLD_PENDING_REPORT),
         }))
     }
-    pub(crate) fn pending_report(&self) -> Option<&str> {
+    pub fn pending_report(&self) -> Option<&str> {
         (self.0.status.load(std::sync::atomic::Ordering::Acquire) == HOLD_PENDING_REPORT)
             .then_some(&self.0.note)
     }
-    pub(crate) fn waiting(&self) -> bool {
+    pub fn waiting(&self) -> bool {
         self.0.status.load(std::sync::atomic::Ordering::Acquire) != HOLD_RELEASED
     }
-    pub(crate) fn report_delivered(&self) {
+    pub fn report_delivered(&self) {
         let _ = self.0.status.compare_exchange(
             HOLD_PENDING_REPORT,
             HOLD_WAITING_FOR_REPLY,
@@ -922,7 +913,7 @@ impl RecoveryHold {
             std::sync::atomic::Ordering::Acquire,
         );
     }
-    pub(crate) fn user_replied(&self) {
+    pub fn user_replied(&self) {
         let _ = self.0.status.compare_exchange(
             HOLD_WAITING_FOR_REPLY,
             HOLD_RELEASED,
@@ -932,8 +923,8 @@ impl RecoveryHold {
     }
 }
 
-#[derive(Default)]
 pub(super) struct StandbyWorker {
+    worker_exe: Option<PathBuf>,
     parked: parking_lot::Mutex<Option<(Pipes, CancellationToken)>>,
     spawning: std::sync::atomic::AtomicBool,
 }
@@ -947,6 +938,14 @@ impl Drop for StandbyWorker {
 }
 
 impl StandbyWorker {
+    pub(super) fn new(worker_exe: Option<PathBuf>) -> Self {
+        Self {
+            worker_exe,
+            parked: parking_lot::Mutex::new(None),
+            spawning: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
     pub(super) fn replenish_in_background(self: &Arc<Self>) {
         if self.parked.lock().is_some()
             || self
@@ -958,7 +957,7 @@ impl StandbyWorker {
         let pool = self.clone();
         tokio::spawn(async move {
             let cancel = CancellationToken::new();
-            let spawned = spawn_raw(None, cancel.clone()).await;
+            let spawned = spawn_raw(pool.worker_exe.clone(), None, cancel.clone()).await;
             pool.spawning
                 .store(false, std::sync::atomic::Ordering::Release);
             if let Ok(pipes) = spawned {
@@ -993,39 +992,27 @@ impl StandbyWorker {
             }
             worker_cancel.cancel();
         }
-        spawn(permit, run_cancel).await
+        spawn(self.worker_exe.clone(), permit, run_cancel).await
     }
 }
 
-async fn spawn(permit: OwnedSemaphorePermit, cancel: CancellationToken) -> Result<Pipes, Failure> {
-    spawn_raw(Some(permit), cancel).await
+async fn spawn(
+    worker_exe: Option<PathBuf>,
+    permit: OwnedSemaphorePermit,
+    cancel: CancellationToken,
+) -> Result<Pipes, Failure> {
+    spawn_raw(worker_exe, Some(permit), cancel).await
 }
 
 async fn spawn_raw(
+    worker_exe: Option<PathBuf>,
     permit: Option<OwnedSemaphorePermit>,
     cancel: CancellationToken,
 ) -> Result<Pipes, Failure> {
     let empty = tempfile::tempdir()?;
-    let executable = std::env::current_exe()?;
-    // Cargo builds anda alongside the integration tests. Unit test harnesses
-    // live in deps/ or, since Cargo 1.100, in build/<package>/<hash>/out/.
-    #[cfg(test)]
-    let executable = {
-        let profile = executable
-            .ancestors()
-            .find(|dir| dir.ends_with("deps") || dir.ends_with("build"))
-            .and_then(|dir| dir.parent())
-            .ok_or_else(|| Failure::io("could not locate the Cargo profile directory"))?;
-        let name = format!("anda{}", std::env::consts::EXE_SUFFIX);
-        let adjacent = profile.join(&name);
-        if adjacent.is_file() {
-            adjacent
-        } else {
-            let target = std::env::var_os("CARGO_TARGET_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target"));
-            target.join(profile.file_name().unwrap()).join(name)
-        }
+    let executable = match worker_exe {
+        Some(path) => path,
+        None => std::env::current_exe()?,
     };
     let mut cmd = Command::new(executable);
     cmd.arg(ARG)

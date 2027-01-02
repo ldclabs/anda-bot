@@ -17,10 +17,10 @@ pub(super) fn wide(value: &OsStr) -> Vec<u16> {
 }
 
 // The host owns the profile so it can remove it after cancellation kills the bootstrap.
-pub(super) struct Profile(String);
+pub struct Profile(String);
 
 impl Profile {
-    pub(super) fn create() -> Result<Self, BoxError> {
+    pub fn create() -> Result<Self, BoxError> {
         let name = format!("Anda.CodeMode.{}", ic_auth_types::Xid::new());
         let moniker = wide(OsStr::new(&name));
         let mut sid = null_mut();
@@ -41,7 +41,7 @@ impl Profile {
         Ok(Self(name))
     }
 
-    pub(super) fn configure(&self, command: &mut Command) {
+    pub fn configure(&self, command: &mut Command) {
         command.env(PROFILE_ENV, &self.0);
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
             command.env("LOCALAPPDATA", local_app_data);

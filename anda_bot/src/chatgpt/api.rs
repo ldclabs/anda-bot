@@ -222,8 +222,8 @@ impl ChatGptApi {
             .into());
         }
         let backup = path.with_extension(format!("yaml.chatgpt-{}.bak", super::random_id()));
-        super::store::atomic_write(&backup, original.as_bytes())?;
-        super::store::atomic_write(&path, content.as_bytes())?;
+        super::atomic_write(&backup, original.as_bytes())?;
+        super::atomic_write(&path, content.as_bytes())?;
         self.service.select(&profile_id).await?;
         let mut result = json!({"active_model":id,"restart_required":false});
         if let Some(runtime) = &self.runtime {

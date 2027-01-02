@@ -26,16 +26,15 @@ impl Journal {
         conversation: Option<u64>,
         meta: &RequestMeta,
     ) -> Result<(), BoxError> {
-        use crate::util::request_meta::{keys, request_meta_extra_as};
         for item in &page.items {
             let row = AttentionAssociation {
                 scope: page.scope.clone(),
                 caller: caller.to_string(),
                 recipient_principal: recipient.into(),
                 bot_conversation: conversation,
-                channel: request_meta_extra_as(meta, keys::SOURCE),
-                reply_target: request_meta_extra_as(meta, keys::REPLY_TARGET),
-                thread: request_meta_extra_as(meta, keys::THREAD),
+                channel: meta.get_extra_as("source"),
+                reply_target: meta.get_extra_as("reply_target"),
+                thread: meta.get_extra_as("thread"),
                 item: item.clone(),
                 seen_at: anda_engine::unix_ms(),
             };

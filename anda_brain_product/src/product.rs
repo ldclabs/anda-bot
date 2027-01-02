@@ -95,7 +95,7 @@ pub struct BackfillResult {
 }
 use std::collections::BTreeMap;
 
-pub const MEMORY_GUIDE: &str = include_str!("../../assets/memory-guide.txt");
+pub const MEMORY_GUIDE: &str = include_str!("../assets/memory-guide.txt");
 
 pub fn source_identity(
     caller: &str,

@@ -64,6 +64,7 @@ impl Tool<BaseCtx> for CronRuns {
 }
 struct Fixture {
     mode: CodeMode,
+    grants: CliWorkspaceGrants,
     ctx: AgentCtx,
     model: Arc<FixtureModel>,
     calls: Arc<AtomicUsize>,
@@ -136,24 +137,19 @@ impl Tool<BaseCtx> for PartialPatch {
 impl Fixture {
     async fn open(home: &Path) -> Self {
         let owner = Principal::anonymous();
-        let mode = CodeMode::new(
-            home.into(),
-            home.into(),
-            owner,
-            CliWorkspaceGrants::new(owner),
-            [1; 48],
-        )
-        .with_effects(Arc::new(|name, _| match name {
-            "read_file" | "search_content" => ToolEffect::ReadOnly,
-            _ => ToolEffect::Undeclared,
-        }));
+        let grants = CliWorkspaceGrants::new(owner);
+        let mode = new_code_mode(home.into(), home.into(), owner, grants.clone(), [1; 48])
+            .with_effects(Arc::new(|name, _| match name {
+                "read_file" | "search_content" => ToolEffect::ReadOnly,
+                _ => ToolEffect::Undeclared,
+            }));
         let model = Arc::new(FixtureModel(Default::default()));
         let calls = Arc::new(AtomicUsize::new(0));
         let mut builder = EngineBuilder::new()
             .with_model(Model::new(model.clone()))
             .register_tool(Arc::new(ProjectFsTool::<ReadFileTool>::new(
                 vec![home.into()],
-                mode.grants.clone(),
+                grants.clone(),
             )))
             .unwrap()
             .register_tool(Arc::new(SearchContentTool::new(home.into())))
@@ -179,6 +175,7 @@ impl Fixture {
         mode.attach(&ctx, ctx.meta()).await;
         Self {
             mode,
+            grants,
             ctx,
             model,
             calls,
@@ -475,82 +472,10 @@ async fn code_mode_batch_prepares_all_approvals_and_sends_only_selected_items() 
 }
 
 #[tokio::test]
-async fn code_mode_registry_quota_cas_corruption_and_cursors() {
-    let dir = tempfile::tempdir().unwrap();
-    let library = Arc::new(Library::open(dir.path().into()).await.unwrap());
-    let decl = |n: usize| Declaration {
-        name: format!("script__f{n:02}"),
-        description: "Fixture".into(),
-        signature: "() -> int".into(),
-        defaults: Default::default(),
-        parameters: schema(json!({})),
-    };
-    for i in 0..63 {
-        library
-            .save(format!("source {i}"), decl(i), None)
-            .await
-            .unwrap();
-    }
-    let page = |cursor| {
-        library.list(library::ListArgs {
-            query: None,
-            cursor,
-            limit: Some(2),
-            include_source: false,
-        })
-    };
-    let cursor = page(None).unwrap()["next_cursor"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let (a, b) = tokio::join!(
-        library.save("a".into(), decl(63), None),
-        library.save("b".into(), decl(64), None)
-    );
-    assert_eq!([&a, &b].into_iter().filter(|r| r.is_ok()).count(), 1);
-    assert_eq!(a.err().or_else(|| b.err()).unwrap().code, "quota_exceeded");
-    assert_eq!(page(Some(cursor)).unwrap_err().code, "stale_cursor");
-    let first = library.get("script__f00").unwrap();
-    assert_eq!(
-        library
-            .save("new".into(), decl(0), None)
-            .await
-            .unwrap_err()
-            .code,
-        "revision_conflict"
-    );
-    library
-        .remove("script__f00", &first.revision)
-        .await
-        .unwrap();
-    assert_eq!(
-        library
-            .remove("script__f00", &first.revision)
-            .await
-            .unwrap()["result"]["status"],
-        "absent"
-    );
-    library.save("new".into(), decl(0), None).await.unwrap();
-    assert_eq!(
-        library
-            .remove("script__f00", &first.revision)
-            .await
-            .unwrap_err()
-            .code,
-        "revision_conflict"
-    );
-    let broken = dir.path().join("script__broken.json");
-    tokio::fs::write(&broken, b"broken").await.unwrap();
-    let reopened = Library::open(dir.path().into()).await.unwrap();
-    assert_eq!(reopened.definitions(None).len(), 64);
-    assert_eq!(tokio::fs::read(broken).await.unwrap(), b"broken");
-}
-
-#[tokio::test]
 async fn code_mode_recovery_reconciles_before_dispatch_and_waits_for_user() {
     let dir = tempfile::tempdir().unwrap();
     let bot = Fixture::open(dir.path()).await;
-    let records = bot.mode.home.join("runs/42");
+    let records = bot.mode.home().join("runs/42");
     tokio::fs::create_dir_all(&records).await.unwrap();
     let meta = bot.ctx.meta();
     let receipt = |id, status| json!({"child_id":id,"tool":"send_im_message","status":status,"argument_digest":"fixture"});
@@ -601,7 +526,7 @@ async fn code_mode_recovery_reconciles_before_dispatch_and_waits_for_user() {
 async fn code_mode_recovery_keeps_receipts_answered_only_by_a_stop() {
     let dir = tempfile::tempdir().unwrap();
     let bot = Fixture::open(dir.path()).await;
-    let records = bot.mode.home.join("runs/42");
+    let records = bot.mode.home().join("runs/42");
     tokio::fs::create_dir_all(&records).await.unwrap();
     let meta = bot.ctx.meta();
     let record = json!({"run_id":"example","conversation_id":42,"caller":bot.ctx.caller().to_text(),"route":route(meta),"outer_call_id":"c","revision":null,
@@ -650,7 +575,7 @@ async fn code_mode_recovery_keeps_receipts_answered_only_by_a_stop() {
 async fn code_mode_recovery_retires_runs_with_nothing_to_reconcile() {
     let dir = tempfile::tempdir().unwrap();
     let bot = Fixture::open(dir.path()).await;
-    let records = bot.mode.home.join("runs/42");
+    let records = bot.mode.home().join("runs/42");
     tokio::fs::create_dir_all(&records).await.unwrap();
     let meta = bot.ctx.meta();
     let receipt = |id, status| json!({"child_id":id,"tool":"send_im_message","status":status,"argument_digest":"fixture"});
@@ -697,7 +622,7 @@ async fn code_mode_subagent_runs_close_their_receipts() {
         "{output:?}"
     );
     assert_eq!(bot.calls.load(Ordering::SeqCst), 1);
-    let runs = bot.mode.home.join("runs/42");
+    let runs = bot.mode.home().join("runs/42");
     assert!(std::fs::read_dir(&runs).unwrap().next().is_none());
     done.acknowledge(&[], true).await;
 }
@@ -747,7 +672,7 @@ async fn code_mode_stop_reports_the_calls_of_a_dropped_run() {
         assert!(note.contains(part), "{note}");
     }
     assert!(done.report_interrupted(&[]).await.is_none());
-    let runs = bot.mode.home.join("runs/42");
+    let runs = bot.mode.home().join("runs/42");
     // The receipt stays until the user replies after the report.
     done.acknowledge(&[], false).await;
     assert!(std::fs::read_dir(&runs).unwrap().next().is_some());
@@ -769,7 +694,7 @@ async fn code_mode_read_only_calls_leave_no_receipts() {
         .set_state(super::super::SessionRequestMeta::new(meta));
     let done = FinishedRuns::new(&bot.ctx.base.agent);
     bot.ctx.base.set_state(done.clone());
-    let runs = bot.mode.home.join("runs/42");
+    let runs = bot.mode.home().join("runs/42");
 
     let read = "tools.read_file(path='sample.txt')\n";
     let output = bot
@@ -834,7 +759,7 @@ async fn code_mode_stop_reports_results_the_engine_discarded() {
         .await
         .expect("the discarded result listed cron runs");
     assert!(note.contains("completed"), "{note}");
-    let runs = bot.mode.home.join("runs/42");
+    let runs = bot.mode.home().join("runs/42");
     done.acknowledge(&[], false).await;
     assert!(std::fs::read_dir(&runs).unwrap().next().is_some());
     done.acknowledge(&[], true).await;
@@ -879,7 +804,7 @@ async fn code_mode_admission_and_oversized_results_preserve_receipts() {
     assert_eq!(error["data"]["preview"], "x".repeat(8192));
     assert_eq!(error["data"]["stdout"], "listed\n");
     assert_eq!(bot.calls.load(Ordering::SeqCst), 1);
-    let path = bot.mode.home.join("runs/42");
+    let path = bot.mode.home().join("runs/42");
     done.acknowledge(&[], false).await;
     assert!(std::fs::read_dir(&path).unwrap().next().is_some());
     let stored = serde_json::to_value(anda_core::Message {
@@ -1139,7 +1064,7 @@ async fn code_mode_appends_to_the_workspace_even_when_a_project_file_shadows_it(
     let dir = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let bot = Fixture::open(dir.path()).await;
-    let project = bot.mode.grants.register(project.path()).await.unwrap();
+    let project = bot.grants.register(project.path()).await.unwrap();
     let mut meta = bot.ctx.meta().clone();
     meta.extra.insert(
         keys::SOURCE.into(),

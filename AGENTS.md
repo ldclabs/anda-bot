@@ -63,7 +63,11 @@ The repository also contains:
 
 ## Rust Workspace
 
-- Rust sources live under `anda_bot/src/`; the workspace root is `Cargo.toml`.
+- Rust sources live under `anda_bot/src/` and the companion workspace crates
+  `anda_brain_product/` (KIP 2.0 Memory Product layer), `anda_chatgpt/`
+  (ChatGPT OAuth/OIDC/Responses API provider), `anda_code_mode/` (Python Code
+  Mode sandbox & shell risk classifier), and `anda_mib/` (MIB evaluation
+  adapter); the workspace root is `Cargo.toml`.
 - The package uses Rust edition 2024 and workspace-managed dependencies.
 - Put shared dependency versions in the root `Cargo.toml`, then reference them
   from `anda_bot/Cargo.toml`.

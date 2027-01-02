@@ -14,7 +14,6 @@ pub struct Journal {
     store: Arc<dyn ObjectStore>,
     formation_locks: Arc<parking_lot::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
     changed: Arc<parking_lot::Mutex<BTreeSet<String>>>,
-    #[cfg(test)]
     reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -195,7 +194,6 @@ impl Journal {
             store,
             formation_locks: Default::default(),
             changed: Default::default(),
-            #[cfg(test)]
             reads: Default::default(),
         }
     }
@@ -222,7 +220,6 @@ impl Journal {
             .is_some_and(|lock| lock.strong_count() > 0)
     }
     pub async fn read<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, BoxError> {
-        #[cfg(test)]
         self.reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match self
@@ -235,8 +232,7 @@ impl Journal {
             Err(err) => Err(err.into()),
         }
     }
-    #[cfg(test)]
-    pub(super) fn read_count(&self) -> usize {
+    pub fn read_count(&self) -> usize {
         self.reads.load(std::sync::atomic::Ordering::Relaxed)
     }
     pub async fn write<T: Serialize>(&self, key: &str, value: &T) -> Result<(), BoxError> {
@@ -518,10 +514,10 @@ impl Journal {
                             &provenance.caller,
                             &submission.bot_conversation.to_string(),
                             |session| {
-                                Ok(session.record_receipt(
-                                    crate::config::ANDA_BOT_SPACE_ID,
-                                    &receipt_ref,
-                                )?)
+                                Ok(
+                                    session
+                                        .record_receipt(crate::DEFAULT_SPACE_ID, &receipt_ref)?,
+                                )
                             },
                         )
                         .await
@@ -801,8 +797,7 @@ mod tests {
         let app = Router::new().route("/conversations/7", routing::get(|| async {
             axum::Json(json!({"result": anda_engine::memory::Conversation { _id:7, status: anda_engine::memory::ConversationStatus::Completed, ..Default::default() }}))
         }));
-        let client =
-            super::super::Client::new(crate::test_support::spawn_http_mock(app).await, None);
+        let client = crate::Client::new(crate::test_support::spawn_http_mock(app).await, None);
         let journal = Journal::new(Arc::new(object_store::memory::InMemory::new()));
         let mut accepted = submission();
         accepted.brain_conversation = Some(7);
@@ -842,7 +837,7 @@ mod tests {
     fn recall_turn_preserves_unique_call_identity_without_guessing_duplicates() {
         let trace = RecallTurn::default();
         let call = anda_core::ToolCall {
-            name: super::super::Client::NAME.into(),
+            name: crate::Client::NAME.into(),
             args: json!({"query":"prior task","context":null,"budget":null}),
             call_id: Some("call-1".into()),
             ..Default::default()

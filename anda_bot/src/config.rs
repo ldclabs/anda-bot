@@ -443,7 +443,7 @@ impl Config {
         let models = self.models(http_client);
         if let Some(service) = chatgpt {
             for (id, model) in
-                crate::chatgpt::model::completion_models(&service, &self.model.providers).await
+                crate::chatgpt::completion_models(&service, &self.model.providers).await
             {
                 models.set(id, model);
             }

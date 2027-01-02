@@ -17,11 +17,10 @@
 use super::{
     Client, FormationProvenance, FormationState, FormationSubmission, Journal, SourceMessageRef,
 };
-use crate::engine::{ConversationsTool, scoped_external_user_name};
 use anda_brain::types::{FormationInputRef, InputContext, RecallInputRef};
 use anda_core::{BoxError, ContentPart, Message, Principal};
 use anda_db::error::DBError;
-use anda_engine::memory::{Conversation, ConversationRef, ConversationStatus};
+use anda_engine::memory::{Conversation, ConversationRef, ConversationStatus, Conversations};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -115,7 +114,16 @@ impl AgentGrant {
 /// apps show its notes as an external participant's and the runtime never
 /// takes them for the owner's.
 pub fn participant(client: &str) -> String {
-    scoped_external_user_name("agent", None, client)
+    let sender = {
+        let trimmed = client.trim();
+        if trimmed.is_empty() {
+            "unknown-sender"
+        } else {
+            trimmed
+        }
+    };
+    let scope = format!("agent/{sender}");
+    format!("$external_user:{scope:?}")
 }
 
 /// The display name of a well-known client.
@@ -411,11 +419,14 @@ struct NoteRef {
     topic: Option<String>,
 }
 
+type ConversationChangedFn = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// What agents may do with this Brain under their grants.
 pub struct AgentAccess {
     pub grants: AgentGrants,
     client: Client,
-    conversations: Arc<ConversationsTool>,
+    conversations: Conversations,
+    on_conversation_changed: Option<ConversationChangedFn>,
     owner: Principal,
     recalls: tokio::sync::Semaphore,
     /// Participants whose Person already carries their display name.
@@ -426,17 +437,26 @@ impl AgentAccess {
     pub fn new(
         grants: AgentGrants,
         client: Client,
-        conversations: Arc<ConversationsTool>,
+        conversations: Conversations,
         owner: Principal,
     ) -> Self {
         Self {
             grants,
             client,
             conversations,
+            on_conversation_changed: None,
             owner,
             recalls: tokio::sync::Semaphore::new(CONCURRENT_RECALLS),
             named: Default::default(),
         }
+    }
+
+    pub fn with_on_conversation_changed(
+        mut self,
+        on_changed: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_conversation_changed = Some(Arc::new(on_changed));
+        self
     }
 
     pub fn owner(&self) -> Principal {
@@ -590,10 +610,11 @@ impl AgentAccess {
         conversation.messages.push(value.clone());
         conversation.updated_at = now_ms;
         self.conversations
-            .conversations
             .update_conversation(conversation._id, conversation.to_changes()?)
             .await?;
-        self.conversations.events.changed(&self.owner.to_string());
+        if let Some(on_changed) = &self.on_conversation_changed {
+            on_changed(&self.owner.to_string());
+        }
         if let Some(key) = &key {
             journal.write(key, &note).await?;
         }
@@ -741,10 +762,7 @@ impl AgentAccess {
         {
             return Ok(conversation);
         }
-        let extra = serde_json::Map::from_iter([(
-            crate::util::request_meta::keys::SOURCE.to_string(),
-            json!(grant.source()),
-        )]);
+        let extra = serde_json::Map::from_iter([("source".to_string(), json!(grant.source()))]);
         let mut conversation = Conversation {
             user: self.owner,
             status: ConversationStatus::Completed,
@@ -756,7 +774,6 @@ impl AgentAccess {
         };
         conversation._id = self
             .conversations
-            .conversations
             .add_conversation(ConversationRef::from(&conversation))
             .await?;
         self.grants
@@ -767,7 +784,7 @@ impl AgentAccess {
 
     /// The owner's conversation `id`, or `None`.
     async fn conversation(&self, id: u64) -> Result<Option<Conversation>, BoxError> {
-        match self.conversations.conversations.get_conversation(id).await {
+        match self.conversations.get_conversation(id).await {
             Ok(conversation) if conversation.user == self.owner => Ok(Some(conversation)),
             Ok(_) | Err(DBError::NotFound { .. }) => Ok(None),
             Err(error) => Err(error.into()),
@@ -779,7 +796,7 @@ fn conversation_source(conversation: &Conversation) -> Option<String> {
     conversation
         .extra
         .as_ref()?
-        .get(crate::util::request_meta::keys::SOURCE)?
+        .get("source")?
         .as_str()
         .map(str::to_string)
 }
@@ -963,11 +980,9 @@ mod tests {
     #[tokio::test]
     async fn idempotency_keys_are_limited_in_characters() {
         let db = crate::test_support::memory_db("agent_note_keys").await;
-        let conversations = Arc::new(
-            ConversationsTool::connect(db, "bot".into(), "/tmp".into())
-                .await
-                .unwrap(),
-        );
+        let conversations = Conversations::connect(db, "conversations".into())
+            .await
+            .unwrap();
         let grants = AgentGrants::load(journal()).await.unwrap();
         let grant = grants
             .create(request("codex", AgentScope::Write), 1)
@@ -980,7 +995,7 @@ mod tests {
             grants,
             Client::new("http://127.0.0.1:0".into(), None),
             conversations,
-            crate::identity::Ed25519Key::new([7; 32]).id(),
+            crate::test_support::test_principal(7),
         );
         let note = |key: String| NoteInput {
             content: "x".into(),

@@ -5,7 +5,7 @@ RUST_MIN_STACK ?= 16777216
 
 lint:
 	@cargo fmt --all -- --check
-	@cargo clippy --all-targets --all-features
+	@cargo clippy --workspace --all-targets --all-features
 
 fix:
 	@cargo fmt --all

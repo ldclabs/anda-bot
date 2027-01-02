@@ -20,7 +20,7 @@ pub struct Host {
 impl Host {
     pub fn new(state: AppState, config: Option<&RuntimeConfig>) -> Result<Self, BoxError> {
         let mut subjects = BTreeMap::new();
-        if let Some(config) = config.and_then(|c| c.spaces.get(crate::config::ANDA_BOT_SPACE_ID)) {
+        if let Some(config) = config.and_then(|c| c.spaces.get(crate::DEFAULT_SPACE_ID)) {
             for mapping in &config.subjects {
                 if let ConfigCredential::CwtSubject { subject } = &mapping.credential {
                     subjects.insert(Principal::from_text(subject)?, mapping.principal.clone());
@@ -51,9 +51,7 @@ impl Host {
     }
 
     pub(crate) async fn space(&self) -> Result<Arc<anda_brain::space::Space>, BoxError> {
-        self.state
-            .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
-            .await
+        self.state.load_space(crate::DEFAULT_SPACE_ID, true).await
     }
 
     pub async fn associate_attention(

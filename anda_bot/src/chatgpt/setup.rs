@@ -102,11 +102,11 @@ async fn update_config(
     };
     let backup = match &original {
         Some(original) if original != &content => {
-            super::store::atomic_write(&path.with_extension("yaml.setup.bak"), original.as_bytes())
+            super::atomic_write(&path.with_extension("yaml.setup.bak"), original.as_bytes())
         }
         _ => Ok(()),
     };
-    if let Err(e) = backup.and_then(|_| super::store::atomic_write(&path, content.as_bytes())) {
+    if let Err(e) = backup.and_then(|_| super::atomic_write(&path, content.as_bytes())) {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
     if config.setup_issues().is_empty() {

@@ -917,9 +917,14 @@ async fn memory_product_fixture_with_models(
         ASSERT ?claim (?owner,"prefers",?value) {by:?owner,mode:"stated",evidence:?input}
     }"#,json!({"owner":owner.to_string(),"key":format!("formation:conversation:{native}:1"),"payload":message})).await;
     let id = created["handles"]["claim"].as_str().unwrap();
-    let activity = ActivityStore::connect(db, conversations, journal.clone(), client.clone())
-        .await
-        .unwrap();
+    let activity = ActivityStore::connect(
+        db,
+        conversations.conversations.clone(),
+        journal.clone(),
+        client.clone(),
+    )
+    .await
+    .unwrap();
     activity.reconcile().await.unwrap();
     let access = Arc::new(MemoryAccess::new(host));
     let mutations = MutationService::new(access.clone(), journal.clone(), activity.clone());
@@ -2222,7 +2227,14 @@ async fn agent_notes_are_the_agents_statements_and_stay_verifiable_by_the_owner(
         .await
         .unwrap()
         .grant;
-    let agents = AgentAccess::new(grants, client.clone(), conversations.clone(), owner);
+    let conversation_events = conversations.events.clone();
+    let agents = AgentAccess::new(
+        grants,
+        client.clone(),
+        conversations.conversations.clone(),
+        owner,
+    )
+    .with_on_conversation_changed(move |user| conversation_events.changed(user));
 
     let note = NoteInput {
         content: "The owner wants short release notes with a risk section.".into(),
@@ -2309,9 +2321,14 @@ async fn agent_notes_are_the_agents_statements_and_stay_verifiable_by_the_owner(
     )
     .await;
     let claim = created["handles"]["claim"].as_str().unwrap();
-    let activity = ActivityStore::connect(db, conversations, journal, client.clone())
-        .await
-        .unwrap();
+    let activity = ActivityStore::connect(
+        db,
+        conversations.conversations.clone(),
+        journal,
+        client.clone(),
+    )
+    .await
+    .unwrap();
     activity.reconcile().await.unwrap();
     let service = MemoryService::new(client).with_activity(activity);
     let (page, _) = service

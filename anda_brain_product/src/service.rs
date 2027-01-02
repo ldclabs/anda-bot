@@ -1,19 +1,48 @@
 use super::{Client, HttpError, product::*};
-use anda_core::BoxError;
+use anda_core::{BoxError, BoxFut};
+use serde::{Deserialize, Serialize};
 use std::{future::Future, sync::LazyLock, time::Duration};
 
 /// The bundled learning workflow contract, parsed once.
 static WORKFLOW_TEMPLATE: LazyLock<serde_json::Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../assets/memory/workflow-template.json"))
+    serde_json::from_str(include_str!("../assets/memory/workflow-template.json"))
         .expect("bundled workflow contract")
 });
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SetupPreview {
+    pub schema_version: u32,
+    pub preview_digest: String,
+    pub state: String,
+    pub expires_at: u64,
+    pub runtime_file: String,
+    pub config_file: String,
+    pub restart_required: bool,
+    #[serde(default)]
+    pub changes: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub managed_runtime: String,
+}
+
+pub trait InboxSetupProvider: Send + Sync + 'static {
+    fn prepare<'a>(
+        &'a self,
+        caller: anda_core::Principal,
+    ) -> BoxFut<'a, Result<SetupPreview, BoxError>>;
+    fn commit<'a>(
+        &'a self,
+        caller: anda_core::Principal,
+        digest: &'a str,
+    ) -> BoxFut<'a, Result<SetupPreview, BoxError>>;
+    fn run<'a>(&'a self, cancel: tokio_util::sync::CancellationToken) -> BoxFut<'a, ()>;
+}
 
 #[derive(Clone)]
 pub struct MemoryService {
     client: Client,
     activity: Option<std::sync::Arc<super::activity::ActivityStore>>,
     mutations: Option<std::sync::Arc<super::mutation::MutationService>>,
-    setup: Option<super::setup::InboxSetup>,
+    setup: Option<std::sync::Arc<dyn InboxSetupProvider>>,
     agents: Option<std::sync::Arc<super::agents::AgentAccess>>,
     searches: std::sync::Arc<tokio::sync::Semaphore>,
 }
@@ -106,14 +135,14 @@ impl MemoryService {
         );
     }
 
-    pub fn with_setup(mut self, setup: super::setup::InboxSetup) -> Self {
-        self.setup = Some(setup);
+    pub fn with_setup(mut self, setup: impl InboxSetupProvider) -> Self {
+        self.setup = Some(std::sync::Arc::new(setup));
         self
     }
     pub async fn setup_preview(
         &self,
         caller: anda_core::Principal,
-    ) -> Result<super::setup::SetupPreview, BoxError> {
+    ) -> Result<SetupPreview, BoxError> {
         self.setup
             .as_ref()
             .ok_or("unsupported_capability")?
@@ -124,7 +153,7 @@ impl MemoryService {
         &self,
         caller: anda_core::Principal,
         digest: &str,
-    ) -> Result<super::setup::SetupPreview, BoxError> {
+    ) -> Result<SetupPreview, BoxError> {
         self.setup
             .as_ref()
             .ok_or("unsupported_capability")?

@@ -5,9 +5,16 @@ use anda_core::{
 use anda_engine::context::BaseCtx;
 use anda_kip::{Request as KipRequest, Response as KipResponse};
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use crate::util::http_client::build_http_client;
+pub type RecallGateFn = Arc<dyn Fn(&BaseCtx) -> Result<(), BoxError> + Send + Sync>;
+
+/// Optional host-installed policy guard evaluated before `recall_memory` runs.
+#[derive(Clone)]
+pub struct RecallAccessGate(pub RecallGateFn);
 
 pub use anda_brain::runtime_api::{
     AttentionItem, AttentionPage, AttentionQuery, AttentionResponse, ResponseReceipt, RuntimeStatus,
@@ -111,17 +118,27 @@ pub struct Client {
     auth_token: Option<String>,
     host: Option<super::Host>,
     journal: Option<super::Journal>,
+    recall_gate: Option<RecallGateFn>,
 }
 
 impl Client {
     pub const NAME: &'static str = "recall_memory";
     pub fn new(base_url: String, auth_token: Option<String>) -> Self {
+        crate::install_default_crypto_provider();
         Self::new_with_http_client(
             base_url,
             auth_token,
             // Recall and formation can accept billable work before an error
             // response arrives. Keep one connection pool and never replay it.
-            build_http_client(None, |builder| builder.retry(reqwest::retry::never()))
+            reqwest::Client::builder()
+                .user_agent(concat!(
+                    env!("CARGO_PKG_NAME"),
+                    "/",
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .connect_timeout(Duration::from_secs(10))
+                .retry(reqwest::retry::never())
+                .build()
                 .expect("failed to build Brain HTTP client"),
         )
     }
@@ -137,10 +154,18 @@ impl Client {
             auth_token,
             host: None,
             journal: None,
+            recall_gate: None,
         }
     }
 
-    #[cfg(test)]
+    pub fn with_recall_gate(
+        mut self,
+        gate: impl Fn(&BaseCtx) -> Result<(), BoxError> + Send + Sync + 'static,
+    ) -> Self {
+        self.recall_gate = Some(Arc::new(gate));
+        self
+    }
+
     pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
         self.http = http;
         self
@@ -188,7 +213,7 @@ impl Client {
     pub(super) fn embedded_host(&self) -> Option<super::Host> {
         self.host.clone()
     }
-    pub(crate) fn journal(&self) -> Option<super::Journal> {
+    pub fn journal(&self) -> Option<super::Journal> {
         self.journal.clone()
     }
 
@@ -261,7 +286,7 @@ impl Client {
     }
 
     /// For independently authenticated instruments only; never registered as a model tool.
-    #[cfg(test)]
+    #[doc(hidden)]
     pub async fn submit_outcome(
         &self,
         input: &anda_brain::consequence::OutcomeInput,
@@ -511,10 +536,7 @@ impl Client {
         if token.starts_with("ST") {
             return Ok(None);
         }
-        let space = host
-            .state
-            .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
-            .await?;
+        let space = host.state.load_space(crate::DEFAULT_SPACE_ID, true).await?;
         if token.is_empty() && scope == anda_brain::types::TokenScope::Read && space.is_public() {
             return Ok(Some((host.clone(), space, None)));
         }
@@ -522,7 +544,7 @@ impl Client {
             .state
             .check_auth(
                 token,
-                crate::config::ANDA_BOT_SPACE_ID,
+                crate::DEFAULT_SPACE_ID,
                 scope,
                 anda_engine::unix_ms(),
             )
@@ -678,7 +700,7 @@ impl Tool<BaseCtx> for Client {
     }
 
     fn group(&self) -> Option<ToolGroupInfo> {
-        Some(super::tools::memory_tool_group())
+        Some(crate::memory_tool_group())
     }
 
     fn definition(&self) -> FunctionDefinition {
@@ -698,11 +720,13 @@ impl Tool<BaseCtx> for Client {
         _resources: Vec<Resource>,
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         use anda_core::StateFeatures;
-        if crate::engine::is_external_user(&ctx) {
+        if ctx.meta().get_extra_as::<bool>("external_user") == Some(true) {
             return Err("Memory recall is unavailable to external IM users".into());
         }
-        if !crate::engine::MemoryPolicy::current(&ctx).may_read() {
-            return Err("Memory recall is disabled for this conversation".into());
+        if let Some(gate) = &self.recall_gate {
+            gate(&ctx)?;
+        } else if let Some(gate) = ctx.get_state::<RecallAccessGate>() {
+            (gate.0)(&ctx)?;
         }
         if let Some(budget) = &request.budget {
             budget.validate()?;
@@ -805,8 +829,8 @@ impl Tool<BaseCtx> for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::http_client::new_reqwest_client;
-    use crate::util::json_schema::assert_openai_strict_parameters;
+    use crate::test_support::assert_openai_strict_parameters;
+    use crate::test_support::new_reqwest_client;
 
     #[test]
     fn recall_failure_and_nested_usage_survive_the_tool_boundary() {

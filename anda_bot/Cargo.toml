@@ -21,19 +21,16 @@ path = "src/main.rs"
 
 [features]
 default = ["code-mode"]
-code-mode = [
-  "dep:rustpython-vm",
-  "dep:rustpython-host_env",
-  "dep:pymath",
-  "dep:malachite-bigint",
-  "dep:num-traits",
-]
-mib = ["dep:anda_mib", "anda_brain/experiments"]
-learning = ["anda_brain/learning"]
+code-mode = ["anda_code_mode/python"]
+mib = ["dep:anda_mib", "anda_brain/experiments", "anda_brain_product/mib"]
+learning = ["anda_brain/learning", "anda_brain_product/learning"]
 
 [dependencies]
 anda_cognitive_nexus = { workspace = true }
 anda_brain = { workspace = true }
+anda_brain_product = { workspace = true }
+anda_chatgpt = { workspace = true }
+anda_code_mode = { workspace = true, default-features = false }
 anda_mib = { workspace = true, optional = true }
 async-trait = { workspace = true }
 anda_core = { workspace = true }
@@ -64,10 +61,6 @@ prost = { workspace = true }
 reqwest = { workspace = true }
 rmcp = { workspace = true }
 rust-i18n = { workspace = true }
-rustpython-vm = { workspace = true, optional = true }
-pymath = { workspace = true, optional = true }
-malachite-bigint = { workspace = true, optional = true }
-num-traits = { workspace = true, optional = true }
 rustls = { workspace = true }
 tempfile = { workspace = true }
 tokio-util = { workspace = true }
@@ -106,9 +99,6 @@ ts-rs = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-# RustPython 0.6.0's Windows WMI module uses host_env's ctypes helpers.
-# Select the dependency feature directly to keep the VM's restricted module set.
-rustpython-host_env = { workspace = true, optional = true }
 windows-sys = { workspace = true, features = [
   "Win32_Globalization",
   "Win32_Graphics_Gdi",

@@ -26,8 +26,8 @@ pub(super) const SOURCE_LIMIT: usize = 64 * 1024;
 const PREVIEW_LIMIT: usize = 8 * 1024;
 /// Error data and declarations.
 const DATA_LIMIT: usize = 512 * 1024;
-pub(crate) const ARG: &str = "--internal-code-mode-worker";
-pub(super) const ALLOCATOR_OPTION: &str = "MIMALLOC_DISALLOW_ARENA_ALLOC";
+pub const ARG: &str = "--internal-code-mode-worker";
+pub const ALLOCATOR_OPTION: &str = "MIMALLOC_DISALLOW_ARENA_ALLOC";
 
 thread_local! {
     /// What the script and the saved functions it calls printed.
@@ -437,7 +437,7 @@ mod cpu_limit {
     }
 }
 
-pub(crate) fn main() -> Result<(), BoxError> {
+pub fn main() -> Result<(), BoxError> {
     #[cfg(unix)]
     if std::env::var_os(ALLOCATOR_OPTION).as_deref() != Some(std::ffi::OsStr::new("1")) {
         return Err("Code Mode worker requires its bounded allocator launch configuration".into());

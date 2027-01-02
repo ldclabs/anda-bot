@@ -2,7 +2,6 @@
 use super::{
     Client, FormationFailure, FormationState, FormationSubmission, Journal, SourceMessageRef,
 };
-use crate::engine::ConversationsTool;
 use anda_core::{BoxError, Principal};
 use anda_db::{
     collection::{Collection, CollectionConfig},
@@ -11,6 +10,7 @@ use anda_db::{
     query::{Filter, Query, RangeQuery},
     schema::{AndaDBSchema, FieldTyped, Fv},
 };
+use anda_engine::memory::Conversations;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -45,7 +45,7 @@ struct ActivityIndex {
 pub struct ActivityStore {
     index: Arc<Collection>,
     journal: Journal,
-    conversations: Arc<ConversationsTool>,
+    conversations: Conversations,
     client: Client,
     reconciliation: Arc<tokio::sync::Mutex<super::journal::JournalPoll>>,
     initialized: Arc<AtomicBool>,
@@ -266,13 +266,7 @@ impl SourceResolver<'_> {
         }
         let id = submission.bot_conversation;
         if !self.conversations.contains_key(&id) {
-            let conversation = match self
-                .activity
-                .conversations
-                .conversations
-                .get_conversation(id)
-                .await
-            {
+            let conversation = match self.activity.conversations.get_conversation(id).await {
                 Ok(value) if value.user == self.caller => Some(value),
                 Ok(_) | Err(DBError::NotFound { .. }) => None,
                 Err(error) => return Err(error.into()),
@@ -328,7 +322,7 @@ fn activity_order(user: &str, submitted_at: u64, journal_key: &str) -> String {
 impl ActivityStore {
     pub async fn connect(
         db: Arc<AndaDB>,
-        conversations: Arc<ConversationsTool>,
+        conversations: Conversations,
         journal: Journal,
         client: Client,
     ) -> Result<Self, BoxError> {
@@ -392,7 +386,6 @@ impl ActivityStore {
             old.user.clone()
         } else {
             let conversation = self
-                .conversations
                 .conversations
                 .get_conversation(row.bot_conversation)
                 .await?;
@@ -479,7 +472,7 @@ impl ActivityStore {
     /// Refresh new/changed and nonterminal submissions. The startup scan
     /// repairs the rebuildable index; rows already indexed skip the
     /// conversation read.
-    pub(super) async fn reconcile(&self) -> Result<(), BoxError> {
+    pub async fn reconcile(&self) -> Result<(), BoxError> {
         let mut poll = self.reconciliation.lock().await;
         let (keys, dirty) = match poll.keys(&self.journal, &["formation/", "recall/"]).await {
             Ok(res) => res,
@@ -563,11 +556,7 @@ impl ActivityStore {
             let Some(id) = row.bot_conversation else {
                 return Ok(false);
             };
-            let conversation = self
-                .conversations
-                .conversations
-                .get_conversation(id)
-                .await?;
+            let conversation = self.conversations.get_conversation(id).await?;
             if conversation.user.to_string() != row.caller {
                 return Ok(false);
             }
@@ -605,7 +594,6 @@ impl ActivityStore {
         let mut conversations = HashMap::new();
         if let Some(id) = conversation {
             let conv = self
-                .conversations
                 .conversations
                 .get_conversation(id)
                 .await
@@ -704,7 +692,6 @@ impl ActivityStore {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
                     self.conversations
-                        .conversations
                         .get_conversation(row.conversation)
                         .await
                         .ok()
@@ -850,18 +837,16 @@ fn project(key: &str, row: &FormationSubmission) -> MemoryActivity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::brain::{FormationProvenance, SourceMessageRef};
+    use crate::{FormationProvenance, SourceMessageRef};
     use anda_engine::memory::{Conversation, ConversationRef};
     use serde_json::json;
 
     async fn fixture() -> (ActivityStore, Arc<AndaDB>, Principal, u64) {
         let db = crate::test_support::memory_db("memory_activity").await;
-        let conversations = Arc::new(
-            ConversationsTool::connect(db.clone(), "bot".into(), "/tmp".into())
-                .await
-                .unwrap(),
-        );
-        let owner = crate::identity::Ed25519Key::new([75; 32]).id();
+        let conversations = Conversations::connect(db.clone(), "conversations".into())
+            .await
+            .unwrap();
+        let owner = crate::test_support::test_principal(75);
         let mut conv = Conversation {
             user: owner,
             ..Default::default()
@@ -872,7 +857,6 @@ mod tests {
             ..Default::default()
         }]);
         let id = conversations
-            .conversations
             .add_conversation(ConversationRef::from(&conv))
             .await
             .unwrap();
@@ -956,7 +940,7 @@ mod tests {
     #[tokio::test]
     async fn memory_activity_enforces_caller_cursor_and_live_source_ownership() {
         let (store, _, owner, id) = fixture().await;
-        let other = crate::identity::Ed25519Key::new([76; 32]).id();
+        let other = crate::test_support::test_principal(76);
         store
             .journal
             .write(&format!("formation/{id}/0"), &submission(id))
@@ -1002,12 +986,7 @@ mod tests {
                 .to_string()
                 .contains("invalid_cursor")
         );
-        store
-            .conversations
-            .conversations
-            .delete_conversation(id)
-            .await
-            .unwrap();
+        store.conversations.delete_conversation(id).await.unwrap();
         assert!(
             store
                 .page(owner, ActivityQuery::default())
@@ -1205,12 +1184,7 @@ mod tests {
     #[tokio::test]
     async fn source_resolution_reuses_reads_but_revalidates_each_request_and_digest() {
         let (store, _, owner, id) = fixture().await;
-        let conversation = store
-            .conversations
-            .conversations
-            .get_conversation(id)
-            .await
-            .unwrap();
+        let conversation = store.conversations.get_conversation(id).await.unwrap();
         let digest = anda_cognitive_nexus::content_digest(&conversation.messages[0]).unwrap();
         let mut row = submission(id);
         row.brain_conversation = Some(77);
@@ -1263,7 +1237,7 @@ mod tests {
         let mut tampered = source.clone();
         tampered.payload_digest = Some("wrong".into());
         assert!(resolver.resolve(&tampered).await.unwrap().is_none());
-        let other = crate::identity::Ed25519Key::new([76; 32]).id();
+        let other = crate::test_support::test_principal(76);
         assert!(
             store
                 .source_resolver(other)
@@ -1272,12 +1246,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        store
-            .conversations
-            .conversations
-            .delete_conversation(id)
-            .await
-            .unwrap();
+        store.conversations.delete_conversation(id).await.unwrap();
         assert!(
             store
                 .source_resolver(owner)
@@ -1303,18 +1272,15 @@ mod tests {
             Arc::new(object_store::memory::InMemory::new());
         let db =
             crate::test_support::db_on_object_store(object_store.clone(), "activity_upgrade").await;
-        let conversations = Arc::new(
-            ConversationsTool::connect(db.clone(), "bot".into(), "/tmp".into())
-                .await
-                .unwrap(),
-        );
-        let owner = crate::identity::Ed25519Key::new([75; 32]).id();
+        let conversations = Conversations::connect(db.clone(), "conversations".into())
+            .await
+            .unwrap();
+        let owner = crate::test_support::test_principal(75);
         let conv = Conversation {
             user: owner,
             ..Default::default()
         };
         let id = conversations
-            .conversations
             .add_conversation(ConversationRef::from(&conv))
             .await
             .unwrap();
@@ -1351,7 +1317,7 @@ mod tests {
         row.state = FormationState::Completed;
         journal.write(&key, &row).await.unwrap();
         journal
-            .record_recall(&crate::brain::RecallDelivery {
+            .record_recall(&crate::RecallDelivery {
                 invocation: "legacy-delivery".into(),
                 caller: owner.to_string(),
                 bot_conversation: Some(id),
@@ -1372,11 +1338,9 @@ mod tests {
             let db =
                 crate::test_support::db_on_object_store(object_store.clone(), "activity_upgrade")
                     .await;
-            let conversations = Arc::new(
-                ConversationsTool::connect(db.clone(), "bot".into(), "/tmp".into())
-                    .await
-                    .unwrap(),
-            );
+            let conversations = Conversations::connect(db.clone(), "conversations".into())
+                .await
+                .unwrap();
             let store = ActivityStore::connect(
                 db.clone(),
                 conversations,

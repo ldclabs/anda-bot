@@ -1,8 +1,7 @@
 #![cfg(feature = "code-mode")]
 
 #[cfg(windows)]
-#[path = "../src/engine/code_mode/windows_profile.rs"]
-mod windows_profile;
+use anda_code_mode::windows_profile;
 
 use serde_json::{Value, json};
 use std::{

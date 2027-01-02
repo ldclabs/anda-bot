@@ -93,7 +93,7 @@ pub fn request(operation: Operation, key: Option<String>, input: serde_json::Val
         request_id: None,
         operation,
         space: Some(SpaceSelector {
-            id: Some(crate::config::ANDA_BOT_SPACE_ID.into()),
+            id: Some(crate::DEFAULT_SPACE_ID.into()),
             uri: None,
         }),
         scope: None,
@@ -449,7 +449,7 @@ impl Journal {
             Some(stored) if stored.namespace == namespace => stored.snapshot,
             Some(_) => return Err("memory session namespace mismatch".into()),
             None => MemorySessionSnapshot {
-                space_id: crate::config::ANDA_BOT_SPACE_ID.into(),
+                space_id: crate::DEFAULT_SPACE_ID.into(),
                 scope: Default::default(),
                 outstanding: vec![],
                 attention_cursor: None,

@@ -103,8 +103,7 @@ pub(crate) use prompt::PromptCommand;
 pub use resources::ResourceStore;
 pub use skill_library::SkillLibrary;
 pub(crate) use system::{
-    external_user_prompt_with_space, scoped_external_user_name, system_runtime_prompt,
-    system_runtime_prompt_from,
+    external_user_prompt_with_space, system_runtime_prompt, system_runtime_prompt_from,
 };
 
 // Empty model labels resolve through Models::get_model(), which tracks the active model.
@@ -577,7 +576,8 @@ impl Engines {
             .cloned()
             .ok_or("the Brain host has no journal")?;
         let brain_client = brain::Client::new(cfg.brain_base_url, Some(brain_token))
-            .with_host(brain_host.clone(), brain_journal.clone());
+            .with_host(brain_host.clone(), brain_journal.clone())
+            .with_recall_gate(brain::bot_recall_gate);
 
         let default_workspace = cfg
             .workspaces
@@ -607,12 +607,13 @@ impl Engines {
         let memory_access = Arc::new(brain::MemoryAccess::new(brain_host.clone()));
         let memory_activity = brain::activity::ActivityStore::connect(
             db.clone(),
-            conversations_tool.clone(),
+            conversations_tool.conversations.clone(),
             brain_journal.clone(),
             brain_client.clone(),
         )
         .await?;
         let agent_grants = brain::agents::AgentGrants::load(brain_journal.clone()).await?;
+        let conversation_events = conversations_tool.events.clone();
         let memory = brain::MemoryService::new(brain_client.clone())
             .with_activity(memory_activity.clone())
             .with_mutations(brain::mutation::MutationService::new(
@@ -625,12 +626,15 @@ impl Engines {
                 brain_journal.clone(),
                 config_write_lock.clone(),
             ))
-            .with_agents(brain::agents::AgentAccess::new(
-                agent_grants,
-                brain_client.clone(),
-                conversations_tool.clone(),
-                cfg.owner,
-            ));
+            .with_agents(
+                brain::agents::AgentAccess::new(
+                    agent_grants,
+                    brain_client.clone(),
+                    conversations_tool.conversations.clone(),
+                    cfg.owner,
+                )
+                .with_on_conversation_changed(move |owner| conversation_events.changed(owner)),
+            );
         let browser_bridge = Arc::new(BrowserBridge::new());
         let [
             browser_tabs_tool,
@@ -716,7 +720,7 @@ impl Engines {
             None
         } else {
             let root_secret = <sha3::Sha3_384 as sha3::Digest>::digest(cfg.id_key.as_bytes());
-            let mode = code_mode::CodeMode::new(
+            let mode = code_mode::new_code_mode(
                 cfg.home_dir.clone(),
                 default_workspace.clone(),
                 cfg.owner,

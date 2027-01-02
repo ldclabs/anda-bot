@@ -1,0 +1,29 @@
+[package]
+name = "anda_chatgpt"
+publish = false
+version = "0.18.2"
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anda_core = { workspace = true }
+anda_engine = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+cose2 = { workspace = true, features = ["crypto-aws-lc-rs"] }
+futures = { workspace = true }
+hkdf = { workspace = true }
+log = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+zeroize = { workspace = true }

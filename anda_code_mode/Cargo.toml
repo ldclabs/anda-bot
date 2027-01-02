@@ -1,0 +1,55 @@
+[package]
+name = "anda_code_mode"
+publish = false
+version = "0.18.2"
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["python"]
+python = [
+  "dep:rustpython-vm",
+  "dep:rustpython-host_env",
+  "dep:pymath",
+  "dep:malachite-bigint",
+  "dep:num-traits",
+]
+
+[dependencies]
+anda_core = { workspace = true }
+anda_engine = { workspace = true }
+base64 = { workspace = true }
+futures = { workspace = true }
+ic_auth_types = { workspace = true }
+log = { workspace = true }
+malachite-bigint = { workspace = true, optional = true }
+num-traits = { workspace = true, optional = true }
+parking_lot = { workspace = true }
+pymath = { workspace = true, optional = true }
+rustpython-vm = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
+sha2 = { workspace = true }
+sha3 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+rustpython-host_env = { workspace = true, optional = true }
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Networking_WinSock",
+  "Win32_Security",
+  "Win32_Security_Isolation",
+  "Win32_System_Console",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }

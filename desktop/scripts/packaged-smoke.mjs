@@ -16,6 +16,28 @@ async function waitForPage(page, check, arg) {
   }
 }
 
+/** Finds the main app window. With the idle Dynamic Island enabled by default,
+ * computer-pill.html opens at startup too and can win firstWindow(). */
+async function waitForMainWindow(application) {
+  const isMain = (page) => {
+    try {
+      const url = new URL(page.url())
+      return url.protocol === 'anda-app:' && url.pathname === '/index.html' && !url.search
+    } catch {
+      return false
+    }
+  }
+  for (const deadline = Date.now() + 30_000; ;) {
+    const page = application.windows().find((w) => !w.isClosed() && isMain(w))
+    if (page) return page
+    if (Date.now() > deadline) {
+      const urls = application.windows().map((w) => w.url() || '<empty>')
+      throw new Error(`Timed out waiting for main window (open windows: ${urls.join(', ')})`)
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+}
+
 const bundle = resolve(process.argv[2])
 const expectedVersion = JSON.parse(
   await readFile(new URL('../package.json', import.meta.url), 'utf8')
@@ -71,7 +93,7 @@ try {
     env,
     timeout: 30000
   })
-  const page = await application.firstWindow()
+  const page = await waitForMainWindow(application)
   await page.getByText('What would you like to do?', { exact: true }).waitFor({ timeout: 30000 })
   const boot = await page.evaluate(() => window.anda.bootstrap())
   assert.equal(boot.daemon.connected, false)

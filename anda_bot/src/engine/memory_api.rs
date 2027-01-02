@@ -965,7 +965,7 @@ mod tests {
                 .await
                 .unwrap(),
             client,
-            conversations,
+            conversations.conversations.clone(),
             owner.id(),
         ));
         let auth = headers(&owner, false);

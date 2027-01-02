@@ -16,7 +16,6 @@ use anda_engine::{
     model::{Model, Models},
 };
 use parking_lot::Mutex;
-use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -24,13 +23,11 @@ use std::{
     time::Duration,
 };
 
-use crate::util::request_meta::keys;
-
 /// How much the session's user asked to be consulted. Shell commands and MCP
 /// tool calls both decide by it.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ApprovalMode {
+pub enum ApprovalMode {
     RequestApproval,
     OnRisk,
     FullAccess,
@@ -38,42 +35,42 @@ pub(crate) enum ApprovalMode {
 }
 
 impl ApprovalMode {
-    pub(super) fn from_meta(meta: &RequestMeta) -> Self {
+    pub fn from_meta(meta: &RequestMeta) -> Self {
         match meta
-            .get_extra_as::<String>(keys::APPROVAL_MODE)
+            .get_extra_as::<String>("approval_mode")
             .unwrap_or_default()
             .as_str()
         {
             "request_approval" => Self::RequestApproval,
-            keys::APPROVAL_MODE_FULL_ACCESS => Self::FullAccess,
+            "full_access" => Self::FullAccess,
             "custom" => Self::Custom,
             _ => Self::OnRisk,
         }
     }
 
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::RequestApproval => "request_approval",
             Self::OnRisk => "on_risk",
-            Self::FullAccess => keys::APPROVAL_MODE_FULL_ACCESS,
+            Self::FullAccess => "full_access",
             Self::Custom => "custom",
         }
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum ApprovalDecision {
+pub enum ApprovalDecision {
     Allow,
     Ask(String),
 }
 
 /// A decision about one command, and where the user's answer to its ask goes.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct ShellApproval {
-    pub(super) decision: ApprovalDecision,
+pub struct ShellApproval {
+    pub decision: ApprovalDecision,
     /// Set when the classifier asked: the seq to pass to
     /// [`ShellApprovalLedger::record_answer`] once the user answers.
-    pub(super) ledger_seq: Option<u64>,
+    pub ledger_seq: Option<u64>,
 }
 
 impl From<ApprovalDecision> for ShellApproval {
@@ -87,7 +84,7 @@ impl From<ApprovalDecision> for ShellApproval {
 
 /// How the user answered a card the classifier asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum UserAnswer {
+pub enum UserAnswer {
     Approved,
     Denied,
     /// Nobody answered: the card expired, the task stopped, or nobody could
@@ -110,7 +107,7 @@ impl UserAnswer {
 const SHELL_RISK_MODEL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Static, like everything else before the history, so every classification
 /// in a session shares one cached prompt prefix.
-const SHELL_RISK_INSTRUCTIONS: &str = include_str!("../../../assets/ShellRiskInstructions.md");
+const SHELL_RISK_INSTRUCTIONS: &str = include_str!("../assets/ShellRiskInstructions.md");
 /// Cleared commands remembered per session; the set starts over when full.
 const CLEARED_CAPACITY: usize = 256;
 /// The history compacts once it holds more commands, or more characters, than
@@ -137,7 +134,7 @@ const LEDGER_COMMAND_MAX_CHARS: usize = 1_000;
 /// line rather than starting over, as one session often spans several. Past
 /// its bounds, the history is compacted once to its most telling recent lines.
 #[derive(Default)]
-pub(super) struct ShellApprovalLedger(Mutex<Ledger>);
+pub struct ShellApprovalLedger(Mutex<Ledger>);
 
 #[derive(Default)]
 struct Ledger {
@@ -272,7 +269,7 @@ impl ShellApprovalLedger {
     }
 
     /// Stops asking about this exact command for the rest of the session.
-    pub(super) fn allow_for_session(&self, args: &CommandArgs, workspace: &str) {
+    pub fn allow_for_session(&self, args: &CommandArgs, workspace: &str) {
         self.0.lock().allowed.insert(command_key(args, workspace));
     }
 
@@ -333,7 +330,7 @@ impl ShellApprovalLedger {
     }
 
     /// Appends the user's answer to a command the classifier asked about.
-    pub(super) fn record_answer(&self, seq: u64, answer: UserAnswer) {
+    pub fn record_answer(&self, seq: u64, answer: UserAnswer) {
         let mut ledger = self.0.lock();
         // Compaction may have dropped a command whose card waited long.
         if !ledger
@@ -449,7 +446,7 @@ impl Ledger {
     }
 }
 
-pub(super) async fn shell_approval_decision_with_model(
+pub async fn shell_approval_decision_with_model(
     args: &CommandArgs,
     mode: ApprovalMode,
     workspace: &str,
@@ -564,7 +561,7 @@ fn shell_risk_model(models: &Models) -> Option<Model> {
         .or_else(|| models.get_model())
 }
 
-pub(super) fn shell_risk_language_hint(meta: &RequestMeta) -> Option<String> {
+pub fn shell_risk_language_hint(meta: &RequestMeta) -> Option<String> {
     ["ui_language", "language", "locale", "lang"]
         .iter()
         .find_map(|key| meta.get_extra_as::<String>(key))
@@ -592,34 +589,179 @@ fn localize_shell_approval_decision(
 }
 
 fn localize_shell_approval_reason(reason: &str, language_hint: Option<&str>) -> String {
-    let locale = language_hint.unwrap_or("en");
-    let key = match reason {
-        "approval mode requires confirmation" => "shell_approval.reason.approval_required",
-        EMPTY_COMMAND => "shell_approval.reason.empty_command",
-        "background command" => "shell_approval.reason.background_command",
-        "complex shell syntax" => "shell_approval.reason.complex_shell_syntax",
-        SENSITIVE_PATH => "shell_approval.reason.sensitive_path_or_secret",
-        "path outside the active workspace" => "shell_approval.reason.path_outside_workspace",
-        "unknown command" => "shell_approval.reason.unknown_command",
-        "network, write, or system-changing command" => {
-            "shell_approval.reason.network_write_or_system_change"
+    let locale = match language_hint.unwrap_or("en") {
+        "zh-Hans" => "zh-Hans",
+        l if l.starts_with("ru") => "ru",
+        l if l.starts_with("ar") => "ar",
+        l if l.starts_with("fr") => "fr",
+        l if l.starts_with("es") => "es",
+        _ => "en",
+    };
+    let text = match (reason, locale) {
+        ("approval mode requires confirmation", "zh-Hans") => "当前审批模式要求你确认该命令。",
+        ("approval mode requires confirmation", "ru") => {
+            "Текущий режим одобрения требует подтверждения этой команды."
         }
-        "git command may change state or access the network" => {
-            "shell_approval.reason.git_state_or_network"
+        ("approval mode requires confirmation", "ar") => {
+            "يتطلب وضع الموافقة الحالي تأكيد هذا الأمر."
         }
-        "unclassified command" => "shell_approval.reason.unclassified_command",
-        "model classified the command as risky" => "shell_approval.reason.model_classified_risky",
+        ("approval mode requires confirmation", "fr") => {
+            "Le mode d'approbation actuel exige que vous confirmiez cette commande."
+        }
+        ("approval mode requires confirmation", "es") => {
+            "El modo de aprobación actual requiere que confirmes este comando."
+        }
+        ("approval mode requires confirmation", _) => {
+            "Current approval mode requires you to confirm this command."
+        }
+        (EMPTY_COMMAND, "zh-Hans") => "命令为空。",
+        (EMPTY_COMMAND, "ru") => "Команда пуста.",
+        (EMPTY_COMMAND, "ar") => "الأمر فارغ.",
+        (EMPTY_COMMAND, "fr") => "La commande est vide.",
+        (EMPTY_COMMAND, "es") => "El comando está vacío.",
+        (EMPTY_COMMAND, _) => "The command is empty.",
+        ("background command", "zh-Hans") => "该命令将在后台运行，需要你确认。",
+        ("background command", "ru") => {
+            "Эта команда будет выполняться в фоне и требует подтверждения."
+        }
+        ("background command", "ar") => "سيعمل هذا الأمر في الخلفية ويتطلب تأكيدك.",
+        ("background command", "fr") => {
+            "Cette commande s'exécutera en arrière-plan et nécessite votre confirmation."
+        }
+        ("background command", "es") => {
+            "Este comando se ejecutará en segundo plano y requiere tu confirmación."
+        }
+        ("background command", _) => {
+            "This command will run in the background and needs your confirmation."
+        }
+        ("complex shell syntax", "zh-Hans") => {
+            "该命令包含复杂的 shell 语法，需要你确认实际要执行的操作。"
+        }
+        ("complex shell syntax", "ru") => {
+            "Эта команда использует сложный синтаксис shell, поэтому нужно подтвердить, что именно будет выполнено."
+        }
+        ("complex shell syntax", "ar") => {
+            "يستخدم هذا الأمر صياغة shell معقدة، لذلك تحتاج إلى تأكيد ما سيتم تنفيذه فعلاً."
+        }
+        ("complex shell syntax", "fr") => {
+            "Cette commande utilise une syntaxe shell complexe ; vous devez confirmer ce qui sera réellement exécuté."
+        }
+        ("complex shell syntax", "es") => {
+            "Este comando usa sintaxis de shell compleja, por lo que debes confirmar qué se ejecutará."
+        }
+        ("complex shell syntax", _) => {
+            "This command uses complex shell syntax, so you need to confirm what will run."
+        }
+        (SENSITIVE_PATH, "zh-Hans") => "该命令可能涉及敏感路径、密钥或凭据等敏感信息。",
+        (SENSITIVE_PATH, "ru") => {
+            "Эта команда может затрагивать чувствительные пути или секретные значения."
+        }
+        (SENSITIVE_PATH, "ar") => "قد يمس هذا الأمر مسارات حساسة أو قيماً سرية.",
+        (SENSITIVE_PATH, "fr") => {
+            "Cette commande peut toucher des chemins sensibles ou des valeurs secrètes."
+        }
+        (SENSITIVE_PATH, "es") => "Este comando puede afectar rutas sensibles o valores secretos.",
+        (SENSITIVE_PATH, _) => "This command may touch sensitive paths or secret values.",
+        ("path outside the active workspace", "zh-Hans") => "该命令将访问当前工作区之外的路径。",
+        ("path outside the active workspace", "ru") => {
+            "Эта команда обратится к пути вне активной рабочей области."
+        }
+        ("path outside the active workspace", "ar") => {
+            "سيصل هذا الأمر إلى مسار خارج مساحة العمل النشطة."
+        }
+        ("path outside the active workspace", "fr") => {
+            "Cette commande accédera à un chemin en dehors de l'espace de travail actif."
+        }
+        ("path outside the active workspace", "es") => {
+            "Este comando accederá a una ruta fuera del espacio de trabajo activo."
+        }
+        ("path outside the active workspace", _) => {
+            "This command will access a path outside the active workspace."
+        }
+        ("unknown command", "zh-Hans") => "无法识别这个命令的风险。",
+        ("unknown command", "ru") => "Не удалось определить риск этой команды.",
+        ("unknown command", "ar") => "تعذر تحديد مخاطر هذا الأمر.",
+        ("unknown command", "fr") => "Le risque de cette commande n'a pas pu être identifié.",
+        ("unknown command", "es") => "No se pudo identificar el riesgo de este comando.",
+        ("unknown command", _) => "The risk of this command could not be identified.",
+        ("network, write, or system-changing command", "zh-Hans") => {
+            "该命令可能会访问网络、写入文件或更改系统状态。"
+        }
+        ("network, write, or system-changing command", "ru") => {
+            "Эта команда может обращаться к сети, записывать файлы или изменять состояние системы."
+        }
+        ("network, write, or system-changing command", "ar") => {
+            "قد يصل هذا الأمر إلى الشبكة أو يكتب ملفات أو يغيّر حالة النظام."
+        }
+        ("network, write, or system-changing command", "fr") => {
+            "Cette commande peut accéder au réseau, écrire des fichiers ou modifier l'état du système."
+        }
+        ("network, write, or system-changing command", "es") => {
+            "Este comando puede acceder a la red, escribir archivos o cambiar el estado del sistema."
+        }
+        ("network, write, or system-changing command", _) => {
+            "This command may access the network, write files, or change system state."
+        }
+        ("git command may change state or access the network", "zh-Hans") => {
+            "该 Git 命令可能会修改仓库状态或访问网络。"
+        }
+        ("git command may change state or access the network", "ru") => {
+            "Эта команда git может изменить состояние репозитория или обратиться к сети."
+        }
+        ("git command may change state or access the network", "ar") => {
+            "قد يغيّر أمر git هذا حالة المستودع أو يصل إلى الشبكة."
+        }
+        ("git command may change state or access the network", "fr") => {
+            "Cette commande git peut modifier l'état du dépôt ou accéder au réseau."
+        }
+        ("git command may change state or access the network", "es") => {
+            "Este comando de git puede cambiar el estado del repositorio o acceder a la red."
+        }
+        ("git command may change state or access the network", _) => {
+            "This git command may change repository state or access the network."
+        }
+        ("unclassified command", "zh-Hans") => "无法确定该命令是否安全。",
+        ("unclassified command", "ru") => "Неясно, безопасна ли эта команда.",
+        ("unclassified command", "ar") => "من غير الواضح ما إذا كان هذا الأمر آمناً.",
+        ("unclassified command", "fr") => "Il n'est pas clair si cette commande est sûre.",
+        ("unclassified command", "es") => "No está claro si este comando es seguro.",
+        ("unclassified command", _) => "It is unclear whether this command is safe.",
+        ("model classified the command as risky", "zh-Hans") => "风险模型判定该命令需要你确认。",
+        ("model classified the command as risky", "ru") => {
+            "Модель оценки риска решила, что эта команда требует подтверждения."
+        }
+        ("model classified the command as risky", "ar") => {
+            "قرر نموذج المخاطر أن هذا الأمر يحتاج إلى تأكيدك."
+        }
+        ("model classified the command as risky", "fr") => {
+            "Le modèle de risque a déterminé que cette commande nécessite votre confirmation."
+        }
+        ("model classified the command as risky", "es") => {
+            "El modelo de riesgo determinó que este comando necesita tu confirmación."
+        }
+        ("model classified the command as risky", _) => {
+            "The risk model determined that this command needs your confirmation."
+        }
         _ => return reason.to_string(),
     };
-    t!(key, locale = locale).into_owned()
+    text.to_string()
 }
 
 fn shell_risk_output_schema() -> Value {
-    use crate::util::json_schema::{enum_prop, str_prop};
-    crate::strict_schema! {
-        "decision": enum_prop(&["allow", "ask"], ""),
-        "reason": str_prop(""),
-    }
+    json!({
+        "type": "object",
+        "properties": {
+            "decision": {
+                "type": "string",
+                "enum": ["allow", "ask"]
+            },
+            "reason": {
+                "type": "string"
+            }
+        },
+        "required": ["decision", "reason"],
+        "additionalProperties": false
+    })
 }
 
 fn parse_shell_risk_decision(content: &str) -> Result<ApprovalDecision, BoxError> {
@@ -806,7 +948,7 @@ fn has_risky_shell_syntax(command: &str) -> bool {
 
 /// Whether a command or path names something secret-like: on_risk always
 /// asks before touching one.
-pub(crate) fn references_sensitive_path(command: &str) -> bool {
+pub fn references_sensitive_path(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
     let normalized = normalize_path_separators(&lower);
     if normalized.contains("appdata") && !normalized.contains("/appdata/local/temp") {

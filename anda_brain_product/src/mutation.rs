@@ -240,7 +240,7 @@ impl MutationService {
             .access
             .host
             .state
-            .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
+            .load_space(crate::DEFAULT_SPACE_ID, true)
             .await?;
         let native = space.product_prepare(caller, native_input).await?;
         let mut resolver = self.sources.source_resolver(caller);
@@ -315,7 +315,7 @@ impl MutationService {
             .access
             .host
             .state
-            .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
+            .load_space(crate::DEFAULT_SPACE_ID, true)
             .await?;
         let stored = self
             .journal
@@ -428,7 +428,7 @@ impl MutationService {
             .access
             .host
             .state
-            .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
+            .load_space(crate::DEFAULT_SPACE_ID, true)
             .await?;
         let Some(prepared) = record.native.clone() else {
             return self.commit_repair(caller, key, record).await;
@@ -522,7 +522,7 @@ impl MutationService {
             .access
             .host
             .state
-            .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
+            .load_space(crate::DEFAULT_SPACE_ID, true)
             .await?;
         let check = space
             .product_prepare(
@@ -745,7 +745,7 @@ impl MutationService {
         self.tasks.wait().await;
     }
 
-    pub(super) async fn recover(self: &Arc<Self>) -> Result<(), BoxError> {
+    pub async fn recover(self: &Arc<Self>) -> Result<(), BoxError> {
         let mut poll = self.recovery.lock().await;
         let mut first_error = None;
         for (index, key) in poll
