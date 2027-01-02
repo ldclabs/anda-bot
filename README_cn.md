@@ -270,16 +270,7 @@ channels:
 
 在桌面端或 Chrome 扩展的空白消息输入框中点击「开启连续对话」。也可以从语音条启动会话（Chrome 扩展中如有需要先选择 **Anda**）。本地集成 TEN VAD（自动回退能量门控）、多抽头自适应回声抑制与两段式插话打断：检测到开口会先柔和压低播放音量，短暂咳嗽或杂音后自动恢复，确认持续说话再立即中断播报并自动引导当前回复。点击「结束连续对话」会释放麦克风。仍可用麦克风按钮手动录音。
 
-使用流式聊天模型与任意已配置的 TTS 服务时，Anda 都可以边生成回复边朗读（DeepSeek 通过 WebSocket 流式合成；OpenAI 和 StepFun 直接流式输出 PCM 分块；Edge 和 Google 在桌面端与 Chrome 中按句并行预取播报）。可通过 `tts.voice_effort`（如 `low` 或 `minimal`）单独降低语音轮次的推理延迟而不影响文字对话默认配置。需要实时字幕与语义动态停顿判定时，可按[语音配置](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx#语音服务)设置 `transcription.stepfun.stream_url` 或 `transcription.openai.stream_url`，在连续对话和手动录音中均可实时转写。只有最终转写结果会进入对话。DeepSeek ASR 继续使用整段录音。
-
-macOS 和 Windows 的 CLI 支持连续对话和定时录音。
-
-```bash
-anda voice --continuous
-anda voice --record-secs 8 --no-playback
-```
-
-语音回复需要配置 TTS。DeepSeek、OpenAI 和 StepFun 将 PCM 流直接送到音频设备，其他服务使用 `PATH` 中的 `ffplay`、macOS 的 `afplay` 或 SoX 的 `play`。Edge 还需要 `edge-tts`。建议佩戴耳机减少回声，按 Ctrl+C 退出。Linux 未启用 CLI 录音。详见[语音配置](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx)。
+使用流式聊天模型与任意已配置的 TTS 服务时，Anda 都可以边生成回复边朗读（DeepSeek 通过 WebSocket 流式合成；OpenAI 和 StepFun 直接流式输出 PCM 分块；Edge 和 Google 在桌面端与 Chrome 中按句并行预取播报）。可通过 `tts.voice_effort`（如 `low` 或 `minimal`）单独降低语音轮次的推理延迟而不影响文字对话默认配置。需要实时字幕与语义动态停顿判定时，可按[语音配置](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx#语音服务)设置 `transcription.stepfun.stream_url` 或 `transcription.openai.stream_url`，在连续对话和手动录音中均可实时转写。只有最终转写结果会进入对话。DeepSeek ASR 继续使用整段录音。详见[语音配置](docsite/i18n/zh-Hans/docusaurus-plugin-content-docs/current/runtime/configuration.mdx)。
 
 ## 技能与定时任务
 

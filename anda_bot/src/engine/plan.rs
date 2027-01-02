@@ -12,7 +12,7 @@
 //! the engine runs them concurrently.
 
 use crate::util::{request_meta::keys, tool_response::ToolResponse as Response};
-use anda_core::{BoxError, FunctionDefinition, RequestMeta, Resource, Tool, ToolOutput};
+use anda_core::{BoxError, RequestMeta, Resource, Tool, ToolEffect, ToolOutput};
 use anda_engine::{
     context::BaseCtx,
     extension::todo::{TodoItemInput, TodoSession, todo_session},
@@ -140,11 +140,8 @@ impl Tool<BaseCtx> for UpdatePlanTool {
     type Args = UpdatePlanArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta!(
+        Self::NAME,
         concat!(
             "Shows the user the steps of the request you are working on, pinned above the chat box: the user follows multi-step work there, not in your messages. ",
             "Use it for every request that edits files or needs more than one tool call; skip it for a single call or plain conversation.\n",
@@ -155,18 +152,10 @@ impl Tool<BaseCtx> for UpdatePlanTool {
             "- Out of order: `done` lists 1-based steps to complete, `start` names the 1-based step to begin.\n",
             "- Plan changed, including when the user redirects you mid-task: send `items` again with the whole new list.\n",
             "Keep exactly one step in progress while working, and do not repeat the plan as a list in your reply."
-        )
-        .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: update_plan_parameters(),
-            strict: Some(true),
-        }
-    }
+        ),
+        update_plan_parameters(),
+        ToolEffect::ReadOnly
+    );
 
     async fn call(
         &self,
@@ -198,40 +187,20 @@ impl Tool<BaseCtx> for UpdatePlanTool {
 }
 
 fn update_plan_parameters() -> Value {
-    use crate::util::json_schema::{
-        enum_prop, int_prop, opt_arr, opt_bool, opt_int, str_prop, strict_object,
+    use crate::util::json_schema::{enum_prop, int_prop, opt_arr, opt_bool, opt_int, str_prop};
+    let step_item = crate::strict_schema! {
+        "content": str_prop("A short imperative step, about 7 words."),
+        "status": enum_prop(&["pending", "in_progress", "completed"], ""),
     };
-    let step_item = strict_object([
-        (
-            "content",
-            str_prop("A short imperative step, about 7 words."),
+    crate::strict_schema! {
+        "items": opt_arr(
+            step_item,
+            "The whole plan in order, replacing the current one. Null keeps it.",
         ),
-        (
-            "status",
-            enum_prop(&["pending", "in_progress", "completed"], ""),
-        ),
-    ]);
-    strict_object([
-        (
-            "items",
-            opt_arr(
-                step_item,
-                "The whole plan in order, replacing the current one. Null keeps it.",
-            ),
-        ),
-        (
-            "advance",
-            opt_bool("True completes the step in progress and starts the next pending one."),
-        ),
-        (
-            "done",
-            opt_arr(int_prop(""), "1-based steps to mark completed."),
-        ),
-        (
-            "start",
-            opt_int("1-based step to start; any other step in progress goes back to pending."),
-        ),
-    ])
+        "advance": opt_bool("True completes the step in progress and starts the next pending one."),
+        "done": opt_arr(int_prop(""), "1-based steps to mark completed."),
+        "start": opt_int("1-based step to start; any other step in progress goes back to pending."),
+    }
 }
 
 /// Applies `args` in order: `items`, `done`, `advance`, `start`.

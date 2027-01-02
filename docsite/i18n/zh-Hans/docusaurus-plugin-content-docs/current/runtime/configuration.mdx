@@ -108,7 +108,7 @@ GLM_API_KEY
 
 ### 实时字幕与边生成边朗读
 
-桌面端、Chrome 扩展（连续对话和手动录音）以及 `anda voice --continuous` 可选用 [StepFun 流式识别](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) 或 OpenAI Realtime Transcription（`wss://api.openai.com/v1/realtime?intent=transcription`）。修改 `~/.anda/config.yaml` 后执行 `anda restart`。开启后，说话时就会流式发送 16 kHz 单声道 PCM（OpenAI Realtime 自动重采样为 24 kHz），并实时推送字幕修订结果。停顿或停止录音后，只有最终转写结果会提交给智能体。如果流式识别失败，Anda 会把本段录音交给同一服务重试。省略 `stream_url` 可保持整段转写。
+桌面端与 Chrome 扩展（连续对话和手动录音）可选用 [StepFun 流式识别](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) 或 OpenAI Realtime Transcription（`wss://api.openai.com/v1/realtime?intent=transcription`）。修改 `~/.anda/config.yaml` 后执行 `anda restart`。开启后，说话时就会流式发送 16 kHz 单声道 PCM（OpenAI Realtime 自动重采样为 24 kHz），并实时推送字幕修订结果。停顿或停止录音后，只有最终转写结果会提交给智能体。如果流式识别失败，Anda 会把本段录音交给同一服务重试。省略 `stream_url` 可保持整段转写。
 
 ```yaml
 transcription:

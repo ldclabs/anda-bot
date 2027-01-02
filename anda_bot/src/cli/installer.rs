@@ -14,13 +14,7 @@ use std::{
 };
 
 use crate::{
-    auto_update::is_newer_release,
-    autostart,
-    cli::{
-        launcher_retirement::{self, Retirement},
-        updater,
-    },
-    daemon_protocol::current_version_tag,
+    auto_update::is_newer_release, cli::updater, daemon_protocol::current_version_tag,
     util::windows_process::suppress_console_window,
 };
 
@@ -64,26 +58,17 @@ pub struct InstallReport {
     pub skills_installed: bool,
     /// A shell profile or the user PATH changed; new terminals pick it up.
     pub path_updated: bool,
-    /// The retired tray launcher was removed from this install.
-    pub launcher_retired: bool,
-    /// The retired launcher used to start at login; the daemon's own login
-    /// entry now does, and Anda Desktop may keep its tray at login.
-    pub launcher_started_at_login: bool,
 }
 
 /// The side effects `install_from` has on the machine, replaceable in tests.
 struct Host<'a> {
     probe_version: &'a dyn Fn(&Path) -> Option<String>,
     add_to_path: &'a dyn Fn(&Path) -> Result<bool, BoxError>,
-    retire_launcher: &'a dyn Fn(&Path) -> Retirement,
-    register_autostart: &'a dyn Fn(&Path, &Path) -> Result<(), BoxError>,
 }
 
 const SYSTEM: Host<'static> = Host {
     probe_version: &installed_version,
     add_to_path: &ensure_on_path,
-    retire_launcher: &launcher_retirement::retire,
-    register_autostart: &autostart::install,
 };
 
 pub async fn run(home: &Path, cmd: &InstallCommand) -> Result<(), BoxError> {
@@ -119,9 +104,6 @@ fn print_report(report: &InstallReport) {
     }
     if report.skills_installed {
         println!("Installed curated skills.");
-    }
-    if report.launcher_retired {
-        println!("Removed the retired Anda Bot tray launcher; Anda Desktop provides the tray.");
     }
     if report.path_updated {
         println!("Added {} to PATH. Open a new terminal to use `anda`.", {
@@ -254,21 +236,12 @@ fn install_from(
             false
         });
 
-    let retirement = (host.retire_launcher)(dir);
-    if retirement.started_at_login
-        && let Err(err) = (host.register_autostart)(target, home)
-    {
-        eprintln!("Warning: could not register Anda to start at login: {err}");
-    }
-
     Ok(InstallReport {
         action,
         path: target.to_path_buf(),
         version,
         skills_installed,
         path_updated,
-        launcher_retired: retirement.retired,
-        launcher_started_at_login: retirement.started_at_login,
     })
 }
 
@@ -544,8 +517,6 @@ mod tests {
         Host {
             probe_version: probe,
             add_to_path: &|_| Ok(false),
-            retire_launcher: &|_| Retirement::default(),
-            register_autostart: &|_, _| Ok(()),
         }
     }
 
@@ -650,30 +621,6 @@ mod tests {
             install_from(&source, &target, &home, "v0.13.0", &host(Some("v0.13.0"))).unwrap();
         assert_eq!(report.action, InstallAction::Current);
         assert!(report.skills_installed);
-    }
-
-    #[test]
-    fn retiring_a_launcher_that_started_at_login_registers_the_daemon() {
-        let (_temp, source, target, home) = fixture();
-        let registered = std::sync::Mutex::new(None);
-        let register = |exe: &Path, _: &Path| {
-            *registered.lock().unwrap() = Some(exe.to_path_buf());
-            Ok(())
-        };
-        let host = Host {
-            register_autostart: &register,
-            retire_launcher: &|_| Retirement {
-                retired: true,
-                started_at_login: true,
-            },
-            ..host(None)
-        };
-        let report = install_from(&source, &target, &home, "v0.13.0", &host).unwrap();
-        assert!(report.launcher_retired && report.launcher_started_at_login);
-        assert_eq!(
-            registered.lock().unwrap().as_deref(),
-            Some(target.as_path())
-        );
     }
 
     #[cfg(unix)]

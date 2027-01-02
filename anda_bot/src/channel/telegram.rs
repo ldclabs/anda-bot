@@ -45,30 +45,21 @@ pub fn build_telegram_channels(
     cfg: &[config::TelegramChannelSettings],
     client: Client,
 ) -> Result<HashMap<String, Arc<dyn Channel>>, BoxError> {
-    let mut channels = HashMap::new();
-
-    for telegram_cfg in cfg {
-        if telegram_cfg.is_empty() {
-            continue;
-        }
-
-        if telegram_cfg.bot_token.trim().is_empty() {
-            return Err(format!(
-                "Telegram channel '{}' requires bot_token",
-                telegram_cfg.channel_id()
-            )
-            .into());
-        }
-
-        let channel: Arc<dyn Channel> =
-            Arc::new(TelegramChannel::new(telegram_cfg, client.clone()));
-        let channel_id = channel.id();
-        if channels.insert(channel_id.clone(), channel).is_some() {
-            return Err(format!("duplicate Telegram channel id '{channel_id}'").into());
-        }
-    }
-
-    Ok(channels)
+    super::collect_channels(
+        cfg,
+        "Telegram",
+        |c| c.is_empty(),
+        |telegram_cfg| {
+            if telegram_cfg.bot_token.trim().is_empty() {
+                return Err(format!(
+                    "Telegram channel '{}' requires bot_token",
+                    telegram_cfg.channel_id()
+                )
+                .into());
+            }
+            Ok(Arc::new(TelegramChannel::new(telegram_cfg, client.clone())))
+        },
+    )
 }
 
 pub struct TelegramChannel {

@@ -1,7 +1,6 @@
-use anda_core::{
-    BoxError, ByteBufB64, FunctionDefinition, Json, Resource, Tool, ToolEffect, ToolGroupInfo,
-    ToolOutput,
-};
+#[cfg(test)]
+use anda_core::Json;
+use anda_core::{BoxError, ByteBufB64, Resource, Tool, ToolEffect, ToolGroupInfo, ToolOutput};
 use anda_engine::context::BaseCtx;
 use ic_auth_types::Xid;
 use serde::{Deserialize, Serialize};
@@ -120,6 +119,47 @@ pub(crate) async fn stream_pcm_response(
         audio.send(frame).await.map_err(|_| "Playback stopped")?;
     }
     Ok(())
+}
+
+/// Sends an outbound TTS HTTP request with [`TTS_TIMEOUT`] and status validation.
+pub(crate) async fn send_tts_request(
+    req: reqwest::RequestBuilder,
+    service: &str,
+) -> Result<reqwest::Response, BoxError> {
+    let resp = req
+        .timeout(TTS_TIMEOUT)
+        .send()
+        .await
+        .map_err(|err| format!("Failed to send {service} request: {:?}", err.without_url()))?;
+    crate::util::http_client::check_http_response(resp, service).await
+}
+
+/// Reads the full audio body from a validated TTS HTTP response.
+pub(crate) async fn read_tts_bytes(
+    req: reqwest::RequestBuilder,
+    service: &str,
+) -> Result<Vec<u8>, BoxError> {
+    let resp = send_tts_request(req, service).await?;
+    let bytes = resp.bytes().await.map_err(|err| {
+        format!(
+            "Failed to read {service} response body: {:?}",
+            err.without_url()
+        )
+    })?;
+    Ok(Vec::from(bytes))
+}
+
+/// Validates and streams raw PCM frames from a TTS HTTP response.
+pub(crate) async fn play_tts_pcm(
+    req: reqwest::RequestBuilder,
+    rate: u32,
+    require_audio_pcm: bool,
+    audio: mpsc::Sender<Vec<u8>>,
+    service: &str,
+) -> Result<(), BoxError> {
+    let resp = send_tts_request(req, service).await?;
+    ensure_pcm_content_type(&resp, service, require_audio_pcm)?;
+    stream_pcm_response(resp, rate, audio, service).await
 }
 
 // ── TtsProvider trait ────────────────────────────────────────────
@@ -505,6 +545,7 @@ impl TtsManager {
     }
 
     /// Synthesize text using the default provider.
+    #[cfg(test)]
     pub async fn synthesize(&self, text: &str) -> Result<Vec<u8>, BoxError> {
         let (audio, _) = self.synthesize_with(&self.default_provider, text).await?;
         Ok(audio)
@@ -594,6 +635,7 @@ impl TtsManager {
     }
 
     /// Wraps audio from [`Self::synthesize`] as an artifact.
+    #[cfg(test)]
     pub fn audio_artifact(&self, bytes: Vec<u8>, name: Option<String>) -> Resource {
         audio_artifact_with_format(bytes, name, self.audio_format())
     }
@@ -635,57 +677,32 @@ impl Tool<BaseCtx> for TtsManager {
     type Args = TtsArgs;
     type Output = TtsOutput;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta!(
+        |this| Self::NAME,
         format!(
             "Convert text into speech audio. Returns the synthesized audio as an artifact resource that callers can play or attach. Available providers: {} (default: {}). Text is limited to {} characters and some providers accept less, so split long text across calls.",
-            self.available_providers().join(", "),
-            self.default_provider,
-            self.max_text_length
-        )
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        use crate::util::json_schema::{opt_str, str_prop, strict_object};
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: strict_object([
-                ("text", str_prop("Text to synthesize into speech.")),
-                (
-                    "provider",
-                    opt_str(
-                        "Optional TTS provider name. Omit to use the configured default provider.",
-                    ),
-                ),
-                (
-                    "artifact_name",
-                    opt_str(
-                        "Optional output artifact file name. Its extension is replaced with the actual audio format.",
-                    ),
-                ),
-            ]),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, _args: &Json) -> ToolEffect {
-        ToolEffect::ReadOnly
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(ToolGroupInfo {
+            this.available_providers().join(", "),
+            this.default_provider,
+            this.max_text_length
+        ),
+        {
+            use crate::util::json_schema::{opt_str, str_prop};
+            crate::strict_schema! {
+                "text": str_prop("Text to synthesize into speech."),
+                "provider": opt_str("Optional TTS provider name. Omit to use the configured default provider."),
+                "artifact_name": opt_str("Optional output artifact file name. Its extension is replaced with the actual audio format."),
+            }
+        },
+        ToolEffect::ReadOnly,
+        group = ToolGroupInfo {
             id: "voice".to_string(),
             title: "Voice & Audio".to_string(),
             description: "Synthesize speech audio and transcribe speech attachments.".to_string(),
             instructions: Some(
                 "Use `synthesize_speech` to produce audio artifacts from text, and `transcribe_audio` to convert speech audio attachments into text.".to_string(),
             ),
-        })
-    }
+        }
+    );
 
     async fn call(
         &self,

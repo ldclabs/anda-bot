@@ -1,4 +1,5 @@
 pub mod command_path;
+pub(crate) mod db;
 pub mod file_uri;
 pub mod fs;
 pub mod http_client;
@@ -55,4 +56,29 @@ pub(crate) fn tool_output_text(output: &serde_json::Value) -> std::borrow::Cow<'
 /// subsystem is entered, not on every await.
 pub fn boxed<'a, T>(future: impl Future<Output = T> + Send + 'a) -> anda_core::BoxFut<'a, T> {
     Box::pin(future)
+}
+
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex_lower(&Sha256::digest(bytes))
+}
+
+pub(crate) fn exp_backoff_ms(failures: u32, first_ms: u64, max_ms: u64) -> u64 {
+    first_ms
+        .saturating_mul(1u64 << failures.saturating_sub(1).min(16))
+        .min(max_ms)
+}
+
+pub(crate) fn prefix_utf8_bytes(text: &str, max: usize) -> &str {
+    &text[..text.floor_char_boundary(max)]
 }

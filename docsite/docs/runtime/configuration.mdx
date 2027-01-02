@@ -108,7 +108,7 @@ In Desktop or the Chrome extension, choose **Start hands-free conversation** in 
 
 ### Live captions and spoken replies
 
-In hands-free and manual recording on Desktop, Chrome, and `anda voice --continuous`, you can opt into [StepFun streaming ASR](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) or OpenAI Realtime Transcription (`wss://api.openai.com/v1/realtime?intent=transcription`). Set these fields in `~/.anda/config.yaml` and run `anda restart`. Anda streams 16 kHz mono PCM while you speak (automatically upsampled to 24 kHz for OpenAI Realtime) and pushes interim captions as they arrive. Only the final transcript is submitted after you pause or stop. If the stream fails, Anda retries the recording with the same provider. Omit `stream_url` for file input only.
+In hands-free and manual recording on Desktop and Chrome, you can opt into [StepFun streaming ASR](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) or OpenAI Realtime Transcription (`wss://api.openai.com/v1/realtime?intent=transcription`). Set these fields in `~/.anda/config.yaml` and run `anda restart`. Anda streams 16 kHz mono PCM while you speak (automatically upsampled to 24 kHz for OpenAI Realtime) and pushes interim captions as they arrive. Only the final transcript is submitted after you pause or stop. If the stream fails, Anda retries the recording with the same provider. Omit `stream_url` for file input only.
 
 ```yaml
 transcription:

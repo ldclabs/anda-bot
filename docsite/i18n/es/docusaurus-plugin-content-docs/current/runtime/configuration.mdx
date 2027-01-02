@@ -94,7 +94,7 @@ En la aplicación de escritorio o la extensión de Chrome, seleccione **Iniciar 
 
 ### Subtítulos en directo y lectura
 
-En el modo manos libres o manual de escritorio, Chrome o `anda voice --continuous`, puede activar el [reconocimiento en directo de StepFun](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) o OpenAI Realtime Transcription (`wss://api.openai.com/v1/realtime?intent=transcription`). Actualice `~/.anda/config.yaml` y ejecute `anda restart`. Mientras habla, Anda envía PCM mono de 16 kHz (remuestreado a 24 kHz para OpenAI Realtime) y actualiza los subtítulos al instante. Solo se envía al agente el resultado final tras una pausa. Si falla la conexión, Anda reintenta con la grabación en el mismo servicio. Omita `stream_url` para usar solo archivos. También puede configurar `tts.voice_effort` (`minimal`, `low`, `medium`, `high`, `max`) para reducir la latencia en respuestas de voz.
+En el modo manos libres o manual de escritorio y Chrome, puede activar el [reconocimiento en directo de StepFun](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) o OpenAI Realtime Transcription (`wss://api.openai.com/v1/realtime?intent=transcription`). Actualice `~/.anda/config.yaml` y ejecute `anda restart`. Mientras habla, Anda envía PCM mono de 16 kHz (remuestreado a 24 kHz para OpenAI Realtime) y actualiza los subtítulos al instante. Solo se envía al agente el resultado final tras una pausa. Si falla la conexión, Anda reintenta con la grabación en el mismo servicio. Omita `stream_url` para usar solo archivos. También puede configurar `tts.voice_effort` (`minimal`, `low`, `medium`, `high`, `max`) para reducir la latencia en respuestas de voz.
 
 ```yaml
 transcription:

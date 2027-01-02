@@ -974,271 +974,64 @@ where
 
 fn browser_tool_parameters(kind: ChromeBrowserToolKind) -> Value {
     use crate::util::json_schema::{
-        enum_prop, opt_arr, opt_bool, opt_enum, opt_int, opt_num, opt_str, str_prop, strict_object,
+        enum_prop, opt_arr, opt_bool, opt_enum, opt_int, opt_num, opt_str, str_prop,
     };
     let timeout =
         || opt_int("Optional action timeout in milliseconds, clamped between 1000 and 120000.");
     match kind {
-        ChromeBrowserToolKind::Tabs => strict_object([
-            (
-                "action",
-                enum_prop(
-                    &[
-                        "get_current_tab",
-                        "list_tabs",
-                        "switch_tab",
-                        "open_tab",
-                        "open_file",
-                        "close_tab",
-                        "navigate",
-                        "get_frames",
-                        "go_back",
-                        "go_forward",
-                        "reload",
-                        "launch_browser",
-                        "download",
-                        "list_downloads",
-                        "cancel_download",
-                        "open_download",
-                    ],
-                    "Tab, local-file, navigation, frame, and download action. navigate, open_tab, open_file, reload, go_back, go_forward, and page-changing input/script actions wait for page readiness and include page_ready in the result.",
-                ),
-            ),
-            (
-                "url",
-                opt_str("URL for navigate, open_tab, launch_browser, download, or open_file."),
-            ),
-            (
-                "path",
-                opt_str(
-                    "Local filesystem path for open_file. Relative paths are resolved against the workspace.",
-                ),
-            ),
-            (
-                "tab_id",
-                opt_int(
-                    "Browser tab id. Required for switch_tab, close_tab, and get_frames on another tab.",
-                ),
-            ),
-            (
-                "window_id",
-                opt_int("Browser window id for list_tabs filtering or open_tab placement."),
-            ),
-            (
-                "active",
-                opt_bool("Whether open_tab or navigate should activate the tab. Defaults to true."),
-            ),
-            (
-                "bypass_cache",
-                opt_bool("Whether reload should bypass cache."),
-            ),
-            (
-                "filename",
-                opt_str("Suggested relative filename for download."),
-            ),
-            (
-                "save_as",
-                opt_bool("Whether download should show the browser's Save As dialog."),
-            ),
-            (
-                "download_id",
-                opt_int(
-                    "Browser download id for cancel_download or open_download. open_download reveals the file in its folder; opening the file requires the user to click it.",
-                ),
-            ),
-            (
-                "amount",
-                opt_int("Maximum downloads to list. Defaults to 50."),
-            ),
-            (
-                "value",
-                opt_str("Optional download state filter for list_downloads."),
-            ),
-            ("timeout_ms", timeout()),
-        ]),
-        ChromeBrowserToolKind::Page => strict_object([
-            (
-                "action",
-                enum_prop(
-                    &[
-                        "snapshot",
-                        "extract_text",
-                        "screenshot",
-                        "read_selection",
-                        "get_full_page_html",
-                        "get_structured_data",
-                        "get_accessibility_tree",
-                        "print_to_pdf",
-                        "annotate_viewport",
-                        "clear_annotations",
-                        "get_element_info",
-                        "get_viewport_size",
-                        "find_in_page",
-                        "wait_for_element",
-                        "handle_dialog",
-                    ],
-                    "Inspection, capture, annotation, and dialog action for the active tab. Use browser_tabs.switch_tab first to inspect another tab.",
-                ),
-            ),
-            (
-                "selector",
-                opt_str(
-                    "CSS selector for extract_text, get_element_info, wait_for_element, or element screenshot. Omit for whole-page actions. Open shadow roots are searched when possible.",
-                ),
-            ),
-            ("query", opt_str("Search query for find_in_page.")),
-            (
-                "include_links",
-                opt_bool("Whether snapshot should include visible links."),
-            ),
-            (
-                "include_forms",
-                opt_bool("Whether snapshot should include visible form controls and buttons."),
-            ),
-            (
-                "highlight",
-                opt_bool("Whether find_in_page should visibly highlight matched elements."),
-            ),
-            (
-                "full_page",
-                opt_bool(
-                    "Whether screenshot should capture the full scrollable page instead of just the viewport.",
-                ),
-            ),
-            (
-                "viewport_width",
-                opt_int(
-                    "Viewport width in CSS pixels for screenshot capture. Use with viewport_height. Range 1 to 10000.",
-                ),
-            ),
-            (
-                "viewport_height",
-                opt_int(
-                    "Viewport height in CSS pixels for screenshot capture. Use with viewport_width. Range 1 to 10000.",
-                ),
-            ),
-            (
-                "device_scale_factor",
-                opt_num(
-                    "Device scale factor for screenshot capture, 0.1 to 5. Defaults to the current page scale.",
-                ),
-            ),
-            (
-                "amount",
-                opt_int(
-                    "Maximum accessibility tree nodes to return for get_accessibility_tree. Defaults to 500.",
-                ),
-            ),
-            (
-                "accept",
-                opt_bool(
-                    "Whether handle_dialog should accept the current JavaScript dialog. Defaults to true.",
-                ),
-            ),
-            (
-                "prompt_text",
-                opt_str("Prompt text to submit when handle_dialog accepts a prompt dialog."),
-            ),
-            (
-                "max_chars",
-                opt_int("Maximum characters returned for HTML/text-heavy actions."),
-            ),
-            ("timeout_ms", timeout()),
-        ]),
-        ChromeBrowserToolKind::Input => strict_object([
-            (
-                "action",
-                enum_prop(
-                    &[
-                        "click",
-                        "type_text",
-                        "press_key",
-                        "scroll",
-                        "scroll_to",
-                        "hover",
-                        "drag_and_drop",
-                        "select_dropdown",
-                        "upload_file",
-                        "copy_to_clipboard",
-                    ],
-                    "Input action for the active tab. Use browser_tabs.switch_tab first to act on another tab.",
-                ),
-            ),
-            (
-                "selector",
-                opt_str(
-                    "CSS selector for click, type_text, scroll_to, hover, select_dropdown, or upload_file. type_text may omit selector when the active element is editable. Open shadow roots and same-origin frames are searched when possible.",
-                ),
-            ),
-            ("text", opt_str("Text for type_text or copy_to_clipboard.")),
-            (
-                "value",
-                opt_str("Option value or label for select_dropdown."),
-            ),
-            (
-                "key",
-                opt_str("Keyboard key for press_key, such as Enter, Escape, ArrowDown, or Tab."),
-            ),
-            (
-                "amount",
-                opt_int(
-                    "Vertical scroll amount in pixels for scroll. Positive scrolls down, negative scrolls up.",
-                ),
-            ),
-            (
-                "x",
-                opt_num(
-                    "Viewport x coordinate for click or hover when selector is omitted, or document x scroll coordinate for scroll_to.",
-                ),
-            ),
-            (
-                "y",
-                opt_num(
-                    "Viewport y coordinate for click or hover when selector is omitted, or document y scroll coordinate for scroll_to.",
-                ),
-            ),
-            (
-                "from_selector",
-                opt_str("Source CSS selector for drag_and_drop."),
-            ),
-            (
-                "to_selector",
-                opt_str("Target CSS selector for drag_and_drop."),
-            ),
-            (
-                "to_x",
-                opt_num(
-                    "Target viewport x coordinate for drag_and_drop when to_selector is omitted.",
-                ),
-            ),
-            (
-                "to_y",
-                opt_num(
-                    "Target viewport y coordinate for drag_and_drop when to_selector is omitted.",
-                ),
-            ),
-            (
-                "behavior",
-                opt_enum(
-                    &["auto", "smooth", "instant"],
-                    "Scroll behavior for scroll_to when using a selector or x/y coordinates.",
-                ),
-            ),
-            (
-                "files",
-                opt_arr(str_prop(""), "Absolute local file paths for upload_file."),
-            ),
-            ("timeout_ms", timeout()),
-        ]),
-        ChromeBrowserToolKind::Script => strict_object([
-            (
-                "code",
-                str_prop(
-                    "JavaScript expression or function body to execute. Bare expressions like document.title return automatically; for multi-statement code, an explicit return or final expression returns data. Keep returned data compact and serializable.",
-                ),
-            ),
-            ("timeout_ms", timeout()),
-        ]),
+        ChromeBrowserToolKind::Tabs => crate::strict_schema! {
+            "action": enum_prop(&["get_current_tab", "list_tabs", "switch_tab", "open_tab", "open_file", "close_tab", "navigate", "get_frames", "go_back", "go_forward", "reload", "launch_browser", "download", "list_downloads", "cancel_download", "open_download"], "Tab, local-file, navigation, frame, and download action. navigate, open_tab, open_file, reload, go_back, go_forward, and page-changing input/script actions wait for page readiness and include page_ready in the result."),
+            "url": opt_str("URL for navigate, open_tab, launch_browser, download, or open_file."),
+            "path": opt_str("Local filesystem path for open_file. Relative paths are resolved against the workspace."),
+            "tab_id": opt_int("Browser tab id. Required for switch_tab, close_tab, and get_frames on another tab."),
+            "window_id": opt_int("Browser window id for list_tabs filtering or open_tab placement."),
+            "active": opt_bool("Whether open_tab or navigate should activate the tab. Defaults to true."),
+            "bypass_cache": opt_bool("Whether reload should bypass cache."),
+            "filename": opt_str("Suggested relative filename for download."),
+            "save_as": opt_bool("Whether download should show the browser's Save As dialog."),
+            "download_id": opt_int("Browser download id for cancel_download or open_download. open_download reveals the file in its folder; opening the file requires the user to click it."),
+            "amount": opt_int("Maximum downloads to list. Defaults to 50."),
+            "value": opt_str("Optional download state filter for list_downloads."),
+            "timeout_ms": timeout(),
+        },
+        ChromeBrowserToolKind::Page => crate::strict_schema! {
+            "action": enum_prop(&["snapshot", "extract_text", "screenshot", "read_selection", "get_full_page_html", "get_structured_data", "get_accessibility_tree", "print_to_pdf", "annotate_viewport", "clear_annotations", "get_element_info", "get_viewport_size", "find_in_page", "wait_for_element", "handle_dialog"], "Inspection, capture, annotation, and dialog action for the active tab. Use browser_tabs.switch_tab first to inspect another tab."),
+            "selector": opt_str("CSS selector for extract_text, get_element_info, wait_for_element, or element screenshot. Omit for whole-page actions. Open shadow roots are searched when possible."),
+            "query": opt_str("Search query for find_in_page."),
+            "include_links": opt_bool("Whether snapshot should include visible links."),
+            "include_forms": opt_bool("Whether snapshot should include visible form controls and buttons."),
+            "highlight": opt_bool("Whether find_in_page should visibly highlight matched elements."),
+            "full_page": opt_bool("Whether screenshot should capture the full scrollable page instead of just the viewport."),
+            "viewport_width": opt_int("Viewport width in CSS pixels for screenshot capture. Use with viewport_height. Range 1 to 10000."),
+            "viewport_height": opt_int("Viewport height in CSS pixels for screenshot capture. Use with viewport_width. Range 1 to 10000."),
+            "device_scale_factor": opt_num("Device scale factor for screenshot capture, 0.1 to 5. Defaults to the current page scale."),
+            "amount": opt_int("Maximum accessibility tree nodes to return for get_accessibility_tree. Defaults to 500."),
+            "accept": opt_bool("Whether handle_dialog should accept the current JavaScript dialog. Defaults to true."),
+            "prompt_text": opt_str("Prompt text to submit when handle_dialog accepts a prompt dialog."),
+            "max_chars": opt_int("Maximum characters returned for HTML/text-heavy actions."),
+            "timeout_ms": timeout(),
+        },
+        ChromeBrowserToolKind::Input => crate::strict_schema! {
+            "action": enum_prop(&["click", "type_text", "press_key", "scroll", "scroll_to", "hover", "drag_and_drop", "select_dropdown", "upload_file", "copy_to_clipboard"], "Input action for the active tab. Use browser_tabs.switch_tab first to act on another tab."),
+            "selector": opt_str("CSS selector for click, type_text, scroll_to, hover, select_dropdown, or upload_file. type_text may omit selector when the active element is editable. Open shadow roots and same-origin frames are searched when possible."),
+            "text": opt_str("Text for type_text or copy_to_clipboard."),
+            "value": opt_str("Option value or label for select_dropdown."),
+            "key": opt_str("Keyboard key for press_key, such as Enter, Escape, ArrowDown, or Tab."),
+            "amount": opt_int("Vertical scroll amount in pixels for scroll. Positive scrolls down, negative scrolls up."),
+            "x": opt_num("Viewport x coordinate for click or hover when selector is omitted, or document x scroll coordinate for scroll_to."),
+            "y": opt_num("Viewport y coordinate for click or hover when selector is omitted, or document y scroll coordinate for scroll_to."),
+            "from_selector": opt_str("Source CSS selector for drag_and_drop."),
+            "to_selector": opt_str("Target CSS selector for drag_and_drop."),
+            "to_x": opt_num("Target viewport x coordinate for drag_and_drop when to_selector is omitted."),
+            "to_y": opt_num("Target viewport y coordinate for drag_and_drop when to_selector is omitted."),
+            "behavior": opt_enum(&["auto", "smooth", "instant"], "Scroll behavior for scroll_to when using a selector or x/y coordinates."),
+            "files": opt_arr(str_prop(""), "Absolute local file paths for upload_file."),
+            "timeout_ms": timeout(),
+        },
+        ChromeBrowserToolKind::Script => crate::strict_schema! {
+            "code": str_prop("JavaScript expression or function body to execute. Bare expressions like document.title return automatically; for multi-statement code, an explicit return or final expression returns data. Keep returned data compact and serializable."),
+            "timeout_ms": timeout(),
+        },
     }
 }
 

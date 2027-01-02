@@ -9,8 +9,7 @@ const desktopVersion = require('../desktop/package.json').version
 const releaseTeam = '63G8VNQPXB'
 const identifiers = {
   app: 'org.ldclabs.anda.desktop',
-  runtime: 'ai.anda.anda-bot',
-  launcher: 'ai.anda.anda-bot.launcher'
+  runtime: 'ai.anda.anda-bot'
 }
 
 function assertReleaseBuild(team) {
@@ -33,7 +32,6 @@ function verifySignature(file, kind) {
   const deep = kind === 'app' ? ['--deep'] : []
   const expected = releaseRequirement(kind)
   execFileSync('/usr/bin/codesign', ['--verify', '--strict', ...deep, '-R', '=' + expected, file])
-  if (kind === 'launcher') return
   // Check the policy the installed app will use on its next update as well as its actual signer.
   const result = spawnSync('/usr/bin/codesign', ['-d', '-r-', file], { encoding: 'utf8' })
   const actual = /^designated => (.+)$/m.exec(result.stdout + result.stderr)?.[1]
@@ -74,7 +72,6 @@ if (require.main === module) {
     case 'check-build': assertReleaseBuild(first); break
     case 'runtime-requirement': console.log('=designated => ' + releaseRequirement('runtime')); break
     case 'verify-runtime': verifySignature(first, 'runtime'); break
-    case 'verify-launcher': verifySignature(first, 'launcher'); break
     case 'verify-package': verifyPackage(first, second); break
     default: throw new Error('Unknown macOS signing verification command')
   }

@@ -199,8 +199,7 @@ impl SourceResolver<'_> {
         if source.product_operation.is_some() {
             if let Some(host) = self.activity.client.embedded_host()
                 && let Some(text) = host
-                    .state
-                    .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
+                    .space()
                     .await?
                     .product_correction_source(self.caller, source)
                     .await?

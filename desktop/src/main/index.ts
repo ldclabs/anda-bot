@@ -192,12 +192,6 @@ async function persistUiLanguage(language: string): Promise<void> {
 }
 /** Follows up on the bundled runtime's `anda install` report. */
 async function onInstalled(report: InstallReport): Promise<void> {
-  if (report.launcher_started_at_login && !store.state.preferences.launchAtLogin)
-    // The retired launcher kept a tray at login; this app's tray takes over.
-    await setLaunchAtLogin(true)
-  // First-use model setup (including the login-start preference) lives in the
-  // renderer, after we know whether the shared daemon actually needs a model.
-  if (report.launcher_retired) inform(t('launcherRetired'))
   const bundled = await daemon.bundledRelease()
   if (report.action === 'homebrew' && report.version && bundled)
     if (isOlderRelease(report.version, bundled)) inform(t('brewOutdated'))

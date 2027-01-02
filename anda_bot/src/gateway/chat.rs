@@ -35,6 +35,20 @@ const PING_INTERVAL: Duration = Duration::from_secs(60);
 const PING_TIMEOUT: Duration = Duration::from_secs(30);
 const CONVERSATION_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn try_take_oneshot<T>(slot: &mut Option<oneshot::Receiver<T>>) -> Option<Option<T>> {
+    match slot.as_mut()?.try_recv() {
+        Ok(value) => {
+            *slot = None;
+            Some(Some(value))
+        }
+        Err(oneshot::error::TryRecvError::Empty) => None,
+        Err(oneshot::error::TryRecvError::Closed) => {
+            *slot = None;
+            Some(None)
+        }
+    }
+}
+
 /// Build a local text message. System messages carry notices and errors
 /// that are not part of the persisted conversation history.
 fn text_message(role: &str, text: impl Into<String>) -> Message {
@@ -493,19 +507,9 @@ impl ChatSession {
 
     /// Collect the result of a pending send if it has finished.
     pub fn finish_pending_send(&mut self) -> Option<String> {
-        let rx = self.pending_send.as_mut()?;
-
-        match rx.try_recv() {
-            Ok(result) => {
-                self.pending_send = None;
-                self.apply_send_result(result)
-            }
-            Err(oneshot::error::TryRecvError::Empty) => None,
-            Err(oneshot::error::TryRecvError::Closed) => {
-                self.pending_send = None;
-                self.apply_send_result(Err("request task cancelled".to_string()))
-            }
-        }
+        let result = try_take_oneshot(&mut self.pending_send)?
+            .unwrap_or_else(|| Err("request task cancelled".to_string()));
+        self.apply_send_result(result)
     }
 
     #[cfg(test)]
@@ -668,20 +672,9 @@ impl ChatSession {
     }
 
     pub fn finish_pending_poll(&mut self) -> bool {
-        let Some(rx) = self.pending_poll.as_mut() else {
-            return false;
-        };
-        match rx.try_recv() {
-            Ok(fetched) => {
-                self.pending_poll = None;
-                self.apply_poll_result(fetched)
-            }
-            Err(oneshot::error::TryRecvError::Empty) => false,
-            Err(oneshot::error::TryRecvError::Closed) => {
-                self.pending_poll = None;
-                false
-            }
-        }
+        try_take_oneshot(&mut self.pending_poll)
+            .flatten()
+            .is_some_and(|fetched| self.apply_poll_result(fetched))
     }
 
     fn apply_poll_result(&mut self, fetched: PollResult) -> bool {

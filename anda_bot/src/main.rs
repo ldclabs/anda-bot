@@ -123,8 +123,6 @@ pub enum Commands {
     Mcp(cli::mcp::McpCommand),
     /// Inspect currently active agent sessions in the daemon.
     Session(cli::session::SessionCommand),
-    /// Start a continuous voice conversation with the agent.
-    Voice(cli::voice::VoiceCommand),
 }
 
 #[derive(Subcommand)]
@@ -474,14 +472,6 @@ async fn run(cli: Cli, command_name: Option<&str>) -> Result<(), BoxError> {
             client.ensure_daemon_running(&daemon).await?;
             cli::session::run(&client, cmd).await?;
         }
-        Some(Commands::Voice(cmd)) => {
-            let client = build_control_client(&daemon).await?;
-            client.ensure_daemon_running(&daemon).await?;
-            client
-                .register_cli_workspace(&std::env::current_dir()?)
-                .await?;
-            cli::voice::run_voice_loop(&client, &daemon.cfg, cmd).await?;
-        }
     }
     Ok(())
 }
@@ -718,9 +708,9 @@ fn build_control_client_from_owner_secret(
 ) -> Result<gateway::Client, BoxError> {
     // The token is minted once per CLI process and `gateway::Client` has no
     // refresh path, so the lifetime must cover the longest-lived command: the
-    // interactive TUI (`anda` with no subcommand) and `anda voice` both hold
-    // one client for the whole session. A few minutes would make every request
-    // 401 mid-session; one day keeps the credential bounded without that.
+    // interactive TUI (`anda` with no subcommand) holds one client for the
+    // whole session. A few minutes would make every request 401 mid-session;
+    // one day keeps the credential bounded without that.
     let token = owner_token(owner_secret, Duration::from_secs(24 * 60 * 60), None)?;
     Ok(gateway::Client::new(daemon.base_url(), token))
 }
@@ -773,7 +763,6 @@ mod tests {
         for args in [
             vec!["anda", "agent", "run", "--prompt", "hello"],
             vec!["anda", "agent", "run", "--prompt-file", "prompt.txt"],
-            vec!["anda", "voice", "--record-secs", "1"],
             vec!["anda", "channel", "init", "--all"],
             vec!["anda", "channel", "init", "wechat"],
             vec!["anda", "update", "--check", "--json"],

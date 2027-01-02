@@ -3,18 +3,17 @@ use anda_db::{
     collection::{Collection, CollectionConfig},
     database::AndaDB,
     error::DBError,
-    index::BTree,
     query::{Filter, RangeQuery},
     schema::Fv,
     unix_ms,
 };
-use serde::de::DeserializeOwned;
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
 };
 
 use super::types::*;
+use crate::util::db::{get_existing, newest_page, update_changed};
 
 /// Run history kept per job; older runs are pruned as new ones finish. Runs of
 /// a removed job stay for audit.
@@ -96,18 +95,14 @@ impl CronStore {
     ) -> Result<CronJob, BoxError> {
         let _guard = self.mutations.lock().await;
         let now_ms = unix_ms();
-        let job: CronJob = self.jobs.get_as(args.id).await?;
-        let before = cron_job_update_patch(&job)?;
-        let updated = args.into_update_with_origin(origin).apply_to(job, now_ms)?;
-        let mut patch = cron_job_update_patch(&updated)?;
-        patch.retain(|key, value| before.get(key) != Some(value));
-        // AndaDB rejects an empty patch; a no-op edit within the same
-        // millisecond leaves nothing to write.
-        if patch.is_empty() {
+        let before: CronJob = self.jobs.get_as(args.id).await?;
+        let updated = args
+            .into_update_with_origin(origin)
+            .apply_to(before.clone(), now_ms)?;
+        if !update_changed(&self.jobs, updated._id, &before, &updated).await? {
             return Ok(updated);
         }
-        let job = self.jobs.update(updated._id, patch).await?;
-        Ok(job.try_into()?)
+        Ok(self.jobs.get_as(updated._id).await?)
     }
 
     pub async fn list_jobs(
@@ -344,74 +339,8 @@ impl CronStore {
     }
 }
 
-/// Newest-first cursor page of `scope` matches, rows in ascending id order.
-async fn newest_page<T: DeserializeOwned>(
-    collection: &Collection,
-    scope: Option<Filter>,
-    cursor: Option<String>,
-    limit: Option<usize>,
-) -> Result<(Vec<T>, Option<String>), BoxError> {
-    let limit = limit.unwrap_or(10).clamp(1, 100);
-    let cursor = match BTree::from_cursor::<u64>(&cursor)? {
-        Some(cursor) => cursor,
-        None => collection.max_document_id() + 1,
-    };
-    let below = Filter::Field(("_id".to_string(), RangeQuery::Lt(Fv::U64(cursor))));
-    let filter = match scope {
-        Some(scope) => Filter::And(vec![Box::new(scope), Box::new(below)]),
-        None => below,
-    };
-    let ids = collection.query_last_ids(filter, Some(limit)).await?;
-    // Derive the next cursor from the queried ids, not from the materialized
-    // rows: a concurrent removal between the id query and the reads below
-    // would otherwise shorten the page and stop pagination early.
-    let next_cursor = if ids.len() >= limit {
-        ids.first().and_then(BTree::to_cursor)
-    } else {
-        None
-    };
-    let mut rows = Vec::with_capacity(ids.len());
-    for id in ids {
-        rows.extend(get_existing(collection, id).await?);
-    }
-    Ok((rows, next_cursor))
-}
-
-/// Reads a document that may have been removed concurrently.
-async fn get_existing<T: DeserializeOwned>(
-    collection: &Collection,
-    id: u64,
-) -> Result<Option<T>, BoxError> {
-    match collection.get_as(id).await {
-        Ok(doc) => Ok(Some(doc)),
-        Err(DBError::NotFound { .. }) => Ok(None),
-        Err(err) => Err(err.into()),
-    }
-}
-
 fn runs_of_job(job_id: u64) -> Filter {
     Filter::Field(("job_id".to_string(), RangeQuery::Eq(Fv::U64(job_id))))
-}
-
-fn cron_job_update_patch(job: &CronJob) -> Result<BTreeMap<String, Fv>, BoxError> {
-    Ok(BTreeMap::from([
-        ("origin".to_string(), Fv::serialized(&job.origin, None)?),
-        ("job_kind".to_string(), Fv::Text(job.job_kind.to_string())),
-        ("job".to_string(), Fv::Text(job.job.clone())),
-        (
-            "schedule_kind".to_string(),
-            Fv::Text(job.schedule_kind.to_string()),
-        ),
-        ("schedule".to_string(), Fv::Text(job.schedule.clone())),
-        ("tz".to_string(), optional_text(&job.tz)),
-        ("name".to_string(), optional_text(&job.name)),
-        ("updated_at".to_string(), Fv::U64(job.updated_at)),
-        ("next_run".to_string(), Fv::U64(job.next_run)),
-        (
-            "last_conversation_id".to_string(),
-            job.last_conversation_id.map(Fv::U64).unwrap_or(Fv::Null),
-        ),
-    ]))
 }
 
 fn optional_text(value: &Option<String>) -> Fv {

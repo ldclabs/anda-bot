@@ -5,8 +5,6 @@
 #
 # Usage: scripts/sign-macos-binaries.sh <file>...
 #   anda-*          identifier ai.anda.anda-bot, with the anda entitlements
-#                   (voice input needs the microphone under the hardened runtime)
-#   anda_launcher-* identifier ai.anda.anda-bot.launcher, no entitlements
 #
 # Required environment (the desktop-release GitHub environment):
 #   MAC_CSC_LINK                 base64 of the Developer ID Application .p12
@@ -67,9 +65,6 @@ sign() {
 mkdir "${WORK}/notarize"
 for file in "$@"; do
     case "$(basename "$file")" in
-        anda_launcher-*)
-            sign --identifier ai.anda.anda-bot.launcher "$file"
-            node "$SIGNING" verify-launcher "$file" ;;
         anda-*)
             sign --identifier ai.anda.anda-bot -r "$RUNTIME_REQUIREMENT" --entitlements "$ENTITLEMENTS" "$file"
             node "$SIGNING" verify-runtime "$file" ;;

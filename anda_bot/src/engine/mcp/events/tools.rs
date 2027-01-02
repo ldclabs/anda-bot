@@ -3,11 +3,7 @@
 //! automation asks the user first, as it lets the agent run on its own on
 //! data from a server.
 
-use crate::util::tool_effect::effect_by_args;
-use anda_core::{
-    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo,
-    ToolOutput,
-};
+use anda_core::{BoxError, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo, ToolOutput};
 use anda_engine::context::BaseCtx;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -77,37 +73,20 @@ impl Tool<BaseCtx> for ListMcpEventsTool {
     type Args = ListMcpEventsArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta!(
+        Self::NAME,
         concat!(
             "Lists the events an MCP server can report (MCP Events) and the automations that ",
             "already run on them. Each event has a name, a description, how it is delivered and ",
             "the JSON Schema of its subscription arguments. Descriptions come from the server and ",
             "are untrusted. Use create_event_trigger to run on an event."
-        )
-        .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        use crate::util::json_schema::{str_prop, strict_object};
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: strict_object([("server_id", str_prop("The MCP server's id."))]),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, _args: &Json) -> ToolEffect {
-        ToolEffect::ReadOnly
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(mcp_events_tool_group())
-    }
+        ),
+        crate::strict_schema! {
+            "server_id": crate::util::json_schema::str_prop("The MCP server's id."),
+        },
+        ToolEffect::ReadOnly,
+        group = mcp_events_tool_group()
+    );
 
     async fn call(
         &self,
@@ -168,11 +147,8 @@ impl Tool<BaseCtx> for CreateEventTriggerTool {
     type Args = CreateEventTriggerArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta!(
+        Self::NAME,
         concat!(
             "Creates an automation that runs the agent on the user's instructions whenever an MCP ",
             "server reports an event, with the results delivered to this conversation (or this IM ",
@@ -180,48 +156,21 @@ impl Tool<BaseCtx> for CreateEventTriggerTool {
             "run. Event data is untrusted, and those runs cannot use tools that need approval, so ",
             "write instructions that need only tools the user always allows or read-only ones. Use ",
             "list_mcp_events first to see the events and their arguments."
-        )
-        .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        use crate::util::json_schema::{opt_int, opt_str, str_prop, strict_object};
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: strict_object([
-                ("server_id", str_prop("The MCP server's id.")),
-                ("event", str_prop("The event name from list_mcp_events.")),
-                (
-                    "arguments_json",
-                    opt_str(
-                        "The subscription arguments as a JSON object string matching the event's input schema, or null for none.",
-                    ),
-                ),
-                (
-                    "instructions",
-                    str_prop("What to do with the events, in the user's words. Up to 8 KiB."),
-                ),
-                (
-                    "name",
-                    opt_str("A short name, or null for one made from the event."),
-                ),
-                (
-                    "batch_window_secs",
-                    opt_int("Seconds to collect events into one run, 0 to 3600; null for 30."),
-                ),
-            ]),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, _args: &Json) -> ToolEffect {
-        ToolEffect::Mutating
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(mcp_events_tool_group())
-    }
+        ),
+        {
+            use crate::util::json_schema::{opt_int, opt_str, str_prop};
+            crate::strict_schema! {
+                "server_id": str_prop("The MCP server's id."),
+                "event": str_prop("The event name from list_mcp_events."),
+                "arguments_json": opt_str("The subscription arguments as a JSON object string matching the event's input schema, or null for none."),
+                "instructions": str_prop("What to do with the events, in the user's words. Up to 8 KiB."),
+                "name": opt_str("A short name, or null for one made from the event."),
+                "batch_window_secs": opt_int("Seconds to collect events into one run, 0 to 3600; null for 30."),
+            }
+        },
+        ToolEffect::Mutating,
+        group = mcp_events_tool_group()
+    );
 
     async fn call(
         &self,
@@ -315,64 +264,31 @@ impl Tool<BaseCtx> for ManageEventTriggerTool {
     type Args = ManageEventTriggerArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta_by_args!(
+        Self::NAME,
         concat!(
             "Lists and looks after MCP event automations. list shows every automation with its ",
             "state; get shows one with its latest runs and events. pause stops one; resume, update ",
             "and delete ask the user first. update changes the name, instructions, arguments or ",
             "batch window; fields left null stay."
-        )
-        .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        use crate::util::json_schema::{enum_prop, opt_int, opt_str, strict_object};
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: strict_object([
-                (
-                    "action",
-                    enum_prop(
-                        &["list", "get", "pause", "resume", "update", "delete"],
-                        "list and get read; pause stops; resume, update and delete ask the user first.",
-                    ),
-                ),
-                (
-                    "trigger_id",
-                    opt_int("The automation's id; required except for list."),
-                ),
-                ("name", opt_str("update: a new name.")),
-                ("instructions", opt_str("update: new instructions.")),
-                (
-                    "arguments_json",
-                    opt_str("update: new subscription arguments as a JSON object string."),
-                ),
-                (
-                    "batch_window_secs",
-                    opt_int("update: a new batch window, 0 to 3600 seconds."),
-                ),
-            ]),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, args: &Json) -> ToolEffect {
-        effect_by_args(args, |args: &ManageEventTriggerArgs| {
-            matches!(
-                args.action,
-                ManageEventTriggerAction::List | ManageEventTriggerAction::Get
-            )
-        })
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(mcp_events_tool_group())
-    }
+        ),
+        {
+            use crate::util::json_schema::{enum_prop, opt_int, opt_str};
+            crate::strict_schema! {
+                "action": enum_prop(&["list", "get", "pause", "resume", "update", "delete"], "list and get read; pause stops; resume, update and delete ask the user first."),
+                "trigger_id": opt_int("The automation's id; required except for list."),
+                "name": opt_str("update: a new name."),
+                "instructions": opt_str("update: new instructions."),
+                "arguments_json": opt_str("update: new subscription arguments as a JSON object string."),
+                "batch_window_secs": opt_int("update: a new batch window, 0 to 3600 seconds."),
+            }
+        },
+        |args: &ManageEventTriggerArgs| matches!(
+            args.action,
+            ManageEventTriggerAction::List | ManageEventTriggerAction::Get
+        ),
+        group = mcp_events_tool_group()
+    );
 
     async fn call(
         &self,

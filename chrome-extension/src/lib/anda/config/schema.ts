@@ -6,7 +6,13 @@ import type { Json } from './api'
 export type JsonObject = { [key: string]: Json }
 
 export type FieldKind =
-  'text' | 'secret' | 'number' | 'boolean' | 'select' | 'string-list' | 'object'
+  | 'text'
+  | 'secret'
+  | 'number'
+  | 'boolean'
+  | 'select'
+  | 'string-list'
+  | 'object'
 
 export interface FieldSchema {
   key: string
@@ -20,146 +26,85 @@ export interface FieldSchema {
   initialValue?: JsonObject
 }
 
-export const runtimeFields: FieldSchema[] = [
-  {
-    key: 'addr',
-    label: getMessage('configFieldGatewayAddress') || 'Gateway address',
-    kind: 'text',
-    placeholder: '127.0.0.1:8042'
-  },
-  {
-    key: 'log_level',
-    label: getMessage('configFieldLogLevel') || 'Log level',
-    kind: 'select',
-    options: ['error', 'warn', 'info', 'debug']
-  },
-  {
-    key: 'https_proxy',
-    label: getMessage('configFieldHTTPSProxy') || 'HTTPS proxy',
-    kind: 'text',
-    nullable: true
-  },
-  {
-    key: 'workspaces',
-    label: getMessage('configFieldExtraWorkspaces') || 'Extra workspaces',
-    kind: 'string-list'
+type FieldOpts = Omit<FieldSchema, 'key' | 'label' | 'kind'>
+
+function f(
+  key: string,
+  label: () => string,
+  kind: FieldKind = 'text',
+  opts: FieldOpts = {}
+): FieldSchema {
+  return {
+    key,
+    get label() {
+      return label()
+    },
+    kind,
+    ...opts
   }
+}
+
+const msg = (text: () => string, fallback = '') => () => text() || fallback
+
+export const runtimeFields: FieldSchema[] = [
+  f('addr', msg(() => getMessage('configFieldGatewayAddress'), 'Gateway address'), 'text', {
+    placeholder: '127.0.0.1:8042'
+  }),
+  f('log_level', msg(() => getMessage('configFieldLogLevel'), 'Log level'), 'select', {
+    options: ['error', 'warn', 'info', 'debug']
+  }),
+  f('https_proxy', msg(() => getMessage('configFieldHTTPSProxy'), 'HTTPS proxy'), 'text', {
+    nullable: true
+  }),
+  f('workspaces', msg(() => getMessage('configFieldExtraWorkspaces'), 'Extra workspaces'), 'string-list')
 ]
 
 export const userFields: FieldSchema[] = [
-  { key: 'id', label: getMessage('configFieldUserId') || 'User id', kind: 'text', nullable: true },
-  {
-    key: 'pubkey',
-    label: getMessage('configFieldEd25519PublicKey') || 'Ed25519 public key',
-    kind: 'secret'
-  }
+  f('id', msg(() => getMessage('configFieldUserId'), 'User id'), 'text', { nullable: true }),
+  f('pubkey', msg(() => getMessage('configFieldEd25519PublicKey'), 'Ed25519 public key'), 'secret')
 ]
 
+const apiKeyField = (placeholder?: string) =>
+  f('api_key', msg(() => getMessage('configFieldAPIKey'), 'API key'), 'secret', {
+    ...(placeholder ? { placeholder } : {})
+  })
+const apiUrlField = (placeholder?: string) =>
+  f('api_url', msg(() => getMessage('configFieldAPIURL'), 'API URL'), 'text', {
+    ...(placeholder ? { placeholder } : {})
+  })
+const modelField = () => f('model', msg(() => getMessage('configFieldModel'), 'Model'), 'text')
+const voiceField = () => f('voice', msg(() => getMessage('configFieldVoice'), 'Voice'), 'text')
+const speedField = () => f('speed', msg(() => getMessage('configFieldSpeed'), 'Speed'), 'number')
+const langCodeField = () =>
+  f('language_code', msg(() => getMessage('configFieldLanguageCode'), 'Language code'), 'text')
+const langField = (nullable = false) =>
+  f('language', msg(() => getMessage('configFieldLanguage'), 'Language'), 'text', { nullable })
+
 export const modelProviderFields: FieldSchema[] = [
-  {
-    key: 'family',
-    get label() {
-      return getMessage('configFieldFamily') || 'Family'
-    },
-    kind: 'select',
+  f('family', msg(() => getMessage('configFieldFamily'), 'Family'), 'select', {
     options: ['anthropic', 'openai', 'openai-response', 'gemini']
-  },
-  {
-    key: 'model',
-    get label() {
-      return getMessage('configFieldModel') || 'Model'
-    },
-    kind: 'text'
-  },
-  {
-    key: 'api_base',
-    get label() {
-      return getMessage('configFieldAPIBase') || 'API base'
-    },
-    kind: 'text'
-  },
-  {
-    key: 'api_key',
-    get label() {
-      return getMessage('configFieldAPIKey') || 'API key'
-    },
-    kind: 'secret'
-  },
-  {
-    key: 'auth',
-    get label() {
-      return getMessage('chatgptAuthorization')
-    },
-    kind: 'object',
+  }),
+  modelField(),
+  f('api_base', msg(() => getMessage('configFieldAPIBase'), 'API base'), 'text'),
+  apiKeyField(),
+  f('auth', () => getMessage('chatgptAuthorization'), 'object', {
     initialValue: { type: 'api_key' },
     fields: [
-      {
-        key: 'type',
-        get label() {
-          return getMessage('chatgptAuthorization')
-        },
-        kind: 'select',
+      f('type', () => getMessage('chatgptAuthorization'), 'select', {
         options: ['api_key', 'chatgpt']
-      },
-      {
-        key: 'profile',
-        get label() {
-          return getMessage('chatgptAccount')
-        },
-        kind: 'text'
-      }
+      }),
+      f('profile', () => getMessage('chatgptAccount'), 'text')
     ]
-  },
-  {
-    key: 'effort',
-    get label() {
-      return getMessage('configFieldEffort') || 'Effort'
-    },
-    kind: 'select',
+  }),
+  f('effort', msg(() => getMessage('configFieldEffort'), 'Effort'), 'select', {
     options: ['minimal', 'low', 'medium', 'high']
-  },
-  {
-    key: 'context_window',
-    get label() {
-      return getMessage('configFieldContextWindow') || 'Context window'
-    },
-    kind: 'number'
-  },
-  {
-    key: 'max_output',
-    get label() {
-      return getMessage('configFieldMaxOutput') || 'Max output'
-    },
-    kind: 'number'
-  },
-  {
-    key: 'labels',
-    get label() {
-      return getMessage('configFieldLabels') || 'Labels'
-    },
-    kind: 'string-list'
-  },
-  {
-    key: 'stream',
-    get label() {
-      return getMessage('configFieldStream') || 'Stream'
-    },
-    kind: 'boolean'
-  },
-  {
-    key: 'disabled',
-    get label() {
-      return getMessage('configFieldDisabled') || 'Disabled'
-    },
-    kind: 'boolean'
-  },
-  {
-    key: 'bearer_auth',
-    get label() {
-      return getMessage('configFieldBearerAuth') || 'Bearer auth'
-    },
-    kind: 'boolean'
-  }
+  }),
+  f('context_window', msg(() => getMessage('configFieldContextWindow'), 'Context window'), 'number'),
+  f('max_output', msg(() => getMessage('configFieldMaxOutput'), 'Max output'), 'number'),
+  f('labels', msg(() => getMessage('configFieldLabels'), 'Labels'), 'string-list'),
+  f('stream', msg(() => getMessage('configFieldStream'), 'Stream'), 'boolean'),
+  f('disabled', msg(() => getMessage('configFieldDisabled'), 'Disabled'), 'boolean'),
+  f('bearer_auth', msg(() => getMessage('configFieldBearerAuth'), 'Bearer auth'), 'boolean')
 ]
 
 const deepseekTts = {
@@ -168,478 +113,193 @@ const deepseekTts = {
   voice_id: 'stella',
   filter_markdown: true
 }
-
 const deepseekAsr = { api_key: '', api_url: 'https://api.deepseek.com/v1/tools/asr' }
-
-function deepseekSpeechFields(apiUrl: string): FieldSchema[] {
-  return [
-    {
-      key: 'api_key',
-      get label() {
-        return getMessage('configFieldAPIKey') || 'API key'
-      },
-      kind: 'secret',
-      placeholder: 'DEEPSEEK_API_KEY'
-    },
-    {
-      key: 'api_url',
-      get label() {
-        return getMessage('configFieldAPIURL') || 'API URL'
-      },
-      kind: 'text',
-      placeholder: apiUrl
-    }
-  ]
-}
+const deepseekSpeechFields = (apiUrl: string): FieldSchema[] => [
+  apiKeyField('DEEPSEEK_API_KEY'),
+  apiUrlField(apiUrl)
+]
 
 export const ttsFields: FieldSchema[] = [
-  { key: 'enabled', label: getMessage('configFieldEnabled') || 'Enabled', kind: 'boolean' },
-  {
-    key: 'default_provider',
-    label: getMessage('configFieldDefaultProvider') || 'Default provider',
-    kind: 'select',
+  f('enabled', msg(() => getMessage('configFieldEnabled'), 'Enabled'), 'boolean'),
+  f('default_provider', msg(() => getMessage('configFieldDefaultProvider'), 'Default provider'), 'select', {
     options: ['edge', 'openai', 'google', 'deepseek', 'stepfun']
-  },
-  {
-    key: 'default_format',
-    label: getMessage('configFieldStepFunOutputFormat') || 'StepFun output format',
-    kind: 'select',
+  }),
+  f('default_format', msg(() => getMessage('configFieldStepFunOutputFormat'), 'StepFun output format'), 'select', {
     options: ['mp3', 'opus', 'wav', 'flac']
-  },
-  {
-    key: 'max_text_length',
-    label: getMessage('configFieldMaxTextLength') || 'Max text length',
-    kind: 'number'
-  },
-  {
-    key: 'voice_effort',
-    get label() {
-      return getMessage('configFieldVoiceEffort') || 'Voice reply effort'
-    },
-    kind: 'select',
+  }),
+  f('max_text_length', msg(() => getMessage('configFieldMaxTextLength'), 'Max text length'), 'number'),
+  f('voice_effort', msg(() => getMessage('configFieldVoiceEffort'), 'Voice reply effort'), 'select', {
     options: ['minimal', 'low', 'medium', 'high', 'max'],
     nullable: true
-  }
+  })
 ]
 
 export const ttsProviderSchemas: Record<string, FieldSchema[]> = {
   edge: [
-    {
-      key: 'binary_path',
-      label: getMessage('configFieldBinaryPath') || 'Binary path',
-      kind: 'text'
-    },
-    { key: 'voice', label: getMessage('configFieldVoice') || 'Voice', kind: 'text' }
+    f('binary_path', msg(() => getMessage('configFieldBinaryPath'), 'Binary path'), 'text'),
+    voiceField()
   ],
-  openai: [
-    { key: 'api_key', label: getMessage('configFieldAPIKey') || 'API key', kind: 'secret' },
-    { key: 'model', label: getMessage('configFieldModel') || 'Model', kind: 'text' },
-    { key: 'speed', label: getMessage('configFieldSpeed') || 'Speed', kind: 'number' },
-    { key: 'voice', label: getMessage('configFieldVoice') || 'Voice', kind: 'text' }
-  ],
-  google: [
-    { key: 'api_key', label: getMessage('configFieldAPIKey') || 'API key', kind: 'secret' },
-    {
-      key: 'language_code',
-      label: getMessage('configFieldLanguageCode') || 'Language code',
-      kind: 'text'
-    },
-    { key: 'voice', label: getMessage('configFieldVoice') || 'Voice', kind: 'text' }
-  ],
+  openai: [apiKeyField(), modelField(), speedField(), voiceField()],
+  google: [apiKeyField(), langCodeField(), voiceField()],
   deepseek: [
     ...deepseekSpeechFields(deepseekTts.api_url),
-    {
-      key: 'voice_id',
-      get label() {
-        return getMessage('configFieldVoice') || 'Voice'
-      },
-      kind: 'select',
+    f('voice_id', msg(() => getMessage('configFieldVoice'), 'Voice'), 'select', {
       options: ['stella', 'tide'],
       defaultValue: deepseekTts.voice_id
-    },
-    {
-      key: 'filter_markdown',
-      get label() {
-        return getMessage('configFieldMarkdownFilter') || 'Markdown filter'
-      },
-      kind: 'boolean',
+    }),
+    f('filter_markdown', msg(() => getMessage('configFieldMarkdownFilter'), 'Markdown filter'), 'boolean', {
       defaultValue: deepseekTts.filter_markdown
-    }
+    })
   ],
   stepfun: [
-    { key: 'api_key', label: getMessage('configFieldAPIKey') || 'API key', kind: 'secret' },
-    { key: 'api_url', label: getMessage('configFieldAPIURL') || 'API URL', kind: 'text' },
-    { key: 'model', label: getMessage('configFieldModel') || 'Model', kind: 'text' },
-    { key: 'voice', label: getMessage('configFieldVoice') || 'Voice', kind: 'text' },
-    { key: 'speed', label: getMessage('configFieldSpeed') || 'Speed', kind: 'number' },
-    { key: 'volume', label: getMessage('configFieldVolume') || 'Volume', kind: 'number' },
-    {
-      key: 'instruction',
-      label: getMessage('configFieldInstruction') || 'Instruction',
-      kind: 'text',
+    apiKeyField(),
+    apiUrlField(),
+    modelField(),
+    voiceField(),
+    speedField(),
+    f('volume', msg(() => getMessage('configFieldVolume'), 'Volume'), 'number'),
+    f('instruction', msg(() => getMessage('configFieldInstruction'), 'Instruction'), 'text', {
       nullable: true
-    },
-    {
-      key: 'sample_rate',
-      label: getMessage('configFieldSampleRate') || 'Sample rate',
-      kind: 'number'
-    },
-    {
-      key: 'markdown_filter',
-      label: getMessage('configFieldMarkdownFilter') || 'Markdown filter',
-      kind: 'boolean',
+    }),
+    f('sample_rate', msg(() => getMessage('configFieldSampleRate'), 'Sample rate'), 'number'),
+    f('markdown_filter', msg(() => getMessage('configFieldMarkdownFilter'), 'Markdown filter'), 'boolean', {
       nullable: true
-    },
-    {
-      key: 'pronunciation_map',
-      label: getMessage('configFieldPronunciationMap') || 'Pronunciation map',
-      kind: 'object',
+    }),
+    f('pronunciation_map', msg(() => getMessage('configFieldPronunciationMap'), 'Pronunciation map'), 'object', {
       fields: [
-        {
-          key: 'tone',
-          label: getMessage('configFieldToneReplacements') || 'Tone replacements',
-          kind: 'string-list'
-        }
+        f('tone', msg(() => getMessage('configFieldToneReplacements'), 'Tone replacements'), 'string-list')
       ]
-    }
+    })
   ]
 }
 
 export const transcriptionFields: FieldSchema[] = [
-  { key: 'enabled', label: getMessage('configFieldEnabled') || 'Enabled', kind: 'boolean' },
-  {
-    key: 'default_provider',
-    label: getMessage('configFieldDefaultProvider') || 'Default provider',
-    kind: 'select',
+  f('enabled', msg(() => getMessage('configFieldEnabled'), 'Enabled'), 'boolean'),
+  f('default_provider', msg(() => getMessage('configFieldDefaultProvider'), 'Default provider'), 'select', {
     options: ['groq', 'openai', 'google', 'deepseek', 'stepfun', 'local_whisper']
-  },
-  {
-    key: 'initial_prompt',
-    label: getMessage('configFieldWhisperInitialPrompt') || 'Whisper initial prompt',
-    kind: 'text',
+  }),
+  f('initial_prompt', msg(() => getMessage('configFieldWhisperInitialPrompt'), 'Whisper initial prompt'), 'text', {
     nullable: true
-  }
+  })
 ]
+
+const liveAsrUrlField = (placeholder: string) =>
+  f('stream_url', msg(() => getMessage('configFieldLiveAsrUrl'), 'Live ASR WebSocket URL (optional)'), 'text', {
+    nullable: true,
+    placeholder
+  })
 
 export const transcriptionProviderSchemas: Record<string, FieldSchema[]> = {
   deepseek: deepseekSpeechFields(deepseekAsr.api_url),
-  groq: [
-    { key: 'api_key', label: getMessage('configFieldAPIKey') || 'API key', kind: 'secret' },
-    { key: 'api_url', label: getMessage('configFieldAPIURL') || 'API URL', kind: 'text' },
-    { key: 'model', label: getMessage('configFieldModel') || 'Model', kind: 'text' },
-    {
-      key: 'language',
-      label: getMessage('configFieldLanguage') || 'Language',
-      kind: 'text',
-      nullable: true
-    }
-  ],
+  groq: [apiKeyField(), apiUrlField(), modelField(), langField(true)],
   openai: [
-    { key: 'api_key', label: getMessage('configFieldAPIKey') || 'API key', kind: 'secret' },
-    { key: 'model', label: getMessage('configFieldModel') || 'Model', kind: 'text' },
-    {
-      key: 'stream_url',
-      label: getMessage('configFieldLiveAsrUrl') || 'Live ASR WebSocket URL (optional)',
-      kind: 'text',
-      nullable: true,
-      placeholder: 'wss://api.openai.com/v1/realtime?intent=transcription'
-    },
-    {
-      key: 'stream_model',
-      get label() {
-        return getMessage('configFieldLiveAsrModel') || 'Live ASR model'
-      },
-      kind: 'text',
+    apiKeyField(),
+    modelField(),
+    liveAsrUrlField('wss://api.openai.com/v1/realtime?intent=transcription'),
+    f('stream_model', msg(() => getMessage('configFieldLiveAsrModel'), 'Live ASR model'), 'text', {
       placeholder: 'gpt-4o-mini-transcribe'
-    },
-    {
-      key: 'language',
-      label: getMessage('configFieldLanguage') || 'Language',
-      kind: 'text',
-      nullable: true
-    }
+    }),
+    langField(true)
   ],
-  google: [
-    { key: 'api_key', label: getMessage('configFieldAPIKey') || 'API key', kind: 'secret' },
-    {
-      key: 'language_code',
-      label: getMessage('configFieldLanguageCode') || 'Language code',
-      kind: 'text'
-    }
-  ],
+  google: [apiKeyField(), langCodeField()],
   stepfun: [
-    { key: 'api_key', label: getMessage('configFieldAPIKey') || 'API key', kind: 'secret' },
-    { key: 'api_url', label: getMessage('configFieldAPIURL') || 'API URL', kind: 'text' },
-    {
-      key: 'stream_url',
-      label: getMessage('configFieldLiveAsrUrl') || 'Live ASR WebSocket URL (optional)',
-      kind: 'text',
-      nullable: true,
-      placeholder: 'wss://api.stepfun.com/v1/realtime/asr/stream'
-    },
-    { key: 'model', label: getMessage('configFieldModel') || 'Model', kind: 'text' },
-    { key: 'language', label: getMessage('configFieldLanguage') || 'Language', kind: 'text' },
-    {
-      key: 'hotwords',
-      label: getMessage('configFieldHotwords') || 'Hotwords',
-      kind: 'string-list'
-    },
-    {
-      key: 'prompt',
-      label: getMessage('configFieldPrompt') || 'Prompt',
-      kind: 'text',
-      nullable: true
-    },
-    {
-      key: 'enable_itn',
-      label: getMessage('configFieldEnableITN') || 'Enable ITN',
-      kind: 'boolean'
-    },
-    { key: 'pcm_codec', label: getMessage('configFieldPCMCodec') || 'PCM codec', kind: 'text' },
-    { key: 'pcm_rate', label: getMessage('configFieldPCMRate') || 'PCM rate', kind: 'number' },
-    { key: 'pcm_bits', label: getMessage('configFieldPCMBits') || 'PCM bits', kind: 'number' },
-    {
-      key: 'pcm_channel',
-      label: getMessage('configFieldPCMChannels') || 'PCM channels',
-      kind: 'number'
-    }
+    apiKeyField(),
+    apiUrlField(),
+    liveAsrUrlField('wss://api.stepfun.com/v1/realtime/asr/stream'),
+    modelField(),
+    langField(),
+    f('hotwords', msg(() => getMessage('configFieldHotwords'), 'Hotwords'), 'string-list'),
+    f('prompt', msg(() => getMessage('configFieldPrompt'), 'Prompt'), 'text', { nullable: true }),
+    f('enable_itn', msg(() => getMessage('configFieldEnableITN'), 'Enable ITN'), 'boolean'),
+    f('pcm_codec', msg(() => getMessage('configFieldPCMCodec'), 'PCM codec'), 'text'),
+    f('pcm_rate', msg(() => getMessage('configFieldPCMRate'), 'PCM rate'), 'number'),
+    f('pcm_bits', msg(() => getMessage('configFieldPCMBits'), 'PCM bits'), 'number'),
+    f('pcm_channel', msg(() => getMessage('configFieldPCMChannels'), 'PCM channels'), 'number')
   ],
   local_whisper: [
-    { key: 'url', label: getMessage('configFieldURL') || 'URL', kind: 'text' },
-    {
-      key: 'bearer_token',
-      label: getMessage('configFieldBearerToken') || 'Bearer token',
-      kind: 'secret',
+    f('url', msg(() => getMessage('configFieldURL'), 'URL'), 'text'),
+    f('bearer_token', msg(() => getMessage('configFieldBearerToken'), 'Bearer token'), 'secret', {
       nullable: true
-    },
-    {
-      key: 'max_audio_bytes',
-      label: getMessage('configFieldMaxAudioBytes') || 'Max audio bytes',
-      kind: 'number'
-    },
-    {
-      key: 'timeout_secs',
-      label: getMessage('configFieldTimeoutSeconds') || 'Timeout seconds',
-      kind: 'number'
-    }
+    }),
+    f('max_audio_bytes', msg(() => getMessage('configFieldMaxAudioBytes'), 'Max audio bytes'), 'number'),
+    f('timeout_secs', msg(() => getMessage('configFieldTimeoutSeconds'), 'Timeout seconds'), 'number')
   ]
 }
 
+const channelHead = (): FieldSchema[] => [
+  f('id', msg(() => getMessage('configFieldID'), 'ID'), 'text', { nullable: true }),
+  f('user', msg(() => getMessage('configFieldUserBinding'), 'User binding'), 'text', { nullable: true })
+]
+const botTokenHead = (): FieldSchema[] => [
+  ...channelHead(),
+  f('bot_token', msg(() => getMessage('configFieldBotToken'), 'Bot token'), 'secret'),
+  f('username', msg(() => getMessage('configFieldUsername'), 'Username'), 'text', { nullable: true })
+]
+const channelAccess = (): FieldSchema[] => [
+  f('allowed_users', msg(() => getMessage('configFieldAllowedUsers'), 'Allowed users'), 'string-list'),
+  f('allow_external_users', msg(() => getMessage('configFieldAllowExternalUsers'), 'Allow external users'), 'boolean')
+]
+const mentionField = () =>
+  f('mention_only', msg(() => getMessage('configFieldMentionOnly'), 'Mention only'), 'boolean')
+const ackField = () =>
+  f('ack_reactions', msg(() => getMessage('configFieldACKReactions'), 'ACK reactions'), 'boolean')
+
 export const channelSchemas: Record<string, FieldSchema[]> = {
-  telegram: [
-    { key: 'id', label: getMessage('configFieldID') || 'ID', kind: 'text', nullable: true },
-    {
-      key: 'user',
-      label: getMessage('configFieldUserBinding') || 'User binding',
-      kind: 'text',
-      nullable: true
-    },
-    { key: 'bot_token', label: getMessage('configFieldBotToken') || 'Bot token', kind: 'secret' },
-    {
-      key: 'username',
-      label: getMessage('configFieldUsername') || 'Username',
-      kind: 'text',
-      nullable: true
-    },
-    {
-      key: 'allowed_users',
-      label: getMessage('configFieldAllowedUsers') || 'Allowed users',
-      kind: 'string-list'
-    },
-    {
-      key: 'allow_external_users',
-      label: getMessage('configFieldAllowExternalUsers') || 'Allow external users',
-      kind: 'boolean'
-    },
-    {
-      key: 'mention_only',
-      label: getMessage('configFieldMentionOnly') || 'Mention only',
-      kind: 'boolean'
-    },
-    {
-      key: 'ack_reactions',
-      label: getMessage('configFieldACKReactions') || 'ACK reactions',
-      kind: 'boolean'
-    }
-  ],
+  telegram: [...botTokenHead(), ...channelAccess(), mentionField(), ackField()],
   wechat: [
-    { key: 'id', label: getMessage('configFieldID') || 'ID', kind: 'text', nullable: true },
-    {
-      key: 'user',
-      label: getMessage('configFieldUserBinding') || 'User binding',
-      kind: 'text',
+    ...botTokenHead(),
+    ...channelAccess(),
+    f('route_tag', msg(() => getMessage('configFieldRouteTag'), 'Route tag'), 'number', {
       nullable: true
-    },
-    { key: 'bot_token', label: getMessage('configFieldBotToken') || 'Bot token', kind: 'secret' },
-    {
-      key: 'username',
-      label: getMessage('configFieldUsername') || 'Username',
-      kind: 'text',
-      nullable: true
-    },
-    {
-      key: 'allowed_users',
-      label: getMessage('configFieldAllowedUsers') || 'Allowed users',
-      kind: 'string-list'
-    },
-    {
-      key: 'allow_external_users',
-      label: getMessage('configFieldAllowExternalUsers') || 'Allow external users',
-      kind: 'boolean'
-    },
-    {
-      key: 'route_tag',
-      label: getMessage('configFieldRouteTag') || 'Route tag',
-      kind: 'number',
-      nullable: true
-    }
+    })
   ],
   discord: [
-    { key: 'id', label: getMessage('configFieldID') || 'ID', kind: 'text', nullable: true },
-    {
-      key: 'user',
-      label: getMessage('configFieldUserBinding') || 'User binding',
-      kind: 'text',
-      nullable: true
-    },
-    { key: 'bot_token', label: getMessage('configFieldBotToken') || 'Bot token', kind: 'secret' },
-    {
-      key: 'username',
-      label: getMessage('configFieldUsername') || 'Username',
-      kind: 'text',
-      nullable: true
-    },
-    {
-      key: 'guild_id',
-      label: getMessage('configFieldGuildID') || 'Guild ID',
-      kind: 'text',
-      nullable: true
-    },
-    {
-      key: 'allowed_users',
-      label: getMessage('configFieldAllowedUsers') || 'Allowed users',
-      kind: 'string-list'
-    },
-    {
-      key: 'allow_external_users',
-      label: getMessage('configFieldAllowExternalUsers') || 'Allow external users',
-      kind: 'boolean'
-    },
-    {
-      key: 'listen_to_bots',
-      label: getMessage('configFieldListenToBots') || 'Listen to bots',
-      kind: 'boolean'
-    },
-    {
-      key: 'mention_only',
-      label: getMessage('configFieldMentionOnly') || 'Mention only',
-      kind: 'boolean'
-    },
-    {
-      key: 'ack_reactions',
-      label: getMessage('configFieldACKReactions') || 'ACK reactions',
-      kind: 'boolean'
-    }
+    ...botTokenHead(),
+    f('guild_id', msg(() => getMessage('configFieldGuildID'), 'Guild ID'), 'text', { nullable: true }),
+    ...channelAccess(),
+    f('listen_to_bots', msg(() => getMessage('configFieldListenToBots'), 'Listen to bots'), 'boolean'),
+    mentionField(),
+    ackField()
   ],
   lark: [
-    { key: 'id', label: getMessage('configFieldID') || 'ID', kind: 'text', nullable: true },
-    {
-      key: 'user',
-      label: getMessage('configFieldUserBinding') || 'User binding',
-      kind: 'text',
+    ...channelHead(),
+    f('app_id', msg(() => getMessage('configFieldAppID'), 'App ID'), 'text'),
+    f('app_secret', msg(() => getMessage('configFieldAppSecret'), 'App secret'), 'secret'),
+    f('username', msg(() => getMessage('configFieldUsername'), 'Username'), 'text', { nullable: true }),
+    f('verification_token', msg(() => getMessage('configFieldVerificationToken'), 'Verification token'), 'secret', {
       nullable: true
-    },
-    { key: 'app_id', label: getMessage('configFieldAppID') || 'App ID', kind: 'text' },
-    {
-      key: 'app_secret',
-      label: getMessage('configFieldAppSecret') || 'App secret',
-      kind: 'secret'
-    },
-    {
-      key: 'username',
-      label: getMessage('configFieldUsername') || 'Username',
-      kind: 'text',
+    }),
+    f('port', msg(() => getMessage('configFieldWebhookPort'), 'Webhook port'), 'number', {
       nullable: true
-    },
-    {
-      key: 'verification_token',
-      label: getMessage('configFieldVerificationToken') || 'Verification token',
-      kind: 'secret',
-      nullable: true
-    },
-    {
-      key: 'port',
-      label: getMessage('configFieldWebhookPort') || 'Webhook port',
-      kind: 'number',
-      nullable: true
-    },
-    {
-      key: 'allowed_users',
-      label: getMessage('configFieldAllowedUsers') || 'Allowed users',
-      kind: 'string-list'
-    },
-    {
-      key: 'allow_external_users',
-      label: getMessage('configFieldAllowExternalUsers') || 'Allow external users',
-      kind: 'boolean'
-    },
-    {
-      key: 'mention_only',
-      label: getMessage('configFieldMentionOnly') || 'Mention only',
-      kind: 'boolean'
-    },
-    {
-      key: 'platform',
-      label: getMessage('configFieldPlatform') || 'Platform',
-      kind: 'select',
+    }),
+    ...channelAccess(),
+    mentionField(),
+    f('platform', msg(() => getMessage('configFieldPlatform'), 'Platform'), 'select', {
       options: ['lark', 'feishu']
-    },
-    {
-      key: 'receive_mode',
-      label: getMessage('configFieldReceiveMode') || 'Receive mode',
-      kind: 'select',
+    }),
+    f('receive_mode', msg(() => getMessage('configFieldReceiveMode'), 'Receive mode'), 'select', {
       options: ['websocket', 'webhook']
-    },
-    {
-      key: 'ack_reactions',
-      label: getMessage('configFieldACKReactions') || 'ACK reactions',
-      kind: 'boolean'
-    }
+    }),
+    ackField()
   ]
 }
 
 export function normalizeConfigDraft(value: Json): JsonObject {
   const draft = cloneJson(asObject(value))
-  ensureObject(draft, 'model')
-  ensureObject(draft, 'tts')
-  ensureObject(draft, 'transcription')
-  ensureObject(draft, 'channels')
-  ensureArray(draft, 'users')
-  ensureArray(draft, 'workspaces')
+  for (const key of ['model', 'tts', 'transcription', 'channels']) ensureObject(draft, key)
+  for (const key of ['users', 'workspaces']) ensureArray(draft, key)
   ensureArray(getObject(draft, 'model'), 'providers')
-
   const channels = getObject(draft, 'channels')
-  for (const channel of Object.keys(channelSchemas)) {
-    ensureArray(channels, channel)
-  }
-
+  for (const channel of Object.keys(channelSchemas)) ensureArray(channels, channel)
   return draft
 }
 
 export function asObject(value: Json | undefined): JsonObject {
-  if (value && typeof value === 'object' && !Array.isArray(value)) {
-    return value as JsonObject
-  }
-  return {}
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as JsonObject) : {}
 }
 
-/** Read helpers are also called from Svelte derived values and template snippets. */
 export function getObject(target: JsonObject, key: string, fallback: JsonObject = {}): JsonObject {
-  const value = target[key]
-  if (value && typeof value === 'object' && !Array.isArray(value)) {
-    return value as JsonObject
-  }
-  return fallback
+  return optionalObject(target, key) ?? fallback
 }
 
 export function optionalObject(target: JsonObject, key: string): JsonObject | null {
@@ -657,9 +317,7 @@ export function ensureObject(
 }
 
 export function ensureArray(target: JsonObject, key: string): Json[] {
-  if (!Array.isArray(target[key])) {
-    target[key] = []
-  }
+  if (!Array.isArray(target[key])) target[key] = []
   return target[key] as Json[]
 }
 
@@ -705,8 +363,8 @@ export function setNumberValue(
     target[key] = nullable ? null : 0
     return
   }
-  const number = Number(trimmed)
-  target[key] = Number.isFinite(number) ? number : target[key]
+  const num = Number(trimmed)
+  if (Number.isFinite(num)) target[key] = num
 }
 
 export function setStringListValue(target: JsonObject, key: string, value: string): void {
@@ -736,149 +394,127 @@ export function createUser(): JsonObject {
   return { id: '', pubkey: '' }
 }
 
-export function createTtsProvider(provider: string): JsonObject {
-  switch (provider) {
-    case 'deepseek':
-      return { ...deepseekTts }
-    case 'edge':
-      return { binary_path: 'edge-tts', voice: 'en-US-AriaNeural' }
-    case 'openai':
-      return { api_key: '', model: 'tts-1', speed: 1.0, voice: 'alloy' }
-    case 'google':
-      return { api_key: '', language_code: 'en-US', voice: 'en-US-Standard-A' }
-    case 'stepfun':
-      return {
-        api_key: '',
-        api_url: 'https://api.stepfun.com/v1/audio/speech',
-        model: 'stepaudio-2.5-tts',
-        voice: 'ruyananshi',
-        speed: 1.0,
-        volume: 1.0,
-        instruction: null,
-        sample_rate: 24000,
-        markdown_filter: null,
-        pronunciation_map: { tone: [] }
-      }
-    default:
-      return {}
+const TTS_DEFAULTS: Record<string, JsonObject> = {
+  deepseek: deepseekTts,
+  edge: { binary_path: 'edge-tts', voice: 'en-US-AriaNeural' },
+  openai: { api_key: '', model: 'tts-1', speed: 1.0, voice: 'alloy' },
+  google: { api_key: '', language_code: 'en-US', voice: 'en-US-Standard-A' },
+  stepfun: {
+    api_key: '',
+    api_url: 'https://api.stepfun.com/v1/audio/speech',
+    model: 'stepaudio-2.5-tts',
+    voice: 'ruyananshi',
+    speed: 1.0,
+    volume: 1.0,
+    instruction: null,
+    sample_rate: 24000,
+    markdown_filter: null,
+    pronunciation_map: { tone: [] }
   }
+}
+
+const ASR_DEFAULTS: Record<string, JsonObject> = {
+  deepseek: deepseekAsr,
+  groq: {
+    api_key: '',
+    api_url: 'https://api.groq.com/openai/v1/audio/transcriptions',
+    model: 'whisper-large-v3-turbo',
+    language: null,
+    language_code: 'en-US'
+  },
+  openai: {
+    api_key: '',
+    model: 'whisper-1',
+    stream_url: null,
+    stream_model: 'gpt-4o-mini-transcribe',
+    language: null
+  },
+  google: { api_key: '', language_code: 'en-US' },
+  stepfun: {
+    api_key: '',
+    api_url: 'https://api.stepfun.com/v1/audio/asr/sse',
+    stream_url: null,
+    model: 'stepaudio-2.5-asr',
+    language: 'zh',
+    hotwords: [],
+    prompt: null,
+    enable_itn: true,
+    pcm_codec: 'pcm_s16le',
+    pcm_rate: 16000,
+    pcm_bits: 16,
+    pcm_channel: 1
+  },
+  local_whisper: {
+    url: 'http://127.0.0.1:8001/v1/transcribe',
+    bearer_token: null,
+    max_audio_bytes: 26214400,
+    timeout_secs: 300
+  }
+}
+
+const CHANNEL_BASE: JsonObject = {
+  user: null,
+  allowed_users: ['*'],
+  allow_external_users: false
+}
+
+const CHANNEL_DEFAULTS: Record<string, JsonObject> = {
+  telegram: {
+    id: 'personal',
+    ...CHANNEL_BASE,
+    bot_token: '',
+    username: 'anda_bot',
+    mention_only: false,
+    ack_reactions: true
+  },
+  wechat: {
+    id: 'personal',
+    ...CHANNEL_BASE,
+    bot_token: '',
+    username: 'anda-wechat',
+    route_tag: null
+  },
+  discord: {
+    id: 'server',
+    ...CHANNEL_BASE,
+    bot_token: '',
+    username: 'anda-discord',
+    guild_id: null,
+    listen_to_bots: false,
+    mention_only: true,
+    ack_reactions: true
+  },
+  lark: {
+    id: 'work',
+    ...CHANNEL_BASE,
+    app_id: '',
+    app_secret: '',
+    username: 'anda-lark',
+    verification_token: null,
+    port: null,
+    mention_only: true,
+    platform: 'lark',
+    receive_mode: 'websocket',
+    ack_reactions: true
+  }
+}
+
+export function createTtsProvider(provider: string): JsonObject {
+  return cloneJson(TTS_DEFAULTS[provider] ?? {})
 }
 
 export function createTranscriptionProvider(provider: string): JsonObject {
-  switch (provider) {
-    case 'deepseek':
-      return { ...deepseekAsr }
-    case 'groq':
-      return {
-        api_key: '',
-        api_url: 'https://api.groq.com/openai/v1/audio/transcriptions',
-        model: 'whisper-large-v3-turbo',
-        language: null,
-        language_code: 'en-US'
-      }
-    case 'openai':
-      return {
-        api_key: '',
-        model: 'whisper-1',
-        stream_url: null,
-        stream_model: 'gpt-4o-mini-transcribe',
-        language: null
-      }
-    case 'google':
-      return { api_key: '', language_code: 'en-US' }
-    case 'stepfun':
-      return {
-        api_key: '',
-        api_url: 'https://api.stepfun.com/v1/audio/asr/sse',
-        stream_url: null,
-        model: 'stepaudio-2.5-asr',
-        language: 'zh',
-        hotwords: [],
-        prompt: null,
-        enable_itn: true,
-        pcm_codec: 'pcm_s16le',
-        pcm_rate: 16000,
-        pcm_bits: 16,
-        pcm_channel: 1
-      }
-    case 'local_whisper':
-      return {
-        url: 'http://127.0.0.1:8001/v1/transcribe',
-        bearer_token: null,
-        max_audio_bytes: 26214400,
-        timeout_secs: 300
-      }
-    default:
-      return {}
-  }
+  return cloneJson(ASR_DEFAULTS[provider] ?? {})
 }
 
 export function createChannel(channel: string): JsonObject {
-  switch (channel) {
-    case 'telegram':
-      return {
-        id: 'personal',
-        user: null,
-        bot_token: '',
-        username: 'anda_bot',
-        allowed_users: ['*'],
-        allow_external_users: false,
-        mention_only: false,
-        ack_reactions: true
-      }
-    case 'wechat':
-      return {
-        id: 'personal',
-        user: null,
-        bot_token: '',
-        username: 'anda-wechat',
-        allowed_users: ['*'],
-        allow_external_users: false,
-        route_tag: null
-      }
-    case 'discord':
-      return {
-        id: 'server',
-        user: null,
-        bot_token: '',
-        username: 'anda-discord',
-        guild_id: null,
-        allowed_users: ['*'],
-        allow_external_users: false,
-        listen_to_bots: false,
-        mention_only: true,
-        ack_reactions: true
-      }
-    case 'lark':
-      return {
-        id: 'work',
-        user: null,
-        app_id: '',
-        app_secret: '',
-        username: 'anda-lark',
-        verification_token: null,
-        port: null,
-        allowed_users: ['*'],
-        allow_external_users: false,
-        mention_only: true,
-        platform: 'lark',
-        receive_mode: 'websocket',
-        ack_reactions: true
-      }
-    default:
-      return {}
-  }
+  return cloneJson(CHANNEL_DEFAULTS[channel] ?? {})
 }
 
 export function removeArrayItem(target: JsonObject, key: string, index: number): void {
-  const items = ensureArray(target, key)
-  items.splice(index, 1)
+  ensureArray(target, key).splice(index, 1)
 }
 
-// Re-render the YAML source with the draft values applied. The previous
-// source is parsed into a comment-preserving document tree and the draft is
-// synced onto it in place, so comments (full-line and inline), key order,
-// quoting style, and keys the form schema does not know about all survive.
 export function renderConfigYaml(config: JsonObject, previousSource = ''): string {
   let doc = parseDocument(previousSource)
   if (doc.errors.length > 0 || !isMap(doc.contents)) {
@@ -888,16 +524,12 @@ export function renderConfigYaml(config: JsonObject, previousSource = ''): strin
   return doc.toString({ lineWidth: 0, flowCollectionPadding: false })
 }
 
-// Parse hand-edited YAML back into a draft object, or null when invalid.
 export function parseConfigDraft(source: string): JsonObject | null {
   const doc = parseDocument(source)
-  if (doc.errors.length > 0 || !isMap(doc.contents)) {
-    return null
-  }
+  if (doc.errors.length > 0 || !isMap(doc.contents)) return null
   try {
     return normalizeConfigDraft(doc.toJS() as Json)
   } catch {
-    // An alias can be syntactically valid while its anchor is still being typed.
     return null
   }
 }
@@ -910,21 +542,15 @@ function syncMapNode(doc: Document, map: YAMLMap, json: JsonObject, keepUnknown 
   for (const [key, value] of Object.entries(json)) {
     const pair = pairs.find((item) => pairKey(item) === key)
     if (!pair) {
-      // Keys the file never had are only added when they carry content, so a
-      // form round-trip does not pad hand-maintained files with empty keys.
-      if (!isEmptyDraftValue(value)) {
-        map.items.push(doc.createPair(key, value))
-      }
+      if (!isEmptyDraftValue(value)) map.items.push(doc.createPair(key, value))
       continue
     }
     if (value === null && (isMap(pair.value) || isSeq(pair.value))) {
-      // The form removed this optional block (e.g. a disabled TTS provider).
       map.items.splice(map.items.indexOf(pair), 1)
       continue
     }
     pair.value = syncNode(doc, pair.value, value, keepUnknown)
   }
-  // Keys absent from the draft (unknown to the form schema) are kept as-is.
 }
 
 function syncNode(doc: Document, node: unknown, value: Json, keepUnknown = true): unknown {
@@ -933,29 +559,17 @@ function syncNode(doc: Document, node: unknown, value: Json, keepUnknown = true)
       syncSeqNode(doc, node, value)
       return node
     }
-    if (isNullScalar(node) && isEmptyDraftValue(value)) {
-      // Keep a bare `key:` (often holding commented-out examples) instead of
-      // overwriting it with an empty placeholder.
-      return node
-    }
-    return replaceNode(doc, node, value)
+    return isNullScalar(node) && isEmptyDraftValue(value) ? node : replaceNode(doc, node, value)
   }
   if (value !== null && typeof value === 'object') {
     if (isMap(node)) {
       syncMapNode(doc, node, value, keepUnknown)
       return node
     }
-    if (isNullScalar(node) && isEmptyDraftValue(value)) {
-      return node
-    }
-    return replaceNode(doc, node, value)
+    return isNullScalar(node) && isEmptyDraftValue(value) ? node : replaceNode(doc, node, value)
   }
   if (isScalar(node)) {
-    if (typeof node.value !== typeof value) {
-      // Drop the remembered scalar style so e.g. a quoted string does not
-      // turn a number or boolean into a quoted scalar.
-      node.type = undefined
-    }
+    if (typeof node.value !== typeof value) node.type = undefined
     node.value = value
     return node
   }
@@ -965,12 +579,10 @@ function syncNode(doc: Document, node: unknown, value: Json, keepUnknown = true)
 function syncSeqNode(doc: Document, seq: YAMLSeq, values: Json[]): void {
   const previous = [...seq.items]
   const used = new Set<number>()
-  // Match unchanged items first so removing/reordering a row moves its own
-  // comments with it. Edited rows may reuse their slot, but never its fields.
   const matches = values.map((value) => {
     const index = previous.findIndex(
-      (node, index) =>
-        !used.has(index) &&
+      (node, idx) =>
+        !used.has(idx) &&
         JSON.stringify(isNode(node) ? node.toJSON() : node) === JSON.stringify(value)
     )
     if (index >= 0) used.add(index)
@@ -990,15 +602,9 @@ function syncSeqNode(doc: Document, seq: YAMLSeq, values: Json[]): void {
 function replaceNode(doc: Document, node: unknown, value: Json): unknown {
   const next = doc.createNode(value)
   if (isNode(node)) {
-    if (node.commentBefore) {
-      next.commentBefore = node.commentBefore
-    }
-    if (node.comment) {
-      next.comment = node.comment
-    }
-    if (node.spaceBefore) {
-      next.spaceBefore = node.spaceBefore
-    }
+    if (node.commentBefore) next.commentBefore = node.commentBefore
+    if (node.comment) next.comment = node.comment
+    if (node.spaceBefore) next.spaceBefore = node.spaceBefore
   }
   return next
 }
@@ -1011,19 +617,10 @@ function isNullScalar(node: unknown): boolean {
   return node == null || (isScalar(node) && node.value == null)
 }
 
-// Empty in the sense that writing it would only add placeholders: nulls,
-// empty strings, and containers holding nothing but such values. Numbers and
-// booleans always count as content.
 function isEmptyDraftValue(value: Json): boolean {
-  if (value === null || value === '') {
-    return true
-  }
-  if (Array.isArray(value)) {
-    return value.length === 0
-  }
-  if (typeof value === 'object') {
-    return Object.values(value).every(isEmptyDraftValue)
-  }
+  if (value === null || value === '') return true
+  if (Array.isArray(value)) return value.length === 0
+  if (typeof value === 'object') return Object.values(value).every(isEmptyDraftValue)
   return false
 }
 

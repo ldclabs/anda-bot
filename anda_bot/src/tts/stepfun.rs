@@ -3,8 +3,8 @@ use reqwest::header::ACCEPT;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
-use super::{TTS_TIMEOUT, TtsProvider, ensure_pcm_content_type, stream_pcm_response};
-use crate::{config, util::http_client::check_http_response};
+use super::{TtsProvider, play_tts_pcm, read_tts_bytes};
+use crate::config;
 
 /// StepFun rejects TTS input longer than 1000 characters.
 const STEPFUN_MAX_INPUT_LENGTH: usize = 1000;
@@ -134,12 +134,12 @@ impl StepFunTtsProvider {
         }
     }
 
-    async fn send_request(
+    fn build_request(
         &self,
         text: &str,
         response_format: &str,
         accept: &str,
-    ) -> Result<reqwest::Response, BoxError> {
+    ) -> Result<reqwest::RequestBuilder, BoxError> {
         let char_count = text.chars().count();
         if char_count > STEPFUN_MAX_INPUT_LENGTH {
             return Err(format!(
@@ -149,23 +149,12 @@ impl StepFunTtsProvider {
             .into());
         }
 
-        let resp = self
+        Ok(self
             .http
             .post(&self.api_url)
             .bearer_auth(&self.api_key)
             .header(ACCEPT, accept)
-            .json(&self.request_with_format(text, response_format))
-            .timeout(TTS_TIMEOUT)
-            .send()
-            .await
-            .map_err(|err| {
-                format!(
-                    "Failed to send StepFun TTS request: {:?}",
-                    err.without_url()
-                )
-            })?;
-
-        check_http_response(resp, "StepFun TTS").await
+            .json(&self.request_with_format(text, response_format)))
     }
 }
 
@@ -202,23 +191,13 @@ impl TtsProvider for StepFunTtsProvider {
     }
 
     async fn play(&self, text: &str, audio: mpsc::Sender<Vec<u8>>) -> Result<(), BoxError> {
-        let resp = self.send_request(text, "pcm", "audio/pcm, audio/*").await?;
-        ensure_pcm_content_type(&resp, "StepFun TTS", false)?;
-        stream_pcm_response(resp, self.sample_rate, audio, "StepFun TTS").await
+        let req = self.build_request(text, "pcm", "audio/pcm, audio/*")?;
+        play_tts_pcm(req, self.sample_rate, false, audio, "StepFun TTS").await
     }
 
     async fn synthesize(&self, text: &str) -> Result<Vec<u8>, BoxError> {
-        let resp = self
-            .send_request(text, self.response_format, "audio/*")
-            .await?;
-
-        let bytes = resp.bytes().await.map_err(|err| {
-            format!(
-                "Failed to read StepFun TTS response body: {:?}",
-                err.without_url()
-            )
-        })?;
-        Ok(Vec::from(bytes))
+        let req = self.build_request(text, self.response_format, "audio/*")?;
+        read_tts_bytes(req, "StepFun TTS").await
     }
 }
 

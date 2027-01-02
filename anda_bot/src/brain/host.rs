@@ -46,6 +46,16 @@ impl Host {
         self.journal.as_ref()
     }
 
+    pub fn has_subject(&self, caller: Principal) -> bool {
+        caller != Principal::anonymous() && self.subjects.contains_key(&caller)
+    }
+
+    pub(crate) async fn space(&self) -> Result<Arc<anda_brain::space::Space>, BoxError> {
+        self.state
+            .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
+            .await
+    }
+
     pub async fn associate_attention(
         &self,
         page: &AttentionPage,
@@ -70,14 +80,9 @@ impl Host {
             return Err(RuntimeError::Unauthorized.into());
         }
         let principal = self.subjects.get(&caller).ok_or(RuntimeError::Forbidden)?;
-        let runtime = self
-            .state
-            .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
-            .await?
-            .memory_runtime()
-            .ok_or_else(|| {
-                RuntimeError::Unavailable("runtime bindings are not installed".into())
-            })?;
+        let runtime = self.space().await?.memory_runtime().ok_or_else(|| {
+            RuntimeError::Unavailable("runtime bindings are not installed".into())
+        })?;
         let mut auth = AuthContext::principal(principal);
         auth.auth_method = "bot:authenticated-engine-caller".into();
         let caller = runtime.authenticated_caller(auth)?;
@@ -86,12 +91,7 @@ impl Host {
 
     /// Whether the optional runtime bindings (the durable inbox) are installed.
     pub async fn runtime_installed(&self) -> Result<bool, BoxError> {
-        Ok(self
-            .state
-            .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
-            .await?
-            .memory_runtime()
-            .is_some())
+        Ok(self.space().await?.memory_runtime().is_some())
     }
 
     pub async fn attention(
@@ -144,10 +144,7 @@ impl Host {
         if caller == Principal::anonymous() {
             return Err(RuntimeError::Unauthorized.into());
         }
-        let space = self
-            .state
-            .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
-            .await?;
+        let space = self.space().await?;
         if space.memory_runtime().is_none() {
             return Ok(RuntimeStatus {
                 supported: true,
@@ -173,8 +170,7 @@ impl Host {
         &self,
         conversation: u64,
     ) -> Result<Option<anda_brain::recall_receipt::RecallReceiptRef>, BoxError> {
-        self.state
-            .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
+        self.space()
             .await?
             .recall_receipts()
             .for_conversation(conversation)

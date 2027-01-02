@@ -593,71 +593,33 @@ fn localize_shell_approval_decision(
 
 fn localize_shell_approval_reason(reason: &str, language_hint: Option<&str>) -> String {
     let locale = language_hint.unwrap_or("en");
-    match reason {
-        "approval mode requires confirmation" => {
-            t!("shell_approval.reason.approval_required", locale = locale).into_owned()
+    let key = match reason {
+        "approval mode requires confirmation" => "shell_approval.reason.approval_required",
+        EMPTY_COMMAND => "shell_approval.reason.empty_command",
+        "background command" => "shell_approval.reason.background_command",
+        "complex shell syntax" => "shell_approval.reason.complex_shell_syntax",
+        SENSITIVE_PATH => "shell_approval.reason.sensitive_path_or_secret",
+        "path outside the active workspace" => "shell_approval.reason.path_outside_workspace",
+        "unknown command" => "shell_approval.reason.unknown_command",
+        "network, write, or system-changing command" => {
+            "shell_approval.reason.network_write_or_system_change"
         }
-        EMPTY_COMMAND => t!("shell_approval.reason.empty_command", locale = locale).into_owned(),
-        "background command" => {
-            t!("shell_approval.reason.background_command", locale = locale).into_owned()
+        "git command may change state or access the network" => {
+            "shell_approval.reason.git_state_or_network"
         }
-        "complex shell syntax" => t!(
-            "shell_approval.reason.complex_shell_syntax",
-            locale = locale
-        )
-        .into_owned(),
-        SENSITIVE_PATH => t!(
-            "shell_approval.reason.sensitive_path_or_secret",
-            locale = locale
-        )
-        .into_owned(),
-        "path outside the active workspace" => t!(
-            "shell_approval.reason.path_outside_workspace",
-            locale = locale
-        )
-        .into_owned(),
-        "unknown command" => {
-            t!("shell_approval.reason.unknown_command", locale = locale).into_owned()
-        }
-        "network, write, or system-changing command" => t!(
-            "shell_approval.reason.network_write_or_system_change",
-            locale = locale
-        )
-        .into_owned(),
-        "git command may change state or access the network" => t!(
-            "shell_approval.reason.git_state_or_network",
-            locale = locale
-        )
-        .into_owned(),
-        "unclassified command" => t!(
-            "shell_approval.reason.unclassified_command",
-            locale = locale
-        )
-        .into_owned(),
-        "model classified the command as risky" => t!(
-            "shell_approval.reason.model_classified_risky",
-            locale = locale
-        )
-        .into_owned(),
-        _ => reason.to_string(),
-    }
+        "unclassified command" => "shell_approval.reason.unclassified_command",
+        "model classified the command as risky" => "shell_approval.reason.model_classified_risky",
+        _ => return reason.to_string(),
+    };
+    t!(key, locale = locale).into_owned()
 }
 
 fn shell_risk_output_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "decision": {
-                "type": "string",
-                "enum": ["allow", "ask"]
-            },
-            "reason": {
-                "type": "string"
-            }
-        },
-        "required": ["decision", "reason"],
-        "additionalProperties": false
-    })
+    use crate::util::json_schema::{enum_prop, str_prop};
+    crate::strict_schema! {
+        "decision": enum_prop(&["allow", "ask"], ""),
+        "reason": str_prop(""),
+    }
 }
 
 fn parse_shell_risk_decision(content: &str) -> Result<ApprovalDecision, BoxError> {
@@ -1018,41 +980,30 @@ fn path_is_within_workspace(path: &str, workspace: &str) -> bool {
 
 fn path_is_known_temp_path(path: &str) -> bool {
     let path = normalize_path_for_compare(path);
-    if path == "/tmp"
-        || path.starts_with("/tmp/")
-        || path == "/private/tmp"
-        || path.starts_with("/private/tmp/")
-        || path == "/var/tmp"
-        || path.starts_with("/var/tmp/")
-        || path == "/private/var/tmp"
-        || path.starts_with("/private/var/tmp/")
+    let unix_rel = path.strip_prefix("/private").unwrap_or(&path);
+    if matches!(unix_rel, "/tmp" | "/var/tmp")
+        || unix_rel.starts_with("/tmp/")
+        || unix_rel.starts_with("/var/tmp/")
     {
         return true;
     }
-
-    let macos_var_folders = path.strip_prefix("/private").unwrap_or(path.as_str());
-    if let Some(rest) = macos_var_folders.strip_prefix("/var/folders/") {
+    if let Some(rest) = unix_rel.strip_prefix("/var/folders/") {
         let mut parts = rest.split('/');
         if parts.next().is_some()
             && parts.next().is_some()
-            && parts
-                .next()
-                .is_some_and(|part| part.eq_ignore_ascii_case("t"))
+            && parts.next().is_some_and(|p| p.eq_ignore_ascii_case("t"))
         {
             return true;
         }
     }
-
     let windows_path = path.to_ascii_lowercase();
     let Some((_, suffix)) = windows_path.split_once(":/") else {
         return false;
     };
-    suffix == "tmp"
-        || suffix.starts_with("tmp/")
-        || suffix == "temp"
-        || suffix.starts_with("temp/")
-        || suffix == "windows/temp"
-        || suffix.starts_with("windows/temp/")
+    matches!(suffix, "tmp" | "temp" | "windows/temp")
+        || ["tmp/", "temp/", "windows/temp/"]
+            .iter()
+            .any(|p| suffix.starts_with(p))
         || suffix.ends_with("/appdata/local/temp")
         || suffix.contains("/appdata/local/temp/")
 }

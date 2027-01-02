@@ -41,28 +41,20 @@ const WECHAT_CONTEXT_TOKEN_MAX_AGE_MS: u64 = 2 * 60 * 60 * 1000;
 pub fn build_wechat_channels(
     cfg: &[config::WechatChannelSettings],
 ) -> Result<HashMap<String, Arc<dyn Channel>>, BoxError> {
-    let mut channels = HashMap::new();
-
-    for wechat_cfg in cfg {
-        if wechat_cfg.is_empty() {
-            continue;
-        }
-
-        if wechat_cfg.bot_token.trim().is_empty() {
-            log::info!(
-                "WeChat channel '{}' has no bot_token; saved token or QR login will be used",
-                wechat_cfg.channel_id()
-            );
-        }
-
-        let channel: Arc<dyn Channel> = Arc::new(WechatChannel::new(wechat_cfg));
-        let channel_id = channel.id();
-        if channels.insert(channel_id.clone(), channel).is_some() {
-            return Err(format!("duplicate WeChat channel id '{channel_id}'").into());
-        }
-    }
-
-    Ok(channels)
+    super::collect_channels(
+        cfg,
+        "WeChat",
+        |c| c.is_empty(),
+        |wechat_cfg| {
+            if wechat_cfg.bot_token.trim().is_empty() {
+                log::info!(
+                    "WeChat channel '{}' has no bot_token; saved token or QR login will be used",
+                    wechat_cfg.channel_id()
+                );
+            }
+            Ok(Arc::new(WechatChannel::new(wechat_cfg)))
+        },
+    )
 }
 
 pub struct WechatChannel {
@@ -351,7 +343,7 @@ impl Channel for WechatChannel {
             .workspace
             .path()
             .ok_or("WeChat channel workspace is not initialized")?;
-        let (token_path, _) = wechat_token_paths(&workspace);
+        let token_path = wechat_token_path(&workspace);
         if !options.force && self.saved_token().await.is_some() {
             return Ok(ChannelInitResult::unchanged(format!(
                 "WeChat token already exists at {}",
@@ -722,65 +714,46 @@ fn split_message_for_wechat(message: &str) -> Vec<String> {
     )
 }
 
-fn wechat_token_paths(workspace: &Path) -> (PathBuf, Option<PathBuf>) {
+fn wechat_token_path(workspace: &Path) -> PathBuf {
     if let Some(channel_dir) = workspace.file_name()
         && let Some(channels_parent) = workspace
             .parent()
             .filter(|parent| parent.file_name() == Some(std::ffi::OsStr::new("channels")))
         && let Some(home) = channels_parent.parent()
     {
-        let primary = home
+        return home
             .join("credentials")
             .join("channels")
             .join(channel_dir)
             .join("token.txt");
-        return (primary, Some(workspace.join("token.txt")));
     }
-    (workspace.join("token.txt"), None)
+    workspace.join("token.txt")
 }
 
 async fn save_wechat_token(workspace: &Path, token: &str) -> Result<(), BoxError> {
-    let (primary, legacy) = wechat_token_paths(workspace);
+    let primary = wechat_token_path(workspace);
     if let Some(parent) = primary.parent() {
         tokio::fs::create_dir_all(parent).await?;
-        if legacy.is_some() {
-            for dir in [
-                parent,
-                parent.parent().unwrap_or(parent),
-                parent.parent().and_then(Path::parent).unwrap_or(parent),
-            ] {
-                let _ = crate::util::fs::restrict_secret_dir_permissions(dir);
-            }
+        for dir in [
+            parent,
+            parent.parent().unwrap_or(parent),
+            parent.parent().and_then(Path::parent).unwrap_or(parent),
+        ] {
+            let _ = crate::util::fs::restrict_secret_dir_permissions(dir);
         }
     }
-    crate::util::fs::write_file_atomically(&primary, token.as_bytes(), true).await?;
-    if let Some(legacy) = legacy {
-        let _ = tokio::fs::remove_file(legacy).await;
-    }
-    Ok(())
+    crate::util::fs::write_file_atomically(&primary, token.as_bytes(), true).await
 }
 
 async fn load_wechat_token(workspace: &Path) -> Option<String> {
-    let (primary, legacy) = wechat_token_paths(workspace);
-    if let Ok(raw) = read_text_file(&primary).await {
-        let trimmed = raw.trim().to_string();
-        if !trimmed.is_empty() {
-            let _ = crate::util::fs::restrict_secret_file_permissions(&primary);
-            return Some(trimmed);
-        }
+    let primary = wechat_token_path(workspace);
+    let raw = read_text_file(&primary).await.ok()?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return None;
     }
-    if let Some(legacy_path) = legacy
-        && let Ok(raw) = read_text_file(&legacy_path).await
-    {
-        let trimmed = raw.trim().to_string();
-        if !trimmed.is_empty() {
-            if let Err(err) = save_wechat_token(workspace, &trimmed).await {
-                log::warn!("failed to migrate WeChat token out of channels workspace: {err}");
-            }
-            return Some(trimmed);
-        }
-    }
-    None
+    let _ = crate::util::fs::restrict_secret_file_permissions(&primary);
+    Some(trimmed)
 }
 
 fn print_qr_hint(content: &str) {
@@ -956,20 +929,14 @@ mod tests {
         assert_eq!(channel.resolve_token().await.unwrap(), "saved-token");
 
         // Under `<home>/channels/<id>`, tokens live in `<home>/credentials/channels/<id>/token.txt`
-        // (outside agent-accessible workspaces) and legacy `channels/<id>/token.txt` is migrated.
+        // (outside agent-accessible workspaces).
         let home = tempfile::tempdir().unwrap();
         let chan_ws = home.path().join("channels").join("wechat_test");
         tokio::fs::create_dir_all(&chan_ws).await.unwrap();
-        tokio::fs::write(chan_ws.join("token.txt"), " legacy-secret \n")
-            .await
-            .unwrap();
-        let migrated_channel = WechatChannel::new(&cfg);
-        migrated_channel.set_workspace(chan_ws.clone());
-        assert_eq!(
-            migrated_channel.resolve_token().await.unwrap(),
-            "legacy-secret"
-        );
-        assert!(!chan_ws.join("token.txt").exists());
+        save_wechat_token(&chan_ws, "saved-secret").await.unwrap();
+        let saved_channel = WechatChannel::new(&cfg);
+        saved_channel.set_workspace(chan_ws.clone());
+        assert_eq!(saved_channel.resolve_token().await.unwrap(), "saved-secret");
         let cred_file = home
             .path()
             .join("credentials")

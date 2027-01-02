@@ -9,10 +9,7 @@
 #![allow(clippy::result_large_err)]
 
 use super::{Host, Journal};
-use anda_brain::{
-    memory_interface::{HostSource, StageSourceInput, StagedSourceRef},
-    space::Space,
-};
+use anda_brain::memory_interface::{HostSource, StageSourceInput, StagedSourceRef};
 use anda_core::BoxError;
 use anda_kip::{
     KipError, SpaceSelector,
@@ -26,7 +23,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::HashSet,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -192,12 +188,6 @@ pub(super) async fn observe_window(
 }
 
 impl Host {
-    async fn space(&self) -> Result<Arc<Space>, BoxError> {
-        self.state
-            .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
-            .await
-    }
-
     /// What the embedded Brain advertises (MI §2).
     pub async fn memory_descriptor(&self) -> Result<wire::Descriptor, BoxError> {
         Ok(self.space().await?.memory_descriptor())

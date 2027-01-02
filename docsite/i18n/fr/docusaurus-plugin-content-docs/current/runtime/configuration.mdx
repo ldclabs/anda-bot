@@ -94,7 +94,7 @@ Dans l’application de bureau ou l’extension Chrome, choisissez **Démarrer l
 
 ### Sous-titres en direct et lecture
 
-En mode mains libres ou manuel sur ordinateur, dans Chrome ou avec `anda voice --continuous`, vous pouvez activer la [transcription en direct de StepFun](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) ou OpenAI Realtime Transcription (`wss://api.openai.com/v1/realtime?intent=transcription`). Modifiez `~/.anda/config.yaml` et lancez `anda restart`. Anda transmet du PCM mono à 16 kHz pendant que vous parlez (rééchantillonné à 24 kHz pour OpenAI Realtime) et pousse les sous-titres intermédiaires. Seule la transcription finale est soumise après une pause. En cas d’échec, Anda envoie l’enregistrement au même service. Omettez `stream_url` pour limiter les envois aux fichiers. Vous pouvez aussi définir `tts.voice_effort` (`minimal`, `low`, `medium`, `high`, `max`) pour accélérer les tours vocaux.
+En mode mains libres ou manuel sur ordinateur et dans Chrome, vous pouvez activer la [transcription en direct de StepFun](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) ou OpenAI Realtime Transcription (`wss://api.openai.com/v1/realtime?intent=transcription`). Modifiez `~/.anda/config.yaml` et lancez `anda restart`. Anda transmet du PCM mono à 16 kHz pendant que vous parlez (rééchantillonné à 24 kHz pour OpenAI Realtime) et pousse les sous-titres intermédiaires. Seule la transcription finale est soumise après une pause. En cas d’échec, Anda envoie l’enregistrement au même service. Omettez `stream_url` pour limiter les envois aux fichiers. Vous pouvez aussi définir `tts.voice_effort` (`minimal`, `low`, `medium`, `high`, `max`) pour accélérer les tours vocaux.
 
 ```yaml
 transcription:

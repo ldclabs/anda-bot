@@ -66,30 +66,24 @@ pub fn build_discord_channels(
     cfg: &[config::DiscordChannelSettings],
     http_client: Client,
 ) -> Result<HashMap<String, Arc<dyn Channel>>, BoxError> {
-    let mut channels = HashMap::new();
-
-    for discord_cfg in cfg {
-        if discord_cfg.is_empty() {
-            continue;
-        }
-
-        if discord_cfg.bot_token.trim().is_empty() {
-            return Err(format!(
-                "Discord channel '{}' requires bot_token",
-                discord_cfg.channel_id()
-            )
-            .into());
-        }
-
-        let channel: Arc<dyn Channel> =
-            Arc::new(DiscordChannel::new(discord_cfg, http_client.clone()));
-        let channel_id = channel.id();
-        if channels.insert(channel_id.clone(), channel).is_some() {
-            return Err(format!("duplicate Discord channel id '{channel_id}'").into());
-        }
-    }
-
-    Ok(channels)
+    super::collect_channels(
+        cfg,
+        "Discord",
+        |c| c.is_empty(),
+        |discord_cfg| {
+            if discord_cfg.bot_token.trim().is_empty() {
+                return Err(format!(
+                    "Discord channel '{}' requires bot_token",
+                    discord_cfg.channel_id()
+                )
+                .into());
+            }
+            Ok(Arc::new(DiscordChannel::new(
+                discord_cfg,
+                http_client.clone(),
+            )))
+        },
+    )
 }
 
 #[derive(Clone, Default)]

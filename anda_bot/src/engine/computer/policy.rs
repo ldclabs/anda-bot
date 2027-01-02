@@ -17,9 +17,7 @@ const HARD_FORBIDDEN_APPS: &[&str] = &[
     // Anda itself
     "org.ldclabs.anda.desktop",
     "ai.anda.anda-bot",
-    "ai.anda.anda-bot.launcher",
     "anda",
-    "anda_launcher",
     // macOS security / auth / keychain / privacy UI
     "com.apple.securityagent",
     "com.apple.coreservicesuiagent",

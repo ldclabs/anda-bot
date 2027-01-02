@@ -1,7 +1,4 @@
-use anda_core::{
-    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo,
-    ToolOutput,
-};
+use anda_core::{BoxError, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo, ToolOutput};
 use anda_engine::context::BaseCtx;
 use async_trait::async_trait;
 use base64::{Engine, display::Base64Display, engine::general_purpose::STANDARD};
@@ -18,14 +15,12 @@ use crate::util::http_client::check_http_response;
 mod deepseek;
 mod google;
 mod live;
-mod local_whisper;
 pub(crate) use live::{LiveAsr, Utterance};
 mod stepfun;
 mod whisper;
 
 use deepseek::DeepSeekSttProvider;
 use google::GoogleSttProvider;
-use local_whisper::LocalWhisperProvider;
 use stepfun::StepFunProvider;
 use whisper::WhisperApiProvider;
 
@@ -334,7 +329,7 @@ impl TranscriptionManager {
             register(&mut providers, &default_provider, "stepfun", provider)?;
         }
         if let Some(cfg) = &config.local_whisper {
-            let provider = LocalWhisperProvider::new(cfg, http);
+            let provider = WhisperApiProvider::local_whisper(cfg, http);
             register(&mut providers, &default_provider, "local_whisper", provider)?;
         }
 
@@ -376,6 +371,7 @@ impl TranscriptionManager {
     }
 
     /// Transcribe audio using the default provider.
+    #[cfg(test)]
     pub async fn transcribe(&self, audio: Vec<u8>, file_name: &str) -> Result<String, BoxError> {
         self.transcribe_with(&self.default_provider, audio, file_name)
             .await
@@ -473,69 +469,36 @@ impl Tool<BaseCtx> for TranscriptionManager {
     type Args = TranscriptionArgs;
     type Output = TranscriptionOutput;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta!(
+        |this| Self::NAME,
         format!(
             "Transcribe the speech in an audio attachment into text with a speech-to-text provider; it does not describe music or other sounds. Pass the attachment's resource_id. Available providers: {} (default: {}, accepting {}).",
-            self.available_providers().join(", "),
-            self.default_provider,
-            self.supported_audio_formats().join(", ")
-        )
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        use crate::util::json_schema::{opt_int, opt_str, strict_object};
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: strict_object([
-                (
-                    "provider",
-                    opt_str(
-                        "Optional transcription provider name. Omit to use the configured default provider.",
-                    ),
-                ),
-                (
-                    "resource_id",
-                    opt_int("Resource _id of the audio attachment to transcribe."),
-                ),
-                (
-                    "file_name",
-                    opt_str(
-                        "Audio file name with extension, used for format detection. Required with audio_base64; omit for attachments.",
-                    ),
-                ),
-                (
-                    "audio_base64",
-                    opt_str(
-                        "Base64-encoded audio sent directly by a client. Omit when passing resource_id.",
-                    ),
-                ),
-            ]),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, _args: &Json) -> ToolEffect {
-        ToolEffect::ReadOnly
-    }
-
-    fn supported_resource_tags(&self) -> Vec<String> {
-        supported_audio_resource_tags()
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(ToolGroupInfo {
+            this.available_providers().join(", "),
+            this.default_provider,
+            this.supported_audio_formats().join(", ")
+        ),
+        {
+            use crate::util::json_schema::{opt_int, opt_str};
+            crate::strict_schema! {
+                "provider": opt_str("Optional transcription provider name. Omit to use the configured default provider."),
+                "resource_id": opt_int("Resource _id of the audio attachment to transcribe."),
+                "file_name": opt_str("Audio file name with extension, used for format detection. Required with audio_base64; omit for attachments."),
+                "audio_base64": opt_str("Base64-encoded audio sent directly by a client. Omit when passing resource_id."),
+            }
+        },
+        ToolEffect::ReadOnly,
+        group = ToolGroupInfo {
             id: "voice".to_string(),
             title: "Voice & Audio".to_string(),
             description: "Synthesize speech audio and transcribe speech attachments.".to_string(),
             instructions: Some(
                 "Use `synthesize_speech` to produce audio artifacts from text, and `transcribe_audio` to convert speech audio attachments into text.".to_string(),
             ),
-        })
+        }
+    );
+
+    fn supported_resource_tags(&self) -> Vec<String> {
+        supported_audio_resource_tags()
     }
 
     async fn call(

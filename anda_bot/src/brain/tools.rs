@@ -1,7 +1,6 @@
 use super::{AttentionQuery, AttentionResponse, Host};
 use anda_core::{
-    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo,
-    ToolOutput,
+    BoxError, Json, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo, ToolOutput,
 };
 use anda_engine::context::BaseCtx;
 use serde::Deserialize;
@@ -94,57 +93,54 @@ pub(super) fn memory_tool_group() -> ToolGroupInfo {
 impl Tool<BaseCtx> for RuntimeTool {
     type Args = Json;
     type Output = Response;
-    fn name(&self) -> String {
-        match self.operation {
+
+    crate::tool_meta!(
+        |this| match this.operation {
             RuntimeOperation::Attention => Self::NAMES[0],
             RuntimeOperation::Respond => Self::NAMES[1],
             RuntimeOperation::Status => Self::NAMES[2],
             RuntimeOperation::Feedback => Self::NAMES[3],
-        }
-        .into()
-    }
-    fn description(&self) -> String {
-        match self.operation {
-            RuntimeOperation::Attention => "Read your durable Brain inbox and the memory attention raised since you last looked (due commitments, fired watches). Reading is not a claim or execution permission. A completed page is not completed work. If a cursor expires, restart without it.",
-            RuntimeOperation::Respond => "Answer a Brain clarification or record an attributed statement. Use the item's returned id and keep the same event_key AND text when retrying. An answer grants no authority and a statement is not an independent outcome.",
-            RuntimeOperation::Status => "Inspect optional attention, action and learning runtime configuration, inbox visibility and the Memory Interface levels Brain advertises. Visible items count inbox entries. Memory recall availability and migration completion require separate checks; configured=false alone does not indicate missing memories.",
-            RuntimeOperation::Feedback => "Record your own report about how a decision or attempt went, in your words, as attributed agent evidence. It is kept with its origin, never becomes a grade, outcome or verified fact, and changes no permission. Use decision_ref/attempt_ref only with ids Brain returned.",
-        }.into()
-    }
-    fn definition(&self) -> FunctionDefinition {
-        let parameters = match self.operation {
-            RuntimeOperation::Attention => {
-                json!({"type":"object","properties":{"cursor":{"type":["string","null"]},"limit":{"type":["integer","null"],"description":"Inbox items per page, 1 to 50. Null selects 20."}},"required":["cursor","limit"],"additionalProperties":false})
+        },
+        match this.operation {
+            RuntimeOperation::Attention =>
+                "Read your durable Brain inbox and the memory attention raised since you last looked (due commitments, fired watches). Reading is not a claim or execution permission. A completed page is not completed work. If a cursor expires, restart without it.",
+            RuntimeOperation::Respond =>
+                "Answer a Brain clarification or record an attributed statement. Use the item's returned id and keep the same event_key AND text when retrying. An answer grants no authority and a statement is not an independent outcome.",
+            RuntimeOperation::Status =>
+                "Inspect optional attention, action and learning runtime configuration, inbox visibility and the Memory Interface levels Brain advertises. Visible items count inbox entries. Memory recall availability and migration completion require separate checks; configured=false alone does not indicate missing memories.",
+            RuntimeOperation::Feedback =>
+                "Record your own report about how a decision or attempt went, in your words, as attributed agent evidence. It is kept with its origin, never becomes a grade, outcome or verified fact, and changes no permission. Use decision_ref/attempt_ref only with ids Brain returned.",
+        },
+        {
+            use crate::util::json_schema::{enum_prop, opt_int, opt_str, str_prop};
+            match this.operation {
+                RuntimeOperation::Attention => crate::strict_schema! {
+                    "cursor": opt_str(""),
+                    "limit": opt_int("Inbox items per page, 1 to 50. Null selects 20."),
+                },
+                RuntimeOperation::Status => crate::strict_schema! {},
+                RuntimeOperation::Feedback => crate::strict_schema! {
+                    "statement": str_prop("Nonblank report of up to 8192 UTF-8 bytes."),
+                    "decision_ref": opt_str(""),
+                    "attempt_ref": opt_str(""),
+                },
+                RuntimeOperation::Respond => crate::strict_schema! {
+                    "id": str_prop(""),
+                    "response": crate::strict_schema! {
+                        "kind": enum_prop(&["clarification", "agent_statement"], ""),
+                        "event_key": str_prop(""),
+                        "answer": opt_str(""),
+                        "statement": opt_str(""),
+                    },
+                },
             }
-            RuntimeOperation::Status => {
-                json!({"type":"object","properties":{},"required":[],"additionalProperties":false})
-            }
-            RuntimeOperation::Feedback => {
-                json!({"type":"object","properties":{"statement":{"type":"string","description":"Nonblank report of up to 8192 UTF-8 bytes."},"decision_ref":{"type":["string","null"]},"attempt_ref":{"type":["string","null"]}},"required":["statement","decision_ref","attempt_ref"],"additionalProperties":false})
-            }
-            RuntimeOperation::Respond => {
-                json!({"type":"object","properties":{"id":{"type":"string"},"response":{
-                "type":"object","properties":{"kind":{"type":"string","enum":["clarification","agent_statement"]},"event_key":{"type":"string"},"answer":{"type":["string","null"]},"statement":{"type":["string","null"]}},"required":["kind","event_key","answer","statement"],"additionalProperties":false
-            }},"required":["id","response"],"additionalProperties":false})
-            }
-        };
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters,
-            strict: Some(true),
-        }
-    }
-    fn effect(&self, _args: &Json) -> ToolEffect {
-        match self.operation {
+        },
+        match this.operation {
             RuntimeOperation::Attention | RuntimeOperation::Status => ToolEffect::ReadOnly,
             RuntimeOperation::Respond | RuntimeOperation::Feedback => ToolEffect::Mutating,
-        }
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(memory_tool_group())
-    }
+        },
+        group = memory_tool_group()
+    );
     async fn call(
         &self,
         ctx: BaseCtx,

@@ -30,8 +30,8 @@ To test a local build the way Anda Desktop and the install scripts install it,
 run `anda install` from the build output. It copies the binary to the shared
 CLI location (`~/.local/bin`, `%LOCALAPPDATA%\Programs\AndaBot` or
 `ANDA_INSTALL_DIR`), never downgrades a newer install, leaves Homebrew installs
-to `brew upgrade`, adds the directory to `PATH`, installs curated skills found
-in a `skills/` directory next to the binary, and retires the old tray launcher:
+to `brew upgrade`, adds the directory to `PATH`, and installs curated skills
+found in a `skills/` directory next to the binary:
 
 ```bash
 cargo build -p anda_bot --release --locked --bin anda
@@ -44,15 +44,9 @@ Use `--dir <directory>` to install elsewhere, and `--json` for the report Anda
 Desktop reads. For a throwaway profile, pass `--home` (or set `ANDA_HOME`) and
 `--dir` to temporary directories.
 
-`anda_launcher` is no longer a tray. It is a transitional binary that older
-launchers and `anda update` still download: when an old install starts it, it
-runs `anda install` to remove the launcher's login entry, app bundle, shortcuts
-and sidecar, keeps the daemon starting at login, starts the daemon, and shows a
-one-time notice pointing to Anda Desktop.
-
-Signing the standalone Windows binaries is optional. Microsoft Artifact Signing signs the
-standalone Windows `anda` and `anda_launcher` binaries before the workflow
-generates their checksums. The desktop installer requires separate Yiwen Certum SimplySign
+Signing the standalone Windows binary is optional. Microsoft Artifact Signing signs the
+standalone Windows `anda` binary before the workflow
+generates its checksum. The desktop installer requires separate Yiwen Certum SimplySign
 or PFX credentials in the `desktop-release` environment.
 [Windows installer signing](../desktop/README.md#windows-installer-signing)
 

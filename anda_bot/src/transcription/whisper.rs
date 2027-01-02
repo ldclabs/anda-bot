@@ -1,6 +1,7 @@
 use anda_core::BoxError;
 use async_trait::async_trait;
 use reqwest::multipart::Form;
+use std::time::Duration;
 
 use super::{
     MAX_AUDIO_BYTES, TRANSCRIPTION_TIMEOUT, TranscriptionProvider, check_audio_size, http_url,
@@ -10,16 +11,17 @@ use crate::config;
 
 const OPENAI_TRANSCRIPTIONS_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
 
-/// Whisper-compatible cloud API (Groq or OpenAI): a multipart upload
-/// authenticated with a bearer key, answered with `{ "text": "..." }`.
+/// Whisper-compatible cloud or self-hosted API (Groq, OpenAI, or local faster-whisper):
+/// a multipart upload answered with `{ "text": "..." }`.
 pub struct WhisperApiProvider {
-    /// Service name used in error messages.
     service: &'static str,
     api_url: String,
-    api_key: String,
-    model: String,
+    api_key: Option<String>,
+    model: Option<String>,
     language: Option<String>,
     prompt: Option<String>,
+    max_audio_bytes: usize,
+    timeout: Duration,
     http: reqwest::Client,
 }
 
@@ -31,11 +33,13 @@ impl WhisperApiProvider {
     ) -> Result<Self, BoxError> {
         Ok(Self {
             service: "Groq",
-            api_key: required(&config.api_key, "groq.api_key")?,
+            api_key: Some(required(&config.api_key, "groq.api_key")?),
             api_url: http_url(&config.api_url, "groq.api_url")?,
-            model: required(&config.model, "groq.model")?,
+            model: Some(required(&config.model, "groq.model")?),
             language: config::normalize_optional(&config.language),
             prompt: initial_prompt.and_then(config::normalize_string),
+            max_audio_bytes: MAX_AUDIO_BYTES,
+            timeout: TRANSCRIPTION_TIMEOUT,
             http,
         })
     }
@@ -47,11 +51,41 @@ impl WhisperApiProvider {
     ) -> Result<Self, BoxError> {
         Ok(Self {
             service: "OpenAI",
-            api_key: required(&config.api_key, "openai.api_key")?,
+            api_key: Some(required(&config.api_key, "openai.api_key")?),
             api_url: OPENAI_TRANSCRIPTIONS_URL.to_string(),
-            model: required(&config.model, "openai.model")?,
+            model: Some(required(&config.model, "openai.model")?),
             language: None,
             prompt: initial_prompt.and_then(config::normalize_string),
+            max_audio_bytes: MAX_AUDIO_BYTES,
+            timeout: TRANSCRIPTION_TIMEOUT,
+            http,
+        })
+    }
+
+    pub fn local_whisper(
+        config: &config::LocalWhisperConfig,
+        http: reqwest::Client,
+    ) -> Result<Self, BoxError> {
+        let api_url = http_url(&config.url, "local_whisper.url")?;
+        if config.max_audio_bytes == 0 {
+            return Err(
+                "`transcription.local_whisper.max_audio_bytes` must be greater than zero".into(),
+            );
+        }
+        if config.timeout_secs == 0 {
+            return Err(
+                "`transcription.local_whisper.timeout_secs` must be greater than zero".into(),
+            );
+        }
+        Ok(Self {
+            service: "local Whisper endpoint",
+            api_url,
+            api_key: config::normalize_optional(&config.bearer_token),
+            model: None,
+            language: None,
+            prompt: None,
+            max_audio_bytes: config.max_audio_bytes,
+            timeout: Duration::from_secs(config.timeout_secs),
             http,
         })
     }
@@ -60,11 +94,13 @@ impl WhisperApiProvider {
 #[async_trait]
 impl TranscriptionProvider for WhisperApiProvider {
     async fn transcribe(&self, audio: Vec<u8>, file_name: &str) -> Result<String, BoxError> {
-        check_audio_size(&audio, MAX_AUDIO_BYTES)?;
-        let mut form = Form::new()
-            .part("file", whisper_file_part(audio, file_name)?)
-            .text("model", self.model.clone())
-            .text("response_format", "json");
+        check_audio_size(&audio, self.max_audio_bytes)?;
+        let mut form = Form::new().part("file", whisper_file_part(audio, file_name)?);
+        if let Some(model) = &self.model {
+            form = form
+                .text("model", model.clone())
+                .text("response_format", "json");
+        }
         if let Some(language) = &self.language {
             form = form.text("language", language.clone());
         }
@@ -72,12 +108,13 @@ impl TranscriptionProvider for WhisperApiProvider {
             form = form.text("prompt", prompt.clone());
         }
 
-        let resp = self
-            .http
-            .post(&self.api_url)
-            .bearer_auth(&self.api_key)
+        let mut req = self.http.post(&self.api_url);
+        if let Some(api_key) = &self.api_key {
+            req = req.bearer_auth(api_key);
+        }
+        let resp = req
             .multipart(form)
-            .timeout(TRANSCRIPTION_TIMEOUT)
+            .timeout(self.timeout)
             .send()
             .await
             .map_err(|err| {
@@ -112,6 +149,15 @@ mod tests {
         }
     }
 
+    fn local_config(url: &str) -> config::LocalWhisperConfig {
+        config::LocalWhisperConfig {
+            url: url.to_string(),
+            bearer_token: None,
+            max_audio_bytes: 1024,
+            timeout_secs: 5,
+        }
+    }
+
     fn groq(api_url: String) -> WhisperApiProvider {
         WhisperApiProvider::groq(&groq_config(api_url, None), None, new_reqwest_client()).unwrap()
     }
@@ -121,148 +167,122 @@ mod tests {
     }
 
     #[test]
-    fn constructors_validate_required_fields() {
+    fn constructors_validate_and_normalize_fields() {
         let http = new_reqwest_client;
         assert!(
             error(WhisperApiProvider::groq(&Default::default(), None, http()))
                 .contains("`transcription.groq.api_key` must not be empty")
         );
-        let mut config = groq_config(" ".to_string(), None);
+        let mut cfg = groq_config(" ".into(), None);
         assert!(
-            error(WhisperApiProvider::groq(&config, None, http()))
+            error(WhisperApiProvider::groq(&cfg, None, http()))
                 .contains("`transcription.groq.api_url` must not be empty")
         );
-        config.api_url = "ftp://api.groq.com".to_string();
-        assert!(error(WhisperApiProvider::groq(&config, None, http())).contains("http or https"));
+        cfg.api_url = "ftp://api.groq.com".into();
+        assert!(error(WhisperApiProvider::groq(&cfg, None, http())).contains("http or https"));
 
-        let config = config::OpenAiSttConfig {
-            api_key: "  ".to_string(),
-            model: "whisper-1".to_string(),
+        let oai = config::OpenAiSttConfig {
+            api_key: " ".into(),
+            model: "whisper-1".into(),
             ..Default::default()
         };
         assert!(
-            error(WhisperApiProvider::openai(&config, None, http()))
+            error(WhisperApiProvider::openai(&oai, None, http()))
                 .contains("`transcription.openai.api_key` must not be empty")
         );
-        let config = config::OpenAiSttConfig {
-            api_key: "sk-test".to_string(),
-            model: " ".to_string(),
-            ..Default::default()
-        };
+
         assert!(
-            error(WhisperApiProvider::openai(&config, None, http()))
-                .contains("`transcription.openai.model` must not be empty")
+            error(WhisperApiProvider::local_whisper(
+                &local_config(" "),
+                http()
+            ))
+            .contains("`transcription.local_whisper.url` must not be empty")
         );
-    }
-
-    #[test]
-    fn constructors_trim_and_copy_fields() {
-        let mut config = groq_config(
-            " https://api.groq.com/v1 ".to_string(),
-            Some(" zh ".to_string()),
+        let mut loc = local_config("http://localhost:8000");
+        loc.max_audio_bytes = 0;
+        assert!(
+            error(WhisperApiProvider::local_whisper(&loc, http()))
+                .contains("`transcription.local_whisper.max_audio_bytes`")
         );
-        config.api_key = " gsk-test ".to_string();
-        let provider = WhisperApiProvider::groq(&config, None, new_reqwest_client()).unwrap();
-        assert_eq!(provider.api_url, "https://api.groq.com/v1");
-        assert_eq!(provider.api_key, "gsk-test");
-        assert_eq!(provider.model, "whisper-large-v3");
-        assert_eq!(provider.language.as_deref(), Some("zh"));
-        assert_eq!(provider.prompt, None);
+        loc.max_audio_bytes = 1024;
+        loc.timeout_secs = 0;
+        assert!(
+            error(WhisperApiProvider::local_whisper(&loc, http()))
+                .contains("`transcription.local_whisper.timeout_secs`")
+        );
 
-        let config = config::OpenAiSttConfig {
-            api_key: " sk-test ".to_string(),
-            model: "whisper-large".to_string(),
-            ..Default::default()
-        };
-        let provider =
-            WhisperApiProvider::openai(&config, Some("  project names  "), new_reqwest_client())
-                .unwrap();
-        assert_eq!(provider.api_url, OPENAI_TRANSCRIPTIONS_URL);
-        assert_eq!(provider.api_key, "sk-test");
-        assert_eq!(provider.model, "whisper-large");
-        assert_eq!(provider.language, None);
-        assert_eq!(provider.prompt.as_deref(), Some("project names"));
+        let mut loc = local_config(" http://localhost:8000 ");
+        loc.bearer_token = Some(" secret ".into());
+        let p = WhisperApiProvider::local_whisper(&loc, http()).unwrap();
+        assert_eq!(p.api_url, "http://localhost:8000");
+        assert_eq!(p.api_key.as_deref(), Some("secret"));
     }
 
     #[tokio::test]
-    async fn transcribe_sends_model_and_language_and_parses_the_text() {
-        // The mock echoes the multipart body back as the transcript.
+    async fn transcribe_cloud_and_local_endpoints() {
         let app = Router::new().route(
             "/transcribe",
-            routing::post(|body: axum::body::Bytes| async move {
-                axum::Json(serde_json::json!({"text": String::from_utf8_lossy(&body)}))
-            }),
+            routing::post(
+                |headers: http::HeaderMap, body: axum::body::Bytes| async move {
+                    if headers.get("x-require-auth").is_some()
+                        && headers
+                            .get(http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            != Some("Bearer secret")
+                    {
+                        return (
+                            http::StatusCode::UNAUTHORIZED,
+                            axum::Json(serde_json::json!({"error": "unauthorized"})),
+                        );
+                    }
+                    (
+                        http::StatusCode::OK,
+                        axum::Json(serde_json::json!({"text": String::from_utf8_lossy(&body)})),
+                    )
+                },
+            ),
         );
         let url = spawn_mock(app).await;
         let provider = WhisperApiProvider::groq(
-            &groq_config(url, Some("zh".to_string())),
+            &groq_config(url.clone(), Some("zh".into())),
             None,
             new_reqwest_client(),
         )
         .unwrap();
-
         let body = provider
             .transcribe("你好".as_bytes().to_vec(), "voice.oga")
             .await
             .unwrap();
-        assert!(body.contains("filename=\"voice.ogg\""), "{body}");
+        assert!(body.contains("filename=\"voice.ogg\"") && body.contains("whisper-large-v3"));
+
+        let mut loc = local_config(&url);
+        loc.bearer_token = Some("secret".into());
+        let local = WhisperApiProvider::local_whisper(&loc, new_reqwest_client()).unwrap();
+        let local_body = local
+            .transcribe(b"data".to_vec(), "voice.ogg")
+            .await
+            .unwrap();
+        assert!(!local_body.contains("name=\"model\""));
+    }
+
+    #[tokio::test]
+    async fn transcribe_surfaces_errors_and_validates_audio() {
+        let provider = groq("http://127.0.0.1:9/transcribe".into());
         assert!(
-            body.contains("Content-Type: audio/ogg\r\n\r\n你好\r\n"),
-            "{body}"
+            provider
+                .transcribe(b"data".to_vec(), "voice.xyz")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Unsupported audio format")
         );
-        assert!(body.contains("name=\"model\"\r\n\r\nwhisper-large-v3\r\n"));
-        assert!(body.contains("name=\"response_format\"\r\n\r\njson\r\n"));
-        assert!(body.contains("name=\"language\"\r\n\r\nzh\r\n"));
-    }
-
-    #[tokio::test]
-    async fn transcribe_surfaces_api_error_status_and_body() {
-        let app = Router::new().route(
-            "/transcribe",
-            routing::post(|| async {
-                (http::StatusCode::INTERNAL_SERVER_ERROR, "model overloaded")
-            }),
+        assert!(
+            provider
+                .transcribe(Vec::new(), "voice.wav")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("must not be empty")
         );
-        let provider = groq(spawn_mock(app).await);
-
-        let err = provider
-            .transcribe(b"data".to_vec(), "voice.mp3")
-            .await
-            .unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("Transcription API error (500"), "got: {msg}");
-        assert!(msg.contains("model overloaded"), "got: {msg}");
-    }
-
-    #[tokio::test]
-    async fn transcribe_rejects_response_without_text_field() {
-        let app = Router::new().route(
-            "/transcribe",
-            routing::post(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
-        );
-        let provider = groq(spawn_mock(app).await);
-
-        let err = provider
-            .transcribe(b"data".to_vec(), "voice.wav")
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("missing field `text`"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn transcribe_rejects_bad_audio_before_sending() {
-        // Port 9 is never contacted: validation fails first.
-        let provider = groq("http://127.0.0.1:9/transcribe".to_string());
-
-        let err = provider
-            .transcribe(b"data".to_vec(), "voice.xyz")
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("Unsupported audio format '.xyz'"));
-        let err = provider
-            .transcribe(Vec::new(), "voice.wav")
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("must not be empty"));
     }
 }

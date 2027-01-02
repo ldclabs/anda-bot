@@ -10,11 +10,10 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 
-use crate::auto_update;
+use crate::{auto_update, util::hex_lower};
 
 pub(crate) const REPO: &str = "ldclabs/anda-bot";
 pub(crate) const BINARY_NAME: &str = "anda";
-pub(crate) const LAUNCHER_BINARY_NAME: &str = "anda_launcher";
 const SKILLS_ARCHIVE_NAME: &str = "anda-skills.zip";
 pub(crate) const HOMEBREW_UPDATE_MESSAGE: &str =
     "anda is managed by Homebrew. Update it with `brew upgrade anda`.";
@@ -168,19 +167,7 @@ impl ReleaseTarget {
     }
 
     pub(crate) fn asset_name(&self) -> String {
-        self.binary_asset_name(BINARY_NAME)
-    }
-
-    pub(crate) fn launcher_asset_name(&self) -> String {
-        self.binary_asset_name(LAUNCHER_BINARY_NAME)
-    }
-
-    fn binary_asset_name(&self, binary_name: &str) -> String {
-        format!("{binary_name}-{}{}", self.name(), self.exe_ext)
-    }
-
-    fn supports_launcher_sidecar_update(&self) -> bool {
-        matches!(self.os, "macos" | "windows")
+        format!("{BINARY_NAME}-{}{}", self.name(), self.exe_ext)
     }
 }
 
@@ -225,12 +212,6 @@ pub async fn run(
     let homebrew = is_homebrew_managed(&current_exe);
 
     if action == ReleaseAction::SyncExtras {
-        if !homebrew
-            && let Some(finish) =
-                install_release_launcher_if_present(client, &base_url, target, &install_dir).await?
-        {
-            print_launcher_update_finish(latest_tag.as_str(), finish);
-        }
         install_release_skills(client, &base_url, home_dir).await?;
         println!("anda is already up to date ({current_tag}).");
         return Ok(());
@@ -240,9 +221,6 @@ pub async fn run(
     }
 
     let asset_name = target.asset_name();
-    let checksum_name = format!("{asset_name}.sha256");
-    let asset_url = format!("{base_url}/{asset_name}");
-    let checksum_url = format!("{base_url}/{checksum_name}");
     let download = StagedFile::new(temporary_download_path(&asset_name));
     let staged_path = staged_update_path(&install_dir, &current_exe);
     #[cfg(windows)]
@@ -256,12 +234,9 @@ pub async fn run(
         println!("Using previously downloaded {asset_name}...");
         path
     } else {
-        // The checksum is tiny; fetch it first so a missing one fails before
-        // the binary download rather than after it.
-        let expected_hash = fetch_expected_checksum(client, &checksum_url).await?;
         println!("Downloading {asset_name}...");
-        let actual_hash = download_binary(client, &asset_url, download.path()).await?;
-        verify_checksum(&asset_name, &expected_hash, &actual_hash)?;
+        download_verified_asset(client, &base_url, &asset_name, download.path()).await?;
+        println!("Checksum verified.");
         download.path().to_path_buf()
     };
     stage_update(&downloaded_path, staged.path()).await?;
@@ -273,48 +248,16 @@ pub async fn run(
         staged.keep();
     }
 
-    install_secondary_release_artifacts(
-        client,
-        &base_url,
-        target,
-        &install_dir,
-        home_dir,
-        latest_tag.as_str(),
-    )
-    .await;
+    if let Err(err) = install_release_skills(client, &base_url, home_dir).await {
+        println!(
+            "Warning: the anda binary was updated, but installing bundled skills failed: {err}"
+        );
+    }
     auto_update::mark_installed(home_dir, &latest_tag).await;
 
     print_update_finish(current_tag.as_str(), latest_tag.as_str(), finish);
 
     Ok(())
-}
-
-/// Installs the skills bundle and the launcher sidecar after the main binary
-/// has already been replaced. Failures here are warnings, not errors: callers
-/// treat a returned error as "the update failed" (the launcher then skips
-/// restarting the daemon on macOS), while the new binary is in fact installed.
-async fn install_secondary_release_artifacts(
-    client: &reqwest::Client,
-    base_url: &str,
-    target: ReleaseTarget,
-    install_dir: &Path,
-    home_dir: &Path,
-    latest_tag: &str,
-) {
-    if let Err(err) = install_release_skills(client, base_url, home_dir).await {
-        println!(
-            "Warning: the anda binary was updated, but installing bundled skills failed: {err}"
-        );
-    }
-    match install_release_launcher_if_present(client, base_url, target, install_dir).await {
-        Ok(Some(finish)) => print_launcher_update_finish(latest_tag, finish),
-        Ok(None) => {}
-        Err(err) => {
-            println!(
-                "Warning: the anda binary was updated, but installing the launcher failed: {err}"
-            );
-        }
-    }
 }
 
 fn validate_update_command(cmd: &UpdateCommand) -> Result<(), BoxError> {
@@ -393,18 +336,6 @@ fn print_update_finish(current_tag: &str, latest_tag: &str, finish: UpdateFinish
             println!("Update staged for {latest_tag}.");
             println!("The Windows helper will replace anda after this process exits.");
             println!("If replacement fails, close running anda processes and rerun `anda update`.");
-        }
-    }
-}
-
-fn print_launcher_update_finish(latest_tag: &str, finish: UpdateFinish) {
-    match finish {
-        UpdateFinish::Installed => {
-            println!("{LAUNCHER_BINARY_NAME} synchronized with {latest_tag}.");
-        }
-        #[cfg(windows)]
-        UpdateFinish::Scheduled => {
-            println!("{LAUNCHER_BINARY_NAME} update staged for {latest_tag}.");
         }
     }
 }
@@ -505,6 +436,25 @@ fn release_version_from_location(location: &str) -> Option<String> {
     } else {
         Some(tag.to_string())
     }
+}
+
+pub(crate) async fn download_verified_asset(
+    client: &reqwest::Client,
+    base_url: &str,
+    asset_name: &str,
+    destination: &Path,
+) -> Result<String, BoxError> {
+    let asset_url = format!("{base_url}/{asset_name}");
+    let expected_hash = fetch_expected_checksum(client, &format!("{asset_url}.sha256")).await?;
+    if let Some(parent) = destination.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let actual_hash = download_binary(client, &asset_url, destination).await?;
+    if expected_hash != actual_hash {
+        let _ = tokio::fs::remove_file(destination).await;
+        return Err(format!("Checksum verification failed for {asset_name}").into());
+    }
+    Ok(actual_hash)
 }
 
 pub(crate) async fn download_binary(
@@ -649,53 +599,6 @@ pub(crate) fn install_skills_from_staging(
 
 pub(crate) fn bundled_skills_dir(home_dir: &Path) -> PathBuf {
     home_dir.join("bundled-skills")
-}
-
-async fn install_release_launcher_if_present(
-    client: &reqwest::Client,
-    base_url: &str,
-    target: ReleaseTarget,
-    install_dir: &Path,
-) -> Result<Option<UpdateFinish>, BoxError> {
-    if !target.supports_launcher_sidecar_update() {
-        return Ok(None);
-    }
-
-    let launcher_exe = sidecar_launcher_path(install_dir, target);
-    if !launcher_exe.exists() {
-        return Ok(None);
-    }
-
-    let asset_name = target.launcher_asset_name();
-    let checksum_name = format!("{asset_name}.sha256");
-    let asset_url = format!("{base_url}/{asset_name}");
-    let checksum_url = format!("{base_url}/{checksum_name}");
-    let download = StagedFile::new(temporary_download_path(&asset_name));
-    let staged_path = staged_update_path(install_dir, &launcher_exe);
-    #[cfg(windows)]
-    let mut staged = StagedFile::new(staged_path);
-    #[cfg(not(windows))]
-    let staged = StagedFile::new(staged_path);
-
-    let expected_hash = fetch_expected_checksum(client, &checksum_url).await?;
-    println!("Downloading {asset_name}...");
-    let actual_hash = download_binary(client, &asset_url, download.path()).await?;
-    verify_checksum(&asset_name, &expected_hash, &actual_hash)?;
-
-    stage_update(download.path(), staged.path()).await?;
-    prepare_executable(staged.path(), &launcher_exe).await?;
-    let finish = install_update(staged.path(), &launcher_exe).await?;
-
-    #[cfg(windows)]
-    if finish == UpdateFinish::Scheduled {
-        staged.keep();
-    }
-
-    Ok(Some(finish))
-}
-
-fn sidecar_launcher_path(install_dir: &Path, target: ReleaseTarget) -> PathBuf {
-    install_dir.join(format!("{LAUNCHER_BINARY_NAME}{}", target.exe_ext))
 }
 
 fn remove_path_if_exists(path: &Path) -> Result<(), BoxError> {
@@ -894,18 +797,6 @@ fn normalized_target_name(os: &str, arch: &str) -> String {
     format!("{os}-{}", normalized_arch(arch).unwrap_or(arch))
 }
 
-pub(crate) fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-
-    for &byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-
-    output
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,55 +845,13 @@ mod tests {
             "anda-macos-arm64"
         );
         assert_eq!(
-            ReleaseTarget::from_parts("macos", "arm64")
-                .unwrap()
-                .launcher_asset_name(),
-            "anda_launcher-macos-arm64"
-        );
-        assert_eq!(
             ReleaseTarget::from_parts("windows", "x86_64")
                 .unwrap()
                 .asset_name(),
             "anda-windows-x86_64.exe"
         );
-        assert_eq!(
-            ReleaseTarget::from_parts("windows", "x86_64")
-                .unwrap()
-                .launcher_asset_name(),
-            "anda_launcher-windows-x86_64.exe"
-        );
         assert!(ReleaseTarget::from_parts("windows", "arm64").is_none());
         assert!(ReleaseTarget::from_parts("macos", "x86_64").is_none());
-    }
-
-    #[test]
-    fn release_target_marks_launcher_sidecar_update_platforms() {
-        assert!(
-            ReleaseTarget::from_parts("macos", "arm64")
-                .unwrap()
-                .supports_launcher_sidecar_update()
-        );
-        assert!(
-            ReleaseTarget::from_parts("windows", "x86_64")
-                .unwrap()
-                .supports_launcher_sidecar_update()
-        );
-        assert!(
-            !ReleaseTarget::from_parts("linux", "x86_64")
-                .unwrap()
-                .supports_launcher_sidecar_update()
-        );
-
-        let macos = ReleaseTarget::from_parts("macos", "arm64").unwrap();
-        assert_eq!(
-            sidecar_launcher_path(Path::new("/install"), macos),
-            Path::new("/install").join("anda_launcher")
-        );
-        let windows = ReleaseTarget::from_parts("windows", "x86_64").unwrap();
-        assert_eq!(
-            sidecar_launcher_path(Path::new("C:/Anda"), windows),
-            Path::new("C:/Anda").join("anda_launcher.exe")
-        );
     }
 
     #[test]
@@ -1506,110 +1355,6 @@ mod tests {
             print_update_check_state(&state);
         }
         print_update_finish("v0.1.0", "v0.2.0", UpdateFinish::Installed);
-    }
-
-    #[tokio::test]
-    async fn install_release_launcher_skips_without_supported_sidecar() {
-        let client = dead_proxy_client();
-        let temp = tempfile::tempdir().unwrap();
-        let macos = ReleaseTarget::from_parts("macos", "arm64").unwrap();
-        let missing = install_release_launcher_if_present(
-            &client,
-            "https://example.invalid",
-            macos,
-            temp.path(),
-        )
-        .await
-        .unwrap();
-        assert!(missing.is_none());
-
-        std::fs::write(temp.path().join("anda_launcher"), "old").unwrap();
-        let linux = ReleaseTarget::from_parts("linux", "x86_64").unwrap();
-        let unsupported = install_release_launcher_if_present(
-            &client,
-            "https://example.invalid",
-            linux,
-            temp.path(),
-        )
-        .await
-        .unwrap();
-        assert!(unsupported.is_none());
-    }
-
-    #[tokio::test]
-    async fn install_release_launcher_replaces_existing_macos_sidecar() {
-        let body = b"new-launcher";
-        let hash = sha256_hex(body);
-        let checksum = hash.clone();
-        let app = Router::new()
-            .route(
-                "/anda_launcher-macos-arm64",
-                get(|| async { "new-launcher" }),
-            )
-            .route(
-                "/anda_launcher-macos-arm64.sha256",
-                get(move || {
-                    let value = format!("{checksum}  anda_launcher-macos-arm64\n");
-                    async move { value }
-                }),
-            );
-        let base = crate::test_support::spawn_http_mock(app).await;
-        let client = new_reqwest_client();
-        let temp = tempfile::tempdir().unwrap();
-        let launcher = temp.path().join("anda_launcher");
-        std::fs::write(&launcher, "old-launcher").unwrap();
-
-        let finish = install_release_launcher_if_present(
-            &client,
-            &base,
-            ReleaseTarget::from_parts("macos", "arm64").unwrap(),
-            temp.path(),
-        )
-        .await
-        .unwrap();
-
-        #[cfg(not(windows))]
-        {
-            assert_eq!(finish, Some(UpdateFinish::Installed));
-            assert_eq!(std::fs::read(&launcher).unwrap(), body);
-        }
-        #[cfg(windows)]
-        {
-            // On Windows the swap is deferred to an async PowerShell helper.
-            assert_eq!(finish, Some(UpdateFinish::Scheduled));
-            crate::update_protocol::wait_for_completion(
-                &launcher,
-                crate::update_protocol::COMPLETION_TIMEOUT,
-            )
-            .unwrap();
-            assert_eq!(std::fs::read(&launcher).unwrap(), body);
-        }
-    }
-
-    #[tokio::test]
-    async fn install_release_launcher_requires_checksum() {
-        let app = Router::new().route(
-            "/anda_launcher-macos-arm64",
-            get(|| async { "new-launcher-without-checksum" }),
-        );
-        let base = crate::test_support::spawn_http_mock(app).await;
-        let client = new_reqwest_client();
-        let temp = tempfile::tempdir().unwrap();
-        let launcher = temp.path().join("anda_launcher");
-        std::fs::write(&launcher, "old-launcher").unwrap();
-
-        let err = install_release_launcher_if_present(
-            &client,
-            &base,
-            ReleaseTarget::from_parts("macos", "arm64").unwrap(),
-            temp.path(),
-        )
-        .await
-        .map(|_| ())
-        .unwrap_err();
-
-        assert!(err.to_string().contains("Checksum file not found"));
-        assert_eq!(std::fs::read_to_string(&launcher).unwrap(), "old-launcher");
     }
 
     #[tokio::test]

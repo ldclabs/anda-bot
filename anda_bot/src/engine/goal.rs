@@ -1,8 +1,5 @@
 use crate::util::tool_response::ToolResponse as Response;
-use anda_core::{
-    Agent, BoxError, ContentPart, FunctionDefinition, Json, Message, Resource, Tool, ToolEffect,
-    ToolOutput,
-};
+use anda_core::{Agent, BoxError, ContentPart, Message, Resource, Tool, ToolEffect, ToolOutput};
 use anda_engine::{
     context::{AgentCtx, BaseCtx, CompletionRunner, json_candidates},
     subagent::SubAgent,
@@ -154,43 +151,22 @@ impl Tool<BaseCtx> for GoalTool {
     type Args = GoalToolArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta!(
+        Self::NAME,
         concat!(
             "Starts or updates autonomous goal mode for the current AndaBot session. ",
             "Use this for complex, long-running, high-uncertainty objectives that may require multiple rounds, strict completion audits, background tasks, or context compaction. ",
             "Provide a concrete objective with explicit deliverables and verification criteria. Do not call this for small one-shot requests."
-        )
-        .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        use crate::util::json_schema::{opt_str, str_prop, strict_object};
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: strict_object([
-                (
-                    "objective",
-                    str_prop(
-                        "The concrete long-running objective to keep active, including explicit deliverables, named artifacts, commands, tests, gates, and verification requirements when known.",
-                    ),
-                ),
-                (
-                    "reason",
-                    opt_str("Brief reason goal mode is needed for this request."),
-                ),
-            ]),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, _args: &Json) -> ToolEffect {
+        ),
+        {
+            use crate::util::json_schema::{opt_str, str_prop};
+            crate::strict_schema! {
+                "objective": str_prop("The concrete long-running objective to keep active, including explicit deliverables, named artifacts, commands, tests, gates, and verification requirements when known."),
+                "reason": opt_str("Brief reason goal mode is needed for this request."),
+            }
+        },
         ToolEffect::Mutating
-    }
+    );
 
     async fn call(
         &self,

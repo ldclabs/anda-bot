@@ -266,23 +266,11 @@ async fn download_release_asset_from_base_url(
     asset_name: &str,
     destination: &Path,
 ) -> Result<String, BoxError> {
-    let asset_url = format!("{base_url}/{asset_name}");
-    // The checksum is tiny; a missing one fails before the binary download.
-    let expected_hash =
-        updater::fetch_expected_checksum(client, &format!("{asset_url}.sha256")).await?;
-
-    if let Some(parent) = destination.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
     let mut partial = destination.as_os_str().to_os_string();
     partial.push(".part");
     let partial = PathBuf::from(partial);
-    let actual_hash = updater::download_binary(client, &asset_url, &partial).await?;
-    if expected_hash != actual_hash {
-        let _ = tokio::fs::remove_file(&partial).await;
-        return Err(format!("Checksum verification failed for {asset_name}").into());
-    }
-
+    let actual_hash =
+        updater::download_verified_asset(client, base_url, asset_name, &partial).await?;
     tokio::fs::rename(&partial, destination).await?;
     Ok(actual_hash)
 }
@@ -335,7 +323,7 @@ async fn sha256_file(path: &Path) -> Result<String, BoxError> {
             }
             hasher.update(&buffer[..read]);
         }
-        Ok(updater::hex_lower(&hasher.finalize()))
+        Ok(crate::util::hex_lower(&hasher.finalize()))
     })
     .await?
 }
@@ -358,16 +346,7 @@ async fn remove_downloads(home_dir: &Path) {
 }
 
 fn sanitize_path_segment(value: &str) -> String {
-    value
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    crate::util::fs::sanitize_path_component(value, "release")
 }
 
 #[cfg(test)]
@@ -578,9 +557,7 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(path, bytes).unwrap();
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        updater::hex_lower(&hasher.finalize())
+        crate::util::sha256_hex(bytes)
     }
 
     #[test]
@@ -647,9 +624,7 @@ mod tests {
     #[tokio::test]
     async fn download_release_asset_verifies_and_replaces_partial_file() {
         let body = b"new-binary";
-        let mut hasher = Sha256::new();
-        hasher.update(body);
-        let hash = updater::hex_lower(&hasher.finalize());
+        let hash = crate::util::sha256_hex(body);
         let checksum = format!("{hash}  anda-macos-arm64\n");
         let app = Router::new()
             .route("/anda-macos-arm64", get(|| async { "new-binary" }))

@@ -8,14 +8,8 @@ use std::collections::VecDeque;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{
-    SpeechEvent, TTS_TIMEOUT, TtsProvider, ensure_pcm_content_type, pcm_frame_bytes,
-    stream_pcm_response,
-};
-use crate::{
-    config,
-    util::{http_client::check_http_response, wav},
-};
+use super::{SpeechEvent, TtsProvider, pcm_frame_bytes, play_tts_pcm, read_tts_bytes};
+use crate::{config, util::wav};
 
 const MAX_BILLED_CHARS: usize = 10_000;
 
@@ -57,11 +51,11 @@ struct SpeechRequest<'a> {
 }
 
 impl DeepSeekTtsProvider {
-    async fn request(
+    fn request(
         &self,
         text: &str,
         format: &'static str,
-    ) -> Result<reqwest::Response, BoxError> {
+    ) -> Result<reqwest::RequestBuilder, BoxError> {
         // Han characters count twice. Even with six-byte JSON escapes, this
         // limit keeps the request (including the fixed fields) below 64 KiB.
         let han = CodePointSetData::new::<UnifiedIdeograph>();
@@ -73,7 +67,7 @@ impl DeepSeekTtsProvider {
             .into());
         }
 
-        let resp = self
+        Ok(self
             .http
             .post(self.api_url.clone())
             .bearer_auth(&self.api_key)
@@ -83,18 +77,7 @@ impl DeepSeekTtsProvider {
                 voice_id: &self.voice_id,
                 format,
                 filter_markdown: self.filter_markdown,
-            })
-            .timeout(TTS_TIMEOUT)
-            .send()
-            .await
-            .map_err(|err| {
-                format!(
-                    "Failed to send DeepSeek TTS request: {:?}",
-                    err.without_url()
-                )
-            })?;
-
-        check_http_response(resp, "DeepSeek TTS").await
+            }))
     }
     fn ws_url(&self) -> Result<reqwest::Url, BoxError> {
         let mut url = self.api_url.clone();
@@ -320,20 +303,19 @@ impl TtsProvider for DeepSeekTtsProvider {
     }
 
     async fn play(&self, text: &str, audio: mpsc::Sender<Vec<u8>>) -> Result<(), BoxError> {
-        let response = self.request(text, "pcm").await?;
-        ensure_pcm_content_type(&response, "DeepSeek TTS", true)?;
-        stream_pcm_response(response, 24_000, audio, "DeepSeek TTS").await
+        play_tts_pcm(
+            self.request(text, "pcm")?,
+            24_000,
+            true,
+            audio,
+            "DeepSeek TTS",
+        )
+        .await
     }
 
     async fn synthesize(&self, text: &str) -> Result<Vec<u8>, BoxError> {
-        let resp = self.request(text, self.audio_format()).await?;
-        let bytes = resp.bytes().await.map_err(|err| {
-            format!(
-                "Failed to read DeepSeek TTS response: {:?}",
-                err.without_url()
-            )
-        })?;
-        let mut audio = Vec::from(bytes);
+        let mut audio =
+            read_tts_bytes(self.request(text, self.audio_format())?, "DeepSeek TTS").await?;
         wav::finish_stream(&mut audio)
             .ok_or("DeepSeek TTS returned invalid or incomplete WAV audio")?;
         Ok(audio)

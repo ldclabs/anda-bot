@@ -13,7 +13,6 @@ $ProgressPreference = "SilentlyContinue"
 $Repo = "ldclabs/anda-bot"
 $BinaryName = "anda"
 $InstallName = "$BinaryName.exe"
-$LauncherBinaryName = "anda_launcher"
 $SkillsArchiveName = "anda-skills.zip"
 $BannerArt = @(
     '      _     _   _   ____      _      '

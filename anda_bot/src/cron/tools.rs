@@ -1,9 +1,5 @@
-use crate::util::tool_effect::effect_by_args;
 use crate::util::tool_response::ToolResponse as Response;
-use anda_core::{
-    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo,
-    ToolOutput,
-};
+use anda_core::{BoxError, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo, ToolOutput};
 use anda_engine::context::BaseCtx;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -90,36 +86,18 @@ impl Tool<BaseCtx> for CreateCronTool {
     type Args = CreateCronJobArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta!(
+        Self::NAME,
         concat!(
             "Creates a scheduled job that runs a shell command (job_kind=shell) or submits a prompt to the agent runtime (job_kind=agent). ",
             "schedule_kind picks a cron expression, a one-time RFC3339 timestamp (at), a repeating interval (every), or a single run after a delay (once); ",
             "the parameter descriptions give each value format. ",
             "Relevant tools: update_cron_job, manage_cron_job, list_cron_jobs, list_cron_runs, shell, tools_search."
-        )
-        .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: create_cron_job_parameters(),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, _args: &Json) -> ToolEffect {
-        ToolEffect::Mutating
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(cron_tool_group_info())
-    }
+        ),
+        create_cron_job_parameters(),
+        ToolEffect::Mutating,
+        group = cron_tool_group_info()
+    );
 
     async fn call(
         &self,
@@ -162,11 +140,8 @@ impl Tool<BaseCtx> for UpdateCronJobTool {
     type Args = UpdateCronJobArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta!(
+        Self::NAME,
         concat!(
             "Updates an existing cron job without changing its run history. ",
             "Pass null for fields that should stay unchanged. ",
@@ -174,26 +149,11 @@ impl Tool<BaseCtx> for UpdateCronJobTool {
             "Resending the current schedule keeps the next run time. ",
             "Schedule edits preserve paused state (use manage_cron_job resume to reactivate) and give a completed one-time job a new run. ",
             "Use an empty string for name or tz to clear that field."
-        )
-        .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: update_cron_job_parameters(),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, _args: &Json) -> ToolEffect {
-        ToolEffect::Mutating
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(cron_tool_group_info())
-    }
+        ),
+        update_cron_job_parameters(),
+        ToolEffect::Mutating,
+        group = cron_tool_group_info()
+    );
 
     async fn call(
         &self,
@@ -241,148 +201,54 @@ pub struct ListCronArgs {
 }
 
 fn create_cron_job_parameters() -> Value {
-    use crate::util::json_schema::{enum_prop, opt_str, str_prop, strict_object};
-    strict_object([
-        (
-            "job_kind",
-            enum_prop(
-                &["shell", "agent"],
-                "Use 'shell' to execute a shell command, or 'agent' to submit a prompt to the agent runtime.",
-            ),
-        ),
-        (
-            "job",
-            str_prop("The shell command or agent prompt to execute."),
-        ),
-        (
-            "schedule_kind",
-            enum_prop(
-                &["cron", "at", "every", "once"],
-                "How to interpret schedule.",
-            ),
-        ),
-        (
-            "schedule",
-            str_prop(
-                "The schedule value. For 'cron', provide a standard 5-field expression (minute hour day-of-month month day-of-week, 0 or 7 = Sunday), such as '0 9 * * 1-5'; 6- and 7-field forms add seconds and year but count weekdays from 1 = Sunday, so use day names such as MON-FRI there. If both day-of-month and day-of-week are restricted, both must match. For 'at', provide an RFC3339 timestamp. For 'every' and 'once', provide a duration using optional s/m/h/d units, such as '60', '5m', '2h', or '1d'. When omitted, the unit defaults to seconds.",
-            ),
-        ),
-        (
-            "name",
-            opt_str("Optional human-readable name for the cron job."),
-        ),
-        (
-            "tz",
-            opt_str("Optional IANA timezone name, only used when schedule_kind is 'cron'."),
-        ),
-    ])
+    use crate::util::json_schema::{enum_prop, opt_str, str_prop};
+    crate::strict_schema! {
+        "job_kind": enum_prop(&["shell", "agent"], "Use 'shell' to execute a shell command, or 'agent' to submit a prompt to the agent runtime."),
+        "job": str_prop("The shell command or agent prompt to execute."),
+        "schedule_kind": enum_prop(&["cron", "at", "every", "once"], "How to interpret schedule."),
+        "schedule": str_prop("The schedule value. For 'cron', provide a standard 5-field expression (minute hour day-of-month month day-of-week, 0 or 7 = Sunday), such as '0 9 * * 1-5'; 6- and 7-field forms add seconds and year but count weekdays from 1 = Sunday, so use day names such as MON-FRI there. If both day-of-month and day-of-week are restricted, both must match. For 'at', provide an RFC3339 timestamp. For 'every' and 'once', provide a duration using optional s/m/h/d units, such as '60', '5m', '2h', or '1d'. When omitted, the unit defaults to seconds."),
+        "name": opt_str("Optional human-readable name for the cron job."),
+        "tz": opt_str("Optional IANA timezone name, only used when schedule_kind is 'cron'."),
+    }
 }
 
 fn update_cron_job_parameters() -> Value {
-    use crate::util::json_schema::{int_or_str, opt_bool, opt_enum, opt_str, strict_object};
-    strict_object([
-        (
-            "id",
-            int_or_str("The cron job id to update. Numeric strings are accepted."),
-        ),
-        (
-            "job_kind",
-            opt_enum(
-                &["shell", "agent"],
-                "New job kind, or null to leave unchanged.",
-            ),
-        ),
-        (
-            "job",
-            opt_str("New shell command or agent prompt, or null to leave unchanged."),
-        ),
-        (
-            "schedule_kind",
-            opt_enum(
-                &["cron", "at", "every", "once"],
-                "New schedule kind, or null to leave unchanged.",
-            ),
-        ),
-        (
-            "schedule",
-            opt_str(
-                "New schedule value, or null to leave unchanged. For 'cron', provide a standard 5-field expression (0 or 7 = Sunday); in 6- and 7-field forms use day names such as MON-FRI. If both day-of-month and day-of-week are restricted, both must match. For 'at', provide an RFC3339 timestamp. For 'every' and 'once', provide a duration using optional s/m/h/d units.",
-            ),
-        ),
-        (
-            "name",
-            opt_str(
-                "New human-readable name. Null leaves unchanged; an empty string clears the name.",
-            ),
-        ),
-        (
-            "tz",
-            opt_str(
-                "New IANA timezone name for cron schedules. Null leaves unchanged; an empty string clears the timezone.",
-            ),
-        ),
-        (
-            "origin",
-            opt_bool(
-                "Set true to replace the saved origin with the current caller and request metadata; null or false leaves origin unchanged.",
-            ),
-        ),
-    ])
+    use crate::util::json_schema::{int_or_str, opt_bool, opt_enum, opt_str};
+    crate::strict_schema! {
+        "id": int_or_str("The cron job id to update. Numeric strings are accepted."),
+        "job_kind": opt_enum(&["shell", "agent"], "New job kind, or null to leave unchanged."),
+        "job": opt_str("New shell command or agent prompt, or null to leave unchanged."),
+        "schedule_kind": opt_enum(&["cron", "at", "every", "once"], "New schedule kind, or null to leave unchanged."),
+        "schedule": opt_str("New schedule value, or null to leave unchanged. For 'cron', provide a standard 5-field expression (0 or 7 = Sunday); in 6- and 7-field forms use day names such as MON-FRI. If both day-of-month and day-of-week are restricted, both must match. For 'at', provide an RFC3339 timestamp. For 'every' and 'once', provide a duration using optional s/m/h/d units."),
+        "name": opt_str("New human-readable name. Null leaves unchanged; an empty string clears the name."),
+        "tz": opt_str("New IANA timezone name for cron schedules. Null leaves unchanged; an empty string clears the timezone."),
+        "origin": opt_bool("Set true to replace the saved origin with the current caller and request metadata; null or false leaves origin unchanged."),
+    }
 }
 
 fn manage_cron_job_parameters() -> Value {
-    use crate::util::json_schema::{enum_prop, int_or_str, strict_object};
-    strict_object([
-        (
-            "action",
-            enum_prop(
-                &["get", "pause", "resume", "remove"],
-                "The management action to perform on the cron job.",
-            ),
-        ),
-        (
-            "id",
-            int_or_str("The cron job id to manage. Numeric strings are accepted."),
-        ),
-    ])
+    use crate::util::json_schema::{enum_prop, int_or_str};
+    crate::strict_schema! {
+        "action": enum_prop(&["get", "pause", "resume", "remove"], "The management action to perform on the cron job."),
+        "id": int_or_str("The cron job id to manage. Numeric strings are accepted."),
+    }
 }
 
 fn list_cron_jobs_parameters() -> Value {
-    use crate::util::json_schema::{opt_int_or_str, opt_str, strict_object};
-    strict_object([
-        (
-            "cursor",
-            opt_str("Pagination cursor returned by a previous list_cron_jobs call."),
-        ),
-        (
-            "limit",
-            opt_int_or_str(
-                "Maximum number of jobs to return. Numeric strings are accepted. Defaults to 10 and is capped at 100.",
-            ),
-        ),
-    ])
+    use crate::util::json_schema::{opt_int_or_str, opt_str};
+    crate::strict_schema! {
+        "cursor": opt_str("Pagination cursor returned by a previous list_cron_jobs call."),
+        "limit": opt_int_or_str("Maximum number of jobs to return. Numeric strings are accepted. Defaults to 10 and is capped at 100."),
+    }
 }
 
 fn list_cron_runs_parameters() -> Value {
-    use crate::util::json_schema::{opt_int_or_str, opt_str, strict_object};
-    strict_object([
-        (
-            "job_id",
-            opt_int_or_str(
-                "Optional cron job id. Numeric strings are accepted. When present, only runs for that job are returned.",
-            ),
-        ),
-        (
-            "cursor",
-            opt_str("Pagination cursor returned by a previous list_cron_runs call."),
-        ),
-        (
-            "limit",
-            opt_int_or_str(
-                "Maximum number of runs to return. Numeric strings are accepted. Defaults to 10 and is capped at 100.",
-            ),
-        ),
-    ])
+    use crate::util::json_schema::{opt_int_or_str, opt_str};
+    crate::strict_schema! {
+        "job_id": opt_int_or_str("Optional cron job id. Numeric strings are accepted. When present, only runs for that job are returned."),
+        "cursor": opt_str("Pagination cursor returned by a previous list_cron_runs call."),
+        "limit": opt_int_or_str("Maximum number of runs to return. Numeric strings are accepted. Defaults to 10 and is capped at 100."),
+    }
 }
 
 #[derive(Clone)]
@@ -402,11 +268,8 @@ impl Tool<BaseCtx> for ManageCronJobTool {
     type Args = ManageCronJobArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta_by_args!(
+        Self::NAME,
         concat!(
             "Manages an existing cron job by action. ",
             "Supported actions are get, pause, resume, and remove. ",
@@ -415,28 +278,11 @@ impl Tool<BaseCtx> for ManageCronJobTool {
             "resume fails for a one-time job that already ran; give it a new schedule with update_cron_job instead. ",
             "remove deletes the job definition permanently (it cannot be resumed) but keeps its run history for list_cron_runs; removing an unknown id succeeds. ",
             "Use update_cron_job to change a job's command, prompt, or schedule."
-        )
-        .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: manage_cron_job_parameters(),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, args: &Json) -> ToolEffect {
-        effect_by_args(args, |args: &ManageCronJobArgs| {
-            matches!(args.action, CronJobAction::Get)
-        })
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(cron_tool_group_info())
-    }
+        ),
+        manage_cron_job_parameters(),
+        |args: &ManageCronJobArgs| matches!(args.action, CronJobAction::Get),
+        group = cron_tool_group_info()
+    );
 
     async fn call(
         &self,
@@ -491,34 +337,16 @@ impl Tool<BaseCtx> for ListCronJobsTool {
     type Args = ListCronArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta!(
+        Self::NAME,
         concat!(
             "Lists scheduled cron jobs with optional cursor pagination. Returns up to 100 jobs per call. ",
             "Paused jobs report paused=true and one-time jobs that already ran report completed=true; both omit next_run. Lists omit last_result and truncate job/last_error to 512 characters; use manage_cron_job get for full details."
-        )
-        .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: list_cron_jobs_parameters(),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, _args: &Json) -> ToolEffect {
-        ToolEffect::ReadOnly
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(cron_tool_group_info())
-    }
+        ),
+        list_cron_jobs_parameters(),
+        ToolEffect::ReadOnly,
+        group = cron_tool_group_info()
+    );
 
     async fn call(
         &self,
@@ -552,35 +380,17 @@ impl Tool<BaseCtx> for ListCronRunsTool {
     type Args = ListCronArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta!(
+        Self::NAME,
         concat!(
             "Lists recent cron run history with optional cursor pagination. ",
             "When job_id is provided, only runs for that cron job are returned. ",
             "Each run's result and error are truncated to 512 characters; manage_cron_job get returns the latest full result."
-        )
-        .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: list_cron_runs_parameters(),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, _args: &Json) -> ToolEffect {
-        ToolEffect::ReadOnly
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(cron_tool_group_info())
-    }
+        ),
+        list_cron_runs_parameters(),
+        ToolEffect::ReadOnly,
+        group = cron_tool_group_info()
+    );
 
     async fn call(
         &self,

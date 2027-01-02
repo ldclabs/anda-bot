@@ -13,10 +13,10 @@ use std::{
 };
 
 use super::{
-    config_store::{self, McpConfigFile},
+    config_store,
     redact::{display_url, redact_args, redact_entry},
     review::{self, McpReview},
-    state::{MCP_STATE_FILE_NAME, McpErrorRecord, McpSource, McpStateStore, McpUsage},
+    state::{McpErrorRecord, McpSource, McpStateStore, McpUsage},
 };
 use crate::config::{
     McpApproval, McpServerOptions, McpServerSettings, McpSettings, McpTransportSettings,
@@ -495,33 +495,6 @@ impl ViewSource<'_> {
             options: None,
         }
     }
-}
-
-/// Reads the configured servers without a running daemon, for the CLI.
-pub(crate) async fn offline_snapshot(home_dir: &Path) -> McpSnapshot {
-    let path = McpSettings::file_path(home_dir);
-    let (root, settings, revision) = match McpConfigFile::read(&path).await {
-        Ok(file) => (
-            file.root(),
-            McpSettings::from_file_contents(&path, file.text()),
-            file.revision,
-        ),
-        Err(err) => (
-            json!({}),
-            McpSettings::unreadable(&path, err),
-            String::new(),
-        ),
-    };
-    let state = McpStateStore::open(home_dir.join(MCP_STATE_FILE_NAME)).await;
-    let source = ViewSource {
-        root: &root,
-        settings: &settings,
-        build_errors: &BTreeMap::new(),
-        runtime: Vec::new(),
-        state: &state,
-        live: None,
-    };
-    source.snapshot(&path, revision, false)
 }
 
 fn live_status(status: McpServerStatus) -> McpStatus {

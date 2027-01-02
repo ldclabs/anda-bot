@@ -18,6 +18,7 @@ import type {
   BrowserActionArgs,
   BrowserCommand
 } from '../../../chrome-extension/src/lib/service-worker/types'
+import { keyDefinition } from '../../../chrome-extension/src/lib/service-worker/browser-debugger'
 import { pageActionDispatcher } from '../../../chrome-extension/src/lib/service-worker/page-scripts'
 
 interface Tab {
@@ -464,7 +465,17 @@ export class BrowserService {
       wc.once('destroyed', closed)
     })
   }
-  /** One isolated world per document; a navigation discards it (see newTab). */
+  private dispatchPage(
+    wc: WebContents,
+    payload: BrowserActionArgs,
+    evalArgs = payload
+  ): Promise<any> {
+    return this.evaluate(
+      wc,
+      `(${pageActionDispatcher.toString()})(${JSON.stringify(payload)})`,
+      evalArgs
+    )
+  }
   private async isolatedWorld(wc: WebContents): Promise<number> {
     let id = this.worlds.get(wc.id)
     if (id === undefined) {
@@ -730,32 +741,19 @@ export class BrowserService {
       case 'click':
       case 'hover':
       case 'type_text': {
-        const point = await this.evaluate(
-          wc,
-          `(${pageActionDispatcher.toString()})(${JSON.stringify({ ...args, resolve_input_target: true })})`,
-          args
-        )
+        const point = await this.dispatchPage(wc, { ...args, resolve_input_target: true }, args)
         if (Number.isFinite(point.x) && Number.isFinite(point.y)) {
-          await this.cdp(wc, 'Input.dispatchMouseEvent', {
-            type: 'mouseMoved',
-            x: point.x,
-            y: point.y
-          })
+          await this.cdp(wc, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y })
           if (args.action !== 'hover') {
-            await this.cdp(wc, 'Input.dispatchMouseEvent', {
-              type: 'mousePressed',
-              x: point.x,
-              y: point.y,
-              button: 'left',
-              clickCount: 1
-            })
-            await this.cdp(wc, 'Input.dispatchMouseEvent', {
-              type: 'mouseReleased',
-              x: point.x,
-              y: point.y,
-              button: 'left',
-              clickCount: 1
-            })
+            for (const type of ['mousePressed', 'mouseReleased'] as const) {
+              await this.cdp(wc, 'Input.dispatchMouseEvent', {
+                type,
+                x: point.x,
+                y: point.y,
+                button: 'left',
+                clickCount: 1
+              })
+            }
           }
           if (args.action === 'type_text' && point.native_text_input) {
             if (args.value !== 'append') {
@@ -766,46 +764,23 @@ export class BrowserService {
                 modifiers: process.platform === 'darwin' ? 4 : 2,
                 commands: ['selectAll']
               })
-              await this.cdp(wc, 'Input.dispatchKeyEvent', {
-                type: 'keyUp',
-                key: 'a',
-                code: 'KeyA'
-              })
+              await this.cdp(wc, 'Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA' })
             }
             await this.cdp(wc, 'Input.insertText', { text: args.text || '' })
-          } else if (args.action === 'type_text')
-            return this.evaluate(
-              wc,
-              `(${pageActionDispatcher.toString()})(${JSON.stringify(args)})`,
-              args
-            )
+          } else if (args.action === 'type_text') return this.dispatchPage(wc, args)
           return { performed: true, tab: this.summary(wc) }
         }
         break
       }
       case 'press_key': {
         const key = args.key || 'Enter'
-        const names: Record<string, number> = {
-          Enter: 13,
-          Tab: 9,
-          Escape: 27,
-          Backspace: 8,
-          Delete: 46,
-          ArrowLeft: 37,
-          ArrowUp: 38,
-          ArrowRight: 39,
-          ArrowDown: 40
-        }
-        await this.cdp(wc, 'Input.dispatchKeyEvent', {
-          type: 'keyDown',
-          key,
-          windowsVirtualKeyCode: names[key],
-          ...(key === 'Enter' ? { text: '\r' } : {})
-        })
+        const def = keyDefinition(key)
+        await this.cdp(wc, 'Input.dispatchKeyEvent', { type: 'keyDown', ...def })
         await this.cdp(wc, 'Input.dispatchKeyEvent', {
           type: 'keyUp',
-          key,
-          windowsVirtualKeyCode: names[key]
+          key: def.key,
+          code: def.code,
+          windowsVirtualKeyCode: def.windowsVirtualKeyCode
         })
         return { pressed: key }
       }
@@ -819,15 +794,10 @@ export class BrowserService {
               ? 'MAIN'
               : 'ISOLATED'
         }
-        const result = await this.evaluate(
-          wc,
-          `(${pageActionDispatcher.toString()})(${JSON.stringify(args)})`,
-          options
-        )
-        return { tab, ...result }
+        return { tab, ...(await this.dispatchPage(wc, args, options)) }
       }
     }
-    return this.evaluate(wc, `(${pageActionDispatcher.toString()})(${JSON.stringify(args)})`, args)
+    return this.dispatchPage(wc, args)
   }
   destroySource(source: string): void {
     const context = this.contexts.get(source)

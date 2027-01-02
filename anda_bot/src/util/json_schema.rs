@@ -13,6 +13,86 @@ pub fn strict_object<'a>(fields: impl IntoIterator<Item = (&'a str, Value)>) -> 
     build_object(false, None, fields)
 }
 
+#[macro_export]
+macro_rules! strict_schema {
+    ($( $key:literal : $val:expr ),* $(,)?) => {
+        $crate::util::json_schema::strict_object([
+            $( ($key, $val), )*
+        ])
+    };
+}
+
+#[macro_export]
+macro_rules! tool_meta {
+    (|$this:ident| $name:expr, $desc:expr, $params:expr, $effect:expr $(, group = $group:expr)? $(, strict = $strict:expr)?) => {
+        fn name(&self) -> String {
+            let $this = self;
+            let _ = $this;
+            $name.to_string()
+        }
+        fn description(&self) -> String {
+            let $this = self;
+            let _ = $this;
+            $desc.into()
+        }
+        fn definition(&self) -> anda_core::FunctionDefinition {
+            let $this = self;
+            let _ = $this;
+            anda_core::FunctionDefinition {
+                name: self.name(),
+                description: self.description(),
+                parameters: $params,
+                strict: Some($crate::tool_meta!(@strict $($strict)?)),
+            }
+        }
+        fn effect(&self, _args: &anda_core::Json) -> anda_core::ToolEffect {
+            let $this = self;
+            let _ = $this;
+            $effect
+        }
+        $(
+            fn group(&self) -> Option<anda_core::ToolGroupInfo> {
+                let $this = self;
+                let _ = $this;
+                Some($group)
+            }
+        )?
+    };
+    ($name:expr, $desc:expr, $params:expr, $effect:expr $(, group = $group:expr)? $(, strict = $strict:expr)?) => {
+        $crate::tool_meta!(|_self| $name, $desc, $params, $effect $(, group = $group)? $(, strict = $strict)?);
+    };
+    (@strict $strict:expr) => { $strict };
+    (@strict) => { true };
+}
+
+#[macro_export]
+macro_rules! tool_meta_by_args {
+    ($name:expr, $desc:expr, $params:expr, $pred:expr $(, group = $group:expr)? $(, strict = $strict:expr)?) => {
+        fn name(&self) -> String {
+            $name.to_string()
+        }
+        fn description(&self) -> String {
+            $desc.into()
+        }
+        fn definition(&self) -> anda_core::FunctionDefinition {
+            anda_core::FunctionDefinition {
+                name: self.name(),
+                description: self.description(),
+                parameters: $params,
+                strict: Some($crate::tool_meta!(@strict $($strict)?)),
+            }
+        }
+        fn effect(&self, args: &anda_core::Json) -> anda_core::ToolEffect {
+            $crate::util::tool_effect::effect_by_args(args, $pred)
+        }
+        $(
+            fn group(&self) -> Option<anda_core::ToolGroupInfo> {
+                Some($group)
+            }
+        )?
+    };
+}
+
 /// Builds a nullable strict closed object schema (`"type": ["object", "null"]`).
 pub fn nullable_strict_object<'a>(
     description: &str,

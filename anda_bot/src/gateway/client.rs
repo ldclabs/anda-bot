@@ -121,34 +121,56 @@ impl Client {
         self.decode_response(req.send().await?).await
     }
 
+    async fn memory_get<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<T, BoxError> {
+        self.envelope(self.request(reqwest::Method::GET, path).timeout(timeout))
+            .await
+    }
+
+    async fn memory_post<B: serde::Serialize, T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+        timeout: Duration,
+    ) -> Result<T, BoxError> {
+        self.envelope(
+            self.request(reqwest::Method::POST, path)
+                .json(body)
+                .timeout(timeout),
+        )
+        .await
+    }
+
     pub async fn memory_overview(&self) -> Result<crate::brain::product::MemoryOverview, BoxError> {
-        let req = self
-            .request(reqwest::Method::GET, "/daemon/memory/v1/overview")
-            .timeout(MEMORY_TIMEOUT);
-        tool_result(self.decode_response(req.send().await?).await?)
+        self.memory_get("/daemon/memory/v1/overview", MEMORY_TIMEOUT)
+            .await
     }
 
     pub async fn memory_setup(
         &self,
         apply: Option<&str>,
     ) -> Result<crate::brain::setup::SetupPreview, BoxError> {
-        let envelope: ToolResponse = match apply {
+        match apply {
             Some(preview_digest) => {
-                self.post_json(
+                self.memory_post(
                     "/daemon/memory/v1/inbox/setup/commit",
                     &serde_json::json!({ "preview_digest": preview_digest }),
+                    MEMORY_TIMEOUT,
                 )
-                .await?
+                .await
             }
             None => {
-                self.post_json(
+                self.memory_post(
                     "/daemon/memory/v1/inbox/setup/prepare",
                     &serde_json::json!({}),
+                    MEMORY_TIMEOUT,
                 )
-                .await?
+                .await
             }
-        };
-        tool_result(envelope)
+        }
     }
 
     pub async fn memory_activity(
@@ -159,38 +181,23 @@ impl Client {
             .request(reqwest::Method::GET, "/daemon/memory/v1/activity")
             .query(query)
             .timeout(MEMORY_TIMEOUT);
-        match self.decode_response(req.send().await?).await? {
-            ToolResponse::Ok {
-                result,
-                next_cursor,
-            } => {
-                let mut page: crate::brain::activity::ActivityPage =
-                    serde_json::from_value(result)?;
-                page.next_cursor = next_cursor;
-                Ok(page)
-            }
-            error => tool_result(error),
-        }
+        let (mut page, next_cursor): (crate::brain::activity::ActivityPage, Option<String>) =
+            self.envelope_paged(req).await?;
+        page.next_cursor = next_cursor;
+        Ok(page)
     }
 
     pub async fn memory_agents(&self) -> Result<crate::brain::agents::GrantList, BoxError> {
-        self.envelope(
-            self.request(reqwest::Method::GET, "/daemon/memory/v1/agents")
-                .timeout(MEMORY_TIMEOUT),
-        )
-        .await
+        self.memory_get("/daemon/memory/v1/agents", MEMORY_TIMEOUT)
+            .await
     }
 
     pub async fn memory_agent_create(
         &self,
         request: &crate::brain::agents::GrantRequest,
     ) -> Result<crate::brain::agents::IssuedGrant, BoxError> {
-        self.envelope(
-            self.request(reqwest::Method::POST, "/daemon/memory/v1/agents")
-                .json(request)
-                .timeout(MEMORY_TIMEOUT),
-        )
-        .await
+        self.memory_post("/daemon/memory/v1/agents", request, MEMORY_TIMEOUT)
+            .await
     }
 
     pub async fn memory_agent_revoke(
@@ -213,23 +220,16 @@ impl Client {
     pub async fn memory_backfill_list(
         &self,
     ) -> Result<crate::brain::product::BackfillList, BoxError> {
-        self.envelope(
-            self.request(reqwest::Method::GET, "/daemon/memory/v1/backfill")
-                .timeout(BACKFILL_TIMEOUT),
-        )
-        .await
+        self.memory_get("/daemon/memory/v1/backfill", BACKFILL_TIMEOUT)
+            .await
     }
 
     pub async fn memory_backfill_run(
         &self,
         request: &crate::brain::product::BackfillRequest,
     ) -> Result<crate::brain::product::BackfillResult, BoxError> {
-        self.envelope(
-            self.request(reqwest::Method::POST, "/daemon/memory/v1/backfill")
-                .json(request)
-                .timeout(BACKFILL_TIMEOUT),
-        )
-        .await
+        self.memory_post("/daemon/memory/v1/backfill", request, BACKFILL_TIMEOUT)
+            .await
     }
 
     /// Calls one method of the owner's MCP API (`anda mcp`).
@@ -250,11 +250,24 @@ impl Client {
     where
         T: serde::de::DeserializeOwned,
     {
+        self.envelope_paged(request).await.map(|(result, _)| result)
+    }
+
+    async fn envelope_paged<T>(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<(T, Option<String>), BoxError>
+    where
+        T: serde::de::DeserializeOwned,
+    {
         let response = request.send().await?;
         let status = response.status();
         let body = response.bytes().await?;
         match serde_json::from_slice::<ToolResponse>(&body) {
-            Ok(ToolResponse::Ok { result, .. }) => Ok(serde_json::from_value(result)?),
+            Ok(ToolResponse::Ok {
+                result,
+                next_cursor,
+            }) => Ok((serde_json::from_value(result)?, next_cursor)),
             Ok(ToolResponse::Err { error, .. }) => Err(error.message.into()),
             Err(_) => Err(format!(
                 "[GatewayClient] request failed, status: {status}, body: {}",

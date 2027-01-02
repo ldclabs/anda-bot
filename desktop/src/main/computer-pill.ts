@@ -152,35 +152,33 @@ function displayFor(bounds?: HudBounds): {
   return { bounds: fallback, workArea: fallback, internal: false }
 }
 
+function isAlive(win: BrowserWindow | null | undefined): win is BrowserWindow {
+  return Boolean(win && !win.isDestroyed?.())
+}
+
+function canStash(win: BrowserWindow | null | undefined): win is BrowserWindow {
+  return (
+    isAlive(win) &&
+    Boolean(win.isVisible?.()) &&
+    !win.isMinimized?.() &&
+    !(process.platform === 'darwin' && win.isFullScreen?.())
+  )
+}
+
 function dockPosition(
   area: DisplayRect,
   width: number,
   height: number,
   dock: ComputerPillDock
 ): { x: number; y: number } {
-  switch (dock) {
-    case 'top-right':
-      return {
-        x: Math.round(area.x + area.width - width - SIDE_MARGIN_PX),
-        y: Math.round(area.y + TOP_MARGIN_PX)
-      }
-    case 'top-left':
-      return {
-        x: Math.round(area.x + SIDE_MARGIN_PX),
-        y: Math.round(area.y + TOP_MARGIN_PX)
-      }
-    case 'bottom-center':
-      return {
-        x: Math.round(area.x + (area.width - width) / 2),
-        y: Math.round(area.y + area.height - height - BOTTOM_MARGIN_PX)
-      }
-    case 'top-center':
-    default:
-      return {
-        x: Math.round(area.x + (area.width - width) / 2),
-        y: Math.round(area.y + TOP_MARGIN_PX)
-      }
+  const cx = Math.round(area.x + (area.width - width) / 2)
+  const ty = Math.round(area.y + TOP_MARGIN_PX)
+  if (dock === 'top-right') return { x: Math.round(area.x + area.width - width - SIDE_MARGIN_PX), y: ty }
+  if (dock === 'top-left') return { x: Math.round(area.x + SIDE_MARGIN_PX), y: ty }
+  if (dock === 'bottom-center') {
+    return { x: cx, y: Math.round(area.y + area.height - height - BOTTOM_MARGIN_PX) }
   }
+  return { x: cx, y: ty }
 }
 
 function pointNearRect(px: number, py: number, rect: DisplayRect, buffer: number): boolean {
@@ -432,8 +430,7 @@ export class ComputerPillController {
   }
 
   webContentsId(): number | null {
-    if (!this.pillWindow || this.pillWindow.isDestroyed?.()) return null
-    return this.pillWindow.webContents?.id ?? null
+    return isAlive(this.pillWindow) ? (this.pillWindow.webContents?.id ?? null) : null
   }
 
   bounds(): DisplayRect | null {
@@ -447,26 +444,10 @@ export class ComputerPillController {
   stashDesktopWindows(): void {
     clearTimeout(this.completionTimer)
     if (!this.isCollapsedModeEnabled()) return
-
     const main = this.host.mainWindow()
-    if (
-      main &&
-      !main.isDestroyed?.() &&
-      main.isVisible?.() &&
-      !main.isMinimized?.() &&
-      !(process.platform === 'darwin' && main.isFullScreen?.())
-    ) {
-      main.hide?.()
-    }
-
+    if (canStash(main)) main.hide?.()
     for (const panel of this.host.panelWindows?.() ?? []) {
-      if (
-        panel &&
-        !panel.isDestroyed?.() &&
-        panel.isVisible?.() &&
-        !panel.isMinimized?.() &&
-        !(process.platform === 'darwin' && panel.isFullScreen?.())
-      ) {
+      if (canStash(panel)) {
         this.stashedPanels.add(panel)
         panel.hide?.()
       }
@@ -479,7 +460,7 @@ export class ComputerPillController {
     const windows = [...this.stashedPanels]
     this.stashedPanels.clear()
     for (const win of windows) {
-      if (!win.isDestroyed?.()) win.showInactive?.()
+      if (isAlive(win)) win.showInactive?.()
     }
   }
 
@@ -489,7 +470,7 @@ export class ComputerPillController {
     this.restorePanels()
     if (this.host.showMainWindow) {
       this.host.showMainWindow()
-    } else if (main && !main.isDestroyed?.()) {
+    } else if (isAlive(main)) {
       main.show?.()
       main.focus?.()
     }
@@ -498,11 +479,33 @@ export class ComputerPillController {
   /** Called when the user explicitly opens Anda via Tray, Dock, or Expand button. */
   onMainWindowRevealed(): void {
     this.restorePanels()
-    if (
-      this.currentView &&
-      (this.currentView.mode === 'handoff' || this.currentView.mode === 'completed')
-    ) {
+    if (this.currentView?.mode === 'handoff' || this.currentView?.mode === 'completed') {
       this.hide()
+    }
+  }
+
+  private enterComputerMode(keepExecutingDrawer = false): void {
+    clearTimeout(this.completionTimer)
+    this.settlePrompt(0)
+    this.computerActive = true
+    if (!keepExecutingDrawer || this.currentView?.mode !== 'executing') {
+      this.drawerExpanded = false
+    }
+  }
+
+  private baseView(
+    mode: ComputerPillView['mode'],
+    opts: { title: string; subtitle: string; hotkey: string },
+    accent: ComputerPillAccent
+  ): ComputerPillView {
+    return {
+      mode,
+      theme: this.theme(),
+      language: this.language(),
+      title: opts.title,
+      subtitle: opts.subtitle,
+      accent,
+      hotkey: opts.hotkey
     }
   }
 
@@ -513,56 +516,20 @@ export class ComputerPillController {
     hotkey: string
     targetBounds?: HudBounds
   }): void {
-    clearTimeout(this.completionTimer)
-    this.settlePrompt(0)
-    this.computerActive = true
-    // A drawer opened during the task stays across its steps until a click lands under it.
-    if (this.currentView?.mode !== 'executing') this.drawerExpanded = false
-    this.updateView(
-      {
-        mode: 'executing',
-        theme: this.theme(),
-        language: this.language(),
-        title: opts.title,
-        subtitle: opts.subtitle,
-        accent: opts.accent,
-        hotkey: opts.hotkey
-      },
-      opts.targetBounds
-    )
+    this.enterComputerMode(true)
+    this.updateView(this.baseView('executing', opts, opts.accent), opts.targetBounds)
   }
 
-  /**
-   * Handoff mode (`stop_before_commit` / `NeedsUser`): keep main window stashed so it
-   * does not cover the target app; let the user click Open Anda once they are done there.
-   */
   showHandoff(opts: {
     title: string
     subtitle: string
     hotkey: string
     targetBounds?: HudBounds
   }): void {
-    clearTimeout(this.completionTimer)
-    this.settlePrompt(0)
-    this.computerActive = true
-    this.drawerExpanded = false
-    this.updateView(
-      {
-        mode: 'handoff',
-        theme: this.theme(),
-        language: this.language(),
-        title: opts.title,
-        subtitle: opts.subtitle,
-        accent: 'warning',
-        hotkey: opts.hotkey
-      },
-      opts.targetBounds
-    )
+    this.enterComputerMode()
+    this.updateView(this.baseView('handoff', opts, 'warning'), opts.targetBounds)
   }
 
-  /**
-   * Return to live sessions without covering the result or claiming the task succeeded.
-   */
   showCompleted(opts: {
     title: string
     subtitle: string
@@ -570,30 +537,14 @@ export class ComputerPillController {
     delayMs?: number
     targetBounds?: HudBounds
   }): void {
-    clearTimeout(this.completionTimer)
-    this.settlePrompt(0)
-    this.computerActive = true
-    this.drawerExpanded = false
+    this.enterComputerMode()
     const delay = opts.delayMs ?? 900
-    if (delay <= 0 || !this.pillWindow || this.pillWindow.isDestroyed?.()) {
+    if (delay <= 0 || !isAlive(this.pillWindow)) {
       this.hide()
       return
     }
-    this.updateView(
-      {
-        mode: 'completed',
-        theme: this.theme(),
-        language: this.language(),
-        title: opts.title,
-        subtitle: opts.subtitle,
-        accent: 'background',
-        hotkey: opts.hotkey
-      },
-      opts.targetBounds
-    )
-    this.completionTimer = setTimeout(() => {
-      this.hide()
-    }, delay)
+    this.updateView(this.baseView('completed', opts, 'background'), opts.targetBounds)
+    this.completionTimer = setTimeout(() => this.hide(), delay)
     this.completionTimer.unref?.()
   }
 
@@ -606,18 +557,10 @@ export class ComputerPillController {
     expiresAtMs?: number
     targetBounds?: HudBounds
   }): Promise<ComputerPillChoice> {
-    this.computerActive = true
-    this.drawerExpanded = false
     return this.openPrompt(
       {
-        mode: 'lease_prompt',
-        theme: this.theme(),
-        language: this.language(),
-        title: opts.title,
-        subtitle: opts.subtitle,
+        ...this.baseView('lease_prompt', opts, 'background'),
         detail: opts.detail,
-        accent: 'background',
-        hotkey: opts.hotkey,
         leaseOptions: opts.options,
         expiresAtMs: opts.expiresAtMs
       },
@@ -634,37 +577,22 @@ export class ComputerPillController {
     expiresAtMs: number
     targetBounds?: HudBounds
   }): Promise<ComputerPillChoice> {
-    this.computerActive = true
-    this.drawerExpanded = false
     return this.openPrompt(
       {
-        mode: 'confirming',
-        theme: this.theme(),
-        language: this.language(),
-        title: opts.title,
-        subtitle: opts.subtitle,
+        ...this.baseView('confirming', opts, 'warning'),
         detail: opts.detail,
         preview: opts.preview,
-        accent: 'warning',
-        hotkey: opts.hotkey,
         expiresAtMs: opts.expiresAtMs
       },
       opts.targetBounds
     )
   }
 
-  /**
-   * Shows a card and waits for its answer. The daemon stops waiting at `expiresAtMs`, so the
-   * card declines by itself then. It opens at its
-   * maximum window height (longer detail scrolls inside it); the renderer reports its fitted
-   * height via `resize` so shorter cards do not leave a click-blocking region on Windows.
-   */
   private openPrompt(
     view: Omit<ComputerPillView, 'promptId'>,
     targetBounds?: HudBounds
   ): Promise<ComputerPillChoice> {
-    clearTimeout(this.completionTimer)
-    this.settlePrompt(0)
+    this.enterComputerMode()
     const id = randomUUID()
     this.updateView({ ...view, promptId: id }, targetBounds)
     return new Promise((resolve) => {

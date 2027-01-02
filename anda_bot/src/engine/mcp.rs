@@ -36,7 +36,7 @@ mod state;
 pub(crate) mod test_server;
 mod view;
 
-pub(crate) use api::{McpApiState, is_write_method, mcp_route};
+pub(crate) use api::{McpApiState, is_write_method, mcp_route, parse_mcp_change};
 pub(crate) use credentials::{FileMcpCredentialStore, MCP_CREDENTIALS_DIR_NAME};
 pub(crate) use elicitation::McpElicitations;
 pub(crate) use events::{
@@ -49,11 +49,9 @@ pub(crate) use model_tools::{ManageMcpServerTool, McpConnectTool, McpServerTool}
 pub(crate) use oauth::{CALLBACK_PATH, mcp_oauth_callback, open_in_browser};
 pub(crate) use registry::MCP_REGISTRY_URL;
 pub(crate) use resources::McpResourcesTool;
-pub(crate) use secrets::{
-    MCP_SECRETS_FILE_NAME, McpSecretStore, orphaned_secrets, secret_views, secrets_in_use,
-};
-pub(crate) use state::{MCP_STATE_FILE_NAME, McpOrigin, McpSource, McpStateStore};
-pub(crate) use view::{McpServerView, McpStatus, offline_snapshot};
+#[cfg(test)]
+pub(crate) use state::McpSource;
+pub(crate) use view::{McpServerView, McpStatus};
 
 /// Cap complete MCP schemas added automatically to a model request.
 /// Explicit discovery still has the engine's full discovery budget.

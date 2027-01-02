@@ -270,16 +270,7 @@ Choose `deepseek` for either or both [speech providers](docsite/docs/runtime/con
 
 For hands-free conversation, choose **Start hands-free conversation** in the empty message composer in Desktop or the Chrome extension. You can also start a session from the voice bar (select **Anda** in Chrome if needed). Speech detection runs locally (powered by TEN VAD, with automatic energy-gate fallback) with multi-tap adaptive residual echo cancellation and two-stage barge-in: playback softly ducks on speech onset, restores if a brief noise passes, and hard-cancels once sustained speech is confirmed while steering any active reply. **End hands-free conversation** releases the microphone. The microphone button still supports manual turns.
 
-With a streaming chat model and any configured TTS provider, Anda can start speaking before the reply is complete (DeepSeek streams over WebSocket; OpenAI and StepFun stream PCM chunks; Edge and Google pipeline segments in Desktop and Chrome). Set `tts.voice_effort` (for example `low` or `minimal`) to lower thinking latency on spoken turns without changing your text-chat default. For live captions and dynamic pause detection in both hands-free and push-to-talk recording, set `transcription.stepfun.stream_url` or `transcription.openai.stream_url` as shown in the [speech settings](docsite/docs/runtime/configuration.mdx#speech-providers). Only the final transcript enters the conversation. DeepSeek ASR continues to accept complete recordings.
-
-On macOS and Windows, use the CLI for hands-free or timed input.
-
-```bash
-anda voice --continuous
-anda voice --record-secs 8 --no-playback
-```
-
-Spoken replies require configured TTS. DeepSeek, OpenAI, and StepFun stream PCM directly to the audio device. Other providers use `ffplay`, macOS `afplay`, or SoX `play` on `PATH`. Edge also requires `edge-tts`. Use headphones to avoid echo and Ctrl+C to exit. CLI recording is unavailable on Linux. See [speech configuration](docsite/docs/runtime/configuration.mdx#speech-providers).
+With a streaming chat model and any configured TTS provider, Anda can start speaking before the reply is complete (DeepSeek streams over WebSocket; OpenAI and StepFun stream PCM chunks; Edge and Google pipeline segments in Desktop and Chrome). Set `tts.voice_effort` (for example `low` or `minimal`) to lower thinking latency on spoken turns without changing your text-chat default. For live captions and dynamic pause detection in both hands-free and push-to-talk recording, set `transcription.stepfun.stream_url` or `transcription.openai.stream_url` as shown in the [speech settings](docsite/docs/runtime/configuration.mdx#speech-providers). Only the final transcript enters the conversation. DeepSeek ASR continues to accept complete recordings. See [speech configuration](docsite/docs/runtime/configuration.mdx#speech-providers).
 
 ## Skills and scheduled tasks
 

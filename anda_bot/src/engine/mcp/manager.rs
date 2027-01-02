@@ -26,7 +26,6 @@ use anda_engine::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
@@ -258,6 +257,8 @@ struct Inner {
     secrets: McpSecretStore,
     /// See [`McpManagerConfig::elicitation`].
     elicitation: Option<Arc<McpElicitations>>,
+    /// File-only mode used by `anda mcp` when the daemon is not running.
+    offline: bool,
 }
 
 #[derive(Default)]
@@ -337,6 +338,7 @@ impl McpManager {
                 state,
                 secrets,
                 elicitation,
+                offline: false,
             }),
         };
         let _ops = manager.inner.ops.lock().await;
@@ -345,6 +347,46 @@ impl McpManager {
         manager.reconcile_locked(false).await;
         drop(_ops);
         manager
+    }
+
+    /// File-only manager over `home_dir` for `anda mcp` when the daemon is stopped.
+    pub async fn open_offline(home_dir: &std::path::Path) -> Self {
+        let credentials = Arc::new(super::FileMcpCredentialStore::new(
+            home_dir.join(super::MCP_CREDENTIALS_DIR_NAME),
+        ));
+        let provider = Arc::new(
+            McpToolProvider::builder()
+                .credential_store(credentials)
+                .build()
+                .expect("empty MCP provider"),
+        );
+        let home_dir = home_dir.to_path_buf();
+        let state = McpStateStore::open(home_dir.join(MCP_STATE_FILE_NAME)).await;
+        let secrets = McpSecretStore::open(home_dir.join(MCP_SECRETS_FILE_NAME)).await;
+        let manager = Self {
+            inner: Arc::new(Inner {
+                flows: McpOAuthFlows::new(provider.clone(), SocketAddr::from(([127, 0, 0, 1], 0))),
+                config_path: McpSettings::file_path(&home_dir),
+                provider,
+                home_dir,
+                default_cwd: None,
+                write_lock: Arc::new(Mutex::new(())),
+                ops: Mutex::new(()),
+                view: Default::default(),
+                state,
+                secrets,
+                elicitation: None,
+                offline: true,
+            }),
+        };
+        let file = McpConfigFile::read(&manager.inner.config_path).await;
+        manager.load_file(file);
+        manager
+    }
+
+    /// Deletes a server's stored OAuth credentials without requiring a live session.
+    pub async fn clear_credentials(&self, id: &str) -> Result<(), BoxError> {
+        self.inner.provider.clear_credentials(id).await
     }
 
     /// The redirect URI every server registers with its authorization server.
@@ -491,9 +533,14 @@ impl McpManager {
                         "a disabled MCP server is only useful in mcp.json; set persist",
                     ));
                 }
-                check_settings(&server)?;
+                let offline_warnings = if self.inner.offline {
+                    server.setup_issues()
+                } else {
+                    check_settings(&server)?;
+                    Vec::new()
+                };
                 self.check_new(&server).await?;
-                let receipt = if persist {
+                let mut receipt = if persist {
                     self.commit_locked(expected_revision, McpFileEdit::Add(&server))
                         .await?
                 } else {
@@ -507,6 +554,7 @@ impl McpManager {
                     );
                     self.reconcile_locked(true).await
                 };
+                receipt.warnings.extend(offline_warnings);
                 self.record_added(&server.id, &origin).await;
                 Ok(receipt)
             }
@@ -689,7 +737,7 @@ impl McpManager {
             McpChange::MarkReviewed { id, tools } => self.mark_reviewed_locked(&id, tools).await,
             McpChange::SetSecret { name, value } => {
                 let name = name.trim().to_string();
-                if self.inner.secrets.set(&name, value.as_deref()).await? {
+                if self.inner.secrets.set(&name, value.as_deref()).await? && !self.inner.offline {
                     Ok(self.reexpand_locked().await)
                 } else {
                     Ok(McpReceipt {
@@ -1936,10 +1984,14 @@ impl McpManager {
             ),
             Err(err) => (String::new(), json!({}), McpSettings::unreadable(path, err)),
         };
-        for diagnostic in &settings.diagnostics {
-            log::warn!("{diagnostic}");
-        }
-        let (configs, build_errors) = self.expand(&settings);
+        let (configs, build_errors) = if self.inner.offline {
+            (BTreeMap::new(), BTreeMap::new())
+        } else {
+            for diagnostic in &settings.diagnostics {
+                log::warn!("{diagnostic}");
+            }
+            self.expand(&settings)
+        };
         self.inner.view.write().file = ParsedFile {
             revision,
             root,
@@ -1978,6 +2030,12 @@ impl McpManager {
     /// added and rebuilt servers connect in the background; without it they
     /// wait for the engine's initialization or the next call.
     async fn reconcile_locked(&self, connect: bool) -> McpReceipt {
+        if self.inner.offline {
+            return McpReceipt {
+                revision: self.inner.view.read().file.revision.clone(),
+                ..Default::default()
+            };
+        }
         let pending = self.inner.flows.pending_ids().await;
         let provider = &self.inner.provider;
         let mut receipt = McpReceipt::default();
@@ -2181,7 +2239,7 @@ impl McpManager {
                 .map(|server| &server.settings)
                 .collect(),
             state: &self.inner.state,
-            live: Some(live),
+            live: (!self.inner.offline).then_some(live),
         }
     }
 
@@ -2310,10 +2368,7 @@ fn connection_fingerprint(config: &McpServerConfig) -> String {
         auth.client_name = None;
     }
     let bytes = serde_json::to_vec(&config).unwrap_or_default();
-    Sha256::digest(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::util::sha256_hex(&bytes)
 }
 
 fn is_authorization_required(err: &BoxError) -> bool {
@@ -2321,9 +2376,7 @@ fn is_authorization_required(err: &BoxError) -> bool {
 }
 
 fn retry_delay_ms(failures: u32) -> u64 {
-    RETRY_FIRST_MS
-        .saturating_mul(1 << failures.saturating_sub(1).min(16))
-        .min(RETRY_MAX_MS)
+    crate::util::exp_backoff_ms(failures, RETRY_FIRST_MS, RETRY_MAX_MS)
 }
 
 #[cfg(test)]

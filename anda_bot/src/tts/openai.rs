@@ -2,8 +2,8 @@ use anda_core::BoxError;
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use super::{TTS_TIMEOUT, TtsProvider, ensure_pcm_content_type, stream_pcm_response};
-use crate::{config, util::http_client::check_http_response};
+use super::{TtsProvider, play_tts_pcm, read_tts_bytes};
+use crate::config;
 
 const OPENAI_TTS_URL: &str = "https://api.openai.com/v1/audio/speech";
 
@@ -33,26 +33,17 @@ impl OpenAiTtsProvider {
         })
     }
 
-    async fn request(&self, text: &str, format: &str) -> Result<reqwest::Response, BoxError> {
-        let body = json!({
-            "model": self.model,
-            "input": text,
-            "voice": self.voice,
-            "speed": self.speed,
-            "response_format": format,
-        });
-
-        let resp = self
-            .http
+    fn build_request(&self, text: &str, format: &str) -> reqwest::RequestBuilder {
+        self.http
             .post(&self.api_url)
             .bearer_auth(&self.api_key)
-            .json(&body)
-            .timeout(TTS_TIMEOUT)
-            .send()
-            .await
-            .map_err(|err| format!("Failed to send OpenAI TTS request: {:?}", err.without_url()))?;
-
-        check_http_response(resp, "OpenAI TTS").await
+            .json(&json!({
+                "model": self.model,
+                "input": text,
+                "voice": self.voice,
+                "speed": self.speed,
+                "response_format": format,
+            }))
     }
 }
 
@@ -63,20 +54,18 @@ impl TtsProvider for OpenAiTtsProvider {
     }
 
     async fn play(&self, text: &str, audio: mpsc::Sender<Vec<u8>>) -> Result<(), BoxError> {
-        let resp = self.request(text, "pcm").await?;
-        ensure_pcm_content_type(&resp, "OpenAI TTS", false)?;
-        stream_pcm_response(resp, 24_000, audio, "OpenAI TTS").await
+        play_tts_pcm(
+            self.build_request(text, "pcm"),
+            24_000,
+            false,
+            audio,
+            "OpenAI TTS",
+        )
+        .await
     }
 
     async fn synthesize(&self, text: &str) -> Result<Vec<u8>, BoxError> {
-        let resp = self.request(text, "mp3").await?;
-        let bytes = resp.bytes().await.map_err(|err| {
-            format!(
-                "Failed to read OpenAI TTS response body: {:?}",
-                err.without_url()
-            )
-        })?;
-        Ok(Vec::from(bytes))
+        read_tts_bytes(self.build_request(text, "mp3"), "OpenAI TTS").await
     }
 }
 

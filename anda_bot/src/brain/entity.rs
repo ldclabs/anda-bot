@@ -154,10 +154,7 @@ pub async fn page(
     if !(1..=50).contains(&limit) {
         return Err("invalid_request".into());
     }
-    let space = host
-        .state
-        .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
-        .await?;
+    let space = host.space().await?;
     let entity = match &query.id {
         Some(id) => concept(&space, id, caller).await?,
         None => owner(&space, caller).await?,
@@ -262,10 +259,7 @@ pub async fn search(
     if text.len() > 8192 {
         return Err("payload_too_large".into());
     }
-    let space = host
-        .state
-        .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
-        .await?;
+    let space = host.space().await?;
     let response = kip(
         &space,
         json!({"kip":"2.0","operations":[{"command":SEARCH,"parameters":{"query":text,"limit":SEARCH_HITS}}]}),

@@ -1,4 +1,4 @@
-import { delay } from '$lib/utils/async'
+import { delay } from '../utils/async'
 import { scriptWithImplicitReturn } from './browser-script'
 import {
   actionTimeoutMs,
@@ -186,16 +186,6 @@ function isDebuggerDetachError(error: unknown): boolean {
   )
 }
 
-export async function executeJavaScriptWithDebugger(
-  chromeApi: ChromeApi,
-  tabId: number,
-  args: BrowserActionArgs
-): Promise<Record<string, unknown>> {
-  return runExclusiveDebuggerAction(tabId, () =>
-    executeJavaScriptWithAttachedDebugger(chromeApi, tabId, args)
-  )
-}
-
 function runExclusiveDebuggerAction<T>(tabId: number, task: () => Promise<T>): Promise<T> {
   const previous = debuggerActionLocks.get(tabId) || Promise.resolve()
   const run = previous.catch(() => undefined).then(task)
@@ -205,26 +195,29 @@ function runExclusiveDebuggerAction<T>(tabId: number, task: () => Promise<T>): P
   )
   debuggerActionLocks.set(tabId, release)
   return run.finally(() => {
-    if (debuggerActionLocks.get(tabId) === release) {
-      debuggerActionLocks.delete(tabId)
-    }
+    if (debuggerActionLocks.get(tabId) === release) debuggerActionLocks.delete(tabId)
   })
 }
 
-async function executeJavaScriptWithAttachedDebugger(
+function withTabDebugger<T>(
+  chromeApi: ChromeApi,
+  tabId: number,
+  task: (target: AttachedDebuggerTarget) => Promise<T>
+): Promise<T> {
+  return runExclusiveDebuggerAction(tabId, () => withAttachedDebugger(chromeApi, tabId, task))
+}
+
+export async function executeJavaScriptWithDebugger(
   chromeApi: ChromeApi,
   tabId: number,
   args: BrowserActionArgs
 ): Promise<Record<string, unknown>> {
   const code = String(args.code || '')
-  if (!code.trim()) {
-    throw new Error('execute_javascript requires code')
-  }
+  if (!code.trim()) throw new Error('execute_javascript requires code')
   if (args.frame_id !== undefined && args.frame_id !== null) {
     throw new Error('execute_javascript runs in the top frame and does not accept frame_id')
   }
-
-  return withAttachedDebugger(chromeApi, tabId, async (target) => {
+  return withTabDebugger(chromeApi, tabId, async (target) => {
     await target.sendCommand('Runtime.enable').catch(() => undefined)
     const result = await evaluateDebuggerJavaScript(target, code)
     return { executed: true, world: 'debugger', result }
@@ -315,8 +308,7 @@ export async function captureScreenshotWithDebugger(
   tab: ChromeTabInfo | null
 ): Promise<BrowserActionResult> {
   const active = await activateTab(chromeApi, tabId).catch(() => tab)
-  const capture = await runExclusiveDebuggerAction(tabId, () =>
-    withAttachedDebugger(chromeApi, tabId, async (target) => {
+  const capture = await withTabDebugger(chromeApi, tabId, async (target) => {
       await target.sendCommand('Page.enable').catch(() => undefined)
       const viewport = viewportOverrideParams(args)
       if (viewport) {
@@ -346,8 +338,7 @@ export async function captureScreenshotWithDebugger(
           await target.sendCommand('Emulation.clearDeviceMetricsOverride').catch(() => undefined)
         }
       }
-    })
-  )
+  })
   const dataUrl = `data:image/png;base64,${capture.data}`
   return {
     captured: true,
@@ -464,19 +455,17 @@ export async function getAccessibilityTree(
   tabId: number,
   args: BrowserActionArgs
 ): Promise<BrowserActionResult> {
-  return runExclusiveDebuggerAction(tabId, () =>
-    withAttachedDebugger(chromeApi, tabId, async (target) => {
-      await target.sendCommand('Accessibility.enable').catch(() => undefined)
-      const result = await target.sendCommand<{ nodes?: unknown[] }>('Accessibility.getFullAXTree')
-      const nodes = Array.isArray(result.nodes) ? result.nodes : []
-      const maxNodes = Math.max(50, Math.min(1000, positiveInteger(args.amount) || 500))
-      return {
-        accessibility_tree: nodes.slice(0, maxNodes).map(compactAccessibilityNode),
-        count: nodes.length,
-        truncated: nodes.length > maxNodes
-      }
-    })
-  )
+  return withTabDebugger(chromeApi, tabId, async (target) => {
+    await target.sendCommand('Accessibility.enable').catch(() => undefined)
+    const result = await target.sendCommand<{ nodes?: unknown[] }>('Accessibility.getFullAXTree')
+    const nodes = Array.isArray(result.nodes) ? result.nodes : []
+    const maxNodes = Math.max(50, Math.min(1000, positiveInteger(args.amount) || 500))
+    return {
+      accessibility_tree: nodes.slice(0, maxNodes).map(compactAccessibilityNode),
+      count: nodes.length,
+      truncated: nodes.length > maxNodes
+    }
+  })
 }
 
 function compactAccessibilityNode(node: unknown): Record<string, unknown> {
@@ -525,19 +514,15 @@ export async function printToPdf(
   args: BrowserActionArgs,
   tab: ChromeTabInfo | null
 ): Promise<BrowserActionResult> {
-  const result = await runExclusiveDebuggerAction(tabId, () =>
-    withAttachedDebugger(chromeApi, tabId, async (target) => {
-      await target.sendCommand('Page.enable').catch(() => undefined)
-      const pdf = await target.sendCommand<PagePrintToPdfResult>('Page.printToPDF', {
-        printBackground: true,
-        preferCSSPageSize: true
-      })
-      if (!pdf.data) {
-        throw new Error('Page.printToPDF returned no PDF data')
-      }
-      return pdf
+  const result = await withTabDebugger(chromeApi, tabId, async (target) => {
+    await target.sendCommand('Page.enable').catch(() => undefined)
+    const pdf = await target.sendCommand<PagePrintToPdfResult>('Page.printToPDF', {
+      printBackground: true,
+      preferCSSPageSize: true
     })
-  )
+    if (!pdf.data) throw new Error('Page.printToPDF returned no PDF data')
+    return pdf
+  })
   const dataUrl = `data:application/pdf;base64,${result.data}`
   return {
     printed: true,
@@ -555,10 +540,8 @@ export async function waitForNetworkIdle(
   timeoutMs = NETWORK_IDLE_MAX_WAIT_MS
 ): Promise<BrowserActionResult> {
   const timeout = Math.min(timeoutMs, actionTimeoutMs(args))
-  return runExclusiveDebuggerAction(tabId, () =>
-    withAttachedDebugger(chromeApi, tabId, (target) =>
-      waitForNetworkIdleWithAttachedDebugger(chromeApi, target, timeout)
-    )
+  return withTabDebugger(chromeApi, tabId, (target) =>
+    waitForNetworkIdleWithAttachedDebugger(chromeApi, target, timeout)
   )
 }
 
@@ -655,16 +638,14 @@ export async function handleDialog(
   tabId: number,
   args: BrowserActionArgs
 ): Promise<BrowserActionResult> {
-  return runExclusiveDebuggerAction(tabId, () =>
-    withAttachedDebugger(chromeApi, tabId, async (target) => {
-      await target.sendCommand('Page.enable').catch(() => undefined)
-      await target.sendCommand('Page.handleJavaScriptDialog', {
-        accept: args.accept ?? true,
-        promptText: normalizeOptionalText(args.prompt_text)
-      })
-      return { handled_dialog: true, accepted: args.accept ?? true }
+  return withTabDebugger(chromeApi, tabId, async (target) => {
+    await target.sendCommand('Page.enable').catch(() => undefined)
+    await target.sendCommand('Page.handleJavaScriptDialog', {
+      accept: args.accept ?? true,
+      promptText: normalizeOptionalText(args.prompt_text)
     })
-  )
+    return { handled_dialog: true, accepted: args.accept ?? true }
+  })
 }
 
 export async function uploadFile(
@@ -673,41 +654,21 @@ export async function uploadFile(
   args: BrowserActionArgs
 ): Promise<BrowserActionResult> {
   const selector = normalizeOptionalText(args.selector)
-  if (!selector) {
-    throw new Error('upload_file requires selector')
-  }
+  if (!selector) throw new Error('upload_file requires selector')
   const files = Array.isArray(args.files)
-    ? args.files
-        .filter((file) => typeof file === 'string' && file.trim())
-        .map((file) => file.trim())
+    ? args.files.filter((f) => typeof f === 'string' && f.trim()).map((f) => f.trim())
     : []
-  if (!files.length) {
-    throw new Error('upload_file requires files')
-  }
+  if (!files.length) throw new Error('upload_file requires files')
 
-  return runExclusiveDebuggerAction(tabId, () =>
-    withAttachedDebugger(chromeApi, tabId, async (target) => {
-      await target.sendCommand('DOM.enable').catch(() => undefined)
-      // Only the root node id is needed; DOM.querySelector resolves from it.
-      const documentResult = await target.sendCommand<DomGetDocumentResult>('DOM.getDocument', {
-        depth: 0
-      })
-      const rootNodeId = documentResult.root?.nodeId
-      if (!rootNodeId) {
-        throw new Error('DOM.getDocument returned no root node')
-      }
-      const queryResult = await target.sendCommand<DomQuerySelectorResult>('DOM.querySelector', {
-        nodeId: rootNodeId,
-        selector
-      })
-      const nodeId = queryResult.nodeId
-      if (!nodeId) {
-        throw new Error(`selector not found: ${selector}`)
-      }
-      await target.sendCommand('DOM.setFileInputFiles', { nodeId, files })
-      return { uploaded: true, selector, files, count: files.length }
-    })
-  )
+  return withTabDebugger(chromeApi, tabId, async (target) => {
+    await target.sendCommand('DOM.enable').catch(() => undefined)
+    const rootNodeId = (await target.sendCommand<DomGetDocumentResult>('DOM.getDocument', { depth: 0 })).root?.nodeId
+    if (!rootNodeId) throw new Error('DOM.getDocument returned no root node')
+    const nodeId = (await target.sendCommand<DomQuerySelectorResult>('DOM.querySelector', { nodeId: rootNodeId, selector })).nodeId
+    if (!nodeId) throw new Error(`selector not found: ${selector}`)
+    await target.sendCommand('DOM.setFileInputFiles', { nodeId, files })
+    return { uploaded: true, selector, files, count: files.length }
+  })
 }
 
 export async function dispatchNativePointerAction(
@@ -715,32 +676,23 @@ export async function dispatchNativePointerAction(
   tabId: number,
   args: BrowserActionArgs
 ): Promise<BrowserActionResult> {
-  return runExclusiveDebuggerAction(tabId, () =>
-    withAttachedDebugger(chromeApi, tabId, async (debuggerTarget) => {
-      const target = await resolveNativeInputTarget(chromeApi, debuggerTarget, args)
-      const point = targetPoint(target)
-      if (!point) {
-        throw new Error('could not resolve a native input coordinate')
-      }
-      await dispatchNativeMouseMove(debuggerTarget, point.x, point.y)
-      if (args.action === 'click') {
-        await dispatchNativePrimaryClick(
-          debuggerTarget,
-          point.x,
-          point.y,
-          target.mobile_like === true
-        )
-      }
-      return {
-        [args.action === 'click' ? 'clicked' : 'hovered']: true,
-        native: true,
-        selector: args.selector || null,
-        label: target.label || '',
-        ...point,
-        bounding_box: target.bounding_box || null
-      }
-    })
-  )
+  return withTabDebugger(chromeApi, tabId, async (debuggerTarget) => {
+    const target = await resolveNativeInputTarget(chromeApi, debuggerTarget, args)
+    const point = targetPoint(target)
+    if (!point) throw new Error('could not resolve a native input coordinate')
+    await dispatchNativeMouseMove(debuggerTarget, point.x, point.y)
+    if (args.action === 'click') {
+      await dispatchNativePrimaryClick(debuggerTarget, point.x, point.y, target.mobile_like === true)
+    }
+    return {
+      [args.action === 'click' ? 'clicked' : 'hovered']: true,
+      native: true,
+      selector: args.selector || null,
+      label: target.label || '',
+      ...point,
+      bounding_box: target.bounding_box || null
+    }
+  })
 }
 
 /** Null when the target is not a native text input or did not take the text. */
@@ -750,41 +702,31 @@ export async function dispatchNativeTextInput(
   args: BrowserActionArgs
 ): Promise<BrowserActionResult | null> {
   const text = String(args.text || '')
-  return runExclusiveDebuggerAction(tabId, () =>
-    withAttachedDebugger(chromeApi, tabId, async (target) => {
-      const inputTarget = await resolveNativeInputTarget(chromeApi, target, args)
-      if (inputTarget.native_text_input === false) {
-        return null
-      }
-      const point = targetPoint(inputTarget)
-      if (!point) {
-        throw new Error('could not resolve a native text input coordinate')
-      }
-      await dispatchNativeMouseMove(target, point.x, point.y)
-      await dispatchNativePrimaryClick(target, point.x, point.y, inputTarget.mobile_like === true)
-      await delay(50)
-      await dispatchSelectAll(target)
-      await dispatchKeyDefinition(target, keyDefinition('Backspace'))
-      if (text) {
-        await target.sendCommand('Input.insertText', { text })
-      }
-      const verified = await verifyNativeTextInput(target, inputTarget.selector, text)
-      if (verified === false) {
-        return null
-      }
-      return {
-        typed: true,
-        native: true,
-        selector: inputTarget.selector || args.selector || null,
-        active_element: !args.selector,
-        verified,
-        label: inputTarget.label || '',
-        length: text.length,
-        ...point,
-        bounding_box: inputTarget.bounding_box || null
-      }
-    })
-  )
+  return withTabDebugger(chromeApi, tabId, async (target) => {
+    const inputTarget = await resolveNativeInputTarget(chromeApi, target, args)
+    if (inputTarget.native_text_input === false) return null
+    const point = targetPoint(inputTarget)
+    if (!point) throw new Error('could not resolve a native text input coordinate')
+    await dispatchNativeMouseMove(target, point.x, point.y)
+    await dispatchNativePrimaryClick(target, point.x, point.y, inputTarget.mobile_like === true)
+    await delay(50)
+    await dispatchSelectAll(target)
+    await dispatchKeyDefinition(target, keyDefinition('Backspace'))
+    if (text) await target.sendCommand('Input.insertText', { text })
+    const verified = await verifyNativeTextInput(target, inputTarget.selector, text)
+    if (verified === false) return null
+    return {
+      typed: true,
+      native: true,
+      selector: inputTarget.selector || args.selector || null,
+      active_element: !args.selector,
+      verified,
+      label: inputTarget.label || '',
+      length: text.length,
+      ...point,
+      bounding_box: inputTarget.bounding_box || null
+    }
+  })
 }
 
 /**
@@ -828,23 +770,21 @@ export async function dispatchNativeScroll(
   args: BrowserActionArgs
 ): Promise<BrowserActionResult> {
   const amount = typeof args.amount === 'number' && Number.isFinite(args.amount) ? args.amount : 700
-  return runExclusiveDebuggerAction(tabId, () =>
-    withAttachedDebugger(chromeApi, tabId, async (target) => {
-      const viewport = debuggerEvaluationValue(
-        await sendDebuggerRuntimeEvaluate(target, '({ width: innerWidth, height: innerHeight })')
-      ) as { width?: number; height?: number } | null
-      const x = Math.round((viewport?.width || 0) / 2)
-      const y = Math.round((viewport?.height || 0) / 2)
-      await target.sendCommand('Input.dispatchMouseEvent', {
-        type: 'mouseWheel',
-        x,
-        y,
-        deltaX: 0,
-        deltaY: amount
-      })
-      return { scrolled: true, native: true, amount, x, y }
+  return withTabDebugger(chromeApi, tabId, async (target) => {
+    const viewport = debuggerEvaluationValue(
+      await sendDebuggerRuntimeEvaluate(target, '({ width: innerWidth, height: innerHeight })')
+    ) as { width?: number; height?: number } | null
+    const x = Math.round((viewport?.width || 0) / 2)
+    const y = Math.round((viewport?.height || 0) / 2)
+    await target.sendCommand('Input.dispatchMouseEvent', {
+      type: 'mouseWheel',
+      x,
+      y,
+      deltaX: 0,
+      deltaY: amount
     })
-  )
+    return { scrolled: true, native: true, amount, x, y }
+  })
 }
 
 async function verifyNativeTextInput(
@@ -959,15 +899,11 @@ export async function dispatchNativeKey(
 ): Promise<BrowserActionResult> {
   const key = normalizeOptionalText(args.key) || 'Enter'
   const definition = keyDefinition(key)
-  await runExclusiveDebuggerAction(tabId, () =>
-    withAttachedDebugger(chromeApi, tabId, async (target) => {
-      await dispatchKeyDefinition(target, definition)
-    })
-  )
+  await withTabDebugger(chromeApi, tabId, (target) => dispatchKeyDefinition(target, definition))
   return { pressed: true, native: true, key }
 }
 
-function keyDefinition(key: string): Record<string, unknown> {
+export function keyDefinition(key: string): Record<string, unknown> {
   const normalizedKey = keyAliases[key] || key
   // Enter and Space carry text: the character event they produce is what
   // submits a form or activates a focused button.

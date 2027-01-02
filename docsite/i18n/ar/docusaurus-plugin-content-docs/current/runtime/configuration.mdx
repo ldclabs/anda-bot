@@ -94,7 +94,7 @@ GLM_API_KEY
 
 ### النص المباشر وقراءة الرد
 
-يمكنك تفعيل [التعرّف المباشر على الكلام من StepFun](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) أو OpenAI Realtime Transcription (`wss://api.openai.com/v1/realtime?intent=transcription`) في وضع المحادثة دون استخدام اليدين والتسجيل اليدوي على سطح المكتب أو Chrome أو عبر `anda voice --continuous`. عدّل `~/.anda/config.yaml` وشغّل `anda restart`. يرسل Anda صوت PCM أحادي القناة بتردد 16 كيلوهرتز أثناء الكلام (يُعاد تشكيله تلقائيًا إلى 24 كيلوهرتز لـ OpenAI Realtime) ويعرض النص المباشر فورًا ولا يصل إلى الوكيل سوى النص النهائي بعد التوقف. عند فشل البث يعيد Anda إرسال التسجيل إلى الخدمة نفسها. احذف `stream_url` لإرسال الملفات فقط. ويمكن ضبط `tts.voice_effort` (`minimal` أو `low` أو `medium` أو `high` أو `max`) لتسريع الردود الصوتية.
+يمكنك تفعيل [التعرّف المباشر على الكلام من StepFun](https://platform.stepfun.com/docs/zh/api-reference/audio/asr-stream) أو OpenAI Realtime Transcription (`wss://api.openai.com/v1/realtime?intent=transcription`) في وضع المحادثة دون استخدام اليدين والتسجيل اليدوي على سطح المكتب أو Chrome. عدّل `~/.anda/config.yaml` وشغّل `anda restart`. يرسل Anda صوت PCM أحادي القناة بتردد 16 كيلوهرتز أثناء الكلام (يُعاد تشكيله تلقائيًا إلى 24 كيلوهرتز لـ OpenAI Realtime) ويعرض النص المباشر فورًا ولا يصل إلى الوكيل سوى النص النهائي بعد التوقف. عند فشل البث يعيد Anda إرسال التسجيل إلى الخدمة نفسها. احذف `stream_url` لإرسال الملفات فقط. ويمكن ضبط `tts.voice_effort` (`minimal` أو `low` أو `medium` أو `high` أو `max`) لتسريع الردود الصوتية.
 
 ```yaml
 transcription:

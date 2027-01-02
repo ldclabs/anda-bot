@@ -154,53 +154,41 @@ pub fn build_lark_channels(
     cfg: &[config::LarkChannelSettings],
     client: Client,
 ) -> Result<HashMap<String, Arc<dyn Channel>>, BoxError> {
-    let mut channels = HashMap::new();
-
-    for lark_cfg in cfg {
-        if lark_cfg.is_empty() {
-            continue;
-        }
-
-        if lark_cfg.app_id.trim().is_empty() || lark_cfg.app_secret.trim().is_empty() {
-            return Err(format!(
-                "Lark channel '{}' requires app_id and app_secret",
-                lark_cfg.channel_id()
-            )
-            .into());
-        }
-
-        if lark_cfg.receive_mode == config::LarkReceiveMode::Webhook && lark_cfg.port.is_none() {
-            return Err(format!(
-                "Lark channel '{}' webhook mode requires port",
-                lark_cfg.channel_id()
-            )
-            .into());
-        }
-
-        // Symmetric with the port check: without a verification token anyone
-        // who can reach the webhook port can forge im.message.receive_v1
-        // events (and impersonate allowed_users open_ids).
-        if lark_cfg.receive_mode == config::LarkReceiveMode::Webhook
-            && lark_cfg
-                .verification_token
-                .as_deref()
-                .is_none_or(|token| token.trim().is_empty())
-        {
-            return Err(format!(
-                "Lark channel '{}' webhook mode requires verification_token",
-                lark_cfg.channel_id()
-            )
-            .into());
-        }
-
-        let channel: Arc<dyn Channel> = Arc::new(LarkChannel::new(lark_cfg, client.clone()));
-        let channel_id = channel.id();
-        if channels.insert(channel_id.clone(), channel).is_some() {
-            return Err(format!("duplicate Lark channel id '{channel_id}'").into());
-        }
-    }
-
-    Ok(channels)
+    super::collect_channels(
+        cfg,
+        "Lark",
+        |c| c.is_empty(),
+        |lark_cfg| {
+            if lark_cfg.app_id.trim().is_empty() || lark_cfg.app_secret.trim().is_empty() {
+                return Err(format!(
+                    "Lark channel '{}' requires app_id and app_secret",
+                    lark_cfg.channel_id()
+                )
+                .into());
+            }
+            if lark_cfg.receive_mode == config::LarkReceiveMode::Webhook && lark_cfg.port.is_none()
+            {
+                return Err(format!(
+                    "Lark channel '{}' webhook mode requires port",
+                    lark_cfg.channel_id()
+                )
+                .into());
+            }
+            if lark_cfg.receive_mode == config::LarkReceiveMode::Webhook
+                && lark_cfg
+                    .verification_token
+                    .as_deref()
+                    .is_none_or(|token| token.trim().is_empty())
+            {
+                return Err(format!(
+                    "Lark channel '{}' webhook mode requires verification_token",
+                    lark_cfg.channel_id()
+                )
+                .into());
+            }
+            Ok(Arc::new(LarkChannel::new(lark_cfg, client.clone())))
+        },
+    )
 }
 
 #[derive(Clone)]

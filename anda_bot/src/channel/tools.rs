@@ -1,8 +1,5 @@
 use crate::util::tool_response::ToolResponse as Response;
-use anda_core::{
-    BoxError, FunctionDefinition, Json, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo,
-    ToolOutput,
-};
+use anda_core::{BoxError, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo, ToolOutput};
 use anda_engine::context::BaseCtx;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -59,36 +56,18 @@ impl Tool<BaseCtx> for SendImMessageTool {
     type Args = SendImMessageArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta!(
+        Self::NAME,
         concat!(
             "Sends a message to a recipient on a configured IM channel (Telegram, WeChat, Discord, Lark), ",
             "independent of where the current conversation came from. ",
             "Use list_im_channels first to discover channel ids and valid recipient ids from recent traffic. ",
             "Relevant tools: list_im_channels."
-        )
-        .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: send_im_message_parameters(),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, _args: &Json) -> ToolEffect {
-        ToolEffect::Mutating
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(channel_tool_group_info())
-    }
+        ),
+        send_im_message_parameters(),
+        ToolEffect::Mutating,
+        group = channel_tool_group_info()
+    );
 
     async fn call(
         &self,
@@ -171,36 +150,18 @@ impl Tool<BaseCtx> for ListImChannelsTool {
     type Args = ListImChannelsArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta!(
+        Self::NAME,
         concat!(
             "Lists the configured IM channel ids and recently active recipients on them. ",
             "Recipients are aggregated from recent channel traffic, newest first; ",
             "use their recipient ids with send_im_message. ",
             "Relevant tools: send_im_message."
-        )
-        .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: list_im_channels_parameters(),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, _args: &Json) -> ToolEffect {
-        ToolEffect::ReadOnly
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(channel_tool_group_info())
-    }
+        ),
+        list_im_channels_parameters(),
+        ToolEffect::ReadOnly,
+        group = channel_tool_group_info()
+    );
 
     async fn call(
         &self,
@@ -243,46 +204,21 @@ impl Tool<BaseCtx> for ListImChannelsTool {
 }
 
 fn send_im_message_parameters() -> Value {
-    use crate::util::json_schema::{opt_str, str_prop, strict_object};
-    strict_object([
-        (
-            "channel",
-            str_prop(
-                "The configured channel id to send through, e.g. 'wechat:personal' or 'telegram:ops'. Use list_im_channels to discover valid ids.",
-            ),
-        ),
-        (
-            "recipient",
-            str_prop(
-                "The platform recipient id (Telegram chat id, WeChat wxid, Discord channel id, Lark chat id). Use a recipient id seen in list_im_channels.",
-            ),
-        ),
-        ("content", str_prop("The message text to send.")),
-        (
-            "thread",
-            opt_str(
-                "Optional Telegram topic ID, Discord thread channel ID, or Lark/Feishu root message ID (om_...) from list_im_channels; null to send without a thread.",
-            ),
-        ),
-    ])
+    use crate::util::json_schema::{opt_str, str_prop};
+    crate::strict_schema! {
+        "channel": str_prop("The configured channel id to send through, e.g. 'wechat:personal' or 'telegram:ops'. Use list_im_channels to discover valid ids."),
+        "recipient": str_prop("The platform recipient id (Telegram chat id, WeChat wxid, Discord channel id, Lark chat id). Use a recipient id seen in list_im_channels."),
+        "content": str_prop("The message text to send."),
+        "thread": opt_str("Optional Telegram topic ID, Discord thread channel ID, or Lark/Feishu root message ID (om_...) from list_im_channels; null to send without a thread."),
+    }
 }
 
 fn list_im_channels_parameters() -> Value {
-    use crate::util::json_schema::{opt_int_or_str, opt_str, strict_object};
-    strict_object([
-        (
-            "channel",
-            opt_str(
-                "Optional channel id to restrict recent recipients to, or null for all channels.",
-            ),
-        ),
-        (
-            "limit",
-            opt_int_or_str(
-                "Maximum number of recent recipients to return. Numeric strings are accepted. Defaults to 20 and is capped at 100.",
-            ),
-        ),
-    ])
+    use crate::util::json_schema::{opt_int_or_str, opt_str};
+    crate::strict_schema! {
+        "channel": opt_str("Optional channel id to restrict recent recipients to, or null for all channels."),
+        "limit": opt_int_or_str("Maximum number of recent recipients to return. Numeric strings are accepted. Defaults to 20 and is capped at 100."),
+    }
 }
 
 #[cfg(test)]

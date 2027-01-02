@@ -2,11 +2,8 @@
 //! and `manage_mcp_server`. Each asks the user before it changes anything and
 //! then goes through [`McpManager`], like the owner API does.
 
-use crate::util::tool_effect::effect_by_args;
 use crate::util::tool_response::ToolResponse as Response;
-use anda_core::{
-    BoxError, FunctionDefinition, Json, Resource, Tool, ToolEffect, ToolGroupInfo, ToolOutput,
-};
+use anda_core::{BoxError, Resource, Tool, ToolEffect, ToolGroupInfo, ToolOutput};
 use anda_engine::context::BaseCtx;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -196,36 +193,19 @@ impl Tool<BaseCtx> for McpServerTool {
     type Args = AddMcpServerArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta!(
+        Self::NAME,
         concat!(
             "Connects a new MCP server to the current Anda daemon and exposes its tools dynamically. ",
             "Use stdio for local child-process MCP servers and http for remote MCP endpoints. ",
             "Set persist=true only when the server should be written to mcp.json and survive daemon restart. ",
             "Stdio commands are spawned directly without a shell."
-        )
-        .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: add_mcp_server_parameters(),
-            strict: Some(false),
-        }
-    }
-
-    fn effect(&self, _args: &Json) -> ToolEffect {
-        ToolEffect::Mutating
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(mcp_management_tool_group())
-    }
+        ),
+        add_mcp_server_parameters(),
+        ToolEffect::Mutating,
+        group = mcp_management_tool_group(),
+        strict = false
+    );
 
     async fn call(
         &self,
@@ -455,11 +435,8 @@ impl Tool<BaseCtx> for McpConnectTool {
     type Args = ConnectMcpServerArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta!(
+        Self::NAME,
         concat!(
             "Connects an MCP server by URL and exposes its tools dynamically. ",
             "If the server requires OAuth authorization, this opens the user's browser so they ",
@@ -474,26 +451,12 @@ impl Tool<BaseCtx> for McpConnectTool {
             "Before calling, tell the user a browser window may open for them to confirm ",
             "authorization. Use add_mcp_server instead for local stdio servers or ",
             "bearer-token/no-auth HTTP servers that should be persisted."
-        )
-        .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: connect_mcp_server_parameters(),
-            strict: Some(false),
-        }
-    }
-
-    fn effect(&self, _args: &Json) -> ToolEffect {
-        ToolEffect::Mutating
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(mcp_management_tool_group())
-    }
+        ),
+        connect_mcp_server_parameters(),
+        ToolEffect::Mutating,
+        group = mcp_management_tool_group(),
+        strict = false
+    );
 
     async fn call(
         &self,
@@ -667,11 +630,8 @@ impl Tool<BaseCtx> for ManageMcpServerTool {
     type Args = ManageMcpServerArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta_by_args!(
+        Self::NAME,
         concat!(
             "Lists and looks after the MCP servers this Anda daemon is configured with. ",
             "list shows every server with its status, tool count and last error, including servers ",
@@ -679,28 +639,14 @@ impl Tool<BaseCtx> for ManageMcpServerTool {
             "server and its tools. reconnect retries one server, or every failed one when server_id ",
             "is null. enable, disable, remove and sign_out change the user's configuration and ask ",
             "for their approval first. Use add_mcp_server or connect_mcp_server to add a server."
-        )
-        .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: manage_mcp_server_parameters(),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, args: &Json) -> ToolEffect {
-        effect_by_args(args, |args: &ManageMcpServerArgs| {
-            matches!(args.action, ManageMcpAction::List | ManageMcpAction::Status)
-        })
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(mcp_management_tool_group())
-    }
+        ),
+        manage_mcp_server_parameters(),
+        |args: &ManageMcpServerArgs| matches!(
+            args.action,
+            ManageMcpAction::List | ManageMcpAction::Status
+        ),
+        group = mcp_management_tool_group()
+    );
 
     async fn call(
         &self,
@@ -787,30 +733,11 @@ fn model_view(server: &McpServerView) -> Value {
 }
 
 fn manage_mcp_server_parameters() -> Value {
-    use crate::util::json_schema::{enum_prop, opt_str, strict_object};
-    strict_object([
-        (
-            "action",
-            enum_prop(
-                &[
-                    "list",
-                    "status",
-                    "reconnect",
-                    "enable",
-                    "disable",
-                    "remove",
-                    "sign_out",
-                ],
-                "list and status read; reconnect retries; enable, disable, remove and sign_out ask the user first.",
-            ),
-        ),
-        (
-            "server_id",
-            opt_str(
-                "The server's id. Required for every action except list, and reconnect retries every failed server when it is null.",
-            ),
-        ),
-    ])
+    use crate::util::json_schema::{enum_prop, opt_str};
+    crate::strict_schema! {
+        "action": enum_prop(&["list", "status", "reconnect", "enable", "disable", "remove", "sign_out"], "list and status read; reconnect retries; enable, disable, remove and sign_out ask the user first."),
+        "server_id": opt_str("The server's id. Required for every action except list, and reconnect retries every failed server when it is null."),
+    }
 }
 
 #[cfg(test)]

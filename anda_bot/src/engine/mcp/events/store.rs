@@ -9,11 +9,14 @@ use anda_db::{
     schema::{AndaDBSchema, Fv},
     unix_ms,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, sync::Arc};
 
-use crate::cron::{CronJobOrigin, CronJobResult};
+use crate::{
+    cron::{CronJobOrigin, CronJobResult},
+    util::db::{get_existing, patch_of, recent_docs, update_changed},
+};
 
 /// Triggers one daemon keeps.
 pub(crate) const MAX_TRIGGERS: usize = 64;
@@ -322,12 +325,7 @@ impl TriggerStore {
         };
         let mut trigger = before.clone();
         let result = change(&mut trigger)?;
-        let mut patch = patch_of(&self.triggers, &trigger)?;
-        let previous = patch_of(&self.triggers, &before)?;
-        patch.retain(|key, value| previous.get(key) != Some(value));
-        if !patch.is_empty() {
-            self.triggers.update(id, patch).await?;
-        }
+        update_changed(&self.triggers, id, &before, &trigger).await?;
         Ok(Some((trigger, result)))
     }
 
@@ -429,15 +427,7 @@ impl TriggerStore {
         trigger_id: u64,
         limit: usize,
     ) -> Result<Vec<EventRecord>, BoxError> {
-        let ids = self
-            .events
-            .query_last_ids(of_trigger(trigger_id), Some(limit))
-            .await?;
-        let mut records = Vec::with_capacity(ids.len());
-        for id in ids.into_iter().rev() {
-            records.extend(get_existing(&self.events, id).await?);
-        }
-        Ok(records)
+        recent_docs(&self.events, of_trigger(trigger_id), limit).await
     }
 
     pub(crate) async fn start_run(
@@ -491,15 +481,7 @@ impl TriggerStore {
         trigger_id: u64,
         limit: usize,
     ) -> Result<Vec<TriggerRun>, BoxError> {
-        let ids = self
-            .runs
-            .query_last_ids(of_trigger(trigger_id), Some(limit))
-            .await?;
-        let mut runs = Vec::with_capacity(ids.len());
-        for id in ids.into_iter().rev() {
-            runs.extend(get_existing(&self.runs, id).await?);
-        }
-        Ok(runs)
+        recent_docs(&self.runs, of_trigger(trigger_id), limit).await
     }
 
     /// Start times of the trigger's runs since `since_ms`.
@@ -565,52 +547,16 @@ fn of_trigger(trigger_id: u64) -> Filter {
     ))
 }
 
-/// Reads a document that may have been removed concurrently.
-async fn get_existing<T: DeserializeOwned>(
-    collection: &Collection,
-    id: u64,
-) -> Result<Option<T>, BoxError> {
-    match collection.get_as(id).await {
-        Ok(doc) => Ok(Some(doc)),
-        Err(DBError::NotFound { .. }) => Ok(None),
-        Err(err) => Err(err.into()),
-    }
-}
-
-/// Every field of `doc` but `_id`, typed by the collection's schema.
-fn patch_of<T: Serialize>(
-    collection: &Collection,
-    doc: &T,
-) -> Result<BTreeMap<String, Fv>, BoxError> {
-    let schema = collection.schema();
-    let Value::Object(fields) = serde_json::to_value(doc)? else {
-        return Err("document must serialize to an object".into());
-    };
-    let mut patch = BTreeMap::new();
-    for (name, value) in fields {
-        if name == "_id" {
-            continue;
-        }
-        let field_type = schema.get_field(&name).map(|field| field.r#type());
-        patch.insert(name, Fv::serialized(&value, field_type)?);
-    }
-    Ok(patch)
-}
-
 /// Large event data is kept as a preview of its JSON text.
 fn bounded_data(data: Value) -> Value {
     let text = serde_json::to_string(&data).unwrap_or_default();
     if text.len() <= MAX_STORED_EVENT_BYTES {
         return data;
     }
-    let mut end = MAX_STORED_EVENT_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
     serde_json::json!({
         "truncated": true,
         "bytes": text.len(),
-        "preview": &text[..end],
+        "preview": crate::util::prefix_utf8_bytes(&text, MAX_STORED_EVENT_BYTES),
     })
 }
 

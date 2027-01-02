@@ -88,14 +88,8 @@ Cron 定时任务和自主目标模式（`/goal ...`）始终以完全访问权�
 | `anda mcp list` | 列出 MCP 服务及其状态、工具数和最近错误；`anda mcp --help` 介绍如何添加、修改和登录服务。 |
 | `anda autostart status` | 查看登录自启是否已注册。 |
 | `anda agent run --prompt "..."` | 不打开 UI，直接发起一次请求并等待完整结果。 |
-| `anda voice --record-secs 8` | 启动语音输入；需要配置 transcription。 |
-| `anda voice --continuous` | 自动检测说话和停顿，朗读时可插话。 |
-
-语音回复需要 `tts.enabled: true`。DeepSeek、OpenAI 和 StepFun 通过默认音频设备播放 PCM。其他服务及文件播放回退使用 PATH 中的 `ffplay`、macOS 的 `afplay` 或 SoX 的 `play`。加 `--no-playback` 只显示文字回复。连续模式下 `--record-secs` 设置每段录音上限，默认和最大值均为 120 秒。普通定时模式默认录制 5 秒。按 Ctrl+C 退出，建议佩戴耳机减少回声。
 
 `--prompt` 与 `--prompt-file` 必须且只能提供一个。`--wait-timeout-secs 120` 限制提交请求与等待完成的总时间；默认 `0` 表示不设总超时。超时只停止 CLI 等待，daemon 中的任务可能继续运行。
-
-语音模式会等本轮答复完成后再录制下一轮。Ctrl-C 也能停止语音合成和播放。
 
 `anda update` 和 `anda update --skills` 会保留较新的本地版本及其附属资源。使用 `--force` 可明确安装最新发布版，即使它比本地版本旧。
 

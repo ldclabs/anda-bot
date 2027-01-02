@@ -1,8 +1,7 @@
-use crate::util::tool_effect::effect_by_args;
 use crate::util::tool_response::ToolResponse as Response;
 use anda_core::{
-    BoxError, CompletionRequest, ContentPart, FunctionDefinition, Json, ModelEffort, Resource,
-    StateFeatures, Tool, ToolEffect, ToolGroupInfo, ToolOutput,
+    BoxError, CompletionRequest, ContentPart, ModelEffort, Resource, StateFeatures, Tool,
+    ToolOutput,
 };
 use anda_db::{
     collection::{Collection, CollectionConfig},
@@ -1082,11 +1081,8 @@ impl Tool<BaseCtx> for BookmarksTool {
     type Args = BookmarksToolArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta_by_args!(
+        Self::NAME,
         concat!(
             "Manage the caller's saved (bookmarked) chat messages grouped by conversation. ",
             "Use AddBookmark to save an assistant message, RemoveBookmark to unsave it, ",
@@ -1096,34 +1092,17 @@ impl Tool<BaseCtx> for BookmarksTool {
             "DeleteBookmarkFolder, MoveBookmarkFolder, SetBookmarkFolders, ",
             "AddBookmarkToFolder, RemoveBookmarkFromFolder, and ListBookmarksInFolder ",
             "to organize bookmarks into user folders."
-        )
-        .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: bookmarks_tool_parameters(),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, args: &Json) -> ToolEffect {
-        effect_by_args(args, |args: &BookmarksToolArgs| {
-            matches!(
-                args,
-                BookmarksToolArgs::ListBookmarks { .. }
-                    | BookmarksToolArgs::GetConversationBookmark { .. }
-                    | BookmarksToolArgs::ListBookmarkFolders {}
-                    | BookmarksToolArgs::ListBookmarksInFolder { .. }
-            )
-        })
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(super::conversation::workspace_data_tool_group())
-    }
+        ),
+        bookmarks_tool_parameters(),
+        |args: &BookmarksToolArgs| matches!(
+            args,
+            BookmarksToolArgs::ListBookmarks { .. }
+                | BookmarksToolArgs::GetConversationBookmark { .. }
+                | BookmarksToolArgs::ListBookmarkFolders {}
+                | BookmarksToolArgs::ListBookmarksInFolder { .. }
+        ),
+        group = super::conversation::workspace_data_tool_group()
+    );
 
     async fn call(
         &self,

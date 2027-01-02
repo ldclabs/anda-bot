@@ -773,19 +773,26 @@ impl McpEventRuntime {
         }
     }
 
+    /// Acquires a concurrency slot, admission permit, and active engine handle.
+    async fn acquire_run_slot(
+        &self,
+    ) -> Option<(
+        tokio::sync::OwnedSemaphorePermit,
+        crate::runtime_admission::Permit,
+        Arc<anda_engine::engine::Engine>,
+    )> {
+        let slot = self.inner.runs.clone().acquire_owned().await.ok()?;
+        if self.inner.cancel.is_cancelled() {
+            return None;
+        }
+        let permit = self.inner.admission.enter().ok()?;
+        let engine = self.inner.engine.get()?;
+        Some((slot, permit, engine))
+    }
+
     /// Runs the agent on a trigger's waiting events.
     async fn run(&self, id: u64) {
-        let Ok(_slot) = self.inner.runs.clone().acquire_owned().await else {
-            return;
-        };
-        if self.inner.cancel.is_cancelled() {
-            return;
-        }
-        let Ok(_permit) = self.inner.admission.enter() else {
-            // Maintenance: the events wait for the next tick.
-            return;
-        };
-        let Some(engine) = self.inner.engine.get() else {
+        let Some((_slot, _permit, engine)) = self.acquire_run_slot().await else {
             return;
         };
         let Ok(trigger) = self.inner.store.get(id).await else {
@@ -953,20 +960,7 @@ impl McpEventRuntime {
     }
 
     async fn send_notice(&self, trigger: EventTrigger) {
-        let Ok(_slot) = self.inner.runs.clone().acquire_owned().await else {
-            return;
-        };
-        if self.inner.cancel.is_cancelled() {
-            return;
-        }
-        let Ok(_permit) = self.inner.admission.enter() else {
-            log::info!(
-                "MCP event automation {}: no notice during maintenance",
-                trigger._id
-            );
-            return;
-        };
-        let Some(engine) = self.inner.engine.get() else {
+        let Some((_slot, _permit, engine)) = self.acquire_run_slot().await else {
             return;
         };
         let result = crate::cron::run_unattended_agent(
@@ -1160,9 +1154,7 @@ fn refresh_due(webhook: &WebhookState, now: u64) -> bool {
 }
 
 fn retry_delay(failures: u32) -> u64 {
-    RETRY_FIRST_MS
-        .saturating_mul(1u64 << failures.saturating_sub(1).min(10))
-        .min(RETRY_MAX_MS)
+    crate::util::exp_backoff_ms(failures, RETRY_FIRST_MS, RETRY_MAX_MS)
 }
 
 fn parse_time_ms(time: &str) -> Option<u64> {
@@ -1229,11 +1221,11 @@ pub(crate) fn run_prompt(trigger: &EventTrigger, events: &[EventRecord], missed:
     for record in events {
         let data = serde_json::to_string(&record.data).unwrap_or_default();
         let data = if data.len() > budget {
-            let mut end = budget;
-            while !data.is_char_boundary(end) {
-                end -= 1;
-            }
-            json!({"truncated": true, "bytes": data.len(), "preview": &data[..end]})
+            json!({
+                "truncated": true,
+                "bytes": data.len(),
+                "preview": crate::util::prefix_utf8_bytes(&data, budget),
+            })
         } else {
             record.data.clone()
         };

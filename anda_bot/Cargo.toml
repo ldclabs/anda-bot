@@ -19,10 +19,6 @@ load-path = "locales"
 name = "anda"
 path = "src/main.rs"
 
-[[bin]]
-name = "anda_launcher"
-path = "src/bin/anda_launcher.rs"
-
 [features]
 default = ["code-mode"]
 code-mode = [
@@ -108,10 +104,6 @@ ts-rs = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
-
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-cpal = { workspace = true }
-wasmi = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # RustPython 0.6.0's Windows WMI module uses host_env's ctypes helpers.

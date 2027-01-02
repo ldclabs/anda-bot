@@ -14,12 +14,31 @@ pub use anda_brain::runtime_api::{
 };
 pub use anda_brain::types::RecallOutput;
 pub use anda_brain::{
-    payload::RpcResponse,
+    payload::{RpcResponse, StringOr},
     types::{
-        FormationInputRef, FormationStatus, GetOrInitUserInput, MaintenanceInput, MaintenanceScope,
-        RecallInput, RecallInputRef,
+        FormationInput, FormationInputRef, FormationStatus, GetOrInitUserInput, MaintenanceInput,
+        MaintenanceScope, RecallInput, RecallInputRef,
     },
 };
+
+fn runtime_http_error(err: BoxError) -> BoxError {
+    if let Some(native) = err.downcast_ref::<anda_brain::runtime_api::RuntimeError>() {
+        use anda_brain::runtime_api::RuntimeError;
+        let status = match native {
+            RuntimeError::Unauthorized => reqwest::StatusCode::UNAUTHORIZED,
+            RuntimeError::Forbidden => reqwest::StatusCode::FORBIDDEN,
+            RuntimeError::NotFound => reqwest::StatusCode::NOT_FOUND,
+            RuntimeError::Conflict(_) => reqwest::StatusCode::CONFLICT,
+            RuntimeError::Invalid(_) => reqwest::StatusCode::BAD_REQUEST,
+            _ => reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        };
+        return Box::new(HttpError {
+            status,
+            message: format!("[BrainClient] {status}: {native}"),
+        });
+    }
+    err
+}
 
 /// HTTP status remains available to callers (e.g. restart an expired cursor on
 /// 409, but never turn a revoked 403 into an anonymous request).
@@ -181,6 +200,15 @@ impl Client {
     }
 
     pub async fn attention(&self, query: &AttentionQuery) -> Result<AttentionPage, BoxError> {
+        if let Some((host, caller)) = self
+            .embedded_runtime_caller(anda_brain::types::TokenScope::Read)
+            .await?
+        {
+            return host
+                .attention(caller, query.clone())
+                .await
+                .map_err(runtime_http_error);
+        }
         let mut url = reqwest::Url::parse(&format!("{}/attention", self.base_url))?;
         {
             let mut params = url.query_pairs_mut();
@@ -207,6 +235,15 @@ impl Client {
         {
             return Err("use the URL-safe attention item id returned by Brain".into());
         }
+        if let Some((host, caller)) = self
+            .embedded_runtime_caller(anda_brain::types::TokenScope::Write)
+            .await?
+        {
+            return host
+                .respond(caller, id.to_string(), response.clone())
+                .await
+                .map_err(runtime_http_error);
+        }
         rpc_result(
             self.post(&format!("/attention/{id}/responses"), response)
                 .await?,
@@ -214,6 +251,12 @@ impl Client {
     }
 
     pub async fn runtime_status(&self) -> Result<RuntimeStatus, BoxError> {
+        if let Some((host, caller)) = self
+            .embedded_runtime_caller(anda_brain::types::TokenScope::Read)
+            .await?
+        {
+            return host.status(caller).await.map_err(runtime_http_error);
+        }
         rpc_result(self.get("/runtime/status").await?)
     }
 
@@ -227,6 +270,20 @@ impl Client {
     }
 
     pub async fn recall_structured(&self, input: &RecallInput) -> Result<RecallOutput, BoxError> {
+        if let Some(space) = self
+            .embedded_space(anda_brain::types::TokenScope::Read)
+            .await?
+        {
+            return tokio::time::timeout(
+                RECALL_TIMEOUT,
+                space.query_structured(
+                    anda_brain::agents::SELF_USER_ID,
+                    StringOr::Value(input.clone()),
+                ),
+            )
+            .await
+            .map_err(|_| -> BoxError { "Brain structured recall timed out".into() })?;
+        }
         rpc_result(
             self.post_with("/recall_structured", input, Some(RECALL_TIMEOUT))
                 .await?,
@@ -253,11 +310,48 @@ impl Client {
         &self,
         input: FormationInputRef<'a>,
     ) -> Result<AgentOutput, BoxError> {
+        if let Some(space) = self
+            .embedded_space(anda_brain::types::TokenScope::Write)
+            .await?
+        {
+            let owned = FormationInput {
+                messages: input.messages.to_vec(),
+                context: input.context.clone(),
+                timestamp: input.timestamp.clone(),
+            };
+            return space
+                .ingest(anda_brain::agents::SELF_USER_ID, StringOr::Value(owned))
+                .await;
+        }
         rpc_result(self.post("/formation", &input).await?)
     }
 
     pub async fn recall<'a>(&self, input: RecallInputRef<'a>) -> Result<AgentOutput, BoxError> {
         let started_at = Instant::now();
+        if let Some(space) = self
+            .embedded_space(anda_brain::types::TokenScope::Read)
+            .await?
+        {
+            let owned = RecallInput {
+                query: input.query.to_string(),
+                context: input.context.clone(),
+                budget: input.budget.clone(),
+            };
+            let result = match tokio::time::timeout(
+                RECALL_TIMEOUT,
+                space.query(anda_brain::agents::SELF_USER_ID, StringOr::Value(owned)),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err("Brain recall timed out".into()),
+            };
+            let elapsed = started_at.elapsed();
+            if elapsed > SLOW_RECALL_WARN_AFTER {
+                log::warn!("[BrainClient] embedded recall took {:?}", elapsed);
+            }
+            return result;
+        }
         let result: Result<RpcResponse<AgentOutput>, BoxError> = self
             .post_with("/recall", &input, Some(RECALL_TIMEOUT))
             .await;
@@ -386,6 +480,30 @@ impl Client {
         &self,
         scope: anda_brain::types::TokenScope,
     ) -> Result<Option<std::sync::Arc<anda_brain::space::Space>>, BoxError> {
+        Ok(self.embedded_auth(scope).await?.map(|(_, space, _)| space))
+    }
+
+    async fn embedded_runtime_caller(
+        &self,
+        scope: anda_brain::types::TokenScope,
+    ) -> Result<Option<(super::Host, anda_core::Principal)>, BoxError> {
+        let Some((host, _, Some(caller))) = self.embedded_auth(scope).await? else {
+            return Ok(None);
+        };
+        Ok(host.has_subject(caller).then_some((host, caller)))
+    }
+
+    async fn embedded_auth(
+        &self,
+        scope: anda_brain::types::TokenScope,
+    ) -> Result<
+        Option<(
+            super::Host,
+            std::sync::Arc<anda_brain::space::Space>,
+            Option<anda_core::Principal>,
+        )>,
+        BoxError,
+    > {
         let Some(host) = &self.host else {
             return Ok(None);
         };
@@ -398,9 +516,10 @@ impl Client {
             .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
             .await?;
         if token.is_empty() && scope == anda_brain::types::TokenScope::Read && space.is_public() {
-            return Ok(Some(space));
+            return Ok(Some((host.clone(), space, None)));
         }
-        host.state
+        let auth = host
+            .state
             .check_auth(
                 token,
                 crate::config::ANDA_BOT_SPACE_ID,
@@ -413,12 +532,26 @@ impl Client {
                     message: format!("[BrainClient] 401 Unauthorized: {err}"),
                 })
             })?;
-        Ok(Some(space))
+        Ok(Some((host.clone(), space, Some(auth.user))))
     }
 
     /// Triggers a maintenance cycle. The brain runs the cycle asynchronously
     /// and returns the maintenance conversation id immediately.
     pub async fn maintenance(&self, input: &MaintenanceInput) -> Result<AgentOutput, BoxError> {
+        if let Some(space) = self
+            .embedded_space(anda_brain::types::TokenScope::Write)
+            .await?
+        {
+            if space.is_processing() {
+                return Err(Box::new(HttpError {
+                    status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                    message: "[BrainClient] Formation or Maintenance is processing, cannot start maintenance.".into(),
+                }));
+            }
+            return space
+                .maintenance(anda_brain::agents::SELF_USER_ID, input.clone())
+                .await;
+        }
         let rt: RpcResponse<AgentOutput> = self.post("/maintenance", input).await?;
         rpc_result(rt)
     }

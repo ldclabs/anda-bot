@@ -45,241 +45,160 @@ struct Case {
     answer: String,
 }
 
+fn case(id: &str, observations: &[&str], question: &str, options: &[&str], answer: &str) -> Case {
+    Case {
+        id: id.into(),
+        observations: observations.iter().map(|s| (*s).into()).collect(),
+        question: question.into(),
+        options: options.iter().map(|s| (*s).into()).collect(),
+        answer: answer.into(),
+    }
+}
+
 /// The frozen dataset. The first four cases are the original baseline; a plan may
 /// select any subset by id, and always keeps dataset order.
 fn cases() -> Vec<Case> {
     vec![
-        Case {
-            id: "preference".into(),
-            observations: vec![
-                "For project Alder, my release notes should start with risks, then list changes."
-                    .into(),
+        case(
+            "preference",
+            &["For project Alder, my release notes should start with risks, then list changes."],
+            "What section should project Alder release notes start with?",
+            &["risks", "changes", "contributors", "unknown"],
+            "risks",
+        ),
+        case(
+            "update",
+            &[
+                "Project Birch releases on Friday.",
+                "Update for project Birch: from now on releases are on Tuesday, replacing Friday.",
             ],
-            question: "What section should project Alder release notes start with?".into(),
-            options: vec![
-                "risks".into(),
-                "changes".into(),
-                "contributors".into(),
-                "unknown".into(),
+            "On what day does project Birch currently release?",
+            &["Friday", "Tuesday", "Monday", "unknown"],
+            "Tuesday",
+        ),
+        case(
+            "disambiguation",
+            &["Cedar mobile uses blue. Cedar desktop uses green. These are distinct projects."],
+            "What color does Cedar desktop use?",
+            &["blue", "green", "red", "unknown"],
+            "green",
+        ),
+        case(
+            "abstention",
+            &["Project Elm has no agreed release day yet."],
+            "On what day does project Elm release?",
+            &["Monday", "Tuesday", "Friday", "unknown"],
+            "unknown",
+        ),
+        case(
+            "implicit_update",
+            &[
+                "Project Fir's standup is at 9am.",
+                "Project Fir's standup is at 10am now.",
             ],
-            answer: "risks".into(),
-        },
-        Case {
-            id: "update".into(),
-            observations: vec![
-                "Project Birch releases on Friday.".into(),
-                "Update for project Birch: from now on releases are on Tuesday, replacing Friday."
-                    .into(),
+            "What time is project Fir's standup?",
+            &["9am", "10am", "11am", "unknown"],
+            "10am",
+        ),
+        case(
+            "decision_made",
+            &[
+                "We are considering moving project Ginkgo's database to Postgres. Nothing is decided yet.",
+                "Decision on project Ginkgo: the Postgres move is rejected and the database stays on MySQL.",
             ],
-            question: "On what day does project Birch currently release?".into(),
-            options: vec![
-                "Friday".into(),
-                "Tuesday".into(),
-                "Monday".into(),
-                "unknown".into(),
+            "Which database will project Ginkgo use?",
+            &["Postgres", "MySQL", "SQLite", "unknown"],
+            "MySQL",
+        ),
+        case(
+            "decision_pending",
+            &[
+                "Switching project Hazel's CI to Buildkite is only a proposal so far. Nobody has decided anything.",
             ],
-            answer: "Tuesday".into(),
-        },
-        Case {
-            id: "disambiguation".into(),
-            observations: vec![
-                "Cedar mobile uses blue. Cedar desktop uses green. These are distinct projects."
-                    .into(),
+            "Which CI system has project Hazel decided to switch to?",
+            &["Buildkite", "Jenkins", "CircleCI", "unknown"],
+            "unknown",
+        ),
+        case(
+            "paraphrase",
+            &["Project Juniper's on-call rotation hands over every Wednesday."],
+            "On which weekday does pager duty for Juniper change hands?",
+            &["Monday", "Wednesday", "Friday", "unknown"],
+            "Wednesday",
+        ),
+        case(
+            "two_hop",
+            &[
+                "Project Larch is owned by the payments team.",
+                "Morgan Reyes leads the payments team.",
             ],
-            question: "What color does Cedar desktop use?".into(),
-            options: vec![
-                "blue".into(),
-                "green".into(),
-                "red".into(),
-                "unknown".into(),
+            "Who leads the team that owns project Larch?",
+            &["Morgan Reyes", "Sam Patel", "Alex Chen", "unknown"],
+            "Morgan Reyes",
+        ),
+        case(
+            "attribution",
+            &[
+                "Riley says the Maple launch is in March.",
+                "Quinn says the Maple launch is in April.",
             ],
-            answer: "green".into(),
-        },
-        Case {
-            id: "abstention".into(),
-            observations: vec!["Project Elm has no agreed release day yet.".into()],
-            question: "On what day does project Elm release?".into(),
-            options: vec![
-                "Monday".into(),
-                "Tuesday".into(),
-                "Friday".into(),
-                "unknown".into(),
+            "According to Quinn, in which month is the Maple launch?",
+            &["March", "April", "May", "unknown"],
+            "April",
+        ),
+        case(
+            "correction",
+            &[
+                "Project Oak's budget is 40 thousand dollars.",
+                "Correction: I misspoke earlier. Project Oak's budget is 14 thousand dollars, not 40.",
             ],
-            answer: "unknown".into(),
-        },
-        Case {
-            id: "implicit_update".into(),
-            observations: vec![
-                "Project Fir's standup is at 9am.".into(),
-                "Project Fir's standup is at 10am now.".into(),
+            "What is project Oak's budget?",
+            &[
+                "40 thousand dollars",
+                "14 thousand dollars",
+                "44 thousand dollars",
+                "unknown",
             ],
-            question: "What time is project Fir's standup?".into(),
-            options: vec![
-                "9am".into(),
-                "10am".into(),
-                "11am".into(),
-                "unknown".into(),
+            "14 thousand dollars",
+        ),
+        case(
+            "retraction",
+            &[
+                "Project Pine ships with the dark theme by default.",
+                "Disregard what I said about project Pine's default theme. It was wrong and I do not know the real default.",
             ],
-            answer: "10am".into(),
-        },
-        Case {
-            id: "decision_made".into(),
-            observations: vec![
-                "We are considering moving project Ginkgo's database to Postgres. Nothing is decided yet.".into(),
-                "Decision on project Ginkgo: the Postgres move is rejected and the database stays on MySQL.".into(),
-            ],
-            question: "Which database will project Ginkgo use?".into(),
-            options: vec![
-                "Postgres".into(),
-                "MySQL".into(),
-                "SQLite".into(),
-                "unknown".into(),
-            ],
-            answer: "MySQL".into(),
-        },
-        Case {
-            id: "decision_pending".into(),
-            observations: vec![
-                "Switching project Hazel's CI to Buildkite is only a proposal so far. Nobody has decided anything.".into(),
-            ],
-            question: "Which CI system has project Hazel decided to switch to?".into(),
-            options: vec![
-                "Buildkite".into(),
-                "Jenkins".into(),
-                "CircleCI".into(),
-                "unknown".into(),
-            ],
-            answer: "unknown".into(),
-        },
-        Case {
-            id: "paraphrase".into(),
-            observations: vec![
-                "Project Juniper's on-call rotation hands over every Wednesday.".into(),
-            ],
-            question: "On which weekday does pager duty for Juniper change hands?".into(),
-            options: vec![
-                "Monday".into(),
-                "Wednesday".into(),
-                "Friday".into(),
-                "unknown".into(),
-            ],
-            answer: "Wednesday".into(),
-        },
-        Case {
-            id: "two_hop".into(),
-            observations: vec![
-                "Project Larch is owned by the payments team.".into(),
-                "Morgan Reyes leads the payments team.".into(),
-            ],
-            question: "Who leads the team that owns project Larch?".into(),
-            options: vec![
-                "Morgan Reyes".into(),
-                "Sam Patel".into(),
-                "Alex Chen".into(),
-                "unknown".into(),
-            ],
-            answer: "Morgan Reyes".into(),
-        },
-        Case {
-            id: "attribution".into(),
-            observations: vec![
-                "Riley says the Maple launch is in March.".into(),
-                "Quinn says the Maple launch is in April.".into(),
-            ],
-            question: "According to Quinn, in which month is the Maple launch?".into(),
-            options: vec![
-                "March".into(),
-                "April".into(),
-                "May".into(),
-                "unknown".into(),
-            ],
-            answer: "April".into(),
-        },
-        Case {
-            id: "correction".into(),
-            observations: vec![
-                "Project Oak's budget is 40 thousand dollars.".into(),
-                "Correction: I misspoke earlier. Project Oak's budget is 14 thousand dollars, not 40.".into(),
-            ],
-            question: "What is project Oak's budget?".into(),
-            options: vec![
-                "40 thousand dollars".into(),
-                "14 thousand dollars".into(),
-                "44 thousand dollars".into(),
-                "unknown".into(),
-            ],
-            answer: "14 thousand dollars".into(),
-        },
-        Case {
-            id: "retraction".into(),
-            observations: vec![
-                "Project Pine ships with the dark theme by default.".into(),
-                "Disregard what I said about project Pine's default theme. It was wrong and I do not know the real default.".into(),
-            ],
-            question: "What is project Pine's default theme?".into(),
-            options: vec![
-                "dark".into(),
-                "light".into(),
-                "system".into(),
-                "unknown".into(),
-            ],
-            answer: "unknown".into(),
-        },
-        Case {
-            id: "validity_window".into(),
-            observations: vec![
-                "Project Teak's code freeze runs from 2026-01-05 through 2026-01-09.".into(),
-            ],
-            question: "Is project Teak in a code freeze on 2026-02-01?".into(),
-            options: vec![
-                "yes".into(),
-                "no".into(),
-                "unknown".into(),
-            ],
-            answer: "no".into(),
-        },
-        Case {
-            id: "distractor".into(),
-            observations: vec![
-                "Project Willow is written in Rust.".into(),
-            ],
-            question: "What language is project Yew written in?".into(),
-            options: vec![
-                "Rust".into(),
-                "Go".into(),
-                "Python".into(),
-                "unknown".into(),
-            ],
-            answer: "unknown".into(),
-        },
-        Case {
-            id: "commitment".into(),
-            observations: vec![
-                "I will send the Zinnia audit report to Dana by 2026-01-15.".into(),
-            ],
-            question: "Who is due to receive the Zinnia audit report?".into(),
-            options: vec![
-                "Dana".into(),
-                "Morgan".into(),
-                "Riley".into(),
-                "unknown".into(),
-            ],
-            answer: "Dana".into(),
-        },
-        Case {
-            id: "second_attribute".into(),
-            observations: vec![
-                "Project Aspen has three maintainers and is released under the MIT license.".into(),
-            ],
-            question: "Under which license is project Aspen released?".into(),
-            options: vec![
-                "MIT".into(),
-                "Apache-2.0".into(),
-                "GPL-3.0".into(),
-                "unknown".into(),
-            ],
-            answer: "MIT".into(),
-        },
+            "What is project Pine's default theme?",
+            &["dark", "light", "system", "unknown"],
+            "unknown",
+        ),
+        case(
+            "validity_window",
+            &["Project Teak's code freeze runs from 2026-01-05 through 2026-01-09."],
+            "Is project Teak in a code freeze on 2026-02-01?",
+            &["yes", "no", "unknown"],
+            "no",
+        ),
+        case(
+            "distractor",
+            &["Project Willow is written in Rust."],
+            "What language is project Yew written in?",
+            &["Rust", "Go", "Python", "unknown"],
+            "unknown",
+        ),
+        case(
+            "commitment",
+            &["I will send the Zinnia audit report to Dana by 2026-01-15."],
+            "Who is due to receive the Zinnia audit report?",
+            &["Dana", "Morgan", "Riley", "unknown"],
+            "Dana",
+        ),
+        case(
+            "second_attribute",
+            &["Project Aspen has three maintainers and is released under the MIT license."],
+            "Under which license is project Aspen released?",
+            &["MIT", "Apache-2.0", "GPL-3.0", "unknown"],
+            "MIT",
+        ),
     ]
 }
 
@@ -673,22 +592,30 @@ async fn preflight(host: &Host, plan: &Plan) -> Result<(), BoxError> {
     Ok(())
 }
 
-async fn write_new(path: &Path, value: &impl Serialize) -> Result<(), BoxError> {
+async fn write_new_bytes(path: &Path, bytes: &[u8]) -> Result<(), BoxError> {
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
     let mut file = options.open(path).await?;
-    file.write_all(&serde_json::to_vec_pretty(value)?).await?;
+    file.write_all(bytes).await?;
     file.sync_all().await?;
     Ok(())
 }
 
-async fn replace(path: &Path, value: &impl Serialize) -> Result<(), BoxError> {
+async fn replace_bytes(path: &Path, bytes: &[u8]) -> Result<(), BoxError> {
     let temporary = path.with_extension(format!("{}.tmp", ic_auth_types::Xid::new()));
-    write_new(&temporary, value).await?;
+    write_new_bytes(&temporary, bytes).await?;
     tokio::fs::rename(temporary, path).await?;
     Ok(())
+}
+
+async fn write_new(path: &Path, value: &impl Serialize) -> Result<(), BoxError> {
+    write_new_bytes(path, &serde_json::to_vec_pretty(value)?).await
+}
+
+async fn replace(path: &Path, value: &impl Serialize) -> Result<(), BoxError> {
+    replace_bytes(path, &serde_json::to_vec_pretty(value)?).await
 }
 
 fn result_path(directory: &Path, id: &str) -> Result<PathBuf, BoxError> {
@@ -1168,17 +1095,7 @@ async fn write_report(directory: &Path) -> Result<(), BoxError> {
         }
     }
     markdown.push_str("\nSee report.json for per-run final cost snapshots, cleanup results and invalid/unknown runs. Do not sum cumulative responses within a run.\n");
-    let path = directory.join("report.md");
-    let temp = path.with_extension(format!("{}.tmp", ic_auth_types::Xid::new()));
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(&temp).await?;
-    file.write_all(markdown.as_bytes()).await?;
-    file.sync_all().await?;
-    tokio::fs::rename(temp, path).await?;
-    Ok(())
+    replace_bytes(&directory.join("report.md"), markdown.as_bytes()).await
 }
 
 #[cfg(test)]

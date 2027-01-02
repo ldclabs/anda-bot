@@ -526,11 +526,8 @@ fn event_view(record: &EventRecord) -> Value {
 
 fn clip(text: &str, max: usize) -> String {
     if text.len() <= max {
-        return text.to_string();
+        text.to_string()
+    } else {
+        format!("{}…", crate::util::prefix_utf8_bytes(text, max))
     }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
 }

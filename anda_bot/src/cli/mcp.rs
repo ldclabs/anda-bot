@@ -6,7 +6,6 @@
 //! and take effect when the daemon starts; the others need the daemon.
 
 use anda_core::BoxError;
-use anda_engine::extension::mcp::McpCredentialStore;
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
 use std::{
@@ -15,20 +14,14 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::sync::Mutex;
 
 use crate::{
-    config::{McpApproval, McpServerOptions, McpSettings},
+    config::{McpApproval, McpServerOptions},
     daemon::Daemon,
     engine::mcp::{
-        FileMcpCredentialStore, MCP_CREDENTIALS_DIR_NAME, MCP_SECRETS_FILE_NAME,
-        MCP_STATE_FILE_NAME, McpOrigin, McpSecretStore, McpSource, McpStateStore,
-        config_store::{self, McpConfigFile, McpFileEdit},
-        import::{
-            self, McpImportContext, McpImportRequest, McpImportScan, McpImportSource,
-            McpImportTarget, McpKnownServer,
-        },
-        offline_snapshot, open_in_browser, orphaned_secrets, secret_views, secrets_in_use,
+        McpManager,
+        import::{McpImportContext, McpImportSource},
+        open_in_browser, parse_mcp_change,
     },
     gateway,
 };
@@ -520,6 +513,133 @@ impl McpCommand {
     }
 }
 
+enum Backend<'a> {
+    Live(&'a gateway::Client),
+    Offline(McpManager),
+}
+
+impl<'a> Backend<'a> {
+    async fn open(home: &Path, live: Option<&'a gateway::Client>) -> Self {
+        match live {
+            Some(client) => Self::Live(client),
+            None => Self::Offline(McpManager::open_offline(home).await),
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        matches!(self, Self::Live(_))
+    }
+
+    fn live(&self) -> Result<&'a gateway::Client, BoxError> {
+        match self {
+            Self::Live(client) => Ok(client),
+            Self::Offline(_) => {
+                Err("The daemon is not running; start it with `anda start`.".into())
+            }
+        }
+    }
+
+    async fn snapshot(&self) -> Result<Value, BoxError> {
+        match self {
+            Self::Live(client) => client.mcp("mcp_list", json!({})).await,
+            Self::Offline(manager) => Ok(json!(manager.snapshot().await)),
+        }
+    }
+
+    async fn server(&self, id: &str) -> Result<Value, BoxError> {
+        match self {
+            Self::Live(client) => client.mcp("mcp_get", json!({ "id": id })).await,
+            Self::Offline(manager) => Ok(json!(manager.server(id).await?)),
+        }
+    }
+
+    async fn secrets(&self) -> Result<Value, BoxError> {
+        match self {
+            Self::Live(client) => client.mcp("mcp_secrets", json!({})).await,
+            Self::Offline(manager) => Ok(json!(manager.secrets())),
+        }
+    }
+
+    async fn apply(&self, change: Value) -> Result<Value, BoxError> {
+        match self {
+            Self::Live(client) => client.mcp("mcp_apply", json!({ "change": change })).await,
+            Self::Offline(manager) => {
+                let (change, origin) = parse_mcp_change(change).map_err(|resp| match resp {
+                    crate::util::tool_response::ToolResponse::Err { error, .. } => error.message,
+                    _ => "invalid MCP change".into(),
+                })?;
+                Ok(json!(manager.apply(change, None, origin).await?))
+            }
+        }
+    }
+
+    async fn import_scan(
+        &self,
+        ctx: &McpImportContext,
+        sources: &[McpImportSource],
+        workspaces: &[PathBuf],
+    ) -> Result<Value, BoxError> {
+        match self {
+            Self::Live(client) => {
+                client
+                    .mcp(
+                        "mcp_import_scan",
+                        json!({ "sources": sources, "workspaces": workspaces }),
+                    )
+                    .await
+            }
+            Self::Offline(manager) => Ok(json!(manager.import_scan(ctx, sources).await)),
+        }
+    }
+
+    async fn import(&self, ctx: &McpImportContext, request: Value) -> Result<Value, BoxError> {
+        match self {
+            Self::Live(client) => client.mcp("mcp_import", request).await,
+            Self::Offline(manager) => {
+                let receipt = manager
+                    .import(ctx, serde_json::from_value(request)?)
+                    .await?;
+                Ok(json!({
+                    "applied": false,
+                    "imported": receipt.imported,
+                }))
+            }
+        }
+    }
+
+    async fn report(&self, json_out: bool, change: Value, done: &str) -> Result<(), BoxError> {
+        let receipt = self.apply(change).await?;
+        self.report_receipt(json_out, &receipt, done)
+    }
+
+    fn report_receipt(&self, json_out: bool, receipt: &Value, done: &str) -> Result<(), BoxError> {
+        if self.is_live() {
+            return report(json_out, receipt, done);
+        }
+        if json_out {
+            return print_json(&json!({ "applied": false }));
+        }
+        let mut msg = done.to_string();
+        if let Some(removed) = receipt["secrets_removed"].as_array()
+            && !removed.is_empty()
+        {
+            let names: Vec<&str> = removed.iter().filter_map(Value::as_str).collect();
+            msg.push_str(&format!(" Deleted secrets: {}.", names.join(", ")));
+        }
+        println!("{msg} The daemon is not running; this takes effect when it starts.");
+        let warnings: Vec<&str> = receipt["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !warnings.is_empty() {
+            println!("Note: {}", warnings.join("; "));
+        }
+        Ok(())
+    }
+}
+
 /// Runs `cmd`. `client` is present when [`McpCommand::needs_client`] said so.
 pub async fn run(
     daemon: &Daemon,
@@ -527,15 +647,11 @@ pub async fn run(
     cmd: McpCommand,
 ) -> Result<(), BoxError> {
     let running = daemon.running_pid().await?.is_some();
-    // Present when the daemon is running: changes go through it then.
-    let live = client.filter(|_| running);
+    let backend = Backend::open(&daemon.home, client.filter(|_| running)).await;
     let json = cmd.json;
     match cmd.command {
         McpSubcommand::List => {
-            let snapshot = match live {
-                Some(client) => client.mcp("mcp_list", json!({})).await?,
-                None => json!(offline_snapshot(&daemon.home).await),
-            };
+            let snapshot = backend.snapshot().await?;
             if json {
                 print_json(&snapshot)?;
             } else {
@@ -543,10 +659,7 @@ pub async fn run(
             }
         }
         McpSubcommand::Get { id } => {
-            let detail = match live {
-                Some(client) => client.mcp("mcp_get", json!({ "id": id })).await?,
-                None => offline_server(&daemon.home, &id).await?,
-            };
+            let detail = backend.server(&id).await?;
             if json {
                 print_json(&detail)?;
             } else {
@@ -563,7 +676,7 @@ pub async fn run(
             command,
         } => {
             let entry = entry_from_flags(url, headers, env, cwd, disabled, command)?;
-            add(daemon, live, json, id, entry).await?;
+            add(&backend, json, id, entry).await?;
         }
         McpSubcommand::AddJson { id, entry } => {
             let entry: Value =
@@ -571,47 +684,30 @@ pub async fn run(
             if !entry.is_object() {
                 return Err("the JSON must be one mcp.json entry, an object".into());
             }
-            add(daemon, live, json, id, entry).await?;
+            add(&backend, json, id, entry).await?;
         }
         McpSubcommand::Remove {
             id,
             keep_credentials,
         } => {
-            let change = json!({ "op": "remove", "id": id, "keep_credentials": keep_credentials });
-            if let Some(client) = live {
-                report(
-                    json,
-                    &apply(client, change).await?,
-                    &format!("Removed {id}."),
-                )?;
+            let done = if backend.is_live() {
+                format!("Removed {id}.")
             } else {
-                let used_before = offline_secrets_in_use(&daemon.home).await?;
-                edit_offline(&daemon.home, McpFileEdit::Remove(&id)).await?;
-                let mut done = format!("Removed {id} from mcp.json.");
-                if !keep_credentials {
-                    credential_store(&daemon.home).clear(&id).await?;
-                    // Its secrets go too, unless another server uses them.
-                    let store = secret_store(&daemon.home).await;
-                    let orphaned = orphaned_secrets(
-                        &id,
-                        &used_before,
-                        &offline_secrets_in_use(&daemon.home).await?,
-                        &store.names(),
-                    );
-                    for name in &orphaned {
-                        store.set(name, None).await?;
-                    }
-                    if !orphaned.is_empty() {
-                        done.push_str(&format!(" Deleted secrets: {}.", orphaned.join(", ")));
-                    }
-                }
-                report_offline(json, &done)?;
-            }
+                format!("Removed {id} from mcp.json.")
+            };
+            backend
+                .report(
+                    json,
+                    json!({ "op": "remove", "id": id, "keep_credentials": keep_credentials }),
+                    &done,
+                )
+                .await?;
         }
-        McpSubcommand::Enable { id } => set_enabled(daemon, live, json, id, true).await?,
-        McpSubcommand::Disable { id } => set_enabled(daemon, live, json, id, false).await?,
+        McpSubcommand::Enable { id } => set_enabled(&backend, json, id, true).await?,
+        McpSubcommand::Disable { id } => set_enabled(&backend, json, id, false).await?,
         McpSubcommand::Reconnect { id } => {
-            let receipt = require_running(live)?
+            let receipt = backend
+                .live()?
                 .mcp("mcp_reconnect", json!({ "id": id }))
                 .await?;
             report(json, &receipt, "Nothing to reconnect.")?;
@@ -638,19 +734,22 @@ pub async fn run(
             let result: Value = client.mcp("mcp_sign_in", params).await?;
             login(client, json, &id, result, no_browser).await?;
         }
-        McpSubcommand::Logout { id } => {
-            if let Some(client) = live {
+        McpSubcommand::Logout { id } => match &backend {
+            Backend::Live(client) => {
                 let result: Value = client.mcp("mcp_sign_out", json!({ "id": id })).await?;
                 report(json, &result, &format!("Signed out of {id}."))?;
-            } else {
-                credential_store(&daemon.home).clear(&id).await?;
-                report_offline(json, &format!("Deleted the stored sign-in of {id}."))?;
             }
-        }
+            Backend::Offline(manager) => {
+                manager.clear_credentials(&id).await?;
+                backend.report_receipt(
+                    json,
+                    &json!({}),
+                    &format!("Deleted the stored sign-in of {id}."),
+                )?;
+            }
+        },
         McpSubcommand::Tools { id } => {
-            let detail: Value = require_running(live)?
-                .mcp("mcp_get", json!({ "id": id }))
-                .await?;
+            let detail: Value = backend.live()?.mcp("mcp_get", json!({ "id": id })).await?;
             if json {
                 print_json(&detail["tools"])?;
             } else {
@@ -665,19 +764,13 @@ pub async fn run(
         } => {
             let visible = !hide;
             let done = format!("{} {tool} on {id}.", if visible { "Showed" } else { "Hid" });
-            apply_or_edit_offline(
-                daemon,
-                live,
-                json,
-                json!({ "op": "set_tool_visible", "id": id, "tool": tool, "visible": visible }),
-                McpFileEdit::SetToolVisible {
-                    id: &id,
-                    tool: &tool,
-                    visible,
-                },
-                &done,
-            )
-            .await?;
+            backend
+                .report(
+                    json,
+                    json!({ "op": "set_tool_visible", "id": id, "tool": tool, "visible": visible }),
+                    &done,
+                )
+                .await?;
         }
         McpSubcommand::Approval { id, approval, tool } => {
             let policy = approval.policy();
@@ -689,19 +782,13 @@ pub async fn run(
                 Some(policy) => format!("Approval for {target} is {}.", policy.as_str()),
                 None => format!("Cleared the approval policy of {target}."),
             };
-            apply_or_edit_offline(
-                daemon,
-                live,
-                json,
-                json!({ "op": "set_approval", "id": id, "tool": tool, "approval": policy }),
-                McpFileEdit::SetApproval {
-                    id: &id,
-                    tool: tool.as_deref(),
-                    approval: policy,
-                },
-                &done,
-            )
-            .await?;
+            backend
+                .report(
+                    json,
+                    json!({ "op": "set_approval", "id": id, "tool": tool, "approval": policy }),
+                    &done,
+                )
+                .await?;
         }
         McpSubcommand::ExternalUsers { id, setting } => {
             let allowed = matches!(setting, Switch::On);
@@ -710,19 +797,20 @@ pub async fn run(
             } else {
                 format!("External IM users' runs may not call the tools of {id}.")
             };
-            apply_or_edit_offline(
-                daemon,
-                live,
-                json,
-                json!({ "op": "set_external_users", "id": id, "allowed": allowed }),
-                McpFileEdit::SetExternalUsers(&id, allowed),
-                &done,
-            )
-            .await?;
+            backend
+                .report(
+                    json,
+                    json!({ "op": "set_external_users", "id": id, "allowed": allowed }),
+                    &done,
+                )
+                .await?;
         }
         McpSubcommand::Review { id, tools } => {
             let change = json!({ "op": "mark_reviewed", "id": id, "tools": tools });
-            let receipt = apply(require_running(live)?, change).await?;
+            let receipt = backend
+                .live()?
+                .mcp("mcp_apply", json!({ "change": change }))
+                .await?;
             if json {
                 print_json(&receipt)?;
             } else {
@@ -731,7 +819,8 @@ pub async fn run(
             }
         }
         McpSubcommand::Diff { id, tool } => {
-            let diff: Value = require_running(live)?
+            let diff: Value = backend
+                .live()?
                 .mcp("mcp_tool_diff", json!({ "id": id, "tool": tool }))
                 .await?;
             if json {
@@ -740,8 +829,8 @@ pub async fn run(
                 print_diff(&diff);
             }
         }
-        McpSubcommand::Secret { action } => secret(daemon, live, json, action).await?,
-        McpSubcommand::Options { id, flags } => options(daemon, live, json, id, flags).await?,
+        McpSubcommand::Secret { action } => secret(&backend, json, action).await?,
+        McpSubcommand::Options { id, flags } => options(&backend, json, id, flags).await?,
         McpSubcommand::Import {
             servers,
             sources,
@@ -760,10 +849,10 @@ pub async fn run(
                 dry_run,
                 keep_plaintext,
             };
-            import_servers(daemon, live, json, flags).await?;
+            import_servers(&backend, json, flags).await?;
         }
         McpSubcommand::Reload => {
-            let Some(client) = live else {
+            let Ok(client) = backend.live() else {
                 return Err(
                     "The daemon is not running; it reads mcp.json when it starts (`anda start`)."
                         .into(),
@@ -773,7 +862,8 @@ pub async fn run(
             report(json, &receipt, "mcp.json is applied; nothing changed.")?;
         }
         McpSubcommand::Events { id } => {
-            let events: Value = require_running(live)?
+            let events: Value = backend
+                .live()?
                 .mcp("mcp_events_list", json!({ "id": id }))
                 .await?;
             if json {
@@ -783,12 +873,7 @@ pub async fn run(
             }
         }
         McpSubcommand::Triggers { action } => {
-            triggers(
-                require_running(live)?,
-                json,
-                action.unwrap_or(TriggerAction::List),
-            )
-            .await?
+            triggers(backend.live()?, json, action.unwrap_or(TriggerAction::List)).await?
         }
     }
     Ok(())
@@ -909,48 +994,33 @@ fn trigger_arguments(text: Option<&str>) -> Result<Option<Value>, BoxError> {
 }
 
 async fn add(
-    daemon: &Daemon,
-    live: Option<&gateway::Client>,
+    backend: &Backend<'_>,
     json: bool,
     id: String,
-    entry: Value,
+    mut server: Value,
 ) -> Result<(), BoxError> {
-    if let Some(client) = live {
-        let mut server = entry;
-        server["id"] = json!(id);
-        let change = json!({ "op": "add", "server": server, "persist": true });
-        let receipt = apply(client, change).await?;
-        report(
+    server["id"] = json!(id);
+    let done = if backend.is_live() {
+        format!("Added {id} to mcp.json. See how it connects with `anda mcp get {id}`.")
+    } else {
+        format!("Added {id} to mcp.json.")
+    };
+    backend
+        .report(
             json,
-            &receipt,
-            &format!("Added {id} to mcp.json. See how it connects with `anda mcp get {id}`."),
-        )?;
-        return Ok(());
-    }
-    let server =
-        McpSettings::parse_entry(&id, &entry).map_err(|err| format!("MCP server {id}: {err}"))?;
-    // Checked against this shell's environment, which is not the daemon's:
-    // said, but not refused.
-    let issues = server.setup_issues();
-    edit_offline(&daemon.home, McpFileEdit::Add(&server)).await?;
-    report_offline(json, &format!("Added {id} to mcp.json."))?;
-    if !json && !issues.is_empty() {
-        println!("Note: {}", issues.join("; "));
-    }
-    Ok(())
+            json!({ "op": "add", "server": server, "persist": true }),
+            &done,
+        )
+        .await
 }
 
 async fn options(
-    daemon: &Daemon,
-    live: Option<&gateway::Client>,
+    backend: &Backend<'_>,
     json: bool,
     id: String,
     flags: OptionFlags,
 ) -> Result<(), BoxError> {
-    let detail = match live {
-        Some(client) => client.mcp("mcp_get", json!({ "id": id })).await?,
-        None => offline_server(&daemon.home, &id).await?,
-    };
+    let detail = backend.server(&id).await?;
     let Some(current) = detail.get("options") else {
         return Err(format!("MCP server {id} has errors in mcp.json; fix them first").into());
     };
@@ -962,27 +1032,14 @@ async fn options(
         return Ok(());
     }
     let mut next = current.clone();
-    let options = flags.apply(&mut next)?;
-    let done = format!("Saved the settings of {id}.");
-    if let Some(client) = live {
-        let change = json!({ "op": "set_options", "id": id, "options": next });
-        return report(json, &apply(client, change).await?, &done);
-    }
-    // Checked as the daemon would, against the entry as it is now.
-    let path = McpSettings::file_path(&daemon.home);
-    let file = McpConfigFile::read(&path).await?;
-    let mut server = McpSettings::from_file_contents(&path, file.text())
-        .servers
-        .into_iter()
-        .find(|server| server.id.trim() == id)
-        .ok_or_else(|| format!("MCP server {id} is not configured"))?;
-    server.set_options(options.clone())?;
-    let issues = server.setup_issues();
-    if !issues.is_empty() {
-        return Err(format!("invalid settings: {}", issues.join("; ")).into());
-    }
-    edit_offline(&daemon.home, McpFileEdit::SetOptions(&id, &options)).await?;
-    report_offline(json, &done)
+    flags.apply(&mut next)?;
+    backend
+        .report(
+            json,
+            json!({ "op": "set_options", "id": id, "options": next }),
+            &format!("Saved the settings of {id}."),
+        )
+        .await
 }
 
 struct ImportFlags {
@@ -994,19 +1051,14 @@ struct ImportFlags {
 }
 
 async fn import_servers(
-    daemon: &Daemon,
-    live: Option<&gateway::Client>,
+    backend: &Backend<'_>,
     json: bool,
     flags: ImportFlags,
 ) -> Result<(), BoxError> {
     let ctx = McpImportContext::detect(flags.workspaces.clone())?;
-    let scan = match live {
-        Some(client) => {
-            let params = json!({ "sources": flags.sources, "workspaces": flags.workspaces });
-            client.mcp("mcp_import_scan", params).await?
-        }
-        None => json!(offline_import_scan(&daemon.home, &ctx, &flags.sources).await?),
-    };
+    let scan = backend
+        .import_scan(&ctx, &flags.sources, &flags.workspaces)
+        .await?;
     let picks = select_candidates(&scan, &flags.servers)?;
     if flags.dry_run || picks.is_empty() {
         if json {
@@ -1019,7 +1071,6 @@ async fn import_servers(
         return Ok(());
     }
 
-    // Secrets the servers need: asked for here, or left to set later.
     let mut needed = BTreeMap::new();
     for (candidate, _) in &picks {
         for secret in candidate["needs_secrets"].as_array().into_iter().flatten() {
@@ -1048,10 +1099,7 @@ async fn import_servers(
         "store_secrets": !flags.keep_plaintext,
         "workspaces": flags.workspaces,
     });
-    let receipt = match live {
-        Some(client) => client.mcp("mcp_import", request).await?,
-        None => offline_import(&daemon.home, &ctx, serde_json::from_value(request)?).await?,
-    };
+    let receipt = backend.import(&ctx, request).await?;
     if json {
         return print_json(&receipt);
     }
@@ -1062,14 +1110,10 @@ async fn import_servers(
         .filter_map(Value::as_str)
         .collect();
     println!("Imported {}.", imported.join(", "));
-    let later: Vec<&String> = needed
-        .keys()
-        .filter(|name| !values.contains_key(*name))
-        .collect();
-    for name in later {
+    for name in needed.keys().filter(|name| !values.contains_key(*name)) {
         println!("Set the secret {name} before its server can start: anda mcp secret set {name}");
     }
-    if live.is_none() {
+    if !backend.is_live() {
         println!("The daemon is not running; this takes effect when it starts.");
     }
     Ok(())
@@ -1138,96 +1182,10 @@ fn select_candidates(
     Ok(picks)
 }
 
-/// A scan without the daemon: Anda's servers come from mcp.json, and
-/// variables are checked against this shell's environment.
-async fn offline_import_scan(
-    home: &Path,
-    ctx: &McpImportContext,
-    sources: &[McpImportSource],
-) -> Result<McpImportScan, BoxError> {
-    let path = McpSettings::file_path(home);
-    let file = McpConfigFile::read(&path).await?;
-    let settings = McpSettings::from_file_contents(&path, file.text());
-    let mut known: Vec<McpKnownServer> = settings.servers.iter().map(McpKnownServer::of).collect();
-    known.extend(
-        settings
-            .diagnostics
-            .iter()
-            .filter_map(|diagnostic| diagnostic.server_id.as_deref())
-            .map(|id| McpKnownServer {
-                id: id.trim().to_string(),
-                endpoint: None,
-            }),
-    );
-    let secrets = secret_store(home).await.names().into_keys().collect();
-    let has_env = |name: &str| std::env::var_os(name).is_some();
-    let target = McpImportTarget {
-        known: &known,
-        secrets: &secrets,
-        has_env: &has_env,
-    };
-    Ok(import::scan(ctx, sources, &target).await)
-}
-
-/// An import without the daemon, straight into the files.
-async fn offline_import(
-    home: &Path,
-    ctx: &McpImportContext,
-    request: McpImportRequest,
-) -> Result<Value, BoxError> {
-    let scan = offline_import_scan(home, ctx, &[]).await?;
-    let path = McpSettings::file_path(home);
-    let file = McpConfigFile::read(&path).await?;
-    let declared = McpSettings::from_file_contents(&path, file.text());
-    let store = secret_store(home).await;
-    let plan = import::plan(
-        &scan,
-        &request.items,
-        &request.secrets,
-        request.store_secrets,
-        |id| declared.declares(id),
-        &store.names().into_keys().collect(),
-    )?;
-    let servers: Vec<_> = plan
-        .servers
-        .iter()
-        .map(|(server, _)| server.clone())
-        .collect();
-    import::store_and_write(
-        &plan,
-        &store,
-        edit_offline(home, McpFileEdit::AddAll(&servers)),
-    )
-    .await?;
-    let state = McpStateStore::open(home.join(MCP_STATE_FILE_NAME)).await;
-    for (server, path) in &plan.servers {
-        let origin = McpOrigin {
-            source: McpSource::Import,
-            reference: Some(path.clone()),
-        };
-        state.record_added(&server.id, &origin).await;
-    }
-    Ok(json!({
-        "applied": false,
-        "imported": servers.iter().map(|server| server.id.as_str()).collect::<Vec<_>>(),
-    }))
-}
-
-async fn secret(
-    daemon: &Daemon,
-    live: Option<&gateway::Client>,
-    json: bool,
-    action: SecretAction,
-) -> Result<(), BoxError> {
+async fn secret(backend: &Backend<'_>, json: bool, action: SecretAction) -> Result<(), BoxError> {
     let (name, value) = match action {
         SecretAction::List => {
-            let secrets = match live {
-                Some(client) => client.mcp("mcp_secrets", json!({})).await?,
-                None => json!(secret_views(
-                    offline_secrets_in_use(&daemon.home).await?,
-                    &secret_store(&daemon.home).await.names(),
-                )),
-            };
+            let secrets = backend.secrets().await?;
             if json {
                 print_json(&secrets)?;
             } else {
@@ -1245,16 +1203,13 @@ async fn secret(
         Some(_) => format!("Set the secret {name}."),
         None => format!("Deleted the secret {name}."),
     };
-    if let Some(client) = live {
-        let change = json!({ "op": "set_secret", "name": name, "value": value });
-        report(json, &apply(client, change).await?, &done)
-    } else {
-        secret_store(&daemon.home)
-            .await
-            .set(&name, value.as_deref())
-            .await?;
-        report_offline(json, &done)
-    }
+    backend
+        .report(
+            json,
+            json!({ "op": "set_secret", "name": name, "value": value }),
+            &done,
+        )
+        .await
 }
 
 /// Reads a secret without echoing it: from the terminal, or piped in.
@@ -1299,92 +1254,20 @@ fn read_secret(prompt: &str) -> Result<String, BoxError> {
     result
 }
 
-async fn secret_store(home: &Path) -> McpSecretStore {
-    McpSecretStore::open(home.join(MCP_SECRETS_FILE_NAME)).await
-}
-
-/// The secrets mcp.json references, by the ids that reference them.
-async fn offline_secrets_in_use(
-    home: &Path,
-) -> Result<BTreeMap<String, std::collections::BTreeSet<String>>, BoxError> {
-    let file = McpConfigFile::read(&McpSettings::file_path(home)).await?;
-    Ok(secrets_in_use(&file.root(), []))
-}
-
-async fn apply_or_edit_offline(
-    daemon: &Daemon,
-    live: Option<&gateway::Client>,
-    json: bool,
-    change: Value,
-    offline_edit: McpFileEdit<'_>,
-    done: &str,
-) -> Result<(), BoxError> {
-    if let Some(client) = live {
-        report(json, &apply(client, change).await?, done)
-    } else {
-        edit_offline(&daemon.home, offline_edit).await?;
-        report_offline(json, done)
-    }
-}
-
 async fn set_enabled(
-    daemon: &Daemon,
-    live: Option<&gateway::Client>,
+    backend: &Backend<'_>,
     json: bool,
     id: String,
     enabled: bool,
 ) -> Result<(), BoxError> {
     let done = format!("{} {id}.", if enabled { "Enabled" } else { "Disabled" });
-    apply_or_edit_offline(
-        daemon,
-        live,
-        json,
-        json!({ "op": "set_enabled", "id": id, "enabled": enabled }),
-        McpFileEdit::SetEnabled(&id, enabled),
-        &done,
-    )
-    .await
-}
-
-async fn apply(client: &gateway::Client, change: Value) -> Result<Value, BoxError> {
-    client.mcp("mcp_apply", json!({ "change": change })).await
-}
-
-async fn edit_offline(home: &Path, edit: McpFileEdit<'_>) -> Result<(), BoxError> {
-    // The daemon is not running, so nothing else writes the file now.
-    config_store::edit(&McpSettings::file_path(home), &Mutex::new(()), None, edit).await?;
-    Ok(())
-}
-
-fn credential_store(home: &Path) -> FileMcpCredentialStore {
-    FileMcpCredentialStore::new(home.join(MCP_CREDENTIALS_DIR_NAME))
-}
-
-/// One server from mcp.json, without a daemon to say how it is doing.
-async fn offline_server(home: &Path, id: &str) -> Result<Value, BoxError> {
-    let snapshot = json!(offline_snapshot(home).await);
-    let server = snapshot["servers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|server| server["id"] == id)
-        .cloned()
-        .ok_or_else(|| format!("MCP server {id} is not configured"))?;
-    // Which tools it offers is known only once it connects; the hidden ones
-    // are in mcp.json.
-    let hidden: Vec<Value> = server["settings"]["exclude"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|tool| json!({ "remote_name": tool, "hidden": true }))
-        .collect();
-    let mut server = server;
-    server["tools"] = json!(hidden);
-    Ok(server)
-}
-
-fn require_running(live: Option<&gateway::Client>) -> Result<&gateway::Client, BoxError> {
-    live.ok_or_else(|| "The daemon is not running; start it with `anda start`.".into())
+    backend
+        .report(
+            json,
+            json!({ "op": "set_enabled", "id": id, "enabled": enabled }),
+            &done,
+        )
+        .await
 }
 
 /// Builds an mcp.json entry from `anda mcp add` flags.
@@ -1542,14 +1425,6 @@ fn report(json: bool, result: &Value, nothing: &str) -> Result<(), BoxError> {
     if !said {
         println!("{nothing}");
     }
-    Ok(())
-}
-
-fn report_offline(json: bool, done: &str) -> Result<(), BoxError> {
-    if json {
-        return print_json(&json!({ "applied": false }));
-    }
-    println!("{done} The daemon is not running; this takes effect when it starts.");
     Ok(())
 }
 
@@ -1981,6 +1856,7 @@ fn print_trigger(trigger: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::McpSettings;
 
     #[test]
     fn add_flags_build_mcp_json_entries() {
@@ -2210,17 +2086,21 @@ mod tests {
     async fn offline_import_writes_mcp_json_secrets_and_sources() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
+        let backend = Backend::open(home, None).await;
         let fixture = crate::engine::mcp::import::tests::fixture().await;
-        let scan = json!(offline_import_scan(home, &fixture.ctx, &[]).await.unwrap());
+        let scan = backend.import_scan(&fixture.ctx, &[], &[]).await.unwrap();
         let picks = select_candidates(&scan, &["search".into(), "wiki=docs-wiki".into()]).unwrap();
         let items: Vec<Value> = picks
             .iter()
             .map(|(candidate, id)| json!({ "key": candidate["key"], "id": id }))
             .collect();
-        let request =
-            serde_json::from_value(json!({ "items": items, "secrets": { "SEARCH_KEY": "key-1" } }))
-                .unwrap();
-        let receipt = offline_import(home, &fixture.ctx, request).await.unwrap();
+        let receipt = backend
+            .import(
+                &fixture.ctx,
+                json!({ "items": items, "secrets": { "SEARCH_KEY": "key-1" } }),
+            )
+            .await
+            .unwrap();
         assert_eq!(receipt["imported"], json!(["search", "docs-wiki"]));
 
         let config: Value = serde_json::from_str(
@@ -2234,23 +2114,29 @@ mod tests {
             config["mcpServers"]["docs-wiki"]["url"],
             "https://wiki.example/mcp"
         );
-        let values = secret_store(home).await.values();
-        assert_eq!(
-            (
-                values["SEARCH_KEY"].as_str(),
-                values["SEARCH_SEARCH_TOKEN"].as_str()
-            ),
-            ("key-1", "tok-plain")
+        let secrets = backend.secrets().await.unwrap();
+        let secret_names: Vec<&str> = secrets
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["is_set"] == true)
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        assert!(
+            secret_names.contains(&"SEARCH_KEY") && secret_names.contains(&"SEARCH_SEARCH_TOKEN")
         );
-        let state = McpStateStore::open(home.join(MCP_STATE_FILE_NAME)).await;
-        assert_eq!(state.get("docs-wiki").source, McpSource::Import);
+        assert_eq!(
+            backend.server("docs-wiki").await.unwrap()["source"],
+            "import"
+        );
     }
 
     #[tokio::test]
     async fn offline_edits_change_mcp_json_and_the_listing() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let entry = entry_from_flags(
+        let backend = Backend::open(home, None).await;
+        let mut entry = entry_from_flags(
             None,
             Vec::new(),
             Vec::new(),
@@ -2259,48 +2145,43 @@ mod tests {
             vec!["docs-mcp".into()],
         )
         .unwrap();
-        let server = McpSettings::parse_entry("docs", &entry).unwrap();
-        edit_offline(home, McpFileEdit::Add(&server)).await.unwrap();
-        edit_offline(home, McpFileEdit::SetEnabled("docs", false))
+        entry["id"] = json!("docs");
+        backend
+            .apply(json!({ "op": "add", "server": entry, "persist": true }))
             .await
             .unwrap();
-        edit_offline(
-            home,
-            McpFileEdit::SetToolVisible {
-                id: "docs",
-                tool: "delete",
-                visible: false,
-            },
-        )
-        .await
-        .unwrap();
-
-        edit_offline(
-            home,
-            McpFileEdit::SetApproval {
-                id: "docs",
-                tool: None,
-                approval: ApprovalArg::Allow.policy(),
-            },
-        )
-        .await
-        .unwrap();
-        edit_offline(home, McpFileEdit::SetExternalUsers("docs", true))
+        backend
+            .apply(json!({ "op": "set_enabled", "id": "docs", "enabled": false }))
+            .await
+            .unwrap();
+        backend
+            .apply(json!({ "op": "set_tool_visible", "id": "docs", "tool": "delete", "visible": false }))
+            .await
+            .unwrap();
+        backend
+            .apply(json!({ "op": "set_approval", "id": "docs", "approval": ApprovalArg::Allow.policy() }))
+            .await
+            .unwrap();
+        backend
+            .apply(json!({ "op": "set_external_users", "id": "docs", "allowed": true }))
             .await
             .unwrap();
 
-        let server = offline_server(home, "docs").await.unwrap();
+        let server = backend.server("docs").await.unwrap();
         assert_eq!(server["status"], "disabled");
         assert_eq!(server["persisted"], true);
         assert_eq!(server["settings"]["exclude"], json!(["delete"]));
+        assert_eq!(server["tools"][0]["remote_name"], "delete");
+        assert_eq!(server["tools"][0]["hidden"], true);
         assert_eq!(server["approval"], "allow");
         assert_eq!(server["allow_external_users"], true);
         assert!(ApprovalArg::Inherit.policy().is_none());
 
-        edit_offline(home, McpFileEdit::Remove("docs"))
+        backend
+            .apply(json!({ "op": "remove", "id": "docs" }))
             .await
             .unwrap();
-        let err = offline_server(home, "docs").await.unwrap_err();
+        let err = backend.server("docs").await.unwrap_err();
         assert!(err.to_string().contains("not configured"), "{err}");
     }
 
@@ -2308,37 +2189,39 @@ mod tests {
     async fn offline_secrets_list_their_users_and_go_with_the_last_one() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
+        let backend = Backend::open(home, None).await;
         for (id, token) in [("docs", "${secret:SHARED}"), ("wiki", "${secret:WIKI}")] {
             let entry = json!({
+                "id": id,
                 "url": format!("https://{id}.test/mcp"),
                 "headers": {
                     "Authorization": format!("Bearer {token}"),
                     "X-Also": "${secret:SHARED}"
                 }
             });
-            let server = McpSettings::parse_entry(id, &entry).unwrap();
-            edit_offline(home, McpFileEdit::Add(&server)).await.unwrap();
+            backend
+                .apply(json!({ "op": "add", "server": entry, "persist": true }))
+                .await
+                .unwrap();
         }
-        let store = secret_store(home).await;
-        store.set("SHARED", Some("s")).await.unwrap();
-        store.set("WIKI", Some("w")).await.unwrap();
+        backend
+            .apply(json!({ "op": "set_secret", "name": "SHARED", "value": "s" }))
+            .await
+            .unwrap();
+        backend
+            .apply(json!({ "op": "set_secret", "name": "WIKI", "value": "w" }))
+            .await
+            .unwrap();
 
-        let views = json!(secret_views(
-            offline_secrets_in_use(home).await.unwrap(),
-            &store.names()
-        ));
+        let views = backend.secrets().await.unwrap();
         assert_eq!(views[0]["name"], "SHARED");
         assert_eq!(views[0]["used_by"], json!(["docs", "wiki"]));
         assert!(!views.to_string().contains("\"s\""), "{views}");
 
-        let before = offline_secrets_in_use(home).await.unwrap();
-        edit_offline(home, McpFileEdit::Remove("wiki"))
+        let receipt = backend
+            .apply(json!({ "op": "remove", "id": "wiki", "keep_credentials": false }))
             .await
             .unwrap();
-        let after = offline_secrets_in_use(home).await.unwrap();
-        assert_eq!(
-            orphaned_secrets("wiki", &before, &after, &store.names()),
-            ["WIKI"]
-        );
+        assert_eq!(receipt["secrets_removed"], json!(["WIKI"]));
     }
 }

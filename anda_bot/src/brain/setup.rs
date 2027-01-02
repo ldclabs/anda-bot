@@ -3,7 +3,6 @@ use super::Journal;
 use anda_core::{BoxError, Principal};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -226,13 +225,7 @@ fn config_text(bytes: &[u8]) -> Result<String, BoxError> {
 }
 
 fn digest(bytes: &[u8]) -> String {
-    format!(
-        "sha256:{}",
-        Sha256::digest(bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    )
+    format!("sha256:{}", crate::util::sha256_hex(bytes))
 }
 fn update_config(text: &str) -> Result<String, BoxError> {
     let mut value: serde_json::Value = serde_saphyr::from_str(text)?;

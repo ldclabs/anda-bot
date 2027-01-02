@@ -23,8 +23,8 @@ mod tests;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use anda_core::{
-    BoxError, FunctionDefinition, Principal, Resource, StateFeatures, Tool, ToolEffect,
-    ToolGroupInfo, ToolOutput, ToolPresentation, Usage,
+    BoxError, Principal, Resource, StateFeatures, Tool, ToolEffect, ToolGroupInfo, ToolOutput,
+    ToolPresentation, Usage,
 };
 use anda_engine::{context::BaseCtx, model::Models};
 use serde::Deserialize;
@@ -47,7 +47,7 @@ use crate::{
         app_protocol::{LeaseScope, ModalityGrant},
     },
     util::{
-        json_schema::{bool_prop, enum_prop, opt_str, str_prop, strict_object},
+        json_schema::{bool_prop, enum_prop, opt_str, str_prop},
         request_meta::{keys, request_meta_extra_as},
         tool_response::{ToolError, ToolResponse as Response},
     },
@@ -259,89 +259,32 @@ impl Tool<BaseCtx> for ComputerTaskTool {
     type Args = ComputerTaskArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        COMPUTER_TASK_NAME.to_string()
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(computer_group())
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta!(
+        COMPUTER_TASK_NAME,
         "Operate one to three user-selected native application windows (or an isolated sandbox VM) inside a \
          privilege-isolated Computer Use subagent. Each call needs a fresh window grant. Include \
          all steps and verification in one goal. Do not re-request a declined lease or repeat \
          dispatched input. Prefer background_edit for accessible buttons and fields. \
          Pass long drafts or CJK content via `inputs` so the \
-         executor writes them via `value_ref` with exact readback verification."
-            .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        let input_item = strict_object([
-            (
-                "key",
-                str_prop(
-                    "Short identifier referenced as value_ref inside the UI task (e.g. draft_1).",
-                ),
-            ),
-            (
-                "value",
-                str_prop("Exact text value to write into the approved target field."),
-            ),
-        ]);
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: strict_object([
-                (
-                    "goal",
-                    str_prop(
-                        "Verifiable objective. For work across windows, name the source and destination and include all steps in this goal.",
-                    ),
-                ),
-                (
-                    "target",
-                    enum_prop(
-                        &["host_window", "virtual_display", "sandbox"],
-                        "Execution target: host_window (default interactive desktop), virtual_display, or sandbox (isolated VM/container).",
-                    ),
-                ),
-                (
-                    "app_hint",
-                    opt_str(
-                        "Primary application name or bundle ID for the local picker, or null. The user can add other windows in the same picker.",
-                    ),
-                ),
-                (
-                    "required_scope",
-                    enum_prop(
-                        &["observe_only", "background_edit", "interactive_input"],
-                        "Minimum permission scope required. Prefer observe_only or background_edit over interactive_input.",
-                    ),
-                ),
-                (
-                    "inputs",
-                    json!({
-                        "type": "array",
-                        "description": "Read-only key/value strings passed as value_ref references so long text is written verbatim without LLM re-copying.",
-                        "items": input_item,
-                    }),
-                ),
-                (
-                    "stop_before_commit",
-                    bool_prop(
-                        "When true, stops before Send/Save/Submit/Publish/Delete/Pay and hands off the final confirmation step to the user.",
-                    ),
-                ),
-            ]),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, _args: &Value) -> ToolEffect {
-        ToolEffect::Mutating
-    }
+         executor writes them via `value_ref` with exact readback verification.",
+        {
+            use crate::util::json_schema::arr_prop;
+            let input_item = crate::strict_schema! {
+                "key": str_prop("Short identifier referenced as value_ref inside the UI task (e.g. draft_1)."),
+                "value": str_prop("Exact text value to write into the approved target field."),
+            };
+            crate::strict_schema! {
+                "goal": str_prop("Verifiable objective. For work across windows, name the source and destination and include all steps in this goal."),
+                "target": enum_prop(&["host_window", "virtual_display", "sandbox"], "Execution target: host_window (default interactive desktop), virtual_display, or sandbox (isolated VM/container)."),
+                "app_hint": opt_str("Primary application name or bundle ID for the local picker, or null. The user can add other windows in the same picker."),
+                "required_scope": enum_prop(&["observe_only", "background_edit", "interactive_input"], "Minimum permission scope required. Prefer observe_only or background_edit over interactive_input."),
+                "inputs": arr_prop(input_item, "Read-only key/value strings passed as value_ref references so long text is written verbatim without LLM re-copying."),
+                "stop_before_commit": bool_prop("When true, stops before Send/Save/Submit/Publish/Delete/Pay and hands off the final confirmation step to the user."),
+            }
+        },
+        ToolEffect::Mutating,
+        group = computer_group()
+    );
 
     async fn call(
         &self,
@@ -554,37 +497,15 @@ impl Tool<BaseCtx> for ComputerStatusTool {
     type Args = ComputerStatusArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        COMPUTER_STATUS_NAME.to_string()
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(computer_group())
-    }
-
-    fn description(&self) -> String {
-        "Inspect Computer Use readiness, Desktop helper permissions (Accessibility / Screen Recording / UIA / Portal), sandbox availability, and active leases."
-            .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: strict_object([(
-                "action",
-                enum_prop(
-                    &["health", "doctor", "active_lease"],
-                    "Status inspection action.",
-                ),
-            )]),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, _args: &Value) -> ToolEffect {
-        ToolEffect::ReadOnly
-    }
+    crate::tool_meta!(
+        COMPUTER_STATUS_NAME,
+        "Inspect Computer Use readiness, Desktop helper permissions (Accessibility / Screen Recording / UIA / Portal), sandbox availability, and active leases.",
+        crate::strict_schema! {
+            "action": enum_prop(&["health", "doctor", "active_lease"], "Status inspection action."),
+        },
+        ToolEffect::ReadOnly,
+        group = computer_group()
+    );
 
     async fn call(
         &self,
@@ -658,35 +579,14 @@ impl Tool<BaseCtx> for ComputerApiTool {
     type Args = ComputerApiArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        COMPUTER_API_NAME.to_string()
-    }
-
-    fn description(&self) -> String {
-        "Client control-plane API for Computer Use diagnostics and emergency lease stop."
-            .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: strict_object([(
-                "action",
-                enum_prop(
-                    &["health", "doctor", "active_lease", "stop_all"],
-                    "Control action.",
-                ),
-            )]),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, args: &Value) -> ToolEffect {
-        crate::util::tool_effect::effect_by_args(args, |parsed: &ComputerApiArgs| {
-            parsed.action != "stop_all"
-        })
-    }
+    crate::tool_meta_by_args!(
+        COMPUTER_API_NAME,
+        "Client control-plane API for Computer Use diagnostics and emergency lease stop.",
+        crate::strict_schema! {
+            "action": enum_prop(&["health", "doctor", "active_lease", "stop_all"], "Control action."),
+        },
+        |parsed: &ComputerApiArgs| parsed.action != "stop_all"
+    );
 
     async fn call(
         &self,

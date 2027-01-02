@@ -331,9 +331,7 @@ it('lets a desktop update carry only the runtime this app installed', async () =
     path: '/bin/anda',
     version: 'v0.13.0',
     skills_installed: false,
-    path_updated: false,
-    launcher_retired: false,
-    launcher_started_at_login: false
+    path_updated: false
   }
   for (const action of ['installed', 'upgraded', 'current', 'kept_newer'] as const) {
     client.installReport = { ...report, action }

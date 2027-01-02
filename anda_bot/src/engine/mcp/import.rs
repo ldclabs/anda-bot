@@ -21,7 +21,7 @@ use std::{
 use super::{McpError, redact::redact_entry, secrets::McpSecretStore, view::describe};
 use crate::config::{
     McpSecretValues, McpServerSettings, McpSettings, McpTransportSettings, is_secret_name,
-    secret_references,
+    rewrite_dollar_references, secret_references,
 };
 
 /// `~/.claude.json` keeps Claude Code's history too, so it can be large.
@@ -1364,30 +1364,9 @@ impl Convert<'_> {
         field: &str,
         secrets: &mut BTreeMap<String, String>,
     ) -> Result<String, String> {
-        let mut out = String::with_capacity(value.len());
-        let mut rest = value;
-        while let Some(at) = rest.find('$') {
-            out.push_str(&rest[..at]);
-            let after = &rest[at + 1..];
-            if let Some(braced) = after.strip_prefix('{') {
-                let end = braced
-                    .find('}')
-                    .ok_or_else(|| format!("{field} has an unterminated ${{"))?;
-                out.push_str(&self.reference(&braced[..end], field, secrets)?);
-                rest = &braced[end + 1..];
-            } else if after.starts_with(|ch: char| ch == '_' || ch.is_ascii_alphabetic()) {
-                let end = after
-                    .find(|ch: char| ch != '_' && !ch.is_ascii_alphanumeric())
-                    .unwrap_or(after.len());
-                out.push_str(&self.reference(&after[..end], field, secrets)?);
-                rest = &after[end..];
-            } else {
-                out.push('$');
-                rest = after;
-            }
-        }
-        out.push_str(rest);
-        Ok(out)
+        rewrite_dollar_references(value, &format!("{field} has an unterminated ${{"), |r| {
+            self.reference(r, field, secrets)
+        })
     }
 
     fn reference(

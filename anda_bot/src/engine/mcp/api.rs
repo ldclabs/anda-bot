@@ -265,6 +265,64 @@ fn default_true() -> bool {
     true
 }
 
+pub(crate) fn parse_mcp_change(value: Value) -> Result<(McpChange, McpOrigin), ToolResponse> {
+    let change: ChangeParams = serde_json::from_value(value).map_err(|err| {
+        error(
+            "invalid_request",
+            &format!("Invalid parameters for mcp_apply: {err}"),
+        )
+    })?;
+    change.into_change()
+}
+
+impl ChangeParams {
+    fn into_change(self) -> Result<(McpChange, McpOrigin), ToolResponse> {
+        let mut origin = McpOrigin::from(McpSource::Manual);
+        let change = match self {
+            Self::Add {
+                server,
+                persist,
+                source,
+                source_ref,
+            } => {
+                if let AddSource::Registry = source {
+                    origin = McpOrigin {
+                        source: McpSource::Registry,
+                        reference: source_ref
+                            .map(|reference| reference.trim().chars().take(256).collect()),
+                    };
+                }
+                McpChange::Add {
+                    server: parse_server(server)?,
+                    persist,
+                }
+            }
+            Self::Update { server } => McpChange::Update {
+                server: parse_server(server)?,
+            },
+            Self::Remove {
+                id,
+                keep_credentials,
+            } => McpChange::Remove {
+                id,
+                keep_credentials,
+            },
+            Self::SetEnabled { id, enabled } => McpChange::SetEnabled { id, enabled },
+            Self::SetToolVisible { id, tool, visible } => {
+                McpChange::SetToolVisible { id, tool, visible }
+            }
+            Self::SetApproval { id, tool, approval } => {
+                McpChange::SetApproval { id, tool, approval }
+            }
+            Self::SetExternalUsers { id, allowed } => McpChange::SetExternalUsers { id, allowed },
+            Self::MarkReviewed { id, tools } => McpChange::MarkReviewed { id, tools },
+            Self::SetSecret { name, value } => McpChange::SetSecret { name, value },
+            Self::SetOptions { id, options } => McpChange::SetOptions { id, options },
+        };
+        Ok((change, origin))
+    }
+}
+
 impl McpRequest {
     fn parse(method: &str, params: Value) -> Result<Self, ToolResponse> {
         fn params_of<T: DeserializeOwned>(method: &str, params: Value) -> Result<T, ToolResponse> {
@@ -306,56 +364,7 @@ impl McpRequest {
                     change,
                     expected_revision,
                 } = params_of(method, params)?;
-                let mut origin = McpOrigin::from(McpSource::Manual);
-                let change = match change {
-                    ChangeParams::Add {
-                        server,
-                        persist,
-                        source,
-                        source_ref,
-                    } => {
-                        if let AddSource::Registry = source {
-                            origin = McpOrigin {
-                                source: McpSource::Registry,
-                                reference: source_ref
-                                    .map(|reference| reference.trim().chars().take(256).collect()),
-                            };
-                        }
-                        McpChange::Add {
-                            server: parse_server(server)?,
-                            persist,
-                        }
-                    }
-                    ChangeParams::Update { server } => McpChange::Update {
-                        server: parse_server(server)?,
-                    },
-                    ChangeParams::Remove {
-                        id,
-                        keep_credentials,
-                    } => McpChange::Remove {
-                        id,
-                        keep_credentials,
-                    },
-                    ChangeParams::SetEnabled { id, enabled } => {
-                        McpChange::SetEnabled { id, enabled }
-                    }
-                    ChangeParams::SetToolVisible { id, tool, visible } => {
-                        McpChange::SetToolVisible { id, tool, visible }
-                    }
-                    ChangeParams::SetApproval { id, tool, approval } => {
-                        McpChange::SetApproval { id, tool, approval }
-                    }
-                    ChangeParams::SetExternalUsers { id, allowed } => {
-                        McpChange::SetExternalUsers { id, allowed }
-                    }
-                    ChangeParams::MarkReviewed { id, tools } => {
-                        McpChange::MarkReviewed { id, tools }
-                    }
-                    ChangeParams::SetSecret { name, value } => McpChange::SetSecret { name, value },
-                    ChangeParams::SetOptions { id, options } => {
-                        McpChange::SetOptions { id, options }
-                    }
-                };
+                let (change, origin) = change.into_change()?;
                 Self::Apply {
                     change,
                     expected_revision,

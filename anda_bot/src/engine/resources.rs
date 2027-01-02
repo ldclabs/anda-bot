@@ -1,11 +1,12 @@
-use crate::util::tool_effect::effect_by_args;
 use crate::util::{
     request_meta::{keys, request_meta_extra_as},
     tool_response::ToolResponse as Response,
 };
+#[cfg(test)]
+use anda_core::ToolEffect;
 use anda_core::{
-    BoxError, FunctionDefinition, Json, Principal, Resource, ResourceRef, StateFeatures, Tool,
-    ToolEffect, ToolOutput, update_resources,
+    BoxError, BoxFut, Json, Principal, Resource, ResourceRef, StateFeatures, Tool, ToolInput,
+    ToolOutput, ToolProvider, update_resources,
 };
 use anda_db::{
     collection::{Collection, CollectionConfig},
@@ -20,7 +21,6 @@ use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anda_core::{BoxFut, ToolGroupInfo, ToolInput, ToolProvider};
 use anda_engine::context::BaseCtx;
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
@@ -450,26 +450,12 @@ fn sanitize_file_name(name: &str) -> String {
 }
 
 fn resources_tool_parameters() -> Value {
-    use crate::util::json_schema::{enum_prop, int_prop, opt_str, strict_object};
-    strict_object([
-        (
-            "type",
-            enum_prop(
-                &["GetResource", "DownloadResource"],
-                "Resource operation to perform. Use GetResource to load a persisted resource's details by _id; an agent gets them without the blob. Use DownloadResource to save the resource blob to a local file for further processing.",
-            ),
-        ),
-        (
-            "_id",
-            int_prop("Resource ID to load. Use the _id from a message attachment resource."),
-        ),
-        (
-            "dir",
-            opt_str(
-                "Only for DownloadResource: directory to save the file into, inside a workspace or the system temp directory. A relative path starts at the current workspace. Defaults to the system temp directory.",
-            ),
-        ),
-    ])
+    use crate::util::json_schema::{enum_prop, int_prop, opt_str};
+    crate::strict_schema! {
+        "type": enum_prop(&["GetResource", "DownloadResource"], "Resource operation to perform. Use GetResource to load a persisted resource's details by _id; an agent gets them without the blob. Use DownloadResource to save the resource blob to a local file for further processing."),
+        "_id": int_prop("Resource ID to load. Use the _id from a message attachment resource."),
+        "dir": opt_str("Only for DownloadResource: directory to save the file into, inside a workspace or the system temp directory. A relative path starts at the current workspace. Defaults to the system temp directory."),
+    }
 }
 
 /// Whether `user` may read `resource`: its owner, a user it is shared with,
@@ -497,33 +483,13 @@ impl Tool<BaseCtx> for ResourceStore {
     type Args = ResourcesToolArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
-        "Read persisted resources by ID or download a resource blob to a local file. An agent gets a resource without its blob: download it, or inspect it with the matching understanding tool."
-            .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: resources_tool_parameters(),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, args: &Json) -> ToolEffect {
-        effect_by_args(args, |args: &ResourcesToolArgs| {
-            matches!(args, ResourcesToolArgs::GetResource { .. })
-        })
-    }
-
-    fn group(&self) -> Option<ToolGroupInfo> {
-        Some(super::conversation::workspace_data_tool_group())
-    }
+    crate::tool_meta_by_args!(
+        Self::NAME,
+        "Read persisted resources by ID or download a resource blob to a local file. An agent gets a resource without its blob: download it, or inspect it with the matching understanding tool.",
+        resources_tool_parameters(),
+        |args: &ResourcesToolArgs| matches!(args, ResourcesToolArgs::GetResource { .. }),
+        group = super::conversation::workspace_data_tool_group()
+    );
 
     async fn call(
         &self,

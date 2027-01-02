@@ -68,10 +68,7 @@ pub async fn list(
         .map(|c| c.parse::<u64>())
         .transpose()
         .map_err(|_| "invalid_cursor")?;
-    let space = host
-        .state
-        .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
-        .await?;
+    let space = host.space().await?;
     let viewer = super::entity::viewer(&space, caller).await;
     let native = space.product_records(cursor, limit).await?;
     let mut items = Vec::new();
@@ -131,10 +128,7 @@ pub(crate) async fn get_with_resolver(
     let id = id
         .parse::<anda_cognitive_nexus::ElementId>()
         .map_err(|_| "invalid_request")?;
-    let space = host
-        .state
-        .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
-        .await?;
+    let space = host.space().await?;
     let viewer = super::entity::viewer(&space, resolver.caller()).await;
     let record = space
         .product_record(&id.to_string())

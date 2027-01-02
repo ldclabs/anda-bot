@@ -142,90 +142,49 @@ fn collect_node_metadata(
     ranges: &mut Vec<StyleRange>,
     tables: &mut Vec<TableReplacement>,
 ) {
-    match node {
-        Node::Root(root) => collect_children(&root.children, text, ranges, tables),
-        Node::Heading(heading) => {
-            push_node_style(node, ranges, heading_style(heading.depth), 10);
-            collect_children(&heading.children, text, ranges, tables);
+    if let Node::Table(table) = node {
+        if let Some(position) = node.position()
+            && let Some(lines) = render_table(table, text, position)
+        {
+            tables.push(TableReplacement {
+                start: position.start.offset,
+                end: position.end.offset,
+                lines,
+            });
         }
-        Node::Blockquote(blockquote) => {
-            push_node_style(node, ranges, blockquote_style(), 10);
-            collect_children(&blockquote.children, text, ranges, tables);
-        }
-        Node::List(list) => {
-            push_node_style(node, ranges, list_style(), 10);
-            collect_children(&list.children, text, ranges, tables);
-        }
-        Node::ListItem(item) => collect_children(&item.children, text, ranges, tables),
-        Node::Table(table) => {
-            if let Some(position) = node.position()
-                && let Some(lines) = render_table(table, text, position)
-            {
-                tables.push(TableReplacement {
-                    start: position.start.offset,
-                    end: position.end.offset,
-                    lines,
-                });
-            }
-        }
-        Node::Code(_) | Node::Math(_) | Node::Yaml(_) | Node::Toml(_) | Node::Html(_) => {
-            push_node_style(node, ranges, code_block_style(), 10);
-        }
-        Node::MdxjsEsm(_) | Node::MdxFlowExpression(_) => {
-            push_node_style(node, ranges, code_block_style(), 10);
-        }
-        Node::ThematicBreak(_) | Node::Definition(_) => {
-            push_node_style(node, ranges, theme::dim_style(), 10);
-        }
-        Node::Paragraph(paragraph) => collect_children(&paragraph.children, text, ranges, tables),
-        Node::Emphasis(emphasis) => {
-            push_node_style(node, ranges, emphasis_style(), 30);
-            collect_children(&emphasis.children, text, ranges, tables);
-        }
-        Node::Strong(strong) => {
-            push_node_style(node, ranges, strong_style(), 31);
-            collect_children(&strong.children, text, ranges, tables);
-        }
-        Node::Delete(delete) => {
-            push_node_style(node, ranges, delete_style(), 30);
-            collect_children(&delete.children, text, ranges, tables);
-        }
-        Node::InlineCode(_) | Node::InlineMath(_) => {
-            push_node_style(node, ranges, inline_code_style(), 40);
-        }
-        Node::Link(link) => {
-            push_node_style(node, ranges, link_style(), 40);
-            collect_children(&link.children, text, ranges, tables);
-        }
-        Node::LinkReference(link) => {
-            push_node_style(node, ranges, link_style(), 40);
-            collect_children(&link.children, text, ranges, tables);
-        }
-        Node::Image(_) | Node::ImageReference(_) | Node::FootnoteReference(_) => {
-            push_node_style(node, ranges, link_style(), 40);
-        }
-        Node::MdxJsxFlowElement(element) => {
-            collect_children(&element.children, text, ranges, tables)
-        }
-        Node::MdxJsxTextElement(element) => {
-            collect_children(&element.children, text, ranges, tables)
-        }
-        _ => {
-            if let Some(children) = node.children() {
-                collect_children(children, text, ranges, tables);
-            }
-        }
+        return;
     }
-}
 
-fn collect_children(
-    children: &[Node],
-    text: &str,
-    ranges: &mut Vec<StyleRange>,
-    tables: &mut Vec<TableReplacement>,
-) {
-    for child in children {
-        collect_node_metadata(child, text, ranges, tables);
+    let styled = match node {
+        Node::Heading(h) => Some((heading_style(h.depth), 10)),
+        Node::Blockquote(_) => Some((blockquote_style(), 10)),
+        Node::List(_) => Some((list_style(), 10)),
+        Node::Code(_)
+        | Node::Math(_)
+        | Node::Yaml(_)
+        | Node::Toml(_)
+        | Node::Html(_)
+        | Node::MdxjsEsm(_)
+        | Node::MdxFlowExpression(_) => Some((code_block_style(), 10)),
+        Node::ThematicBreak(_) | Node::Definition(_) => Some((theme::dim_style(), 10)),
+        Node::Emphasis(_) => Some((emphasis_style(), 30)),
+        Node::Strong(_) => Some((strong_style(), 31)),
+        Node::Delete(_) => Some((delete_style(), 30)),
+        Node::InlineCode(_) | Node::InlineMath(_) => Some((inline_code_style(), 40)),
+        Node::Link(_)
+        | Node::LinkReference(_)
+        | Node::Image(_)
+        | Node::ImageReference(_)
+        | Node::FootnoteReference(_) => Some((link_style(), 40)),
+        _ => None,
+    };
+    if let Some((style, priority)) = styled {
+        push_node_style(node, ranges, style, priority);
+    }
+    if let Some(children) = node.children() {
+        for child in children {
+            collect_node_metadata(child, text, ranges, tables);
+        }
     }
 }
 

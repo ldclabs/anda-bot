@@ -359,57 +359,197 @@ impl MemoryApiState {
     }
 
     pub fn into_router(self) -> Router {
+        macro_rules! get_empty {
+            ($req:expr, $msg:literal) => {
+                routing::get(
+                    |State(s): State<MemoryApiState>,
+                     h: HeaderMap,
+                     q: Result<Query<EmptyQuery>, QueryRejection>| async move {
+                        owner_route(&s, &h, from_query(q, |_| $req, $msg)).await
+                    },
+                )
+            };
+        }
+        macro_rules! get_query {
+            ($ty:ty, $ctor:expr, $msg:literal, $owner:literal) => {
+                routing::get(
+                    |State(s): State<MemoryApiState>,
+                     h: HeaderMap,
+                     q: Result<Query<$ty>, QueryRejection>| async move {
+                        serve(&s, &h, $owner, from_query(q, $ctor, $msg)).await
+                    },
+                )
+            };
+        }
+        macro_rules! get_path {
+            ($ctor:expr) => {
+                routing::get(
+                    |State(s): State<MemoryApiState>, h: HeaderMap, Path(p): Path<String>| async move {
+                        owner_route(&s, &h, Ok($ctor(p))).await
+                    },
+                )
+            };
+        }
+        macro_rules! post_json {
+            ($ty:ty, $ctor:expr) => {
+                routing::post(
+                    |State(s): State<MemoryApiState>,
+                     h: HeaderMap,
+                     b: Result<Json<$ty>, JsonRejection>| async move {
+                        owner_route(&s, &h, from_json(b, $ctor)).await
+                    },
+                )
+            };
+        }
+        macro_rules! post_path {
+            ($ctor:expr) => {
+                routing::post(
+                    |State(s): State<MemoryApiState>, h: HeaderMap, Path(p): Path<String>| async move {
+                        owner_route(&s, &h, Ok($ctor(p))).await
+                    },
+                )
+            };
+        }
+
         Router::new()
-            .route("/daemon/memory/v1/overview", routing::get(overview))
-            .route("/daemon/memory/v1/search", routing::post(search))
-            .route("/daemon/memory/v1/activity", routing::get(activity))
-            .route("/daemon/memory/v1/records", routing::get(records))
-            .route("/daemon/memory/v1/records/{id}", routing::get(record))
-            .route("/daemon/memory/v1/entity", routing::get(entity))
-            .route("/daemon/memory/v1/entities", routing::get(entity_search))
+            .route(
+                "/daemon/memory/v1/overview",
+                get_empty!(
+                    MemoryRequest::Overview,
+                    "The overview accepts no query parameters."
+                ),
+            )
+            .route(
+                "/daemon/memory/v1/search",
+                post_json!(SearchRequest, MemoryRequest::Search),
+            )
+            .route(
+                "/daemon/memory/v1/activity",
+                get_query!(
+                    ActivityQuery,
+                    MemoryRequest::Activity,
+                    "Invalid activity query.",
+                    false
+                ),
+            )
+            .route(
+                "/daemon/memory/v1/records",
+                get_query!(
+                    RecordQuery,
+                    MemoryRequest::Records,
+                    "Invalid memory query.",
+                    true
+                ),
+            )
+            .route(
+                "/daemon/memory/v1/records/{id}",
+                get_path!(MemoryRequest::Record),
+            )
+            .route(
+                "/daemon/memory/v1/entity",
+                get_query!(
+                    EntityQuery,
+                    MemoryRequest::Entity,
+                    "Invalid entity query.",
+                    true
+                ),
+            )
+            .route(
+                "/daemon/memory/v1/entities",
+                get_query!(
+                    EntitySearchQuery,
+                    MemoryRequest::EntitySearch,
+                    "Invalid entity search.",
+                    true
+                ),
+            )
             .route(
                 "/daemon/memory/v1/watches",
-                routing::post(create_watch).get(list_watches),
+                post_json!(WatchRequest, MemoryRequest::Watch).get(
+                    |State(s): State<MemoryApiState>,
+                     h: HeaderMap,
+                     q: Result<Query<WatchQuery>, QueryRejection>| async move {
+                        owner_route(
+                            &s,
+                            &h,
+                            from_query(q, MemoryRequest::Watches, "Invalid watch query."),
+                        )
+                        .await
+                    },
+                ),
             )
             .route(
                 "/daemon/memory/v1/watches/{id}/cancel",
-                routing::post(cancel_watch),
+                post_path!(MemoryRequest::CancelWatch),
             )
             .route(
                 "/daemon/memory/v1/inbox/setup/prepare",
-                routing::post(setup_preview),
+                routing::post(|State(s): State<MemoryApiState>, h: HeaderMap| async move {
+                    owner_route(&s, &h, Ok(MemoryRequest::SetupPrepare)).await
+                }),
             )
             .route(
                 "/daemon/memory/v1/inbox/setup/commit",
-                routing::post(setup_commit),
+                post_json!(CommitRequest, MemoryRequest::SetupCommit),
             )
             .route(
                 "/daemon/memory/v1/changes/prepare",
-                routing::post(prepare_change),
+                post_json!(ChangeRequest, MemoryRequest::ChangePrepare),
             )
             .route(
                 "/daemon/memory/v1/changes/{id}",
-                routing::get(change_status),
+                get_path!(MemoryRequest::ChangeStatus),
             )
             .route(
                 "/daemon/memory/v1/changes/{id}/commit",
-                routing::post(commit_change),
+                routing::post(
+                    |State(s): State<MemoryApiState>,
+                     h: HeaderMap,
+                     Path(id): Path<String>,
+                     b: Result<Json<CommitRequest>, JsonRejection>| async move {
+                        owner_route(
+                            &s,
+                            &h,
+                            from_json(b, |body| MemoryRequest::ChangeCommit(id, body)),
+                        )
+                        .await
+                    },
+                ),
             )
             .route(
                 "/daemon/memory/v1/changes/{id}/discard",
-                routing::post(discard_change),
+                post_path!(MemoryRequest::ChangeDiscard),
             )
             .route(
                 "/daemon/memory/v1/agents",
-                routing::get(list_agents).post(create_agent),
+                routing::get(|State(s): State<MemoryApiState>, h: HeaderMap| async move {
+                    owner_route(&s, &h, Ok(MemoryRequest::Agents)).await
+                })
+                .post(
+                    |State(s): State<MemoryApiState>,
+                     h: HeaderMap,
+                     b: Result<Json<GrantRequest>, JsonRejection>| async move {
+                        owner_route(&s, &h, from_json(b, MemoryRequest::AgentCreate)).await
+                    },
+                ),
             )
             .route(
                 "/daemon/memory/v1/agents/{target}/revoke",
-                routing::post(revoke_agent),
+                post_path!(MemoryRequest::AgentRevoke),
             )
             .route(
                 "/daemon/memory/v1/backfill",
-                routing::get(list_backfill).post(run_backfill),
+                get_empty!(
+                    MemoryRequest::BackfillList,
+                    "Backfill list accepts no query parameters."
+                )
+                .post(
+                    |State(s): State<MemoryApiState>,
+                     h: HeaderMap,
+                     b: Result<Json<BackfillRequest>, JsonRejection>| async move {
+                        owner_route(&s, &h, from_json(b, MemoryRequest::BackfillRun)).await
+                    },
+                ),
             )
             .layer(DefaultBodyLimit::max(MAX_CONTROL_RPC_BYTES))
             .with_state(self)
@@ -450,120 +590,104 @@ fn service_error(err: BoxError) -> Reply {
             ),
         );
     }
-    match err.to_string().as_str() {
+    let (status, code, msg) = match err.to_string().as_str() {
         "external_config_override" => (
             StatusCode::CONFLICT,
-            error(
-                "external_config_override",
-                "BRAIN_RUNTIME_CONFIG overrides config.yaml. Update that deployment configuration explicitly.",
-            ),
+            "external_config_override",
+            "BRAIN_RUNTIME_CONFIG overrides config.yaml. Update that deployment configuration explicitly.",
         ),
         "custom_runtime_config" | "runtime_file_exists" => (
             StatusCode::CONFLICT,
-            error(
-                "custom_runtime_config",
-                "Existing runtime configuration was preserved. Merge the inbox configuration explicitly.",
-            ),
+            "custom_runtime_config",
+            "Existing runtime configuration was preserved. Merge the inbox configuration explicitly.",
         ),
         "revision_conflict" | "idempotency_conflict" | "preview_expired" => (
             StatusCode::CONFLICT,
-            error(
-                "revision_conflict",
-                "The preview changed or expired. Review a new preview before confirming.",
-            ),
+            "revision_conflict",
+            "The preview changed or expired. Review a new preview before confirming.",
         ),
         "unsupported_scope" | "unsupported_correction" => (
             StatusCode::UNPROCESSABLE_ENTITY,
-            error(
-                "unsupported_scope",
-                "The complete source or change scope could not be verified.",
-            ),
+            "unsupported_scope",
+            "The complete source or change scope could not be verified.",
         ),
         "invalid_agent" => (
             StatusCode::BAD_REQUEST,
-            error(
-                "invalid_agent",
-                "An agent client is 1-40 lowercase letters, digits, '.', '_' or '-', its name at most 64 characters, and a grant lasts 1-3650 days.",
-            ),
+            "invalid_agent",
+            "An agent client is 1-40 lowercase letters, digits, '.', '_' or '-', its name at most 64 characters, and a grant lasts 1-3650 days.",
         ),
         "agent_not_found" => (
             StatusCode::NOT_FOUND,
-            error(
-                "agent_not_found",
-                "No active agent grant has this id or client.",
-            ),
+            "agent_not_found",
+            "No active agent grant has this id or client.",
         ),
         "agent_capacity" => (
             StatusCode::CONFLICT,
-            error(
-                "agent_capacity",
-                "At most 32 agent grants may be active; revoke one first.",
-            ),
+            "agent_capacity",
+            "At most 32 agent grants may be active; revoke one first.",
         ),
         "memory_change_pending" => (
             StatusCode::CONFLICT,
-            error(
-                "memory_change_pending",
-                "Another memory change is still reconciling.",
-            ),
+            "memory_change_pending",
+            "Another memory change is still reconciling.",
         ),
         "backfill_in_progress" => (
             StatusCode::CONFLICT,
-            error(
-                "backfill_in_progress",
-                "Another memory backfill is already in progress.",
-            ),
+            "backfill_in_progress",
+            "Another memory backfill is already in progress.",
         ),
         "backfill_not_found" => (
             StatusCode::NOT_FOUND,
-            error(
-                "backfill_not_found",
-                "No rejected formation backlog was found for that conversation.",
-            ),
+            "backfill_not_found",
+            "No rejected formation backlog was found for that conversation.",
         ),
         "capacity" => (
             StatusCode::TOO_MANY_REQUESTS,
-            error("capacity", "Too many memory requests are in progress."),
+            "capacity",
+            "Too many memory requests are in progress.",
         ),
         "payload_too_large" => (
             StatusCode::PAYLOAD_TOO_LARGE,
-            error("payload_too_large", "Query exceeds 8192 UTF-8 bytes."),
+            "payload_too_large",
+            "Query exceeds 8192 UTF-8 bytes.",
         ),
         "search_result_unknown" => (
             StatusCode::SERVICE_UNAVAILABLE,
-            error(
-                "search_result_unknown",
-                "No complete search result was received. A new search may incur another model charge.",
-            ),
+            "search_result_unknown",
+            "No complete search result was received. A new search may incur another model charge.",
         ),
         "invalid_request" => (
             StatusCode::BAD_REQUEST,
-            error("invalid_request", "Invalid memory request."),
+            "invalid_request",
+            "Invalid memory request.",
         ),
         "invalid_cursor" => (
             StatusCode::CONFLICT,
-            error("invalid_cursor", "Refresh from the first page."),
+            "invalid_cursor",
+            "Refresh from the first page.",
         ),
         "not_found" => (
             StatusCode::NOT_FOUND,
-            error("not_found", "Memory record not found."),
+            "not_found",
+            "Memory record not found.",
         ),
         "entity_not_found" => (
             StatusCode::NOT_FOUND,
-            error("not_found", "No memory you can see is about this entity."),
+            "not_found",
+            "No memory you can see is about this entity.",
         ),
         "unsupported_capability" => (
             StatusCode::SERVICE_UNAVAILABLE,
-            error(
-                "unsupported_capability",
-                "This memory capability is not installed.",
-            ),
+            "unsupported_capability",
+            "This memory capability is not installed.",
         ),
         _ => (
             StatusCode::SERVICE_UNAVAILABLE,
-            error("service_unavailable", "Memory data could not be read."),
+            "service_unavailable",
+            "Memory data could not be read.",
         ),
-    }
+    };
+    (status, error(code, msg))
 }
 
 fn invalid(message: &str) -> Response {
@@ -627,189 +751,6 @@ async fn owner_route(
     request: Result<MemoryRequest, Response>,
 ) -> Response {
     serve(state, headers, true, request).await
-}
-
-async fn overview(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    query: Result<Query<EmptyQuery>, QueryRejection>,
-) -> Response {
-    let request = from_query(
-        query,
-        |_| MemoryRequest::Overview,
-        "The overview accepts no query parameters.",
-    );
-    owner_route(&state, &headers, request).await
-}
-
-async fn search(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    body: Result<Json<SearchRequest>, JsonRejection>,
-) -> Response {
-    let request = from_json(body, MemoryRequest::Search);
-    owner_route(&state, &headers, request).await
-}
-
-async fn activity(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    query: Result<Query<ActivityQuery>, QueryRejection>,
-) -> Response {
-    let request = from_query(query, MemoryRequest::Activity, "Invalid activity query.");
-    serve(&state, &headers, false, request).await
-}
-
-async fn records(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    query: Result<Query<RecordQuery>, QueryRejection>,
-) -> Response {
-    let request = from_query(query, MemoryRequest::Records, "Invalid memory query.");
-    owner_route(&state, &headers, request).await
-}
-
-async fn record(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    owner_route(&state, &headers, Ok(MemoryRequest::Record(id))).await
-}
-
-async fn entity(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    query: Result<Query<EntityQuery>, QueryRejection>,
-) -> Response {
-    let request = from_query(query, MemoryRequest::Entity, "Invalid entity query.");
-    owner_route(&state, &headers, request).await
-}
-
-async fn entity_search(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    query: Result<Query<EntitySearchQuery>, QueryRejection>,
-) -> Response {
-    let request = from_query(query, MemoryRequest::EntitySearch, "Invalid entity search.");
-    owner_route(&state, &headers, request).await
-}
-
-async fn create_watch(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    body: Result<Json<WatchRequest>, JsonRejection>,
-) -> Response {
-    let request = from_json(body, MemoryRequest::Watch);
-    owner_route(&state, &headers, request).await
-}
-
-async fn list_watches(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    query: Result<Query<WatchQuery>, QueryRejection>,
-) -> Response {
-    let request = from_query(query, MemoryRequest::Watches, "Invalid watch query.");
-    owner_route(&state, &headers, request).await
-}
-
-async fn cancel_watch(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    owner_route(&state, &headers, Ok(MemoryRequest::CancelWatch(id))).await
-}
-
-async fn setup_preview(State(state): State<MemoryApiState>, headers: HeaderMap) -> Response {
-    owner_route(&state, &headers, Ok(MemoryRequest::SetupPrepare)).await
-}
-
-async fn setup_commit(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    body: Result<Json<CommitRequest>, JsonRejection>,
-) -> Response {
-    let request = from_json(body, MemoryRequest::SetupCommit);
-    owner_route(&state, &headers, request).await
-}
-
-async fn prepare_change(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    body: Result<Json<ChangeRequest>, JsonRejection>,
-) -> Response {
-    let request = from_json(body, MemoryRequest::ChangePrepare);
-    owner_route(&state, &headers, request).await
-}
-
-async fn commit_change(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    body: Result<Json<CommitRequest>, JsonRejection>,
-) -> Response {
-    let request = from_json(body, |body| MemoryRequest::ChangeCommit(id, body));
-    owner_route(&state, &headers, request).await
-}
-
-async fn change_status(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    owner_route(&state, &headers, Ok(MemoryRequest::ChangeStatus(id))).await
-}
-
-async fn discard_change(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    owner_route(&state, &headers, Ok(MemoryRequest::ChangeDiscard(id))).await
-}
-
-async fn list_agents(State(state): State<MemoryApiState>, headers: HeaderMap) -> Response {
-    owner_route(&state, &headers, Ok(MemoryRequest::Agents)).await
-}
-
-async fn create_agent(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    body: Result<Json<GrantRequest>, JsonRejection>,
-) -> Response {
-    let request = from_json(body, MemoryRequest::AgentCreate);
-    owner_route(&state, &headers, request).await
-}
-
-async fn revoke_agent(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    Path(target): Path<String>,
-) -> Response {
-    owner_route(&state, &headers, Ok(MemoryRequest::AgentRevoke(target))).await
-}
-
-async fn list_backfill(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    query: Result<Query<EmptyQuery>, QueryRejection>,
-) -> Response {
-    let request = from_query(
-        query,
-        |_| MemoryRequest::BackfillList,
-        "Backfill list accepts no query parameters.",
-    );
-    owner_route(&state, &headers, request).await
-}
-
-async fn run_backfill(
-    State(state): State<MemoryApiState>,
-    headers: HeaderMap,
-    body: Result<Json<BackfillRequest>, JsonRejection>,
-) -> Response {
-    let request = from_json(body, MemoryRequest::BackfillRun);
-    owner_route(&state, &headers, request).await
 }
 
 #[cfg(test)]

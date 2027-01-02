@@ -157,16 +157,4 @@ L’historique référence les fichiers du dossier `attachments` de l’espace d
 
 ## Entrée vocale et lecture
 
-La saisie vocale requiert `transcription.enabled: true`. Démarrez une session vocale avec :
-
-```bash
-anda voice --record-secs 8
-```
-
-Si vous souhaitez également qu'Anda lise la réponse, configurez `tts.enabled: true`. Pour une entrée micro et une sortie texte uniquement :
-
-```bash
-anda voice --record-secs 8 --no-playback
-```
-
-Les pièces jointes audio peuvent intégrer le contexte une fois la transcription activée, de sorte que les messages vocaux dans les canaux puissent faire partie du même fil de mémoire.
+La saisie vocale requiert `transcription.enabled: true` et la lecture audio des réponses requiert `tts.enabled: true` dans Anda Desktop ou l'extension Chrome. Les pièces jointes audio peuvent intégrer le contexte une fois la transcription activée, de sorte que les messages vocaux dans les canaux puissent faire partie du même fil de mémoire.

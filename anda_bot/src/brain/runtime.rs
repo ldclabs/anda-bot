@@ -9,7 +9,17 @@ use object_store::ObjectStore;
 use std::sync::Arc;
 
 use crate::{config, daemon::DB_CACHE_MAX_BYTES, identity::Ed25519PubKey};
-use anda_brain::{agents::SELF_USER_ID, handler::*, space::AppState};
+use anda_brain::{
+    agents::SELF_USER_ID,
+    handler::{
+        execute_kip_readonly, get_attention, get_conversation, get_formation_status, get_health,
+        get_info, get_memory_attention, get_memory_plan, get_memory_receipt, get_memory_source,
+        get_memory_status, get_or_init_user, get_runtime_status, list_conversations,
+        post_attention_response, post_formation, post_maintenance, post_memory, post_memory_source,
+        post_outcome, post_recall, post_recall_structured,
+    },
+    space::AppState,
+};
 
 /// Dynamic completer proxy that resolves the current primary model from
 /// `Arc<Models>` on every call. `anda_brain` snapshots `Models` when it loads a
@@ -283,39 +293,6 @@ impl Brain {
                 "/v1/{space_id}/conversations",
                 routing::get(list_conversations),
             )
-            .route(
-                "/v1/{space_id}/management/space_tokens",
-                routing::get(list_space_tokens),
-            )
-            .route(
-                "/v1/{space_id}/management/add_space_token",
-                routing::post(add_space_token),
-            )
-            .route(
-                "/v1/{space_id}/management/revoke_space_token",
-                routing::post(revoke_space_token),
-            )
-            .route(
-                "/v1/{space_id}/management/update_space",
-                routing::patch(update_space),
-            )
-            .route(
-                "/v1/{space_id}/management/restart_formation",
-                routing::patch(restart_formation),
-            )
-            .route(
-                "/v1/{space_id}/management/space_byok",
-                routing::patch(update_byok),
-            )
-            .route(
-                "/v1/{space_id}/management/space_byok",
-                routing::get(get_byok),
-            )
-            .route(
-                "/admin/{space_id}/update_space_tier",
-                routing::post(update_space_tier),
-            )
-            .route("/admin/create_space", routing::post(create_space))
             .with_state(self.state);
         app
     }

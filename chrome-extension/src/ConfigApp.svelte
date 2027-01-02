@@ -456,6 +456,50 @@
   {/if}
 {/snippet}
 
+{#snippet speechSection(
+  target: JsonObject,
+  baseFields: FieldSchema[],
+  providerSchemas: Record<string, FieldSchema[]>,
+  createDefault: (provider: string) => JsonObject,
+  defaultProvider: string,
+  title: string,
+  description: string,
+  disabledWarning: string
+)}
+  <div class="grid gap-5">
+    {@render sectionHeader(title, description)}
+    {@render speechEnableWarning(target, providerSchemas, defaultProvider, disabledWarning)}
+    {@render objectEditor(target, baseFields)}
+    <div class="grid gap-3">
+      {#each Object.entries(providerSchemas) as [provider, fields]}
+        <div class="grid gap-3 rounded-lg border bg-muted/15 p-3">
+          <label class="flex items-center justify-between gap-3">
+            <span class="grid gap-0.5">
+              <span class="text-sm font-bold">{provider}</span>
+              <span class="text-xs text-muted-foreground">{getMessage('configProviderBlock')}</span>
+            </span>
+            <input
+              type="checkbox"
+              class="size-4 accent-foreground"
+              checked={Boolean(optionalObject(target, provider))}
+              onchange={(event) =>
+                setOptionalProvider(
+                  target,
+                  provider,
+                  (event.currentTarget as HTMLInputElement).checked,
+                  createDefault(provider)
+                )}
+            />
+          </label>
+          {#if optionalObject(target, provider)}
+            {@render objectEditor(asObject(target[provider]), fields)}
+          {/if}
+        </div>
+      {/each}
+    </div>
+  </div>
+{/snippet}
+
 {#snippet arraySection(title: string, description: string, actionLabel: string, onAdd: () => void)}
   <div class="flex flex-wrap items-start justify-between gap-3">
     {@render sectionHeader(title, description)}
@@ -586,91 +630,27 @@
               </div>
             </div>
           {:else if activeSection === 'tts'}
-            <div class="grid gap-5">
-              {@render sectionHeader(
-                getMessage('configTtsTitle'),
-                getMessage('configTtsDescription')
-              )}
-              {@render speechEnableWarning(
-                tts,
-                ttsProviderSchemas,
-                'edge',
-                getMessage('configTtsDisabledWarning')
-              )}
-              {@render objectEditor(tts, ttsFields)}
-              <div class="grid gap-3">
-                {#each Object.entries(ttsProviderSchemas) as [provider, fields]}
-                  <div class="grid gap-3 rounded-lg border bg-muted/15 p-3">
-                    <label class="flex items-center justify-between gap-3">
-                      <span class="grid gap-0.5">
-                        <span class="text-sm font-bold">{provider}</span>
-                        <span class="text-xs text-muted-foreground">
-                          {getMessage('configProviderBlock')}
-                        </span>
-                      </span>
-                      <input
-                        type="checkbox"
-                        class="size-4 accent-foreground"
-                        checked={Boolean(optionalObject(tts, provider))}
-                        onchange={(event) =>
-                          setOptionalProvider(
-                            tts,
-                            provider,
-                            (event.currentTarget as HTMLInputElement).checked,
-                            createTtsProvider(provider)
-                          )}
-                      />
-                    </label>
-                    {#if optionalObject(tts, provider)}
-                      {@render objectEditor(asObject(tts[provider]), fields)}
-                    {/if}
-                  </div>
-                {/each}
-              </div>
-            </div>
+            {@render speechSection(
+              tts,
+              ttsFields,
+              ttsProviderSchemas,
+              createTtsProvider,
+              'edge',
+              getMessage('configTtsTitle'),
+              getMessage('configTtsDescription'),
+              getMessage('configTtsDisabledWarning')
+            )}
           {:else if activeSection === 'transcription'}
-            <div class="grid gap-5">
-              {@render sectionHeader(
-                getMessage('configSectionTranscription'),
-                getMessage('configTranscriptionDescription')
-              )}
-              {@render speechEnableWarning(
-                transcription,
-                transcriptionProviderSchemas,
-                'groq',
-                getMessage('configTranscriptionDisabledWarning')
-              )}
-              {@render objectEditor(transcription, transcriptionFields)}
-              <div class="grid gap-3">
-                {#each Object.entries(transcriptionProviderSchemas) as [provider, fields]}
-                  <div class="grid gap-3 rounded-lg border bg-muted/15 p-3">
-                    <label class="flex items-center justify-between gap-3">
-                      <span class="grid gap-0.5">
-                        <span class="text-sm font-bold">{provider}</span>
-                        <span class="text-xs text-muted-foreground">
-                          {getMessage('configProviderBlock')}
-                        </span>
-                      </span>
-                      <input
-                        type="checkbox"
-                        class="size-4 accent-foreground"
-                        checked={Boolean(optionalObject(transcription, provider))}
-                        onchange={(event) =>
-                          setOptionalProvider(
-                            transcription,
-                            provider,
-                            (event.currentTarget as HTMLInputElement).checked,
-                            createTranscriptionProvider(provider)
-                          )}
-                      />
-                    </label>
-                    {#if optionalObject(transcription, provider)}
-                      {@render objectEditor(asObject(transcription[provider]), fields)}
-                    {/if}
-                  </div>
-                {/each}
-              </div>
-            </div>
+            {@render speechSection(
+              transcription,
+              transcriptionFields,
+              transcriptionProviderSchemas,
+              createTranscriptionProvider,
+              'groq',
+              getMessage('configSectionTranscription'),
+              getMessage('configTranscriptionDescription'),
+              getMessage('configTranscriptionDisabledWarning')
+            )}
           {:else if activeSection === 'channels'}
             <div class="grid gap-5">
               {@render sectionHeader(

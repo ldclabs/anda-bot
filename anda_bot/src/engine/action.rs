@@ -1,6 +1,4 @@
-use anda_core::{
-    BoxError, FunctionDefinition, Message, RequestMeta, Resource, StateFeatures, Tool, ToolOutput,
-};
+use anda_core::{BoxError, Message, RequestMeta, Resource, StateFeatures, Tool, ToolOutput};
 use anda_engine::{
     context::BaseCtx,
     extension::shell::{CommandArgs, ShellTool},
@@ -1131,22 +1129,12 @@ impl Tool<BaseCtx> for ActionsTool {
     type Args = ActionsToolArgs;
     type Output = ActionApiOutput;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
-        "Respond to pending user action cards such as shell approvals and user choices.".to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: actions_tool_parameters(),
-            strict: Some(true),
-        }
-    }
+    crate::tool_meta!(
+        Self::NAME,
+        "Respond to pending user action cards such as shell approvals and user choices.",
+        actions_tool_parameters(),
+        anda_core::ToolEffect::Mutating
+    );
 
     async fn call(
         &self,
@@ -1190,22 +1178,12 @@ impl Tool<BaseCtx> for AskUserChoiceTool {
     type Args = UserChoiceArgs;
     type Output = Value;
 
-    fn name(&self) -> String {
-        Self::NAME.to_string()
-    }
-
-    fn description(&self) -> String {
-        "Ask the user to choose one option from a small set of suggested next actions. Use this when user intent is ambiguous or confirmation should be collected with buttons instead of free-form text. A choice can include an input field when the selected option needs the user to type details. Set `default_choice_id` to the option you recommend whenever a reasonable default exists: if the user does not answer within a few minutes, or cannot be asked, it is selected for them, the result carries `auto_selected: true`, and you continue the task with it. If the result carries `answered_in_chat: true`, the user replied in chat instead: stop this step and follow their message.".to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: user_choice_tool_parameters(),
-            strict: Some(true),
-        }
-    }
+    crate::tool_meta!(
+        Self::NAME,
+        "Ask the user to choose one option from a small set of suggested next actions. Use this when user intent is ambiguous or confirmation should be collected with buttons instead of free-form text. A choice can include an input field when the selected option needs the user to type details. Set `default_choice_id` to the option you recommend whenever a reasonable default exists: if the user does not answer within a few minutes, or cannot be asked, it is selected for them, the result carries `auto_selected: true`, and you continue the task with it. If the result carries `answered_in_chat: true`, the user replied in chat instead: stop this step and follow their message.",
+        user_choice_tool_parameters(),
+        anda_core::ToolEffect::Mutating
+    );
 
     async fn call(
         &self,
@@ -1222,40 +1200,20 @@ impl Tool<BaseCtx> for AskUserChoiceTool {
 }
 
 fn actions_tool_parameters() -> Value {
-    use crate::util::json_schema::{enum_prop, opt_bool, opt_str, str_prop, strict_object};
-    strict_object([
-        (
-            "type",
-            enum_prop(&["RespondAction"], "Action API operation."),
-        ),
-        (
-            "action_id",
-            str_prop("The pending action id from the action card payload."),
-        ),
-        (
-            "approve",
-            opt_bool("For shell approvals, true approves and false denies. Null for choice cards."),
-        ),
-        (
-            "choice_id",
-            opt_str("For choice cards, the selected choice id. Null for shell approvals."),
-        ),
-        (
-            "choice_text",
-            opt_str("For choice cards with an input field, the user-entered text. Null otherwise."),
-        ),
-        (
-            "remember",
-            opt_bool(
-                "With approve true on an approval card that has a remember_label: true also stops asking for this from now on. Null otherwise.",
-            ),
-        ),
-    ])
+    use crate::util::json_schema::{enum_prop, opt_bool, opt_str, str_prop};
+    crate::strict_schema! {
+        "type": enum_prop(&["RespondAction"], "Action API operation."),
+        "action_id": str_prop("The pending action id from the action card payload."),
+        "approve": opt_bool("For shell approvals, true approves and false denies. Null for choice cards."),
+        "choice_id": opt_str("For choice cards, the selected choice id. Null for shell approvals."),
+        "choice_text": opt_str("For choice cards with an input field, the user-entered text. Null otherwise."),
+        "remember": opt_bool("With approve true on an approval card that has a remember_label: true also stops asking for this from now on. Null otherwise."),
+    }
 }
 
 fn user_choice_tool_parameters() -> Value {
     use crate::util::json_schema::{
-        arr_prop, bool_prop, nullable_strict_object, opt_str, str_prop, strict_object,
+        arr_prop, bool_prop, nullable_strict_object, opt_str, str_prop,
     };
     let input_schema = nullable_strict_object(
         "Input configuration when selecting this option should ask the user to type extra content. Use null for a plain button option.",
@@ -1276,39 +1234,19 @@ fn user_choice_tool_parameters() -> Value {
             ),
         ],
     );
-    let choice_item = strict_object([
-        ("id", str_prop("Stable choice id.")),
-        ("label", str_prop("Button label shown to the user.")),
-        (
-            "value",
-            opt_str("Optional value returned to the model. Defaults to label."),
-        ),
-        (
-            "description",
-            opt_str("Optional short helper text shown under the label."),
-        ),
-        ("input", input_schema),
-    ]);
-    strict_object([
-        ("title", str_prop("Short card title shown to the user.")),
-        (
-            "message",
-            opt_str("Optional short explanation shown above the choices."),
-        ),
-        (
-            "choices",
-            arr_prop(
-                choice_item,
-                "The choices to show. Keep this list small and concrete. Set `input` when an option needs the user to fill in details before submitting.",
-            ),
-        ),
-        (
-            "default_choice_id",
-            opt_str(
-                "Id of the choice you recommend. It is selected automatically when the user does not answer within a few minutes or cannot be asked (scheduled or unattended runs, IM chats). It cannot be a choice whose input is required. Use null only when continuing without the user's own decision would be unsafe or meaningless; the question then blocks until it expires.",
-            ),
-        ),
-    ])
+    let choice_item = crate::strict_schema! {
+        "id": str_prop("Stable choice id."),
+        "label": str_prop("Button label shown to the user."),
+        "value": opt_str("Optional value returned to the model. Defaults to label."),
+        "description": opt_str("Optional short helper text shown under the label."),
+        "input": input_schema,
+    };
+    crate::strict_schema! {
+        "title": str_prop("Short card title shown to the user."),
+        "message": opt_str("Optional short explanation shown above the choices."),
+        "choices": arr_prop(choice_item, "The choices to show. Keep this list small and concrete. Set `input` when an option needs the user to fill in details before submitting."),
+        "default_choice_id": opt_str("Id of the choice you recommend. It is selected automatically when the user does not answer within a few minutes or cannot be asked (scheduled or unattended runs, IM chats). It cannot be a choice whose input is required. Use null only when continuing without the user's own decision would be unsafe or meaningless; the question then blocks until it expires."),
+    }
 }
 
 fn next_action_id() -> String {

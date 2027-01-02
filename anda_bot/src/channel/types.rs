@@ -328,57 +328,8 @@ fn windows_safe_path_component(value: &str) -> String {
     sanitized
 }
 
-pub(crate) fn legacy_percent_encoded_channel_workspace_dir_name(channel_id: &str) -> String {
-    let value = channel_id.trim();
-    if value.is_empty() {
-        return "channel".to_string();
-    }
-
-    let mut encoded = String::with_capacity(value.len());
-    for ch in value.chars() {
-        if is_legacy_percent_encoded_safe_path_char(ch) {
-            encoded.push(ch);
-        } else {
-            push_legacy_percent_encoded_char(&mut encoded, ch);
-        }
-    }
-
-    while matches!(encoded.as_bytes().last(), Some(b'.' | b' ')) {
-        let ch = encoded.pop().expect("path component is not empty");
-        push_legacy_percent_encoded_char(&mut encoded, ch);
-    }
-
-    if is_reserved_windows_name(&encoded) {
-        encoded.insert(0, '_');
-    }
-
-    encoded
-}
-
 fn is_windows_safe_path_char(ch: char) -> bool {
     !ch.is_control() && !matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-}
-
-fn is_legacy_percent_encoded_safe_path_char(ch: char) -> bool {
-    !ch.is_control()
-        && !matches!(
-            ch,
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '%'
-        )
-}
-
-fn push_legacy_percent_encoded_char(output: &mut String, ch: char) {
-    let mut buf = [0_u8; 4];
-    for byte in ch.encode_utf8(&mut buf).as_bytes() {
-        push_legacy_percent_encoded_byte(output, *byte);
-    }
-}
-
-fn push_legacy_percent_encoded_byte(output: &mut String, byte: u8) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    output.push('%');
-    output.push(HEX[(byte >> 4) as usize] as char);
-    output.push(HEX[(byte & 0x0F) as usize] as char);
 }
 
 fn is_reserved_windows_name(value: &str) -> bool {
@@ -514,26 +465,6 @@ mod tests {
         assert_eq!(windows_safe_path_component("LPT1.log"), "_LPT1.log");
         assert_eq!(windows_safe_path_component("wechat."), "wechat_");
         assert_eq!(windows_safe_path_component("  "), "channel");
-    }
-
-    #[test]
-    fn legacy_percent_encoding_escapes_unsafe_and_trailing_chars() {
-        assert_eq!(
-            legacy_percent_encoded_channel_workspace_dir_name("  "),
-            "channel"
-        );
-        assert_eq!(
-            legacy_percent_encoded_channel_workspace_dir_name("tele/gram%1"),
-            "tele%2Fgram%251"
-        );
-        assert_eq!(
-            legacy_percent_encoded_channel_workspace_dir_name("wechat."),
-            "wechat%2E"
-        );
-        assert_eq!(
-            legacy_percent_encoded_channel_workspace_dir_name("con"),
-            "_con"
-        );
     }
 
     #[test]

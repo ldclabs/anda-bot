@@ -14,7 +14,6 @@ use parking_lot::RwLock;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap},
-    io,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -138,153 +137,12 @@ fn channel_workspace_path(work_dir: &Path, channel_id: &str) -> PathBuf {
     work_dir.join(channel_workspace_dir_name(channel_id))
 }
 
-fn legacy_channel_workspace_path(work_dir: &Path, channel_id: &str) -> PathBuf {
-    work_dir.join(channel_id)
-}
-
-fn legacy_percent_encoded_channel_workspace_path(work_dir: &Path, channel_id: &str) -> PathBuf {
-    work_dir.join(legacy_percent_encoded_channel_workspace_dir_name(
-        channel_id,
-    ))
-}
-
 async fn prepare_channel_workspace(work_dir: &Path, channel_id: &str) -> PathBuf {
     let path = channel_workspace_path(work_dir, channel_id);
-    if let Err(err) = migrate_legacy_channel_workspace(work_dir, channel_id, &path).await {
-        log::warn!(
-            "failed to migrate legacy workspace for channel {}: {err}",
-            channel_id
-        );
-    }
     if let Err(err) = tokio::fs::create_dir_all(&path).await {
         log::warn!("failed to create workspace for {}: {err}", channel_id);
     }
     path
-}
-
-async fn migrate_legacy_channel_workspace(
-    work_dir: &Path,
-    channel_id: &str,
-    safe_path: &Path,
-) -> io::Result<()> {
-    let mut legacy_paths = Vec::new();
-    if !cfg!(windows) {
-        push_legacy_workspace_path(
-            &mut legacy_paths,
-            legacy_channel_workspace_path(work_dir, channel_id),
-            safe_path,
-        );
-    }
-    push_legacy_workspace_path(
-        &mut legacy_paths,
-        legacy_percent_encoded_channel_workspace_path(work_dir, channel_id),
-        safe_path,
-    );
-
-    for legacy_path in legacy_paths {
-        migrate_legacy_channel_workspace_path(channel_id, &legacy_path, safe_path).await?;
-    }
-
-    Ok(())
-}
-
-fn push_legacy_workspace_path(paths: &mut Vec<PathBuf>, path: PathBuf, safe_path: &Path) {
-    if path != safe_path && !paths.iter().any(|existing| existing == &path) {
-        paths.push(path);
-    }
-}
-
-async fn migrate_legacy_channel_workspace_path(
-    channel_id: &str,
-    legacy_path: &Path,
-    safe_path: &Path,
-) -> io::Result<()> {
-    let legacy_meta = match tokio::fs::symlink_metadata(legacy_path).await {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    if !legacy_meta.is_dir() {
-        log::warn!(
-            "legacy workspace for channel {} is not a directory: {}",
-            channel_id,
-            legacy_path.display()
-        );
-        return Ok(());
-    }
-
-    match tokio::fs::symlink_metadata(safe_path).await {
-        Ok(meta) if meta.is_dir() => {
-            merge_workspace_dirs(legacy_path, safe_path).await?;
-        }
-        Ok(_) => {
-            log::warn!(
-                "safe workspace for channel {} exists but is not a directory: {}",
-                channel_id,
-                safe_path.display()
-            );
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            tokio::fs::rename(legacy_path, safe_path).await?;
-        }
-        Err(err) => return Err(err),
-    }
-
-    Ok(())
-}
-
-async fn merge_workspace_dirs(source: &Path, destination: &Path) -> io::Result<()> {
-    enum Pending {
-        Merge(PathBuf, PathBuf),
-        Cleanup(PathBuf),
-    }
-
-    let mut pending = vec![Pending::Merge(
-        source.to_path_buf(),
-        destination.to_path_buf(),
-    )];
-    while let Some(item) = pending.pop() {
-        match item {
-            Pending::Merge(source_dir, destination_dir) => {
-                tokio::fs::create_dir_all(&destination_dir).await?;
-                pending.push(Pending::Cleanup(source_dir.clone()));
-                let mut entries = tokio::fs::read_dir(&source_dir).await?;
-                while let Some(entry) = entries.next_entry().await? {
-                    let source_path = entry.path();
-                    let destination_path = destination_dir.join(entry.file_name());
-                    let source_type = entry.file_type().await?;
-                    match tokio::fs::symlink_metadata(&destination_path).await {
-                        Ok(destination_meta)
-                            if source_type.is_dir() && destination_meta.is_dir() =>
-                        {
-                            pending.push(Pending::Merge(source_path, destination_path));
-                        }
-                        Ok(_) => {
-                            log::warn!(
-                                "leaving legacy channel workspace entry in place because destination exists: {}",
-                                destination_path.display()
-                            );
-                        }
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                            tokio::fs::rename(&source_path, &destination_path).await?;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            Pending::Cleanup(source_dir) => match tokio::fs::remove_dir(&source_dir).await {
-                Ok(()) => {}
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-                    ) => {}
-                Err(err) => return Err(err),
-            },
-        }
-    }
-
-    Ok(())
 }
 
 impl ChannelRuntime {
@@ -1297,110 +1155,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_migrates_legacy_workspace_dir_to_underscore_name() {
-        if cfg!(windows) {
-            return;
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let channel = Arc::new(TestChannel::new("test:legacy", false));
-        let legacy_path = dir.path().join(channel.id());
-        let safe_path = dir.path().join(channel_workspace_dir_name(&channel.id()));
-        assert_eq!(
-            safe_path.file_name().and_then(|name| name.to_str()),
-            Some("test_legacy")
-        );
-        tokio::fs::create_dir_all(&legacy_path).await.unwrap();
-        tokio::fs::write(legacy_path.join("state.json"), b"legacy")
-            .await
-            .unwrap();
-
-        let _runtime = test_runtime_with_users_in_work_dir(
-            channel,
-            Principal::management_canister(),
-            HashMap::new(),
-            dir.path().to_path_buf(),
-        )
-        .await;
-
-        assert!(!legacy_path.exists());
-        assert_eq!(
-            tokio::fs::read(safe_path.join("state.json")).await.unwrap(),
-            b"legacy"
-        );
-    }
-
-    #[tokio::test]
-    async fn migration_merges_legacy_workspace_when_safe_dir_exists() {
-        if cfg!(windows) {
-            return;
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let channel_id = "test:merge";
-        let legacy_path = dir.path().join(channel_id);
-        let safe_path = dir.path().join(channel_workspace_dir_name(channel_id));
-        tokio::fs::create_dir_all(&legacy_path).await.unwrap();
-        tokio::fs::create_dir_all(&safe_path).await.unwrap();
-        tokio::fs::write(legacy_path.join("legacy.json"), b"legacy")
-            .await
-            .unwrap();
-        tokio::fs::write(safe_path.join("safe.json"), b"safe")
-            .await
-            .unwrap();
-
-        migrate_legacy_channel_workspace(dir.path(), channel_id, &safe_path)
-            .await
-            .unwrap();
-
-        assert!(!legacy_path.exists());
-        assert_eq!(
-            tokio::fs::read(safe_path.join("legacy.json"))
-                .await
-                .unwrap(),
-            b"legacy"
-        );
-        assert_eq!(
-            tokio::fs::read(safe_path.join("safe.json")).await.unwrap(),
-            b"safe"
-        );
-    }
-
-    #[tokio::test]
-    async fn migration_moves_percent_encoded_workspace_to_underscore_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let channel_id = "test:encoded";
-        let encoded_path = dir
-            .path()
-            .join(legacy_percent_encoded_channel_workspace_dir_name(
-                channel_id,
-            ));
-        let safe_path = dir.path().join(channel_workspace_dir_name(channel_id));
-        assert_eq!(
-            encoded_path.file_name().and_then(|name| name.to_str()),
-            Some("test%3Aencoded")
-        );
-        assert_eq!(
-            safe_path.file_name().and_then(|name| name.to_str()),
-            Some("test_encoded")
-        );
-        tokio::fs::create_dir_all(&encoded_path).await.unwrap();
-        tokio::fs::write(encoded_path.join("state.json"), b"encoded")
-            .await
-            .unwrap();
-
-        migrate_legacy_channel_workspace(dir.path(), channel_id, &safe_path)
-            .await
-            .unwrap();
-
-        assert!(!encoded_path.exists());
-        assert_eq!(
-            tokio::fs::read(safe_path.join("state.json")).await.unwrap(),
-            b"encoded"
-        );
-    }
-
-    #[tokio::test]
     async fn bind_conversation_tracks_threaded_routes() {
         let channel = Arc::new(TestChannel::new("test:threaded", false));
         let runtime = test_runtime(channel.clone()).await;
@@ -1865,47 +1619,6 @@ mod tests {
         handle.await.unwrap();
     }
 
-    // The raw legacy layout names the directory after the channel id verbatim,
-    // so it only exists (and is only migrated) on platforms where `:` is a valid
-    // path character. On Windows that path can't be created, matching the
-    // `!cfg!(windows)` guard in `migrate_legacy_channel_workspace`.
-    #[cfg(not(windows))]
-    #[tokio::test]
-    async fn prepare_channel_workspace_migrates_legacy_layout() {
-        let dir = tempfile::tempdir().unwrap();
-        let work = dir.path();
-        // A channel id with special characters has a distinct safe path.
-        let channel_id = "telegram:chat-1";
-        let legacy = legacy_channel_workspace_path(work, channel_id);
-        tokio::fs::create_dir_all(&legacy).await.unwrap();
-        tokio::fs::write(legacy.join("note.txt"), b"hi")
-            .await
-            .unwrap();
-
-        let safe = prepare_channel_workspace(work, channel_id).await;
-        assert!(safe.join("note.txt").is_file());
-        // The legacy directory was migrated (renamed) into the safe path.
-        assert!(!legacy.exists());
-    }
-
-    #[tokio::test]
-    async fn merge_workspace_dirs_moves_non_conflicting_entries() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        let dst = dir.path().join("dst");
-        tokio::fs::create_dir_all(src.join("sub")).await.unwrap();
-        tokio::fs::write(src.join("a.txt"), b"a").await.unwrap();
-        tokio::fs::write(src.join("sub/b.txt"), b"b").await.unwrap();
-        tokio::fs::create_dir_all(&dst).await.unwrap();
-        // Existing destination entry is preserved; conflicting source is left behind.
-        tokio::fs::write(dst.join("a.txt"), b"keep").await.unwrap();
-
-        merge_workspace_dirs(&src, &dst).await.unwrap();
-
-        assert_eq!(tokio::fs::read(dst.join("a.txt")).await.unwrap(), b"keep");
-        assert!(dst.join("sub/b.txt").is_file());
-    }
-
     #[test]
     fn channel_route_from_message_and_key_round_trip() {
         let message = ChannelMessage {
@@ -1924,17 +1637,6 @@ mod tests {
                 Some("topic-2".to_string())
             )
         );
-    }
-
-    #[test]
-    fn channel_workspace_paths_distinguish_layouts() {
-        let work_dir = Path::new("/tmp/channels");
-        let safe = channel_workspace_path(work_dir, "telegram:chat/1");
-        let legacy = legacy_channel_workspace_path(work_dir, "telegram:chat/1");
-        let percent = legacy_percent_encoded_channel_workspace_path(work_dir, "telegram:chat/1");
-        assert!(safe.starts_with(work_dir));
-        assert_eq!(legacy, work_dir.join("telegram:chat/1"));
-        assert_ne!(safe, percent);
     }
 
     #[test]

@@ -18,11 +18,7 @@ impl MemoryAccess {
     }
     /// The caller holds `gate` across capture/read or a native commit.
     pub async fn epoch_locked(&self) -> Result<u64, BoxError> {
-        let space = self
-            .host
-            .state
-            .load_space(crate::config::ANDA_BOT_SPACE_ID, true)
-            .await?;
+        let space = self.host.space().await?;
         if !space.product_available() {
             return Err("memory_change_pending".into());
         }

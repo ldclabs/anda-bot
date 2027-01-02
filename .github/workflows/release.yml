@@ -75,11 +75,6 @@ jobs:
         shell: bash
         run: |
           cargo build --profile code-mode-release --locked --target ${{ matrix.rust_target }} -p anda_bot --bin anda
-          # anda_launcher is now the transitional binary that retires the old
-          # tray; older launchers and `anda update` still download it.
-          if [[ "$RUNNER_OS" == Windows || "$RUNNER_OS" == macOS ]]; then
-            cargo build --profile code-mode-release --locked --target ${{ matrix.rust_target }} -p anda_bot --bin anda_launcher
-          fi
 
       - name: Verify Code Mode in the release binary
         env:
@@ -91,10 +86,6 @@ jobs:
         run: |
           mkdir -p release
           cp "${{ matrix.build_dir }}/${{ matrix.rust_target }}/code-mode-release/anda${{ matrix.exe_ext }}" "release/anda-${{ matrix.target }}${{ matrix.exe_ext }}"
-          if [[ "$RUNNER_OS" == Windows || "$RUNNER_OS" == macOS ]]; then
-            cp "${{ matrix.build_dir }}/${{ matrix.rust_target }}/code-mode-release/anda_launcher${{ matrix.exe_ext }}" "release/anda_launcher-${{ matrix.target }}${{ matrix.exe_ext }}"
-          fi
-
           ls -lah release
 
       - name: Check Artifact Signing configuration
@@ -215,7 +206,7 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          binaries=(release/anda-${{ matrix.target }} release/anda_launcher-${{ matrix.target }})
+          binaries=(release/anda-${{ matrix.target }})
           # Actions downloads create regular files without the executable bit.
           chmod +x "${binaries[@]}"
           scripts/sign-macos-binaries.sh "${binaries[@]}"

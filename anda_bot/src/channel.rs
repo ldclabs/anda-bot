@@ -21,6 +21,29 @@ pub use types::*;
 
 use crate::config;
 
+pub(crate) fn collect_channels<C, F>(
+    configs: &[C],
+    platform: &str,
+    mut is_empty: impl FnMut(&C) -> bool,
+    mut build: F,
+) -> Result<HashMap<String, Arc<dyn Channel>>, BoxError>
+where
+    F: FnMut(&C) -> Result<Arc<dyn Channel>, BoxError>,
+{
+    let mut channels = HashMap::new();
+    for cfg in configs {
+        if is_empty(cfg) {
+            continue;
+        }
+        let channel = build(cfg)?;
+        let channel_id = channel.id();
+        if channels.insert(channel_id.clone(), channel).is_some() {
+            return Err(format!("duplicate {platform} channel id '{channel_id}'").into());
+        }
+    }
+    Ok(channels)
+}
+
 pub fn build_channels(
     cfg: &config::ChannelSettings,
     client: Client,

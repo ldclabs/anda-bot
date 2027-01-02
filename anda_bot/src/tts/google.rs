@@ -3,8 +3,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{TTS_TIMEOUT, TtsProvider};
-use crate::{config, util::http_client::check_http_response};
+use super::{TtsProvider, send_tts_request};
+use crate::config;
 
 const GOOGLE_MAX_TEXT_BYTES: usize = 5000;
 
@@ -53,15 +53,14 @@ impl TtsProvider for GoogleTtsProvider {
             },
         });
 
-        let resp = self
-            .http
-            .post(url)
-            .header("x-goog-api-key", &self.api_key)
-            .json(&body)
-            .timeout(TTS_TIMEOUT)
-            .send()
-            .await
-            .map_err(|err| format!("Failed to send Google TTS request: {:?}", err.without_url()))?;
+        let resp = send_tts_request(
+            self.http
+                .post(url)
+                .header("x-goog-api-key", &self.api_key)
+                .json(&body),
+            "Google TTS",
+        )
+        .await?;
 
         parse_response(resp).await
     }
@@ -74,7 +73,7 @@ struct SynthesisResponse {
 }
 
 async fn parse_response(resp: reqwest::Response) -> Result<Vec<u8>, BoxError> {
-    let body: SynthesisResponse = check_http_response(resp, "Google TTS")
+    let body: SynthesisResponse = crate::util::http_client::check_http_response(resp, "Google TTS")
         .await?
         .json()
         .await

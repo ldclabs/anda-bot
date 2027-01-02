@@ -11,14 +11,14 @@ use std::{
 };
 
 use anda_core::{
-    BoxError, ByteBufB64, FunctionDefinition, Resource, Tool, ToolEffect, ToolMedia, ToolOutput,
-    ToolPresentation, Usage,
+    BoxError, ByteBufB64, Resource, Tool, ToolEffect, ToolMedia, ToolOutput, ToolPresentation,
+    Usage,
 };
 use anda_engine::{context::BaseCtx, model::Models, unix_ms};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::{
     bridge::ComputerDriver,
@@ -38,10 +38,7 @@ use crate::{
     config::ComputerUseConfig,
     engine::app_protocol::ModalityGrant,
     util::{
-        json_schema::{
-            bool_prop, enum_prop, int_prop, opt_enum, opt_int, opt_str, str_prop, strict_object,
-        },
-        tool_effect::effect_by_args,
+        json_schema::{bool_prop, enum_prop, int_prop, opt_enum, opt_int, opt_str, str_prop},
         tool_response::ToolResponse as Response,
     },
 };
@@ -302,82 +299,26 @@ impl Tool<BaseCtx> for ComputerObserveTool {
     type Args = ComputerObserveArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        COMPUTER_OBSERVE_NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta_by_args!(
+        COMPUTER_OBSERVE_NAME,
         "Observe the leased application window using the 4-rung perception ladder: \
          `ax` (zero-image pruned accessibility tree / incremental diff), \
          `ocr` (AX + on-device local OCR virtual nodes), \
          `hybrid` (AX + local OCR + single-window overview image), \
          `zoom` (1:1 native physical-pixel crop of [zoom_x1, zoom_y1, zoom_x2, zoom_y2] in 0..1000), \
-         or `wait_change` (wait until the UI changes and settles, or until wait_ms passes)."
-            .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: strict_object([
-                (
-                    "mode",
-                    enum_prop(
-                        &["ax", "ocr", "hybrid", "zoom", "wait_change"],
-                        "Observation modality rung. Start with `ax`, escalate to `ocr`, `hybrid`, or `zoom` only when needed.",
-                    ),
-                ),
-                (
-                    "window_slot",
-                    int_prop("Index of the leased window (0 for the primary leased window)."),
-                ),
-                (
-                    "diff_from",
-                    opt_str(
-                        "Previous observation_id to compute an incremental AX diff against, or null.",
-                    ),
-                ),
-                (
-                    "zoom_x1",
-                    opt_int(
-                        "Zoom ROI left edge in 0..=1000 (required when mode is zoom, else null).",
-                    ),
-                ),
-                (
-                    "zoom_y1",
-                    opt_int(
-                        "Zoom ROI top edge in 0..=1000 (required when mode is zoom, else null).",
-                    ),
-                ),
-                (
-                    "zoom_x2",
-                    opt_int(
-                        "Zoom ROI right edge in 0..=1000 (required when mode is zoom, else null).",
-                    ),
-                ),
-                (
-                    "zoom_y2",
-                    opt_int(
-                        "Zoom ROI bottom edge in 0..=1000 (required when mode is zoom, else null).",
-                    ),
-                ),
-                (
-                    "wait_ms",
-                    opt_int(
-                        "Longest wait in ms when mode is wait_change (at most 10000), or null.",
-                    ),
-                ),
-            ]),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, args: &Value) -> ToolEffect {
-        effect_by_args(args, |parsed: &ComputerObserveArgs| {
-            !matches!(parsed.mode, ObserveMode::WaitChange)
-        })
-    }
+         or `wait_change` (wait until the UI changes and settles, or until wait_ms passes).",
+        crate::strict_schema! {
+            "mode": enum_prop(&["ax", "ocr", "hybrid", "zoom", "wait_change"], "Observation modality rung. Start with `ax`, escalate to `ocr`, `hybrid`, or `zoom` only when needed."),
+            "window_slot": int_prop("Index of the leased window (0 for the primary leased window)."),
+            "diff_from": opt_str("Previous observation_id to compute an incremental AX diff against, or null."),
+            "zoom_x1": opt_int("Zoom ROI left edge in 0..=1000 (required when mode is zoom, else null)."),
+            "zoom_y1": opt_int("Zoom ROI top edge in 0..=1000 (required when mode is zoom, else null)."),
+            "zoom_x2": opt_int("Zoom ROI right edge in 0..=1000 (required when mode is zoom, else null)."),
+            "zoom_y2": opt_int("Zoom ROI bottom edge in 0..=1000 (required when mode is zoom, else null)."),
+            "wait_ms": opt_int("Longest wait in ms when mode is wait_change (at most 10000), or null."),
+        },
+        |parsed: &ComputerObserveArgs| !matches!(parsed.mode, ObserveMode::WaitChange)
+    );
 
     async fn call(
         &self,
@@ -597,60 +538,22 @@ impl Tool<BaseCtx> for ComputerLocateTool {
     type Args = ComputerLocateArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        COMPUTER_LOCATE_NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta!(
+        COMPUTER_LOCATE_NAME,
         "Locate a UI element by semantic description using deterministic local AX/OCR matching first, \
          then falling back to the configured Grounding Specialist model with optional 1:1 physical-pixel \
-         Coarse-to-Fine Zoom refinement. Coordinates are integers in 0..=1000 relative to the window."
-            .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: strict_object([
-                (
-                    "observation_id",
-                    str_prop("Current observation_id obtained from computer_observe."),
-                ),
-                (
-                    "target_desc",
-                    str_prop("Clear description or exact label of the target UI control."),
-                ),
-                (
-                    "refine_zoom",
-                    bool_prop(
-                        "Set true to force a second-pass 1:1 native physical-pixel zoom refinement for dense icons or small targets.",
-                    ),
-                ),
-                (
-                    "hint_x1",
-                    opt_int("Optional coarse search left edge in 0..=1000, or null."),
-                ),
-                (
-                    "hint_y1",
-                    opt_int("Optional coarse search top edge in 0..=1000, or null."),
-                ),
-                (
-                    "hint_x2",
-                    opt_int("Optional coarse search right edge in 0..=1000, or null."),
-                ),
-                (
-                    "hint_y2",
-                    opt_int("Optional coarse search bottom edge in 0..=1000, or null."),
-                ),
-            ]),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, _args: &Value) -> ToolEffect {
+         Coarse-to-Fine Zoom refinement. Coordinates are integers in 0..=1000 relative to the window.",
+        crate::strict_schema! {
+            "observation_id": str_prop("Current observation_id obtained from computer_observe."),
+            "target_desc": str_prop("Clear description or exact label of the target UI control."),
+            "refine_zoom": bool_prop("Set true to force a second-pass 1:1 native physical-pixel zoom refinement for dense icons or small targets."),
+            "hint_x1": opt_int("Optional coarse search left edge in 0..=1000, or null."),
+            "hint_y1": opt_int("Optional coarse search top edge in 0..=1000, or null."),
+            "hint_x2": opt_int("Optional coarse search right edge in 0..=1000, or null."),
+            "hint_y2": opt_int("Optional coarse search bottom edge in 0..=1000, or null."),
+        },
         ToolEffect::ReadOnly
-    }
+    );
 
     async fn call(
         &self,
@@ -743,140 +646,37 @@ impl Tool<BaseCtx> for ComputerActTool {
     type Args = ComputerActArgs;
     type Output = Response;
 
-    fn name(&self) -> String {
-        COMPUTER_ACT_NAME.to_string()
-    }
-
-    fn description(&self) -> String {
+    crate::tool_meta!(
+        COMPUTER_ACT_NAME,
         "Execute 1 to 3 verified same-window UI steps against the leased window. \
          Prefer background semantic actions (`ax_set_value`, `ax_press`) with `value_ref` \
          to avoid stealing focus or re-copying text. High-risk steps require native confirmation; \
-         `stop_before_commit=true` hands off final send/save/submit steps to the user."
-            .to_string()
-    }
-
-    fn definition(&self) -> FunctionDefinition {
-        let step_schema = strict_object([
-            (
-                "op",
-                enum_prop(
-                    &[
-                        "ax_press",
-                        "ax_set_value",
-                        "click",
-                        "double_click",
-                        "right_click",
-                        "hover",
-                        "type_ref",
-                        "press_key",
-                        "hotkey",
-                        "scroll",
-                        "handoff",
-                    ],
-                    "Action operation. Prefer ax_* semantic actions before foreground click/type_ref.",
-                ),
-            ),
-            (
-                "target_ref",
-                opt_str(
-                    "AX ref (e.g. e17) or OCR ref (e.g. ocr_3) from current observation, or null.",
-                ),
-            ),
-            (
-                "x",
-                opt_int(
-                    "Normalized X coordinate in 0..=1000 relative to the target window, or null.",
-                ),
-            ),
-            (
-                "y",
-                opt_int(
-                    "Normalized Y coordinate in 0..=1000 relative to the target window, or null.",
-                ),
-            ),
-            (
-                "value_ref",
-                opt_str(
-                    "Key from the task's approved read-only inputs map (preferred for drafts/CJK text), or null.",
-                ),
-            ),
-            (
-                "literal_text",
-                opt_str(
-                    "Short non-sensitive literal text when value_ref is null, or null. `type_ref` drops trailing line breaks; press Return as its own step.",
-                ),
-            ),
-            (
-                "key_or_chord",
-                opt_str(
-                    "Key name or shortcut chord (e.g. Return, Tab, CommandOrControl+A), or null.",
-                ),
-            ),
-            ("scroll_dx", opt_int("Horizontal scroll delta, or null.")),
-            (
-                "scroll_dy",
-                opt_int("Vertical scroll delta (negative scrolls down), or null."),
-            ),
-            (
-                "expected_check",
-                opt_enum(
-                    &[
-                        "any_effect",
-                        "value_matches",
-                        "focus_changed",
-                        "state_changed",
-                        "visual_changed",
-                    ],
-                    "Verification post-condition for this step, or null.",
-                ),
-            ),
-            (
-                "intent",
-                str_prop(
-                    "Clear human-readable reason for this step (shown in HUD and confirmation cards).",
-                ),
-            ),
-        ]);
-
-        FunctionDefinition {
-            name: self.name(),
-            description: self.description(),
-            parameters: strict_object([
-                (
-                    "observation_id",
-                    str_prop("Current observation_id that this action is grounded on."),
-                ),
-                (
-                    "frame_id",
-                    opt_str("Frame ID from observation when using pixel coordinates, or null."),
-                ),
-                (
-                    "window_slot",
-                    int_prop("Index into the lease's allowed windows (0 for primary)."),
-                ),
-                (
-                    "steps",
-                    json!({
-                        "type": "array",
-                        "description": "1 to 3 ordered same-window steps. Stops immediately on modal, focus change, or interrupt.",
-                        "items": step_schema,
-                    }),
-                ),
-                (
-                    "observe_after",
-                    enum_prop(
-                        &["none", "ax_diff", "hybrid"],
-                        "Post-action observation mode after UI settling.",
-                    ),
-                ),
-            ]),
-            strict: Some(true),
-        }
-    }
-
-    fn effect(&self, _args: &Value) -> ToolEffect {
+         `stop_before_commit=true` hands off final send/save/submit steps to the user.",
+        {
+            use crate::util::json_schema::arr_prop;
+            let step_schema = crate::strict_schema! {
+                "op": enum_prop(&["ax_press", "ax_set_value", "click", "double_click", "right_click", "hover", "type_ref", "press_key", "hotkey", "scroll", "handoff"], "Action operation. Prefer ax_* semantic actions before foreground click/type_ref."),
+                "target_ref": opt_str("AX ref (e.g. e17) or OCR ref (e.g. ocr_3) from current observation, or null."),
+                "x": opt_int("Normalized X coordinate in 0..=1000 relative to the target window, or null."),
+                "y": opt_int("Normalized Y coordinate in 0..=1000 relative to the target window, or null."),
+                "value_ref": opt_str("Key from the task's approved read-only inputs map (preferred for drafts/CJK text), or null."),
+                "literal_text": opt_str("Short non-sensitive literal text when value_ref is null, or null. `type_ref` drops trailing line breaks; press Return as its own step."),
+                "key_or_chord": opt_str("Key name or shortcut chord (e.g. Return, Tab, CommandOrControl+A), or null."),
+                "scroll_dx": opt_int("Horizontal scroll delta, or null."),
+                "scroll_dy": opt_int("Vertical scroll delta (negative scrolls down), or null."),
+                "expected_check": opt_enum(&["any_effect", "value_matches", "focus_changed", "state_changed", "visual_changed"], "Verification post-condition for this step, or null."),
+                "intent": str_prop("Clear human-readable reason for this step (shown in HUD and confirmation cards)."),
+            };
+            crate::strict_schema! {
+                "observation_id": str_prop("Current observation_id that this action is grounded on."),
+                "frame_id": opt_str("Frame ID from observation when using pixel coordinates, or null."),
+                "window_slot": int_prop("Index into the lease's allowed windows (0 for primary)."),
+                "steps": arr_prop(step_schema, "1 to 3 ordered same-window steps. Stops immediately on modal, focus change, or interrupt."),
+                "observe_after": enum_prop(&["none", "ax_diff", "hybrid"], "Post-action observation mode after UI settling."),
+            }
+        },
         ToolEffect::Mutating
-    }
+    );
 
     async fn call(
         &self,

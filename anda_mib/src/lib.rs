@@ -1263,20 +1263,6 @@ fn parse_output(text: &str, allowed: &[&str]) -> Result<Value, BoxError> {
     Ok(value)
 }
 
-async fn post_agent(
-    State(host): State<Arc<Host>>,
-    Path(op): Path<String>,
-    Json(value): Json<Value>,
-) -> Json<Value> {
-    post(host, op, value, AGENT).await
-}
-async fn post_memory(
-    State(host): State<Arc<Host>>,
-    Path(op): Path<String>,
-    Json(value): Json<Value>,
-) -> Json<Value> {
-    post(host, op, value, MEMORY).await
-}
 async fn post(host: Arc<Host>, op: String, value: Value, protocol: &str) -> Json<Value> {
     let run_id = value.get("run_id").cloned();
     let request_id = value.get("request_id").cloned();
@@ -1303,12 +1289,6 @@ async fn post(host: Arc<Host>, op: String, value: Value, protocol: &str) -> Json
     let tracker = host.tasks.clone();
     Json(tracker.spawn(host.dispatch(req)).await.unwrap_or(fallback))
 }
-async fn get_agent(State(host): State<Arc<Host>>, Path(op): Path<String>) -> Json<Value> {
-    get_descriptor(host, &op, AGENT)
-}
-async fn get_memory(State(host): State<Arc<Host>>, Path(op): Path<String>) -> Json<Value> {
-    get_descriptor(host, &op, MEMORY)
-}
 fn get_descriptor(host: Arc<Host>, op: &str, protocol: &str) -> Json<Value> {
     let req = Request {
         mib: "0.1".into(),
@@ -1330,15 +1310,21 @@ fn get_descriptor(host: Arc<Host>, op: &str, protocol: &str) -> Json<Value> {
     })
 }
 fn router(host: Arc<Host>) -> Router {
+    let route_for = |protocol: &'static str| {
+        get(
+            move |State(h): State<Arc<Host>>, Path(op): Path<String>| async move {
+                get_descriptor(h, &op, protocol)
+            },
+        )
+        .post(
+            move |State(h): State<Arc<Host>>, Path(op): Path<String>, Json(v): Json<Value>| {
+                post(h, op, v, protocol)
+            },
+        )
+    };
     Router::new()
-        .route(
-            "/mib-agent/v0.1/{operation}",
-            get(get_agent).post(post_agent),
-        )
-        .route(
-            "/mib-memory/v0.1/{operation}",
-            get(get_memory).post(post_memory),
-        )
+        .route("/mib-agent/v0.1/{operation}", route_for(AGENT))
+        .route("/mib-memory/v0.1/{operation}", route_for(MEMORY))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .with_state(host)
 }

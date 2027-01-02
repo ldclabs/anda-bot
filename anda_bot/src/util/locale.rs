@@ -1,14 +1,8 @@
-//! UI locale detection shared by the `anda` daemon and the transitional
-//! `anda_launcher`.
+//! UI locale detection for native dialogs and notices.
 //!
-//! Both binaries compile this same source file — `util.rs` declares
-//! `pub mod locale;` and `anda_launcher.rs` includes it via `#[path]` — so the
-//! language one side picks and the language the other side picks cannot drift.
-//!
-//! What is shared is *where* the language comes from (the language Anda
-//! Desktop was set to, then the platform preference list, then
-//! `LC_ALL`/`LC_MESSAGES`/`LANG`), the order tags are tried in, how a raw tag
-//! is normalized, and the six locales native strings are translated into.
+//! Resolves the language Anda Desktop was set to, then the platform preference
+//! list, then `LC_ALL`/`LC_MESSAGES`/`LANG`, across the six locales native
+//! strings are translated into.
 
 use std::path::Path;
 

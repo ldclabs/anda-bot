@@ -289,15 +289,29 @@
   }
 </script>
 
-{#snippet toggle(checked: boolean, name: string, onchange: (value: boolean) => void)}
+{#snippet toggle(checked: boolean, name: string, onchange: (value: boolean) => void, disabled = false)}
   <button
     type="button"
     role="switch"
     class="switch"
+    {disabled}
     aria-checked={checked}
     aria-label={name}
     onclick={() => onchange(!checked)}><span></span></button
   >
+{/snippet}
+
+{#snippet settingToggle(
+  title: string,
+  hint: string,
+  checked: boolean,
+  onchange: (value: boolean) => void,
+  disabled = false
+)}
+  <div class="setting-row">
+    <span class="setting-label"><span>{title}</span><small>{hint}</small></span>
+    {@render toggle(checked, title, onchange, disabled)}
+  </div>
 {/snippet}
 
 {#snippet permissionRow(kind: 'accessibility' | 'screen_recording', granted: boolean | null)}
@@ -358,16 +372,12 @@
       <div class="setting-row">
         <span>{t('language')}</span><LocaleSwitcher {client} />
       </div>
-      <div class="setting-row">
-        <span class="setting-label"
-          ><span>{t('islandLiveSessions')}</span><small>{t('islandLiveSessionsHint')}</small></span
-        >
-        {@render toggle(
-          client.preferences.islandLiveSessions,
-          t('islandLiveSessions'),
-          (islandLiveSessions) => preference({ islandLiveSessions })
-        )}
-      </div>
+      {@render settingToggle(
+        t('islandLiveSessions'),
+        t('islandLiveSessionsHint'),
+        client.preferences.islandLiveSessions,
+        (islandLiveSessions) => preference({ islandLiveSessions })
+      )}
       {#if client.preferences.islandLiveSessions}
         <div class="setting-row">
           <span>{t('islandPresentation')}</span><DropdownMenu
@@ -378,39 +388,25 @@
             align="end"
           />
         </div>
-        <div class="setting-row">
-          <span class="setting-label"
-            ><span>{t('islandAlwaysVisible')}</span><small>{t('islandAlwaysVisibleHint')}</small></span
-          >
-          {@render toggle(
-            client.preferences.islandAlwaysVisible,
-            t('islandAlwaysVisible'),
-            (islandAlwaysVisible) => preference({ islandAlwaysVisible })
-          )}
-        </div>
-        <div class="setting-row">
-          <span class="setting-label"
-            ><span>{t('islandHoverExpand')}</span><small>{t('islandHoverExpandHint')}</small></span
-          >
-          {@render toggle(
-            client.preferences.islandHoverExpand,
-            t('islandHoverExpand'),
-            (islandHoverExpand) => preference({ islandHoverExpand })
-          )}
-        </div>
-      {/if}
-      <div class="setting-row">
-        <span class="setting-label"
-          ><span>{t('islandVoiceShortcut')}</span><small
-            >{t('islandVoiceShortcutHint').replace('{hotkey}', formattedVoiceHotkey)}</small
-          ></span
-        >
-        {@render toggle(
-          client.preferences.islandVoiceShortcut,
-          t('islandVoiceShortcut'),
-          (islandVoiceShortcut) => preference({ islandVoiceShortcut })
+        {@render settingToggle(
+          t('islandAlwaysVisible'),
+          t('islandAlwaysVisibleHint'),
+          client.preferences.islandAlwaysVisible,
+          (islandAlwaysVisible) => preference({ islandAlwaysVisible })
         )}
-      </div>
+        {@render settingToggle(
+          t('islandHoverExpand'),
+          t('islandHoverExpandHint'),
+          client.preferences.islandHoverExpand,
+          (islandHoverExpand) => preference({ islandHoverExpand })
+        )}
+      {/if}
+      {@render settingToggle(
+        t('islandVoiceShortcut'),
+        t('islandVoiceShortcutHint').replace('{hotkey}', formattedVoiceHotkey),
+        client.preferences.islandVoiceShortcut,
+        (islandVoiceShortcut) => preference({ islandVoiceShortcut })
+      )}
       {#if client.preferences.islandVoiceShortcut}
         <div class="setting-row">
           <span class="setting-label"
@@ -487,32 +483,19 @@
       </div>
       <h2>{t('computerUse')}</h2>
       <p class="muted">{t('computerUseHint')}</p>
-      <div class="setting-row">
-        <span class="setting-label"
-          ><span>{t('computerEnable')}</span><small>{t('computerEnableHint')}</small></span
-        >
-        <button
-          type="button"
-          role="switch"
-          class="switch"
-          disabled={computerToggling}
-          aria-checked={computerEffectiveEnabled}
-          aria-label={t('computerEnable')}
-          onclick={() => void toggleComputerUse(!computerEffectiveEnabled)}><span></span></button
-        >
-      </div>
-      <div class="setting-row">
-        <span class="setting-label"
-          ><span>{t('computerCollapseToPill')}</span><small
-            >{t('computerCollapseToPillHint')}</small
-          ></span
-        >
-        {@render toggle(
-          client.preferences.computerCollapseToPill,
-          t('computerCollapseToPill'),
-          (computerCollapseToPill) => preference({ computerCollapseToPill })
-        )}
-      </div>
+      {@render settingToggle(
+        t('computerEnable'),
+        t('computerEnableHint'),
+        computerEffectiveEnabled,
+        (next) => void toggleComputerUse(next),
+        computerToggling
+      )}
+      {@render settingToggle(
+        t('computerCollapseToPill'),
+        t('computerCollapseToPillHint'),
+        client.preferences.computerCollapseToPill,
+        (computerCollapseToPill) => preference({ computerCollapseToPill })
+      )}
       <section class="runtime-card computer-status-card" aria-label={t('computerUse')}>
         <dl aria-live="polite" aria-busy={computerChecking}>
           <dt>{t('computerStatus')}</dt>
@@ -572,19 +555,17 @@
           >{t('connectModel')}</button
         >
       </div>
-      <div class="setting-row">
-        <span class="setting-label"
-          ><span>{t('notifications')}</span><small>{t('notificationsHint')}</small></span
-        >
-        {@render toggle(client.preferences.notifications, t('notifications'), (notifications) =>
-          preference({ notifications })
-        )}
-      </div>
-      <div class="setting-row">
-        <span class="setting-label"><span>{t('login')}</span><small>{t('loginHint')}</small></span>
-        {@render toggle(client.preferences.launchAtLogin, t('login'), (launchAtLogin) =>
-          preference({ launchAtLogin })
-        )}
-      </div>
+      {@render settingToggle(
+        t('notifications'),
+        t('notificationsHint'),
+        client.preferences.notifications,
+        (notifications) => preference({ notifications })
+      )}
+      {@render settingToggle(
+        t('login'),
+        t('loginHint'),
+        client.preferences.launchAtLogin,
+        (launchAtLogin) => preference({ launchAtLogin })
+      )}
     </div>{/if}
 </div>

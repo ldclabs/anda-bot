@@ -425,7 +425,7 @@ fn prompt_cache_key(body: &wire::CompletionRequest) -> Option<String> {
     hasher.update(body.instructions.as_deref().unwrap_or_default());
     hasher.update([0]);
     hasher.update(first);
-    Some(crate::cli::updater::hex_lower(&hasher.finalize()[..16]))
+    Some(crate::util::hex_lower(&hasher.finalize()[..16]))
 }
 
 async fn read_stream(

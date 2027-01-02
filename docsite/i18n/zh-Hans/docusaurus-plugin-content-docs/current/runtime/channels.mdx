@@ -170,16 +170,4 @@ channels:
 
 ## 语音输入和播放
 
-语音输入需要配置 `transcription.enabled: true`。启动一次语音会话：
-
-```bash
-anda voice --record-secs 8
-```
-
-如果还希望 Anda 播放回答，需要配置 `tts.enabled: true`。只需要麦克风输入和文字输出时：
-
-```bash
-anda voice --record-secs 8 --no-playback
-```
-
-音频附件也可以在转写启用后进入上下文，这让频道里的语音消息可以成为同一条记忆线索的一部分。
+桌面端或 Chrome 扩展中的语音输入需要配置 `transcription.enabled: true`，语音播报回复需要配置 `tts.enabled: true`。启用转写后，IM 频道中的音频附件也会自动转写并进入上下文，让频道里的语音消息成为同一条记忆线索的一部分。

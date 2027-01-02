@@ -415,113 +415,134 @@ function contentToMessageContent(
   tools: ChatToolCall[]
   actions: ChatAction[]
 } {
-  if (typeof content === 'string') {
-    const externalUserMessage = parseExternalUserPrompt(content)
-    if (externalUserMessage) {
-      return {
-        text: externalUserMessage.body,
-        thinkingText: '',
-        externalUser: externalUserMessage.externalUser,
-        tools: [],
-        actions: []
-      }
-    }
-    if (isSystemRuntimeText(content)) {
-      return {
-        text: '',
-        thinkingText: '',
-        runtimeToolText: options.hideSystemRuntimeText ? undefined : content.trim(),
-        tools: [],
-        actions: []
-      }
-    }
-    return { ...splitLegacyThoughtText(content), tools: [], actions: [] }
-  }
-  if (!Array.isArray(content)) {
-    return { text: '', thinkingText: '', tools: [], actions: [] }
-  }
+  const parts: Array<ContentPart | string> =
+    typeof content === 'string' ? [content] : Array.isArray(content) ? content : []
   const textParts: string[] = []
   const thinkingParts: string[] = []
   const runtimeToolParts: string[] = []
   const tools: ChatToolCall[] = []
   const actions: ChatAction[] = []
   let externalUser: ExternalUserMessageInfo | undefined
-  const addTextPart = (text: string) => {
-    const externalUserMessage = parseExternalUserPrompt(text)
-    if (externalUserMessage) {
-      externalUser ||= externalUserMessage.externalUser
-      if (externalUserMessage.body) {
-        textParts.push(externalUserMessage.body)
-      }
-      return
-    }
-    if (isSystemRuntimeText(text)) {
-      if (!options.hideSystemRuntimeText) runtimeToolParts.push(text.trim())
-      return
-    }
-    const split = splitLegacyThoughtText(text)
-    if (split.text) {
-      textParts.push(split.text)
-    }
-    if (split.thinkingText) {
-      thinkingParts.push(split.thinkingText)
-    }
-  }
-  // Older history can hold bare strings where a Text part is expected.
-  for (const part of content as Array<ContentPart | string>) {
+
+  for (const part of parts) {
     if (typeof part === 'string' || part.type === 'Text') {
-      addTextPart(typeof part === 'string' ? part : part.text)
+      const text = typeof part === 'string' ? part : part.text
+      const ext = parseExternalUserPrompt(text)
+      if (ext) {
+        externalUser ||= ext.externalUser
+        if (ext.body) textParts.push(ext.body)
+      } else if (isSystemRuntimeText(text)) {
+        if (!options.hideSystemRuntimeText) runtimeToolParts.push(text.trim())
+      } else {
+        const split = splitLegacyThoughtText(text)
+        if (split.text) textParts.push(split.text)
+        if (split.thinkingText) thinkingParts.push(split.thinkingText)
+      }
       continue
     }
-
-    switch (part.type) {
-      case 'Reasoning':
-        thinkingParts.push(part.text)
-        continue
-      case 'ToolOutput':
-        tools.push({ callId: part.callId, name: part.name, output: part.output ?? null })
-        continue
-      case 'ToolCall':
-        tools.push({ callId: part.callId, name: part.name, args: part.args })
-        continue
-      case 'Action':
-        actions.push(normalizeAction(part))
-        continue
-      case 'Resource':
-        continue
-      default:
-        continue
-    }
+    if (part.type === 'Reasoning') thinkingParts.push(part.text)
+    else if (part.type === 'ToolOutput')
+      tools.push({ callId: part.callId, name: part.name, output: part.output ?? null })
+    else if (part.type === 'ToolCall')
+      tools.push({ callId: part.callId, name: part.name, args: part.args })
+    else if (part.type === 'Action') actions.push(normalizeAction(part))
   }
 
+  const runtimeToolText = runtimeToolParts.filter(Boolean).join('\n\n---\n\n').trim()
   return {
     text: textParts.filter(Boolean).join('\n\n').trim(),
     thinkingText: thinkingParts.filter(Boolean).join('\n\n').trim(),
-    runtimeToolText: runtimeToolParts.filter(Boolean).join('\n\n---\n\n').trim(),
+    runtimeToolText: typeof content === 'string' ? runtimeToolText || undefined : runtimeToolText,
     externalUser,
     tools,
     actions
   }
 }
 
+const asRecord = (v: unknown): Record<string, unknown> | null =>
+  v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
+const stringFromJson = (v: unknown): string | undefined =>
+  typeof v === 'string' && v.trim() ? v : undefined
+const nullableStringFromJson = (v: unknown): string | null | undefined =>
+  v === null ? null : stringFromJson(v)
+const numberFromJson = (v: unknown): number | undefined =>
+  typeof v === 'number' && Number.isFinite(v) ? v : undefined
+const booleanFromJson = (v: unknown): boolean | undefined =>
+  typeof v === 'boolean' ? v : undefined
+
+function jsonFromUnknown(value: unknown): Json {
+  if (value === null || ['string', 'number', 'boolean'].includes(typeof value)) return value as Json
+  if (Array.isArray(value)) return value.map(jsonFromUnknown)
+  const rec = asRecord(value)
+  return rec
+    ? Object.fromEntries(Object.entries(rec).map(([k, v]) => [k, jsonFromUnknown(v)]))
+    : null
+}
+
 function normalizeAction(part: Extract<ContentPart, { type: 'Action' }>): ChatAction {
   const payload = part.payload || {}
-  const id = stringFromJson(payload.id) || part.name
+  const toolRec = asRecord(payload.tool)
+  const toolName = typeof payload.tool === 'string' ? payload.tool : stringFromJson(toolRec?.name)
+  const approvalRec = asRecord(payload.approval)
+  const details = Array.isArray(payload.details)
+    ? payload.details.flatMap((item): ChatActionDetail[] => {
+        const raw = asRecord(item)
+        const label = stringFromJson(raw?.label)
+        return raw && label
+          ? [{ label, value: jsonFromUnknown(raw.value), format: nullableStringFromJson(raw.format) }]
+          : []
+      })
+    : []
+  const choices = Array.isArray(payload.choices)
+    ? payload.choices.flatMap((item): ChatActionChoice[] => {
+        const raw = asRecord(item)
+        const id = stringFromJson(raw?.id)
+        const label = stringFromJson(raw?.label)
+        const inputRec = asRecord(raw?.input)
+        return raw && id && label
+          ? [
+              {
+                id,
+                label,
+                value: nullableStringFromJson(raw.value),
+                description: nullableStringFromJson(raw.description),
+                input: inputRec
+                  ? {
+                      placeholder: nullableStringFromJson(inputRec.placeholder),
+                      required: booleanFromJson(inputRec.required) ?? false,
+                      multiline: booleanFromJson(inputRec.multiline) ?? false
+                    }
+                  : undefined,
+                url: nullableStringFromJson(raw.url)
+              }
+            ]
+          : []
+      })
+    : []
+
   return {
-    id,
+    id: stringFromJson(payload.id) || part.name,
     name: part.name,
     kind: stringFromJson(payload.kind),
     status: stringFromJson(payload.status) || 'pending',
-    tool: toolFromJson(payload.tool),
+    tool: toolName
+      ? { name: toolName, ...(toolRec ? { label: nullableStringFromJson(toolRec.label) } : {}) }
+      : undefined,
     title: stringFromJson(payload.title),
     message: nullableStringFromJson(payload.message),
     summary: stringFromJson(payload.summary),
-    details: detailsFromJson(payload.details),
-    approval: approvalFromJson(payload.approval),
+    details: details.length ? details : undefined,
+    approval: approvalRec
+      ? {
+          approveLabel: nullableStringFromJson(approvalRec.approve_label ?? approvalRec.approveLabel),
+          denyLabel: nullableStringFromJson(approvalRec.deny_label ?? approvalRec.denyLabel),
+          rememberLabel: nullableStringFromJson(approvalRec.remember_label ?? approvalRec.rememberLabel)
+        }
+      : undefined,
     command: stringFromJson(payload.command),
     workspace: stringFromJson(payload.workspace),
     background: booleanFromJson(payload.background),
-    choices: choicesFromJson(payload.choices),
+    choices: choices.length ? choices : undefined,
     response: payload.response,
     createdAt: numberFromJson(payload.created_at),
     expiresAt: numberFromJson(payload.expires_at),
@@ -530,176 +551,28 @@ function normalizeAction(part: Extract<ContentPart, { type: 'Action' }>): ChatAc
   }
 }
 
-function toolFromJson(value: unknown): ChatAction['tool'] {
-  if (typeof value === 'string') {
-    return { name: value }
-  }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return undefined
-  }
-  const raw = value as Record<string, unknown>
-  const name = stringFromJson(raw.name)
-  if (!name) {
-    return undefined
-  }
-  return {
-    name,
-    label: nullableStringFromJson(raw.label)
-  }
-}
-
-function detailsFromJson(value: unknown): ChatActionDetail[] | undefined {
-  if (!Array.isArray(value)) {
-    return undefined
-  }
-  const details: ChatActionDetail[] = []
-  for (const item of value) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      continue
-    }
-    const raw = item as Record<string, unknown>
-    const label = stringFromJson(raw.label)
-    if (!label) {
-      continue
-    }
-    details.push({
-      label,
-      value: jsonFromUnknown(raw.value),
-      format: nullableStringFromJson(raw.format)
-    })
-  }
-  return details.length ? details : undefined
-}
-
-function approvalFromJson(value: unknown): ChatAction['approval'] {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return undefined
-  }
-  const raw = value as Record<string, unknown>
-  return {
-    approveLabel: nullableStringFromJson(raw.approve_label ?? raw.approveLabel),
-    denyLabel: nullableStringFromJson(raw.deny_label ?? raw.denyLabel),
-    rememberLabel: nullableStringFromJson(raw.remember_label ?? raw.rememberLabel)
-  }
-}
-
-function choicesFromJson(value: unknown): ChatActionChoice[] | undefined {
-  if (!Array.isArray(value)) {
-    return undefined
-  }
-  const choices: ChatActionChoice[] = []
-  for (const item of value) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      continue
-    }
-    const raw = item as Record<string, unknown>
-    const id = stringFromJson(raw.id)
-    const label = stringFromJson(raw.label)
-    if (!id || !label) {
-      continue
-    }
-    choices.push({
-      id,
-      label,
-      value: nullableStringFromJson(raw.value),
-      description: nullableStringFromJson(raw.description),
-      input: choiceInputFromJson(raw.input),
-      url: nullableStringFromJson(raw.url)
-    })
-  }
-  return choices.length ? choices : undefined
-}
-
-function choiceInputFromJson(value: unknown): ChatActionChoice['input'] {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return undefined
-  }
-  const raw = value as Record<string, unknown>
-  return {
-    placeholder: nullableStringFromJson(raw.placeholder),
-    required: booleanFromJson(raw.required) ?? false,
-    multiline: booleanFromJson(raw.multiline) ?? false
-  }
-}
-
-function stringFromJson(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() ? value : undefined
-}
-
-function nullableStringFromJson(value: unknown): string | null | undefined {
-  if (value === null) {
-    return null
-  }
-  return stringFromJson(value)
-}
-
-function numberFromJson(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
-}
-
-function booleanFromJson(value: unknown): boolean | undefined {
-  return typeof value === 'boolean' ? value : undefined
-}
-
-function jsonFromUnknown(value: unknown): Json {
-  if (
-    value === null ||
-    typeof value === 'string' ||
-    typeof value === 'number' ||
-    typeof value === 'boolean'
-  ) {
-    return value
-  }
-  if (Array.isArray(value)) {
-    return value.map(jsonFromUnknown)
-  }
-  if (value && typeof value === 'object') {
-    const output: Record<string, Json> = {}
-    for (const [key, nested] of Object.entries(value)) {
-      output[key] = jsonFromUnknown(nested)
-    }
-    return output
-  }
-  return null
-}
-
 function messageResources(raw: Message): Resource[] {
-  return resourcesFromContent(raw.content)
-}
-
-function resourcesFromContent(content: ContentPart[] | string): Resource[] {
-  if (!Array.isArray(content)) {
-    return []
-  }
-
-  return content
-    .map(resourceFromContentPart)
-    .filter((resource): resource is Resource => Boolean(resource))
-}
-
-function resourceFromContentPart(part: ContentPart): Resource | null {
-  if (typeof part === 'string' || part.type !== 'Resource') {
-    return null
-  }
-
-  const { type: _type, ...resource } = part
-  return resource
+  return Array.isArray(raw.content)
+    ? raw.content.flatMap((part) => {
+        if (typeof part === 'string' || part.type !== 'Resource') return []
+        const { type: _type, ...resource } = part
+        return [resource]
+      })
+    : []
 }
 
 function resourcesToAttachments(resources: Resource[]): ChatAttachment[] {
-  return resources.map(resourceToAttachment)
-}
-
-function resourceToAttachment(resource: Resource, index: number): ChatAttachment {
-  const name =
-    resource.name?.trim() || resource.uri?.trim() || `resource-${resource._id || index + 1}`
-  return {
-    id: resource._id ? `resource-${resource._id}` : `${name}-${resource.size || 0}-${index}`,
-    name,
-    type: resource.mime_type,
-    size: resource.size,
-    resource
-  }
+  return resources.map((resource, index) => {
+    const name =
+      resource.name?.trim() || resource.uri?.trim() || `resource-${resource._id || index + 1}`
+    return {
+      id: resource._id ? `resource-${resource._id}` : `${name}-${resource.size || 0}-${index}`,
+      name,
+      type: resource.mime_type,
+      size: resource.size,
+      resource
+    }
+  })
 }
 
 function isSystemRuntimeText(text: string): boolean {

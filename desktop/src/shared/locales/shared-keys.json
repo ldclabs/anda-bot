@@ -1,0 +1,19 @@
+{
+  "setupRetry": "retryAction",
+  "memory": "memoryTitle",
+  "skills": "promptSkillsLabel",
+  "mcp": "mcpTitle",
+  "language": "configFieldLanguage",
+  "save": "save",
+  "cancel": "cancel",
+  "close": "close",
+  "create": "mcpTriggerCreate",
+  "refresh": "refresh",
+  "files": "skillFiles",
+  "name": "mcpTriggerName",
+  "remove": "mcpRemove",
+  "browser": "browserVoiceProviderLabel",
+  "stateFailed": "statusFailed",
+  "you": "memoryYou",
+  "computerEnabledActive": "configEnabled"
+}

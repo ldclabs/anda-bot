@@ -35,9 +35,6 @@ const MAX_SKILL_VIEW_FILE_BYTES: u64 = 1024 * 1024;
 const MANIFEST_FILE_NAME: &str = "skills-manifest.json";
 const BACKUPS_DIR_NAME: &str = "skill-backups";
 const TRASH_DIR_NAME: &str = "skill-trash";
-/// Before v0.10.5 a Personal skill that shadowed a bundled one was recorded
-/// in the manifest as `legacy:<name>`.
-const LEGACY_ID_PREFIX: &str = "legacy:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -158,25 +155,6 @@ impl Default for SkillManifest {
         Self {
             version: 1,
             disabled: BTreeMap::new(),
-        }
-    }
-}
-
-impl SkillManifest {
-    /// Renames `legacy:<name>` entries to the Personal id they now belong to.
-    fn migrate_legacy_ids(&mut self) {
-        let legacy: Vec<String> = self
-            .disabled
-            .keys()
-            .filter(|id| id.starts_with(LEGACY_ID_PREFIX))
-            .cloned()
-            .collect();
-        for id in legacy {
-            if let Some(entry) = self.disabled.remove(&id) {
-                self.disabled
-                    .entry(personal_skill_id(&id[LEGACY_ID_PREFIX.len()..]))
-                    .or_insert(entry);
-            }
         }
     }
 }
@@ -856,7 +834,7 @@ impl SkillLibrary {
         // A broken manifest is reported rather than treated as empty: falling
         // back would re-enable every disabled skill, and the next write would
         // erase the user's file.
-        let mut manifest: SkillManifest = anda_core::text_from_bytes(&bytes)
+        let manifest: SkillManifest = anda_core::text_from_bytes(&bytes)
             .ok_or_else(|| "not readable as text".to_string())
             .and_then(|text| serde_json::from_str(&text).map_err(|err| err.to_string()))
             .map_err(|err| {
@@ -865,7 +843,6 @@ impl SkillLibrary {
                     self.manifest_path.display()
                 )
             })?;
-        manifest.migrate_legacy_ids();
         Ok(manifest)
     }
 
@@ -2264,9 +2241,9 @@ mod tests {
             serde_json::to_string(&json!({
                 "version": 1,
                 "disabled": {
-                    "legacy:learn": {
+                    "personal:learn": {
                         "disabled_at": 1,
-                        "reason": "disabled before source normalization"
+                        "reason": "disabled personal shadow"
                     }
                 }
             }))

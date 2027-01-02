@@ -157,16 +157,4 @@ El historial referencia los archivos guardados en el directorio `attachments` de
 
 ## Entrada de voz y reproducción
 
-La entrada de voz requiere que `transcription.enabled: true` esté configurado. Inicie una sesión de voz con:
-
-```bash
-anda voice --record-secs 8
-```
-
-Si además desea que Anda reproduzca la respuesta, configure `tts.enabled: true`. Si solo desea entrada por micrófono y salida por texto:
-
-```bash
-anda voice --record-secs 8 --no-playback
-```
-
-Los archivos de audio adjuntos pueden ingresar al contexto una vez activada la transcripción, permitiendo que los mensajes de voz en los canales pasen a formar parte del mismo hilo de memoria.
+La entrada de voz requiere `transcription.enabled: true` y la reproducción de respuestas requiere `tts.enabled: true` en Anda Desktop o en la extensión de Chrome. Los archivos de audio adjuntos también ingresan al contexto una vez activada la transcripción, permitiendo que los mensajes de voz en los canales pasen a formar parte del mismo hilo de memoria.

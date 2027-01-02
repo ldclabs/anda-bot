@@ -79,11 +79,6 @@ class ${FORMULA_CLASS} < Formula
 
   on_macos do
     depends_on arch: :arm64
-
-    resource "anda_launcher" do
-      url "${BASE_URL}/anda_launcher-macos-arm64", using: :nounzip
-      sha256 "${LAUNCHER_MACOS_ARM64_SHA}"
-    end
   end
 
   on_linux do
@@ -101,14 +96,6 @@ class ${FORMULA_CLASS} < Formula
     binary = Dir["anda-*"].first
     chmod 0755, binary
     bin.install binary => "anda"
-
-    if OS.mac?
-      resource("anda_launcher").stage do
-        launcher = Dir["anda_launcher-*"].first
-        chmod 0755, launcher
-        bin.install launcher => "anda_launcher"
-      end
-    end
   end
 
   def caveats
@@ -126,7 +113,6 @@ class ${FORMULA_CLASS} < Formula
         "",
         "The tray, chat window and settings are in Anda Desktop, which uses this anda:",
         "  brew install --cask ldclabs/tap/${CASK_NAME}",
-        "anda_launcher only retires the old Anda Bot menu bar launcher and will be removed.",
       ]
     end
 
@@ -135,7 +121,6 @@ class ${FORMULA_CLASS} < Formula
 
   test do
     assert_match version.to_s, shell_output("#{bin}/anda --version")
-    assert_path_exists bin/"anda_launcher" if OS.mac?
   end
 end
 EOF
@@ -180,7 +165,6 @@ BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 info "Generating Homebrew formula for ${REPO} ${TAG}..."
 
 MACOS_ARM64_SHA=$(fetch_checksum "anda-macos-arm64")
-LAUNCHER_MACOS_ARM64_SHA=$(fetch_checksum "anda_launcher-macos-arm64")
 LINUX_ARM64_SHA=$(fetch_checksum "anda-linux-arm64")
 LINUX_X86_64_SHA=$(fetch_checksum "anda-linux-x86_64")
 # Desktop packages are optional: a release without them publishes no cask.

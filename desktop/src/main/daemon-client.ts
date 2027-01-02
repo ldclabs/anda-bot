@@ -28,8 +28,6 @@ export interface InstallReport {
   version: string | null
   skills_installed: boolean
   path_updated: boolean
-  launcher_retired: boolean
-  launcher_started_at_login: boolean
 }
 /** Printed by `anda update --check[-if-due] --json`. */
 export interface RuntimeUpdateState {

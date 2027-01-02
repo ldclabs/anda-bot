@@ -170,16 +170,4 @@ Channel history references attachments already stored in the channel workspace; 
 
 ## Voice Input and Playback
 
-Voice input requires `transcription.enabled: true`. Start a voice session with:
-
-```bash
-anda voice --record-secs 8
-```
-
-If you also want Anda to play the answer, configure `tts.enabled: true`. For microphone input and text output only:
-
-```bash
-anda voice --record-secs 8 --no-playback
-```
-
-Audio attachments can enter context after transcription is enabled, so voice messages in channels can become part of the same memory thread.
+Voice input requires `transcription.enabled: true`, and spoken replies require `tts.enabled: true` in Anda Desktop or the Chrome extension. Audio attachments in IM channels also enter context automatically after transcription is enabled, so voice messages in channels become part of the same memory thread.

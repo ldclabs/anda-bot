@@ -324,43 +324,36 @@ impl McpJsonServer {
             .map(McpJsonApproval::into_settings)
             .transpose()?
             .unwrap_or_default();
-        let lifecycle = match normalized_mode(lifecycle).as_deref() {
-            None => None,
-            Some("auto") => Some(McpLifecycle::Auto),
-            Some("discover") => Some(McpLifecycle::Discover),
-            Some("initialize") => Some(McpLifecycle::Initialize),
-            Some(other) => {
-                return Err(format!(
-                    "lifecycle has unsupported value {other:?}, expected auto, discover, or initialize"
-                )
-                .into());
-            }
-        };
-        let startup = match normalized_mode(startup).as_deref() {
-            None => None,
-            Some("background") => Some(McpStartup::Background),
-            Some("eager") => Some(McpStartup::Eager),
-            Some(other) => {
-                return Err(format!(
-                    "startup has unsupported value {other:?}, expected background or eager"
-                )
-                .into());
-            }
-        };
-        let concurrency = match normalized_mode(concurrency).as_deref() {
-            None => None,
-            Some("serial") => Some(McpConcurrency::Serial),
-            Some("read_only_parallel") | Some("read-only-parallel") => {
-                Some(McpConcurrency::ReadOnlyParallel)
-            }
-            Some("parallel") => Some(McpConcurrency::Parallel),
-            Some(other) => {
-                return Err(format!(
-                    "concurrency has unsupported value {other:?}, expected serial, read_only_parallel, or parallel"
-                )
-                .into());
-            }
-        };
+        let lifecycle = parse_choice(
+            lifecycle,
+            "lifecycle",
+            "auto, discover, or initialize",
+            &[
+                ("auto", McpLifecycle::Auto),
+                ("discover", McpLifecycle::Discover),
+                ("initialize", McpLifecycle::Initialize),
+            ],
+        )?;
+        let startup = parse_choice(
+            startup,
+            "startup",
+            "background or eager",
+            &[
+                ("background", McpStartup::Background),
+                ("eager", McpStartup::Eager),
+            ],
+        )?;
+        let concurrency = parse_choice(
+            concurrency,
+            "concurrency",
+            "serial, read_only_parallel, or parallel",
+            &[
+                ("serial", McpConcurrency::Serial),
+                ("read_only_parallel", McpConcurrency::ReadOnlyParallel),
+                ("read-only-parallel", McpConcurrency::ReadOnlyParallel),
+                ("parallel", McpConcurrency::Parallel),
+            ],
+        )?;
         let is_set =
             |value: &Option<String>| value.as_deref().is_some_and(|v| !v.trim().is_empty());
         let stdio = match normalized_mode(transport_type).as_deref() {
@@ -425,6 +418,23 @@ fn normalized_mode(value: Option<String>) -> Option<String> {
         .as_deref()
         .and_then(normalize_string)
         .map(|value| value.to_ascii_lowercase())
+}
+
+fn parse_choice<T: Copy>(
+    value: Option<String>,
+    field: &str,
+    expected: &str,
+    choices: &[(&str, T)],
+) -> Result<Option<T>, BoxError> {
+    let Some(mode) = normalized_mode(value) else {
+        return Ok(None);
+    };
+    choices
+        .iter()
+        .find_map(|(name, val)| (*name == mode).then_some(Some(*val)))
+        .ok_or_else(|| {
+            format!("{field} has unsupported value {mode:?}, expected {expected}").into()
+        })
 }
 
 /// One MCP server entry.
@@ -1241,11 +1251,12 @@ fn push_expansion_issues(
     }
 }
 
-fn expand_config_string(
+/// Rewrites `$NAME` and `${...}` references in `value` via `on_ref`.
+pub(crate) fn rewrite_dollar_references(
     value: &str,
-    vars: &McpExpansionVars<'_>,
-    field: &str,
-) -> Result<String, BoxError> {
+    unterminated_err: &str,
+    mut on_ref: impl FnMut(&str) -> Result<String, String>,
+) -> Result<String, String> {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
 
@@ -1255,17 +1266,16 @@ fn expand_config_string(
         if let Some(braced) = after.strip_prefix('{') {
             let end = braced
                 .find('}')
-                .ok_or_else(|| format!("{field} contains an unterminated environment reference"))?;
-            out.push_str(&expand_env_reference(&braced[..end], vars, field)?);
+                .ok_or_else(|| unterminated_err.to_string())?;
+            out.push_str(&on_ref(&braced[..end])?);
             rest = &braced[end + 1..];
         } else if after.starts_with(is_env_name_start) {
             let end = after
                 .find(|c: char| !is_env_name_char(c))
                 .unwrap_or(after.len());
-            out.push_str(&expand_env_reference(&after[..end], vars, field)?);
+            out.push_str(&on_ref(&after[..end])?);
             rest = &after[end..];
         } else {
-            // A lone `$` is literal.
             out.push('$');
             rest = after;
         }
@@ -1273,6 +1283,19 @@ fn expand_config_string(
 
     out.push_str(rest);
     Ok(out)
+}
+
+fn expand_config_string(
+    value: &str,
+    vars: &McpExpansionVars<'_>,
+    field: &str,
+) -> Result<String, BoxError> {
+    rewrite_dollar_references(
+        value,
+        &format!("{field} contains an unterminated environment reference"),
+        |reference| expand_env_reference(reference, vars, field).map_err(|err| err.to_string()),
+    )
+    .map_err(Into::into)
 }
 
 /// Expands one reference: `NAME` (an environment variable) or
